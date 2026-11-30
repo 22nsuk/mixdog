@@ -383,8 +383,13 @@ function toolActivityFailureOutcome(input: {
   let reason = '';
   if (stopped) {
     resultLabel = t('Stopped');
-    // The runtime's own stop note ("cancelled") is not something the call said.
-    if (resultTerminalStatus(outputText) === 'cancelled') outputText = '';
+    const unconfirmed = '[status: cancel-unconfirmed]\n';
+    if (outputText.startsWith(unconfirmed)) {
+      resultLabel = t('Outcome unknown');
+      outputText = outputText.slice(unconfirmed.length);
+    } else if (resultTerminalStatus(outputText) === 'cancelled') {
+      outputText = '';
+    }
   }
   if (backgroundTask?.failed) {
     resultLabel = backgroundTask.outcome;

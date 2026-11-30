@@ -1723,6 +1723,15 @@ test('running, failed, stopped and other rows keep their states; read, search, w
   assert.equal(stopped.tone, 'warning');
   assert.equal(stopped.resultLabel, 'Stopped');
   assert.equal(stopped.outputText, '');
+  const missing = 'No result was saved before the restart. Changes may already have taken effect.';
+  const recovered = row('shell', { command: 'echo once >> a.txt' }, {
+    result: '[status: cancel-unconfirmed]\n' + missing,
+    completedAt: 1,
+    isError: true,
+  });
+  assert.equal(recovered.resultLabel, 'Outcome unknown');
+  assert.equal(recovered.outputText, missing);
+  assert.equal(recovered.tone, 'warning');
   for (const [name, args, verb] of [
     ['read', { file_path: 'src/a.ts' }, 'Read file'],
     ['grep', { pattern: 'TODO' }, 'Search code'],
