@@ -1,9 +1,7 @@
 import { parseDocument } from 'yaml';
 
-// The model's skill listing cuts each trigger at MAX characters and, when many
-// skills share the listing budget, shrinks every trigger evenly down to MIN.
+// The model's skill listing cuts each trigger at MAX characters.
 export const SKILL_TRIGGER_LISTING_MAX = 100;
-export const SKILL_TRIGGER_LISTING_MIN = 60;
 
 const SKILL_FRONTMATTER_RE = /^(?:\uFEFF)?---[ \t]*\r?\n([\s\S]*?)\r?\n---[ \t]*(?:\r?\n|$)/;
 
@@ -37,8 +35,8 @@ export function validateSkillDescription(value) {
 }
 
 /**
- * `when_to_use` is the optional trigger line shown beside the description in
- * the model's skill listing: trigger phrases and the boundary against a
+ * `when_to_use` is the optional trigger line the model's skill listing shows
+ * instead of the description: trigger phrases and the boundary against a
  * neighbouring skill. Empty means the description alone routes the skill.
  */
 export function validateSkillWhenToUse(value) {

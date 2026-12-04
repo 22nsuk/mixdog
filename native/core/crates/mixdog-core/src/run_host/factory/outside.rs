@@ -172,6 +172,19 @@ fn input_from_steers(steers: &[SteerInput], extras: &[String]) -> Value {
     }
 }
 
+pub(super) async fn flush_pending_final(port: &RunPort, end_port: &RunPort, report: &OutsideReport, turn_final: bool) -> Result<(), RunError> {
+    let item = report.pending_final.as_ref().and_then(|slot| lock(slot).take());
+    let Some(item) = item else { return Ok(()) };
+    let res = if turn_final { port.commit_final_item(item.clone()).await } else { port.commit_item(item.clone()).await };
+    if matches!(res, Err(RunError::Cancelled)) {
+        // The send was cancelled before reaching the producer lane: persist unmarked on the closing port so
+        // the reply is never lost, while still reporting `Cancelled` so the caller ends the turn Interrupted.
+        let _ = end_port.commit_item(item).await;
+        return Err(RunError::Cancelled);
+    }
+    res
+}
+
 async fn commit_hidden_message(port: &RunPort, rows: &StoredRows, message: &AgentMessage) -> Result<(ItemId, Value), RunError> {
     let iid = new_item_id();
     let body = row_of(message);
@@ -186,6 +199,11 @@ async fn commit_hidden_message(port: &RunPort, rows: &StoredRows, message: &Agen
 pub trait OutsideAgents: Send + Sync + 'static {
     /// The route `header` names is one of these agents'.
     fn serves(&self, header: &Header) -> bool;
+    /// Atomically reserves any prewarmed standby server for `thread`'s accepted turn before `turn/start`
+    /// returns its ACK; dropping the returned guard releases the reservation if the turn ends before claiming it.
+    fn reserve_standby(&self, _thread: &ThreadId, _header: &Header) -> Option<Box<dyn Send + Sync>> {
+        None
+    }
     /// The agent of the route `header` names cannot run now (turned off, not installed, signed out, failed to start):
     /// what it says why. `None` for an agent that can run, and for one whose turn waits for it.
     fn refusal(&self, _header: &Header) -> Option<String> {
@@ -306,6 +324,9 @@ pub struct OutsideReport {
     pub usage: Mutex<Option<(mixdog_core_api::domain::provider::Usage, bool)>>,
     /// Set once the outside agent emits any visible output (text, reasoning, tool call, image card, or visible row).
     pub output_produced: Arc<std::sync::atomic::AtomicBool>,
+    /// Trailing assistant row deferred by a completed round until the outer turn loop decides whether the turn continues
+    /// (queued steers, completion reminder, Stop hook) or ends with it.
+    pub pending_final: Option<Arc<Mutex<Option<ItemCommit>>>>,
 }
 
 impl OutsideReport {
@@ -348,6 +369,8 @@ pub struct History {
     clock: Arc<dyn Clock>,
     /// The session's reading of the agent's context and the trigger it reached, when it reached it.
     due: Option<(u64, u64)>,
+    /// Set once automatic compaction fails in this turn so continuation rounds of the same turn do not storm.
+    compaction_failed: Arc<std::sync::atomic::AtomicBool>,
     /// Where the prompt fold a stored summary owes is taken, as a run of the loop takes its compaction's.
     fold: Arc<dyn mixdog_agent::env::McpCatalog>,
     /// The system messages of the session's prompt as the fold of the last summary this history stored left them.
@@ -590,7 +613,7 @@ impl History {
         if !self.holds_conversation() {
             return Ok(None);
         }
-        self.summarize().await.map(Some)
+        self.summarize(false).await.map(Some)
     }
 
     /// Whether [`Self::hand_over`] has a summary to make: a conversation with no earlier summary standing for it.
@@ -612,31 +635,41 @@ impl History {
 
     /// The agent's context reached the session's compaction trigger: the reading and the trigger.
     pub fn compaction_due(&self) -> Option<(u64, u64)> {
+        if self.compaction_failed.load(Ordering::SeqCst) {
+            return None;
+        }
         self.due
     }
 
     /// The session's automatic compaction trigger (in tokens) when running under `effective_window`, or `None` when
     /// automatic compaction is off.
     pub fn auto_compaction_trigger(&self, effective_window: u64) -> Option<u64> {
+        if self.compaction_failed.load(Ordering::SeqCst) {
+            return None;
+        }
         resolve_policy_for_window(self.compact_settings.as_ref(), Some(effective_window)).map(|policy| policy.trigger_tokens.max(1))
     }
 
-    /// The session's automatic compaction, for a context the agent holds: the header stops naming the agent's session,
-    /// which holds what the summary replaces, and the stored conversation is summarized as [`Self::hand_over`]
-    /// summarizes it, whatever it holds since an earlier summary (the agent's own turns are in it). The session is left
-    /// first: a stop between the two writes leaves a conversation whose next turn hands it over, never a summary under a
-    /// header that still names the session it replaced. `None` for a session whose stored context is empty; an error
-    /// may come after the session was left.
+    /// The session's automatic compaction, for a context the agent holds: the stored conversation is summarized as
+    /// [`Self::hand_over`] summarizes it, whatever it holds since an earlier summary (the agent's own turns are in it),
+    /// the summary is stored as the session's context, and only then does the header stop naming the agent's session.
+    /// `None` for a session whose stored context is empty; an error leaves the agent's session intact.
     pub async fn compact(&self) -> Result<Option<String>, String> {
         if self.is_continuation {
             let live = self.splice_turn_input(&self.rows);
             return self.compact_live_rows(&live, self.budget_tokens).await;
         }
         if self.told_rows().iter().all(|(_, row)| row.get("role").and_then(Value::as_str) == Some("system")) {
+            self.compaction_failed.store(true, Ordering::SeqCst);
             return Ok(None);
         }
-        self.unset_agent_session().await?;
-        let summary = self.summarize().await?;
+        let summary = match self.summarize(true).await {
+            Ok(summary) => summary,
+            Err(err) => {
+                self.compaction_failed.store(true, Ordering::SeqCst);
+                return Err(err);
+            }
+        };
         Ok(Some(self.with_compaction_reminder(summary).await))
     }
 
@@ -653,10 +686,16 @@ impl History {
     }
 
     /// Compacts the live in-progress conversation mid-turn (including this turn's input and every assistant/tool row
-    /// committed during the turn), leaves the agent's session behind, stores Mixdog's summary as the session's context,
-    /// and returns it as text for the fresh agent session.
+    /// committed during the turn), stores Mixdog's summary as the session's context, then leaves the agent's session
+    /// behind, and returns the summary as text for the fresh agent session.
     pub async fn compact_mid_turn(&self, effective_window: Option<u64>) -> Result<Option<String>, String> {
-        let live_rows = self.context.read().await.map_err(|error| format!("the live conversation could not be read for mid-turn compaction: {error:?}"))?;
+        let live_rows = match self.context.read().await {
+            Ok(rows) => rows,
+            Err(error) => {
+                self.compaction_failed.store(true, Ordering::SeqCst);
+                return Err(format!("the live conversation could not be read for mid-turn compaction: {error:?}"));
+            }
+        };
         let full = self.splice_turn_input(&live_rows);
         let budget = resolve_policy_for_window(self.compact_settings.as_ref(), effective_window)
             .map(|policy| policy.target_budget())
@@ -674,25 +713,25 @@ impl History {
         full
     }
 
-    async fn unset_agent_session(&self) -> Result<(), String> {
-        let unset = vec![mixdog_core_session::session::turn_ops::AGENT_SESSION.to_owned()];
-        let left = mixdog_store::schema::record::HeaderChange { set: serde_json::Map::new(), unset, patch: Default::default() };
-        self.port.save_header(left).await.map_err(|error| format!("the agent's session could not be left behind: {error:?}"))
-    }
-
     async fn compact_live_rows(&self, full: &[(ItemId, Value)], budget_tokens: u64) -> Result<Option<String>, String> {
         if full.iter().all(|(_, row)| row.get("role").and_then(Value::as_str) == Some("system")) {
+            self.compaction_failed.store(true, Ordering::SeqCst);
             return Ok(None);
         }
-        self.unset_agent_session().await?;
-        let summary = self.summarize_rows(full, &self.turn_input, budget_tokens, true).await?;
+        let summary = match self.summarize_rows(full, &self.turn_input, budget_tokens, true, true).await {
+            Ok(summary) => summary,
+            Err(err) => {
+                self.compaction_failed.store(true, Ordering::SeqCst);
+                return Err(err);
+            }
+        };
         Ok(Some(self.with_compaction_reminder(summary).await))
     }
 
     /// Summarizes the stored conversation with the session's own compactor, stores the result as the session's
     /// context and returns it as text.
-    async fn summarize(&self) -> Result<String, String> {
-        self.summarize_rows(self.told_rows(), &self.input, self.budget_tokens, false).await
+    async fn summarize(&self, leave_agent_session: bool) -> Result<String, String> {
+        self.summarize_rows(self.told_rows(), &self.input, self.budget_tokens, false, leave_agent_session).await
     }
 
     async fn summarize_rows(
@@ -701,6 +740,7 @@ impl History {
         anchor_input: &(ItemId, Value),
         budget_tokens: u64,
         include_input_in_text: bool,
+        leave_agent_session: bool,
     ) -> Result<String, String> {
         let rows: Vec<Value> = told.iter().map(|(_, row)| row.clone()).collect();
         let compacted = self.port.compact_for_heir(&rows, budget_tokens).await.map_err(|error| error.to_string())?;
@@ -755,9 +795,6 @@ impl History {
             }
         };
         push_rows(&mut replacement, &mut present_ids, &before);
-        // The calls the summary took out leave the session's context: the ids of the calls that enter it from here on
-        // are told apart from theirs.
-        self.port.calls_left(self.port.call_epoch() + 1);
         present_ids.insert(anchor_input.0.clone());
         replacement.push(anchor_input.clone());
         push_rows(&mut replacement, &mut present_ids, &after);
@@ -767,8 +804,22 @@ impl History {
             }
         }
         let kept_count = if include_input_in_text || !self.taken_over.is_empty() { replacement.len() } else { before.len() + after.len() };
-        let compaction = Compaction { replacement, at: self.clock.now_ms(), dropped_count: rows.len().saturating_sub(kept_count) as u64, dropped: None };
-        self.port.compacted(compaction).await.map_err(|error| format!("the summary could not be stored: {error:?}"))?;
+        let now_ms = self.clock.now_ms();
+        let compaction = Compaction { replacement, at: now_ms, dropped_count: rows.len().saturating_sub(kept_count) as u64, dropped: None };
+        // Commit Record::Compacted together with the header reset (and AGENT_SESSION unset when leaving the agent
+        // session) in a single atomic outbox unit so a cancel after queueing can never leave Record::Compacted paired
+        // with the old agent session or stale lastContextTokens.
+        let now = mixdog_js::json_number(now_ms as f64);
+        let set = [("lastContextTokens", json!(0)), ("lastContextTokensUpdatedAt", now), ("lastContextTokensStaleAfterCompact", json!(false))]
+            .into_iter()
+            .map(|(key, value)| (key.to_owned(), value))
+            .collect();
+        let unset = if leave_agent_session { vec![mixdog_core_session::session::turn_ops::AGENT_SESSION.to_owned()] } else { Vec::new() };
+        let header_change = mixdog_store::schema::record::HeaderChange { set, unset, patch: Default::default() };
+        self.port.compacted_with_header(compaction, header_change).await.map_err(|error| format!("the summary could not be stored: {error:?}"))?;
+        // The calls the summary took out leave the session's context: the ids of the calls that enter it from here on
+        // are told apart from theirs.
+        self.port.calls_left(self.port.call_epoch() + 1);
         self.held.store(before.len(), Ordering::SeqCst);
         // The write marked the prompt fold it owes. Taken now, the agent's session that goes on from the summary is
         // opened under the prompt the next turn is asked with; one that fails stays owed to the next turn start.
@@ -785,17 +836,6 @@ impl History {
             }
             Ok(None) => {}
             Err(error) => tracing::warn!("[session] the prompt a compaction owes could not be rebuilt: {error}"),
-        }
-        // The reading was of the context the summary replaced: the session has none until the agent reports again.
-        let now = mixdog_js::json_number(self.clock.now_ms() as f64);
-        let set = [("lastContextTokens", json!(0)), ("lastContextTokensUpdatedAt", now), ("lastContextTokensStaleAfterCompact", json!(false))]
-            .into_iter()
-            .map(|(key, value)| (key.to_owned(), value))
-            .collect();
-        let read = mixdog_store::schema::record::HeaderChange { set, unset: Vec::new(), patch: Default::default() };
-        // The summary is stored: a failed reset is no failed compaction, or the turn would go on in the session it replaced.
-        if let Err(error) = self.port.save_header(read).await {
-            tracing::warn!("[session] the context reading could not be reset after a compaction: {error:?}");
         }
         Ok(text)
     }
@@ -1214,9 +1254,10 @@ pub(super) async fn drive_outside(outside: Outside) -> OutsideOutcome {
     handover.reached.store(true, Ordering::SeqCst);
     // What the turn leaves is saved whenever its token fires, before or after the agent's turn ends.
     let end_port = port.closing();
-    let report = Arc::new(OutsideReport::default());
+    let report = Arc::new(OutsideReport { pending_final: prompts_turn.then(|| Arc::new(Mutex::new(None))), ..OutsideReport::default() });
     let preloaded_ids: std::collections::HashSet<ItemId> = committed_after_input.iter().map(|(iid, _)| iid.clone()).collect();
     let turn_input = (input_item.clone(), input_body.clone());
+    let compaction_failed = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let mut initial_history = Some(History {
         port: port.clone(),
         context: redactor.clone(),
@@ -1232,6 +1273,7 @@ pub(super) async fn drive_outside(outside: Outside) -> OutsideOutcome {
         is_continuation: false,
         clock: clock.clone(),
         due: due(compact.as_ref(), context_tokens),
+        compaction_failed: compaction_failed.clone(),
         fold: thread_mcp.clone(),
         rebuilt: Mutex::default(),
         calls: calls.clone(),
@@ -1259,10 +1301,17 @@ pub(super) async fn drive_outside(outside: Outside) -> OutsideOutcome {
                     .as_ref()
                     .map_or(handoff_budget_tokens, |policy| policy.target_budget())
                     .max(super::super::inheritance_fit::MIN_COMPACT_BUDGET_TOKENS);
+                let rows = match conversation_after(&redactor).await {
+                    Some(rows) => rows,
+                    None => {
+                        compaction_failed.store(true, Ordering::SeqCst);
+                        Vec::new()
+                    }
+                };
                 History {
                     port: port.clone(),
                     context: redactor.clone(),
-                    rows: conversation_after(&redactor).await.unwrap_or_default(),
+                    rows,
                     input: (new_item_id(), current_input.clone()),
                     turn_input: turn_input.clone(),
                     after_input: committed_after_input.clone(),
@@ -1274,6 +1323,7 @@ pub(super) async fn drive_outside(outside: Outside) -> OutsideOutcome {
                     is_continuation: true,
                     clock: clock.clone(),
                     due: due(round_policy.as_ref(), round_context_tokens),
+                    compaction_failed: compaction_failed.clone(),
                     fold: thread_mcp.clone(),
                     rebuilt: Mutex::default(),
                     calls: calls.clone(),
@@ -1312,7 +1362,18 @@ pub(super) async fn drive_outside(outside: Outside) -> OutsideOutcome {
                 completed_rounds += 1;
                 total_tool_calls += result.tool_calls_total;
                 total_iterations += result.iterations.max(1);
-                if cancel.is_cancelled() || result.termination.is_some() {
+                if cancel.is_cancelled() {
+                    let _ = flush_pending_final(&end_port, &end_port, &report, false).await;
+                    result.tool_calls_total = total_tool_calls;
+                    result.iterations = total_iterations;
+                    break RunOutcome::Completed(result);
+                }
+                if result.termination.is_some() {
+                    match flush_pending_final(&port, &end_port, &report, true).await {
+                        Ok(()) => {}
+                        Err(RunError::Cancelled) => break 'outer RunOutcome::Interrupted,
+                        Err(err) => break 'outer failed(format!("The turn's final reply could not be saved: {err:?}"), Value::Null),
+                    }
                     result.tool_calls_total = total_tool_calls;
                     result.iterations = total_iterations;
                     break RunOutcome::Completed(result);
@@ -1324,14 +1385,27 @@ pub(super) async fn drive_outside(outside: Outside) -> OutsideOutcome {
                     () = cancel.cancelled() => Err(RunError::Cancelled),
                     res = port.peek_steers(drain_req) => res,
                 };
+                if matches!(peeked, Err(RunError::Cancelled)) {
+                    let _ = flush_pending_final(&end_port, &end_port, &report, false).await;
+                    break 'outer RunOutcome::Interrupted;
+                }
                 if let Ok(ready) = peeked
                     && !ready.is_empty()
                 {
                     let qids: Vec<_> = ready.iter().flat_map(|s| s.queued_ids.iter().cloned()).collect();
-                    let claimed = port.consume_steers(drain_req, qids, clock.now_ms()).await;
-                    if let Ok(claimed) = claimed
-                        && !claimed.is_empty()
-                    {
+                    let prefix = report.pending_final.as_ref().and_then(|slot| lock(slot).clone());
+                    let claimed = match port.consume_steers_after(drain_req, qids, clock.now_ms(), prefix).await {
+                        Ok(claimed) => claimed,
+                        Err(RunError::Cancelled) => {
+                            let _ = flush_pending_final(&end_port, &end_port, &report, false).await;
+                            break 'outer RunOutcome::Interrupted;
+                        }
+                        Err(RunError::Closed | RunError::NotApplied) => Vec::new(),
+                    };
+                    if !claimed.is_empty() {
+                        if let Some(slot) = &report.pending_final {
+                            lock(slot).take();
+                        }
                         let mut extras: Vec<String> = Vec::new();
                         for steer in &claimed {
                             if steer.mode == mixdog_agent::env::SteerMode::Prompt {
@@ -1364,9 +1438,8 @@ pub(super) async fn drive_outside(outside: Outside) -> OutsideOutcome {
                     }
                 }
                 if cancel.is_cancelled() {
-                    result.tool_calls_total = total_tool_calls;
-                    result.iterations = total_iterations;
-                    break RunOutcome::Completed(result);
+                    let _ = flush_pending_final(&end_port, &end_port, &report, false).await;
+                    break 'outer RunOutcome::Interrupted;
                 }
                 // 2. Turn-completion Todo and Goal reminder audit.
                 if !hidden_agent {
@@ -1376,6 +1449,13 @@ pub(super) async fn drive_outside(outside: Outside) -> OutsideOutcome {
                         reminder = guards.completion_reminder(calls.turn_limit_noticed()) => reminder,
                     };
                     if let Some(reminder) = completion {
+                        match flush_pending_final(&port, &end_port, &report, false).await {
+                            Ok(()) => {}
+                            Err(RunError::Cancelled) => break 'outer RunOutcome::Interrupted,
+                            Err(RunError::Closed | RunError::NotApplied) => {
+                                break 'outer failed("the assistant reply could not be stored", Value::Null);
+                            }
+                        }
                         let msg = AgentMessage::user(reminder.clone());
                         match commit_hidden_message(&port, &stored_rows, &msg).await {
                             Ok(_) => {}
@@ -1389,9 +1469,8 @@ pub(super) async fn drive_outside(outside: Outside) -> OutsideOutcome {
                     }
                 }
                 if cancel.is_cancelled() {
-                    result.tool_calls_total = total_tool_calls;
-                    result.iterations = total_iterations;
-                    break RunOutcome::Completed(result);
+                    let _ = flush_pending_final(&end_port, &end_port, &report, false).await;
+                    break 'outer RunOutcome::Interrupted;
                 }
                 // 3. Stop / SubagentStop hook enforcement.
                 if let Some(hooks) = &hooks {
@@ -1402,6 +1481,7 @@ pub(super) async fn drive_outside(outside: Outside) -> OutsideOutcome {
                         verdict = hooks.on_stop(active) => Some(verdict),
                     };
                     let Some(verdict) = verdict else {
+                        let _ = flush_pending_final(&end_port, &end_port, &report, false).await;
                         break RunOutcome::Interrupted;
                     };
                     let continued = matches!(verdict, StopVerdict::Continue(_)) && stop_continuations < STOP_CONTINUATION_LIMIT;
@@ -1409,9 +1489,19 @@ pub(super) async fn drive_outside(outside: Outside) -> OutsideOutcome {
                     match verdict {
                         StopVerdict::Proceed => {}
                         StopVerdict::Ignored(warning) => {
+                            match flush_pending_final(&port, &end_port, &report, false).await {
+                                Ok(()) => {}
+                                Err(RunError::Cancelled) => break 'outer RunOutcome::Interrupted,
+                                Err(err) => break 'outer failed(format!("The turn's final reply could not be saved: {err:?}"), Value::Null),
+                            }
                             let _ = port.notice(warning, Tone::Warn).await;
                         }
                         StopVerdict::Continue(_) if stop_continuations >= STOP_CONTINUATION_LIMIT => {
+                            match flush_pending_final(&port, &end_port, &report, false).await {
+                                Ok(()) => {}
+                                Err(RunError::Cancelled) => break 'outer RunOutcome::Interrupted,
+                                Err(err) => break 'outer failed(format!("The turn's final reply could not be saved: {err:?}"), Value::Null),
+                            }
                             let _ = port
                                 .notice(
                                     format!("A Stop hook blocked the stop again after {STOP_CONTINUATION_LIMIT} continuations in this turn; the turn ends."),
@@ -1421,6 +1511,13 @@ pub(super) async fn drive_outside(outside: Outside) -> OutsideOutcome {
                         }
                         StopVerdict::Continue(reason) => {
                             stop_continuations += 1;
+                            match flush_pending_final(&port, &end_port, &report, false).await {
+                                Ok(()) => {}
+                                Err(RunError::Cancelled) => break 'outer RunOutcome::Interrupted,
+                                Err(RunError::Closed | RunError::NotApplied) => {
+                                    break 'outer failed("the assistant reply could not be stored", Value::Null);
+                                }
+                            }
                             let text = format!("<system-reminder>\nStop hook: {reason}\n</system-reminder>");
                             let msg = AgentMessage::sourced(Source::Hook, text.clone());
                             match commit_hidden_message(&port, &stored_rows, &msg).await {
@@ -1435,11 +1532,24 @@ pub(super) async fn drive_outside(outside: Outside) -> OutsideOutcome {
                         }
                     }
                 }
+                if cancel.is_cancelled() {
+                    let _ = flush_pending_final(&end_port, &end_port, &report, false).await;
+                    break 'outer RunOutcome::Interrupted;
+                }
+                match flush_pending_final(&port, &end_port, &report, true).await {
+                    Ok(()) => {}
+                    Err(RunError::Cancelled) => break 'outer RunOutcome::Interrupted,
+                    Err(err) => break 'outer failed(format!("The turn's final reply could not be saved: {err:?}"), Value::Null),
+                }
                 result.tool_calls_total = total_tool_calls;
                 result.iterations = total_iterations;
                 break RunOutcome::Completed(result);
             }
             RunOutcome::Failed(mut error) => {
+                if report.pending_final.as_ref().is_some_and(|slot| lock(slot).is_some()) {
+                    report.mark_output();
+                    let _ = flush_pending_final(&end_port, &end_port, &report, false).await;
+                }
                 if completed_rounds == 0
                     && !loop_produced
                     && !cancel.is_cancelled()
@@ -1573,7 +1683,10 @@ pub(super) async fn drive_outside(outside: Outside) -> OutsideOutcome {
                 }
                 break RunOutcome::Failed(error);
             }
-            RunOutcome::Interrupted => break RunOutcome::Interrupted,
+            RunOutcome::Interrupted => {
+                let _ = flush_pending_final(&end_port, &end_port, &report, false).await;
+                break RunOutcome::Interrupted;
+            }
         }
     };
     drop(watchdog);
@@ -1669,6 +1782,7 @@ async fn finish_outside_turn(completion: OutsideCompletion, outcome: RunOutcome)
         preloaded_ids,
         loop_produced,
     } = completion;
+    let _ = flush_pending_final(&end_port, &end_port, &report, false).await;
     // The watchdog's stop is a stalled failure, as the loop's is: its sentence is the error, and the shells the turn
     // registered while it unwound are swept.
     let outcome = if !matches!(outcome, RunOutcome::Completed(_)) && signal.is_aborted() && is_watchdog_abort(&signal.reason()) {

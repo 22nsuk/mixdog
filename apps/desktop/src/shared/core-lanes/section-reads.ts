@@ -28,7 +28,7 @@ export const record = (value: unknown): Record<string, unknown> =>
   value && typeof value === 'object' && !Array.isArray(value) ? (value as Record<string, unknown>) : {};
 
 /** The held value of `(section, key)`. A section the store lacks is "not set", as an absent config subtree is. The lane
- *  reads only after the connection's first snapshot (`whenSynced`); a link that is down since keeps its last values. */
+ *  reads only after the connection's first snapshot (`whenAppSnapshot`); a link that is down since keeps its last values. */
 function held(snapshot: DesktopSectionsSnapshot, section: string, key: string | null): unknown {
   return snapshot.entries.find((entry) => entry.section === section && entry.key === key)?.value;
 }
@@ -84,7 +84,7 @@ export function readActivityRailPins(snapshot: DesktopSectionsSnapshot): Activit
 }
 
 /** The application UI always uses native scale: Node ignores what is stored and the core's key accepts only 1. */
-export function readZoom(_snapshot: DesktopSectionsSnapshot): number {
+export function readZoom(): number {
   return 1;
 }
 

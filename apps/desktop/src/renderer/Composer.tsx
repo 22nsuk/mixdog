@@ -73,6 +73,7 @@ import { createSlashExecutor } from './composer-slash-executor';
 import { attachmentContextNotice } from './composer-attachments';
 import { backfillAgentChatRoute } from './agent-chat-route';
 import { BtwCard, useBtwCard } from './BtwCard';
+import { useNextMessageSuggestion } from './next-message-suggestion';
 import { readCachedModelCatalog } from './model-catalog-cache';
 import { useAgentRoute } from './acp-agent-status';
 import { modelOffersUltrafast } from './model-route-utils';
@@ -96,6 +97,7 @@ import {
 import { useMobileRemoteSurface } from './mobile-surface';
 import { useOneLineOverflow } from './composer-card-layout';
 import { useSurfaceActive } from './surface-activity';
+import { useNativeImagePaste } from './native-image-paste';
 import { CapabilityIcon } from './CapabilityIcon';
 import { shouldRemoveSelectedSkill, skillTitle, useComposerSkill } from './composer-skill';
 import { VisualizeFeedbackCards } from './VisualizeFeedbackCards';
@@ -110,6 +112,8 @@ import {
 } from './composer-room-ask';
 import { useComposerRoomTags } from './use-composer-room-tags';
 import { useVisualizeFeedback, visualizeFeedbackPending } from './visualize-feedback-store';
+import { ReplyQuoteBlocks } from './ReplyQuoteBlocks';
+import { onSideChatRequest, useReplyQuotes } from './reply-quotes';
 
 // Perf diagnostics (MIXDOG_DESKTOP_PERF=1): keystroke→paint latency, logged
 // only when a frame is actually slow.
@@ -542,6 +546,8 @@ export const Composer = memo(function Composer(props: ComposerProps) {
   const dictation = useComposerDictation({
     keysActive: paneActive,
     identityScope,
+    sessionId,
+    projectScope,
     transitioningRef,
     textarea,
     setDraft,
@@ -563,6 +569,8 @@ export const Composer = memo(function Composer(props: ComposerProps) {
     pendingLoads,
     attachmentError,
     setAttachmentError,
+    attachmentInfo,
+    setAttachmentInfo,
     draggingFiles,
     setDraggingFiles,
     attachmentSequence,
@@ -597,11 +605,14 @@ export const Composer = memo(function Composer(props: ComposerProps) {
   );
   // Attachment, slash-usage and submission failures surface as error toasts;
   // the state is consumed so the same failure can raise a toast again.
+  // A file that went by its path instead is told as information, or inside
+  // the error toast when a failure arrives with it.
   useEffect(() => {
-    if (!attachmentError) return;
-    showComposerNotice(attachmentError, 'error');
+    if (!attachmentError && !attachmentInfo) return;
+    showComposerNotice([attachmentError, attachmentInfo].filter(Boolean).join('\n'), attachmentError ? 'error' : 'info');
     setAttachmentError('');
-  }, [attachmentError, setAttachmentError, showComposerNotice]);
+    setAttachmentInfo('');
+  }, [attachmentError, attachmentInfo, setAttachmentError, setAttachmentInfo, showComposerNotice]);
   // Large PDF sets get one size notice before sending, again only when the
   // estimate changes.
   const attachmentNotice = attachmentContextNotice(attachments);
@@ -796,6 +807,31 @@ export const Composer = memo(function Composer(props: ComposerProps) {
   useEffect(() => setEditingPasteId(null), [identityScope, paneActive]);
   const editingPaste = attachments.find((attachment) => attachment.id === editingPasteId);
   const btw = useBtwCard(sessionId, paneActive, selector.open || slash.open || mention.open || skillMention.open);
+  const askSide = btw.ask;
+  useEffect(() => {
+    if (!sessionId || !paneActive) return;
+    return onSideChatRequest((request) => {
+      if (request.sessionId === sessionId) askSide(sessionId, request.question, request.quote);
+    });
+  }, [sessionId, paneActive, askSide]);
+  const suggestion = useNextMessageSuggestion({
+    sessionId: draftMode || agentMode ? undefined : sessionId,
+    turnBusy,
+    idle:
+      draft === '' &&
+      attachments.length === 0 &&
+      btw.card === null &&
+      dictation.dictationState === 'idle' &&
+      !sendBlocked &&
+      !transitioning,
+  });
+  const acceptSuggestion = () => {
+    const text = suggestion.take();
+    if (!text) return false;
+    draftRef.current = text;
+    setDraft(text);
+    return true;
+  };
   const executeSlash = createSlashExecutor({
     draftMode,
     sessionId,
@@ -955,7 +991,9 @@ export const Composer = memo(function Composer(props: ComposerProps) {
   }, [draft, attachments]);
   // Pins and picks queued from the session's visualize panel make a message
   // sendable on their own.
-  const feedbackPending = visualizeFeedbackPending(useVisualizeFeedback(sessionId));
+  // Passages quoted from a reply do the same.
+  const quotesPending = useReplyQuotes(sessionId).length > 0;
+  const feedbackPending = visualizeFeedbackPending(useVisualizeFeedback(sessionId)) || quotesPending;
   const onSubmit = (event: FormEvent) => {
     event.preventDefault();
     void send('', 'form-submit');
@@ -996,6 +1034,7 @@ export const Composer = memo(function Composer(props: ComposerProps) {
       send,
       stop,
       clearAttachments,
+      acceptSuggestion,
     },
   });
   // A dictation in flight owns the send disc even during a running turn, so
@@ -1088,6 +1127,7 @@ export const Composer = memo(function Composer(props: ComposerProps) {
     [afterLanding]
   );
   const surfaceActive = useSurfaceActive();
+  useNativeImagePaste(surfaceActive, attachFiles);
   const phone = useMobileRemoteSurface() && !roomMembers;
   const layoutKey = `${surfaceActive ? 1 : 0}:${bare ? 1 : 0}:${usageReadout ? 1 : 0}:${contextBar ? 1 : 0}:${identityScope}`;
   const oneLineOverflows = useOneLineOverflow(paletteAnchor, !phone && !roomMembers && !bare, layoutKey);
@@ -1119,7 +1159,7 @@ export const Composer = memo(function Composer(props: ComposerProps) {
   return (
     <>
       <ComposerBanners draggingFiles={draggingFiles} transitioning={transitioning} dropTarget={dropTargetRef.current} />
-      {btw.card && <BtwCard card={btw.card} onClose={btw.close} onRetry={btw.retry} />}
+      {btw.card && <BtwCard card={btw.card} onClose={btw.close} onRetry={btw.retry} onFollowUp={btw.followUp} />}
       {/* The phone's pickers line keeps its height after the first message,
           so the card below it never moves when the chat starts. */}
       {phone && !agentMode && <div className="composer-context-line">{contextBar}</div>}
@@ -1206,6 +1246,7 @@ export const Composer = memo(function Composer(props: ComposerProps) {
             onOpenFile={onOpenFile}
           />
         )}
+        <ReplyQuoteBlocks sessionId={draftMode ? undefined : sessionId} />
         <VisualizeFeedbackCards sessionId={sessionId} />
         {editingPaste && (
           <ComposerPastedTextDialog
@@ -1256,13 +1297,25 @@ export const Composer = memo(function Composer(props: ComposerProps) {
               onKeyDown={onTextareaKeyDown}
               onPaste={onTextareaPaste}
               rows={1}
-              placeholder={placeholder}
+              placeholder={suggestion.text || placeholder}
               disabled={transitioning}
               aria-controls={palettes.paletteId}
               aria-expanded={slash.open || mention.open || skillMention.open}
               aria-activedescendant={palettes.activeDescendant}
               aria-label={t('Write a message')}
             />
+            {suggestion.text && (
+              <button
+                type="button"
+                className="composer-suggestion-accept"
+                aria-label={t('Use suggestion')}
+                onClick={() => {
+                  if (acceptSuggestion()) textarea.current?.focus();
+                }}
+              >
+                {phone ? t('Use') : 'Tab'}
+              </button>
+            )}
           </div>
         </div>
         <ComposerFooter

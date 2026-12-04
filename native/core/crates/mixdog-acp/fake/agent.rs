@@ -43,6 +43,7 @@ enum Asked {
     AfterLeftover,
     MidCompactCall { tool: String },
     RecompactCall,
+    CancelErrorCall,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -395,6 +396,20 @@ impl Agent {
             self.connect();
         }
         self.session().prompted = true;
+        // The official server's own `/usage` command: the account's quota as text, with no turn (`FAKE_AGENT_USAGE_TEXT`:
+        // what it says instead).
+        if official() && text == "/usage" {
+            log("usage prompt");
+            let said = setting("FAKE_AGENT_USAGE_TEXT").unwrap_or_else(|| {
+                "### Session Usage\n- **Session total:** data not available yet\n\n### Quota Limits\n- **Gemini Models**\n  *(Models within this group: Gemini A)*\n  - **Weekly Limit Remaining:** 100% remaining (resets Dec 08, 2026, 15:10 UTC)\n  - **Five Hour Limit Remaining:** 100% remaining (resets Dec 02, 2026, 01:58 UTC)\n- **Claude and GPT models**\n  *(Models within this group: Claude Opus 5.5)*\n  - **Weekly Limit Remaining:** 65% remaining (resets Dec 03, 2026, 09:34 UTC)\n  - **Five Hour Limit Remaining:** 100% remaining".to_owned()
+            });
+            // In two chunks, as a server streams its answer.
+            let (head, tail) = said.split_at(said.len() / 2);
+            self.say(head);
+            self.say(tail);
+            self.end(&id);
+            return;
+        }
         if text.contains("using your `generate_image` tool") {
             self.handle_image_gen_prompt(id, text);
             return;
@@ -441,6 +456,31 @@ impl Agent {
                 let input = if rest.is_empty() { json!({}) } else { json!({ "command": rest }) };
                 let call = json!({ "sessionUpdate": "tool_call", "toolCallId": "p1", "name": "run_command", "title": "Run it", "kind": "execute", "status": "pending", "rawInput": input });
                 self.ask(id, call, once_or_no);
+            }
+            // The agent's question about a tool call with explicit `<kind> <tool_name> [location_path...]`.
+            "askkind" => {
+                let mut parts = rest.split_whitespace();
+                let kind = parts.next().unwrap_or("");
+                let tool = parts.next().unwrap_or("");
+                let locations: Vec<Value> = parts.map(|path| json!({ "path": path })).collect();
+                let mut call = json!({ "sessionUpdate": "tool_call", "toolCallId": "p1", "title": format!("Call {tool}"), "kind": kind, "status": "pending", "rawInput": {} });
+                if !tool.is_empty() {
+                    call["name"] = json!(tool);
+                }
+                if !locations.is_empty() {
+                    call["locations"] = Value::Array(locations);
+                }
+                self.ask(id, call, once_or_no);
+            }
+            // A lasting-only (`allow_always` without `allow_once`) question with `<kind> <tool_name>`.
+            "asklasting" => {
+                let (kind, tool) = rest.split_once(' ').unwrap_or((rest, ""));
+                let mut call = json!({ "sessionUpdate": "tool_call", "toolCallId": "p1", "title": format!("Call {tool}"), "kind": kind, "status": "pending", "rawInput": {} });
+                if !tool.is_empty() {
+                    call["name"] = json!(tool);
+                }
+                let options = json!([{ "optionId": "always", "name": "Always allow", "kind": "allow_always" }, { "optionId": "no", "name": "Reject", "kind": "reject_once" }]);
+                self.ask(id, call, options);
             }
             // What the prompt carried besides text and images: its resources and its links, as they were sent.
             "files" => {
@@ -733,16 +773,9 @@ impl Agent {
                 let size: u64 = parts.next().and_then(|s| s.parse().ok()).unwrap_or(1_048_576);
                 self.update(json!({ "sessionUpdate": "usage_update", "used": used, "size": size }));
                 self.update(mcp_call("tool_call", "e1", "read", "in_progress", &json!({})));
-                let resp = mcp_try(
-                    &self.held().servers[0],
-                    &json!({ "jsonrpc": "2.0", "id": 19, "method": "tools/call", "params": { "name": "read", "arguments": {} } }),
-                );
-                let refused = match &resp {
-                    Err(_) => true,
-                    Ok(resp) => resp.get("error").is_some() || resp["result"]["isError"] == true,
-                };
-                log(if refused { "cancel-error-refused" } else { "cancel-error-ok" });
-                send(json!({ "jsonrpc": "2.0", "id": id, "error": { "code": -32603, "message": "Internal error" } }));
+                // As in `midcompact`: the client's answer tells that it has read the usage before the MCP call is made.
+                self.request("fs/read_text_file", json!({ "path": "" }), Asked::CancelErrorCall, true);
+                self.session().asked = Some(id);
             }
             // With the call an earlier turn left running (`keep`) still open, reports high usage_update and calls a
             // Mixdog tool, then ends the kept call and waits for `session/cancel`.
@@ -1407,6 +1440,19 @@ impl Agent {
                 self.update(json!({ "sessionUpdate": "tool_call_update", "toolCallId": "m2", "status": "completed" }));
                 self.say("self-compacted");
             }
+            Asked::CancelErrorCall => {
+                let resp = mcp_try(
+                    &self.held().servers[0],
+                    &json!({ "jsonrpc": "2.0", "id": 19, "method": "tools/call", "params": { "name": "read", "arguments": {} } }),
+                );
+                let refused = match &resp {
+                    Err(_) => true,
+                    Ok(resp) => resp.get("error").is_some() || resp["result"]["isError"] == true,
+                };
+                log(if refused { "cancel-error-refused" } else { "cancel-error-ok" });
+                send(json!({ "jsonrpc": "2.0", "id": prompt, "error": { "code": -32603, "message": "Internal error" } }));
+                return;
+            }
             Asked::RecompactCall => {
                 let resp = mcp_try(
                     &self.held().servers[0],
@@ -1649,6 +1695,10 @@ impl Agent {
             }
             // A CLI that hangs: the request is never answered.
             "session/new" if setting("FAKE_AGENT_SILENT_NEW").is_some() => {}
+            // `FAKE_AGENT_FAIL_NEW`: fails `session/new` with an RPC error.
+            "session/new" if setting("FAKE_AGENT_FAIL_NEW").is_some() => {
+                send(json!({ "jsonrpc": "2.0", "id": id, "error": { "code": -32603, "message": "session/new failed" } }));
+            }
             // `FAKE_AGENT_SILENT_CLOSE`: a close of a session that took a prompt is never answered.
             "session/close" if setting("FAKE_AGENT_SILENT_CLOSE").is_some() && self.session().prompted => {}
             // `FAKE_AGENT_HOLDS_CLOSE` (a prompt appendix): a close of a session opened with that appendix is never answered.
@@ -1674,7 +1724,11 @@ impl Agent {
             "session/new" => {
                 wait_for("FAKE_AGENT_NEW_UNTIL");
                 self.numbered += 1;
-                self.current = format!("sess-{}", self.numbered);
+                self.current = if setting("FAKE_AGENT_UNIQUE_SESSION_ID").is_some() {
+                    format!("sess-{}-{}", std::process::id(), self.numbered)
+                } else {
+                    format!("sess-{}", self.numbered)
+                };
                 self.session().model = "m1".to_owned();
                 self.opened(params);
                 // `FAKE_AGENT_EARLY_UPDATE`: the new session's first report, sent ahead of the answer that names it.
@@ -1700,6 +1754,15 @@ impl Agent {
                     });
                 } else {
                     answer(&id, opened);
+                    // The official server lists its own commands once the session is open, `usage` among them
+                    // (`FAKE_AGENT_NO_USAGE_COMMAND`: a build that has none).
+                    if official() {
+                        let mut commands = vec![json!({ "name": "plan", "description": "Plan before executing a task." })];
+                        if setting("FAKE_AGENT_NO_USAGE_COMMAND").is_none() {
+                            commands.push(json!({ "name": "usage", "description": "Show model token usage and quota limits." }));
+                        }
+                        self.update(json!({ "sessionUpdate": "available_commands_update", "availableCommands": commands }));
+                    }
                 }
             }
             // A request it is told its client gave up, by the request's id: this agent answers it all the same.
@@ -1921,9 +1984,30 @@ pub fn run(args: Vec<String>) {
     }
     match args.first().map(String::as_str) {
         // A child of the agent: it does nothing until its process tree is ended.
-        Some("idle") => loop {
-            std::thread::sleep(std::time::Duration::from_secs(1));
-        },
+        Some("idle") => {
+            let _lock = acquire_helper_lock_and_signal_ready();
+            loop {
+                std::thread::sleep(std::time::Duration::from_secs(1));
+            }
+        }
+        // A helper child that holds an unpacked file open and outlives the parent server after EOF.
+        Some("idle-hold") => {
+            let hold_path = args.get(1).expect("hold path");
+            let eof_marker = args.get(2).expect("eof marker");
+            let mode = args.get(3).map(String::as_str).unwrap_or("hang");
+            let _held = std::fs::File::open(hold_path).ok();
+            let _lock = acquire_helper_lock_and_signal_ready();
+            while !std::path::Path::new(eof_marker).exists() {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            if let Some(ms) = mode.strip_prefix("delay:").and_then(|value| value.parse::<u64>().ok()) {
+                std::thread::sleep(std::time::Duration::from_millis(ms));
+                return;
+            }
+            loop {
+                std::thread::sleep(std::time::Duration::from_secs(1));
+            }
+        }
         // The stdio end of a session's tool server, as the daemon's own program runs it.
         Some("mcp-bridge") => return mixdog_acp::mcp_bridge::run().unwrap(),
         Some("update") => return update(),
@@ -1938,20 +2022,64 @@ pub fn run(args: Vec<String>) {
     }
     // The official server's build unpacks itself into its temporary folder, and leaves what it unpacked when it is ended
     // by force. Only a folder of Mixdog's own is unpacked into: a check runs the server in the system's.
+    let mut unpacked_file = None;
+    let mut eof_marker = None;
     if official() {
         let temp = std::env::var("TEMP").unwrap_or_default();
         log(&format!("official temp={temp}"));
         let temp = std::path::Path::new(&temp);
         if temp.file_name().and_then(|name| name.to_str()).is_some_and(|name| name.starts_with("pid-")) {
             std::fs::create_dir_all(temp.join("_MEIfake")).unwrap();
-            std::fs::write(temp.join("_MEIfake").join("base_library.zip"), "unpacked").unwrap();
+            let packed = temp.join("_MEIfake").join("base_library.zip");
+            std::fs::write(&packed, "unpacked").unwrap();
+            unpacked_file = Some(packed);
+            eof_marker = Some(temp.join("_eof_marker"));
         }
     }
-    // `FAKE_AGENT_CHILD_PID_FILE`: the agent has a child of its own, whose pid it writes there.
+    // `FAKE_AGENT_CHILD_PID_FILE`: the agent has a child of its own, which holds an exclusive lock on `<file>.lock`
+    // and whose pid it writes to `<file>` once locked.
     if let Some(file) = setting("FAKE_AGENT_CHILD_PID_FILE") {
-        let child = std::process::Command::new(std::env::current_exe().unwrap()).arg("idle").spawn().unwrap();
+        let lock = format!("{file}.lock");
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            .env("FAKE_AGENT_HELPER_LOCK", &lock)
+            .stdout(std::process::Stdio::piped())
+            .arg("idle")
+            .spawn()
+            .unwrap();
+        let stdout = child.stdout.take().expect("helper stdout piped");
+        let mut ready = String::new();
+        std::io::BufReader::new(stdout).read_line(&mut ready).expect("read helper readiness");
+        assert_eq!(ready.trim(), "ready", "helper must report lock readiness before publishing pid");
         std::fs::write(file, child.id().to_string()).unwrap();
     }
+    // `FAKE_AGENT_CHILD_PID_DIR`: each server process spawns an idle helper child (like `localharness_external.exe`),
+    // holds an exclusive lock on `<dir>/<stem>.server.lock` while its helper locks `<dir>/<stem>.helper.lock`, writes
+    // `<server_pid>:<child_pid>` into `<dir>/<stem>.pid`, and reaps the helper on clean stdin EOF exit unless
+    // `FAKE_AGENT_ORPHAN_HELPER` asks the root to exit leaving the helper alive holding its unpacked file.
+    let orphan_mode = setting("FAKE_AGENT_ORPHAN_HELPER");
+    let mut _server_lock = None;
+    let mut managed_helper = setting("FAKE_AGENT_CHILD_PID_DIR").map(|dir| {
+        let dir = std::path::Path::new(&dir);
+        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos();
+        let stem = format!("{}-{nanos}", std::process::id());
+        _server_lock = Some(lock_file(&dir.join(format!("{stem}.server.lock"))));
+        let helper_lock = dir.join(format!("{stem}.helper.lock"));
+        let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
+        cmd.env("FAKE_AGENT_HELPER_LOCK", &helper_lock).stdout(std::process::Stdio::piped());
+        if let (Some(mode), Some(packed), Some(marker)) = (orphan_mode.as_deref(), unpacked_file.as_ref(), eof_marker.as_ref()) {
+            cmd.arg("idle-hold").arg(packed).arg(marker).arg(mode);
+        } else {
+            cmd.arg("idle");
+        }
+        let mut child = cmd.spawn().unwrap();
+        let stdout = child.stdout.take().expect("helper stdout piped");
+        let mut ready = String::new();
+        std::io::BufReader::new(stdout).read_line(&mut ready).expect("read helper readiness");
+        assert_eq!(ready.trim(), "ready", "helper must report lock readiness before publishing pid");
+        let path = dir.join(format!("{stem}.pid"));
+        std::fs::write(path, format!("{}:{}", std::process::id(), child.id())).unwrap();
+        child
+    });
     let mut agent = Agent::default();
     let mut input = std::io::stdin().lock();
     let mut holds_long = setting("FAKE_AGENT_HOLD_LONG").is_some();
@@ -1962,9 +2090,37 @@ pub fn run(args: Vec<String>) {
     }
     if official() {
         log("eof");
+        if setting("FAKE_AGENT_HOLD_EOF").is_some() {
+            told(&format!("held eof {}", std::process::id()), true);
+        }
         // `FAKE_AGENT_LINGERS`: a server that goes on for a while after the end of its input.
         if setting("FAKE_AGENT_LINGERS").is_some() {
             std::thread::sleep(std::time::Duration::from_secs(30));
         }
     }
+    if orphan_mode.is_some() {
+        if let Some(marker) = eof_marker {
+            let _ = std::fs::write(marker, "eof");
+        }
+        // Intentionally leave the helper child running after the root exits so tests cover post-root tree reaping.
+        let _ = managed_helper.take();
+    } else if let Some(mut helper) = managed_helper.take() {
+        let _ = helper.kill();
+        let _ = helper.wait();
+    }
+}
+
+fn lock_file(path: &std::path::Path) -> std::fs::File {
+    let file = std::fs::OpenOptions::new().create(true).truncate(false).read(true).write(true).open(path).unwrap();
+    file.lock().unwrap();
+    file
+}
+
+fn acquire_helper_lock_and_signal_ready() -> Option<std::fs::File> {
+    let path = setting("FAKE_AGENT_HELPER_LOCK")?;
+    let lock = lock_file(std::path::Path::new(&path));
+    let mut out = std::io::stdout().lock();
+    let _ = writeln!(out, "ready");
+    let _ = out.flush();
+    Some(lock)
 }

@@ -8,7 +8,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use mixdog_core_api::domain::provider::ModelRecord;
 use mixdog_services::media::accounts::AccountProbe;
-use mixdog_services::media::adapter_http::{JsonPost, PostReply};
+use mixdog_services::media::adapter_http::{BytesReply, JsonPost, PostReply};
 use mixdog_services::media::catalog::CatalogFailure;
 use mixdog_services::media::catalog_fetch::{Auth, HttpFailure};
 use mixdog_services::media::lanes::CatalogRows;
@@ -54,6 +54,9 @@ impl JsonPost for Post {
     async fn get(&self, _: &str, _: &[(String, String)], _: Duration, _: &CancellationToken) -> Result<PostReply, HttpFailure> {
         unreachable!("the model list is a POST")
     }
+    async fn post_for_bytes(&self, _: &str, _: &[(String, String)], _: &Value, _: Duration, _: &CancellationToken) -> Result<BytesReply, HttpFailure> {
+        unreachable!("the model list answers in JSON")
+    }
 }
 
 fn answered(status: u16, body: impl ToString) -> Result<PostReply, HttpFailure> {
@@ -94,7 +97,7 @@ async fn an_antigravity_list_that_fails_says_what_the_gateway_answered_without_a
     let not_json = Post::answering(answered(200, "<html>"));
     let error = antigravity_rows(&not_json, "1", &auth(None)).await.unwrap_err();
     assert!(error.message.contains("JSON"), "{}", error.message);
-    let slow = Post::answering(Err(HttpFailure { message: "timed out".into(), timed_out: true }));
+    let slow = Post::answering(Err(HttpFailure::new("timed out", true)));
     let error = antigravity_rows(&slow, "1", &auth(None)).await.unwrap_err();
     assert_eq!((error.message.as_str(), error.timed_out), ("timed out", true));
 }

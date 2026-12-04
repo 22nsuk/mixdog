@@ -465,6 +465,7 @@ export const CAPABILITY_ARITY = {
   setHeartbeatEnabled: [1, 1],
   setHeartbeatInterval: [1, 1],
   noteUserInput: [1, 1],
+  noteDraftProviders: [1, 1],
   getReactionSettings: [0, 0],
   setReactionsEnabled: [1, 1],
   getToolModuleSettings: [0, 0],
@@ -541,7 +542,7 @@ export const CAPABILITY_ARITY = {
   recall: [1, 2],
   runDoctor: [0, 0],
   compact: [0, 0],
-  askSide: [1, 1],
+  askSide: [1, 2],
   cancelSide: [0, 0],
   listPresets: [0, 0],
   setModel: [1, 1],
@@ -659,6 +660,9 @@ export const CAPABILITY_ARITY = {
   setMediaDefault: [1, 1],
   getMediaPins: [0, 0],
   setMediaPin: [1, 1],
+  getMediaPrice: [1, 1],
+  getDreaminaConnector: [0, 0],
+  setDreaminaConnector: [1, 1],
   startMediaJob: [1, 1],
   cancelMediaJob: [1, 1],
   deleteMediaAsset: [1, 1],
@@ -1518,6 +1522,12 @@ function validateSettingCapabilityArgs(capability: DesktopCapability, args: read
   }
   if (capability === 'noteUserInput' && (typeof args[0] !== 'number' || !Number.isFinite(args[0]) || args[0] <= 0)) {
     throw new TypeError('noteUserInput requires a positive time in milliseconds.');
+  }
+  if (capability === 'noteDraftProviders') {
+    if (!Array.isArray(args[0]) || args[0].length > 32) {
+      throw new TypeError('noteDraftProviders requires an array of provider ids.');
+    }
+    for (const provider of args[0]) requiredString(provider, 'draft provider id', 128);
   }
   if (capability === 'setHeartbeatInterval' && !HEARTBEAT_INTERVAL_CHOICES.includes(args[0] as number)) {
     throw new TypeError(`setHeartbeatInterval requires ${HEARTBEAT_INTERVAL_CHOICES.join(', ')} minutes.`);

@@ -292,14 +292,60 @@ test('Check again asks the core to look again while the agents stay on', async (
   assert.deepEqual(words(agentRow()), ['Checking…', 'Looking for agy…']);
   assert.equal(agentRow().querySelector('button'), null);
 
-  // Connected, the section's refresh looks again.
+  // Connected, the account card carries the single refresh button (no duplicate header button) and rechecks the agent.
   await render(acpAgents(true, agent('ready', { version: '1.5.15' })));
   assert.deepEqual(card(agentRow()), signedIn);
-  await act(async () => checkAgain().click());
+  assert.equal(checkAgain(), null);
+  const refresh = agentRow().querySelector('button[aria-label="Refresh usage"]');
+  assert.ok(refresh);
+  await act(async () => refresh.click());
   assert.deepEqual(calls, [
     ['setBuiltinToolEnabled', ['acpAgents', true]],
     ['setBuiltinToolEnabled', ['acpAgents', true]],
   ]);
+});
+
+test('a delayed usage refresh does not re-enable ACP after it is turned off or while signing in', async (t) => {
+  const calls = [];
+  const pendingDisable = Promise.withResolvers();
+  let nextRead = () => pendingDisable.promise;
+  window.mixdogDesktop.readCapabilities = async (requests) => {
+    await nextRead();
+    return requests.map(() => ({ ok: true, value: { rows: [] } }));
+  };
+  t.after(() => delete window.mixdogDesktop.readCapabilities);
+
+  const render = await mount(t, acpAgents(true, agent('ready', { version: '1.5.15', canSignIn: true })), {
+    run: async (capability, args) => {
+      calls.push([capability, args]);
+      if (capability === 'beginOAuthProviderLogin') {
+        return { flowId: 'f-race', provider: 'acp-antigravity', url: null, state: 'pending' };
+      }
+      return {};
+    },
+  });
+
+  // Start usage refresh, then disable ACP before it resolves: unmounted card must not re-enable ACP.
+  const refresh = agentRow().querySelector('button[aria-label="Refresh usage"]');
+  await act(async () => refresh.click());
+  await render(acpAgents(false, agent('off')));
+  await act(async () => {
+    pendingDisable.resolve();
+    await Promise.resolve();
+  });
+  assert.deepEqual(calls, []);
+
+  // Re-enable and start another refresh, then start signing in before it resolves: must not run Check again during sign-in.
+  const pendingSignIn = Promise.withResolvers();
+  nextRead = () => pendingSignIn.promise;
+  await render(acpAgents(true, agent('ready', { version: '1.5.15', canSignIn: true })));
+  await act(async () => agentRow().querySelector('button[aria-label="Refresh usage"]').click());
+  await act(async () => agentRow().querySelector('button[aria-label="Sign in with another account"]').click());
+  await act(async () => {
+    pendingSignIn.resolve();
+    await Promise.resolve();
+  });
+  assert.deepEqual(calls, [['beginOAuthProviderLogin', ['acp-antigravity']]]);
 });
 
 test('Install and Update run the core install, show its progress, and a failure beside a Retry', async (t) => {
@@ -384,7 +430,7 @@ test('Antigravity counts as connected only when both presets are ready; the step
   assert.equal(agentRow().getAttribute('data-acp-state'), 'notInstalled');
   assert.deepEqual(words(agentRow()), [
     'Not found',
-    'Step 2 of 2, Claude and GPT models: Antigravity is not installed.',
+    'Claude and GPT: Antigravity is not installed.',
   ]);
   await act(async () => button(agentRow(), 'Install').click());
   assert.deepEqual(installs, [['acpAgents']]);
@@ -396,7 +442,7 @@ test('Antigravity counts as connected only when both presets are ready; the step
   assert.equal(agentRow().getAttribute('data-acp-state'), 'signedOut');
   assert.deepEqual(words(agentRow()), [
     'Signed out',
-    'Step 2 of 2, Claude and GPT models: Sign in to use Antigravity here.',
+    'Claude and GPT: Sign in to use Antigravity here.',
   ]);
   assert.ok(button(agentRow(), 'Connect'));
 
@@ -409,7 +455,7 @@ test('Antigravity counts as connected only when both presets are ready; the step
     )
   );
   assert.equal(agentRow().getAttribute('data-acp-state'), 'notInstalled');
-  assert.deepEqual(words(agentRow()), ['Not found', 'Step 1 of 2, Gemini models: Antigravity is not installed.']);
+  assert.deepEqual(words(agentRow()), ['Not found', 'Gemini: Antigravity is not installed.']);
   assert.ok(button(agentRow(), 'Install'));
 
   // Connected only once both are ready: one account card.
@@ -420,6 +466,15 @@ test('Antigravity counts as connected only when both presets are ready; the step
   assert.equal(dialog().querySelectorAll('.provider-accounts-list').length, 1);
 });
 
+test('an account with Gemini models only is connected: the CLI step that has no models for it is done', async (t) => {
+  await mount(
+    t,
+    acpAgents(true, official('ready', { version: '1.5.2' }), cli('ready', { version: '1.5.16', models: [] }))
+  );
+  assert.equal(agentRow().getAttribute('data-acp-state'), 'ready');
+  assert.deepEqual(card(agentRow()), signedIn);
+});
+
 test('an Antigravity whose CLI is ready and whose Gemini step is not done names that step and what failed, unconnected', async (t) => {
   const ready = cli('ready', { version: '1.5.19', canSignOut: true });
   const render = await mount(t, acpAgents(true, official('ready', { version: '1.5.2', models: [] }), ready));
@@ -427,7 +482,7 @@ test('an Antigravity whose CLI is ready and whose Gemini step is not done names 
   assert.equal(agentRow().getAttribute('data-acp-state'), 'noModels');
   assert.deepEqual(words(agentRow()), [
     'No models',
-    'Step 1 of 2, Gemini models: Antigravity is ready but reported no models to run.',
+    'Gemini: No models are available.',
   ]);
   assert.equal(card(agentRow()).title, null);
   assert.ok(button(agentRow(), 'Check again'));
@@ -440,14 +495,14 @@ test('an Antigravity whose CLI is ready and whose Gemini step is not done names 
       ready
     )
   );
-  assert.deepEqual(words(agentRow()), ['Not found', 'Step 1 of 2, Gemini models: Antigravity is not installed.']);
+  assert.deepEqual(words(agentRow()), ['Not found', 'Gemini: Antigravity is not installed.']);
   assert.equal(fault(agentRow()), 'Install failed: dl.google.com refused');
   assert.ok(button(agentRow(), 'Retry'));
 
   // Its server did not start: in its words, with a Retry that has the core look again (the CLI's sign-in is no account
   // to leave for it).
   await render(acpAgents(true, official('failed', { message: 'it did not open a session within 30 s' }), ready));
-  assert.deepEqual(words(agentRow()), ['Failed', 'Step 1 of 2, Gemini models: it did not open a session within 30 s']);
+  assert.deepEqual(words(agentRow()), ['Failed', 'Gemini: it did not open a session within 30 s']);
   assert.ok(button(agentRow(), 'Retry'));
 });
 
@@ -461,7 +516,7 @@ test('a CLI whose ACP mode never answered says why beside a Retry that has the c
       return {};
     },
   });
-  assert.deepEqual(words(agentRow()), ['Failed', `Step 2 of 2, Claude and GPT models: ${why}`]);
+  assert.deepEqual(words(agentRow()), ['Failed', `Claude and GPT: ${why}`]);
   await act(async () => button(agentRow(), 'Retry').click());
   assert.deepEqual(calls, [['setBuiltinToolEnabled', ['acpAgents', true]]]);
 });
@@ -604,7 +659,7 @@ test('connecting Antigravity runs the Gemini step first, its install then its si
     { run: core.run }
   );
   // The CLI could sign in, but the Gemini step comes first: its install is the one way on.
-  assert.deepEqual(words(agentRow()), ['Not found', 'Step 1 of 2, Gemini models: Antigravity is not installed.']);
+  assert.deepEqual(words(agentRow()), ['Not found', 'Gemini: Antigravity is not installed.']);
   assert.ok(button(agentRow(), 'Install'));
   assert.equal(button(agentRow(), 'Connect'), undefined);
 
@@ -612,7 +667,7 @@ test('connecting Antigravity runs the Gemini step first, its install then its si
   await render(
     acpAgents(true, official('signedOut', { canSignIn: true }), cli('notInstalled', { canInstall: true }))
   );
-  assert.deepEqual(words(agentRow()), ['Signed out', 'Step 1 of 2, Gemini models: Sign in to use Antigravity here.']);
+  assert.deepEqual(words(agentRow()), ['Signed out', 'Gemini: Sign in to use Antigravity here.']);
   assert.equal(button(agentRow(), 'Install'), undefined);
   await act(async () => button(agentRow(), 'Connect').click());
   assert.deepEqual(core.begun(), [['beginOAuthProviderLogin', ['acp-antigravity']]]);
@@ -704,7 +759,7 @@ test('the row offers only what the presets in its own state can do', async (t) =
   // The signed-out preset cannot sign in here: no Sign in that would sign the other one in again.
   assert.deepEqual(words(agentRow()), [
     'Signed out',
-    'Step 1 of 2, Gemini models: Run agy in a terminal to sign in, then check again.',
+    'Gemini: Run agy in a terminal to sign in, then check again.',
   ]);
   assert.equal(button(agentRow(), 'Connect'), undefined);
   assert.deepEqual(core.begun(), []);
@@ -730,7 +785,7 @@ test('the row offers only what the presets in its own state can do', async (t) =
   );
   assert.deepEqual(words(agentRow()), [
     'Updating…',
-    'Step 1 of 2, Gemini models: Updating Antigravity to the newest version.',
+    'Gemini: Updating Antigravity to the newest version.',
   ]);
   assert.equal(fault(agentRow()), '');
   await render(
@@ -821,7 +876,7 @@ test('cancelling or a failed step ends the sign-in at that step, the steps befor
   assert.equal(signInDialog(), null);
   assert.equal(core.begun().length, 3);
   // The connect ended at the Gemini step, which says why beside a Retry that starts that step again (#423).
-  assert.deepEqual(words(agentRow()), ['Signed out', 'Step 1 of 2, Gemini models: Sign in to use Antigravity here.']);
+  assert.deepEqual(words(agentRow()), ['Signed out', 'Gemini: Sign in to use Antigravity here.']);
   assert.equal(fault(agentRow()), 'Sign-in failed: consent was denied');
   await act(async () => button(agentRow(), 'Retry').click());
   assert.deepEqual(core.begun().at(-1), ['beginOAuthProviderLogin', ['acp-antigravity']]);

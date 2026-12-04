@@ -135,29 +135,38 @@ export function renderSessionRow(
   fork?: ForkRowRole
 ) {
   const { editor, selection } = ctx;
-  // The row's own reorder drag also tells the folders which session travels.
-  const withSessionDrag = (sessionId: string, base: SessionRowReorder): SessionRowReorder => ({
+  // The row's drag tells the folders which session travels; in an ordered list
+  // it is also the row's own reorder drag.
+  const sessionDrag: Pick<SessionRowReorder, 'onDragStart' | 'onDragEnd'> = {
+    onDragStart: () => ctx.setDraggedSession(session.id, listKey),
+    onDragEnd: () => {
+      ctx.setDraggedSession('');
+      ctx.setSessionDropKey('');
+    },
+  };
+  const withSessionDrag = (base: SessionRowReorder): SessionRowReorder => ({
     ...base,
     onDragStart: (event) => {
       base.onDragStart(event);
-      ctx.setDraggedSession(sessionId, listKey);
+      sessionDrag.onDragStart(event);
     },
     onDragEnd: () => {
       base.onDragEnd();
-      ctx.setDraggedSession('');
-      ctx.setSessionDropKey('');
+      sessionDrag.onDragEnd();
     },
   });
   // A group reorders as one unit through its original: forks are neither drag
   // sources nor drop targets, and the "after" drop line sits under the group's
   // last visible row rather than between the original and its forks.
   const reorderFor = (): Partial<SessionRowReorder> | undefined => {
-    if (!listKey) return undefined;
+    // A list without an order of its own (Needs you, Working) still hands its
+    // sessions to Favorites and the project folders; an archived one goes nowhere.
+    if (!listKey) return fork?.kind === 'child' || session.archived ? undefined : sessionDrag;
     if (fork?.kind === 'child') {
       const root = ctx.sessionReorder.getReorderProps(listOrderId(listKey, fork.rootId));
       return fork.last && root['data-drop-position'] === 'after' ? { 'data-drop-position': 'after' } : undefined;
     }
-    const base = withSessionDrag(session.id, ctx.sessionReorder.getReorderProps(listOrderId(listKey, session.id)));
+    const base = withSessionDrag(ctx.sessionReorder.getReorderProps(listOrderId(listKey, session.id)));
     return fork?.kind === 'root' && fork.expanded && base['data-drop-position'] === 'after'
       ? { ...base, 'data-drop-position': undefined }
       : base;
@@ -404,14 +413,14 @@ export function sessionOrderMenuItems(
       checked: showAgents,
       onSelect: () => updateShowAgents(true),
     },
-    { id: 'sessions-order-label', label: t('Session order'), disabled: true },
+    { id: 'sessions-order-label', label: t('Session order'), heading: true, separatorBefore: true },
     ...(['recent', 'custom'] as const).map((mode) => ({
       id: `sessions-order-${mode}`,
       label: mode === 'recent' ? t('Recent activity') : t('Custom'),
       checked: orderPrefs.sessions === mode,
       onSelect: () => updateOrderPrefs({ sessions: mode }),
     })),
-    { id: 'favorites-order-label', label: t('Favorites order'), disabled: true, separatorBefore: true },
+    { id: 'favorites-order-label', label: t('Favorites order'), heading: true, separatorBefore: true },
     ...(['recent', 'custom'] as const).map((mode) => ({
       id: `favorites-order-${mode}`,
       label: mode === 'recent' ? t('Recent activity') : t('Custom'),

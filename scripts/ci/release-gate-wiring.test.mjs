@@ -7,7 +7,7 @@ import { execFileSync, spawnSync } from 'node:child_process';
 
 import { parse } from 'yaml'; // throws on duplicate mapping keys
 import { PROTOCOL_CLIENT_TEST_PATH } from './node-shards.mjs';
-import { SHIPPED_MIXDOGD } from './coverage/wiring.mjs';
+import { SHIPPED_MIXDOGD, SHIPPED_RELAY } from './coverage/wiring.mjs';
 import { fileURLToPath } from 'node:url';
 import { buildScriptReads, inputProblems, isCoreInput, outsideReads } from './core-inputs.mjs';
 import { readWorkspace, STORES, storeInputs } from './core-select.mjs';
@@ -42,7 +42,9 @@ for (const label of ['release-gate.yml', 'rust-core-unix.yml']) {
       for (const dep of needsOf(job)) assert.ok(workflow.jobs[dep], `${name} needs ${dep}, which does not exist`);
       assert.ok(!ancestors(workflow.jobs, name).has(name), `${name} is in a needs cycle`);
       const timeout = job['timeout-minutes'];
-      assert.ok(Number.isFinite(timeout) && timeout > 0, `${name} has no timeout-minutes`);
+      const conditional =
+        typeof timeout === 'string' && /^\$\{\{\s*.+\s+&&\s+([1-9]\d*)\s+\|\|\s+([1-9]\d*)\s*\}\}$/.test(timeout);
+      assert.ok((Number.isFinite(timeout) && timeout > 0) || conditional, `${name} has no timeout-minutes`);
     }
   });
 
@@ -80,12 +82,15 @@ for (const label of ['release-gate.yml', 'rust-core-unix.yml']) {
           assert.ok(name === 'complete', `${name} downloads a pattern`);
           continue;
         }
-        // the release's own build of mixdogd, which core-real waits for on the release's call (wiring.mjs SHIPPED_MIXDOGD):
+        // the release's own builds (mixdogd for core-real, mixdog-relay for relay-rust), waited for on the release's call:
         // read through the Actions API the wait polls, because a plain download can lag the listing
-        if (name === 'core-real' && step.with.name === SHIPPED_MIXDOGD) {
+        if (
+          (name === 'core-real' && step.with.name === SHIPPED_MIXDOGD) ||
+          (name === 'relay-rust' && step.with.name === SHIPPED_RELAY)
+        ) {
           assert.ok(
             step.with['github-token'] === '${{ github.token }}' && step.with['run-id'] === '${{ github.run_id }}',
-            `core-real downloads ${step.with.name} through the Actions API it waited on`
+            `${name} downloads ${step.with.name} through the Actions API it waited on`
           );
           continue;
         }
@@ -141,8 +146,9 @@ test('release-gate.yml: every output a job reads from `changes` is declared, and
       );
       assert.ok(written, `${name}: the selection step never writes ${output}`);
     } else {
-      // The `core` step is core-select.mjs; the `shards` step is node-shards.mjs.
-      const source = step === 'shards' ? read('scripts/ci/node-shards.mjs') : selectorSource;
+      // The `core` step is core-select.mjs; the `shards` step is node-shards.mjs; the `proof` step is gate-proof.mjs.
+      const scripts = { shards: 'scripts/ci/node-shards.mjs', proof: 'scripts/ci/gate-proof.mjs' };
+      const source = scripts[step] ? read(scripts[step]) : selectorSource;
       assert.match(source, new RegExp(`\\b${output}\\b`), `${name}: the script of step ${step} never prints ${output}`);
     }
   }
@@ -170,7 +176,7 @@ const computerSteps = () => {
 };
 
 test('release-gate.yml: the Rust core is built once per system and its tests run from that build', () => {
-  for (const os of ['linux', 'macos', 'windows']) {
+  for (const os of ['linux', 'macos']) {
     const own = gate.jobs[`core-tests-${os}`];
     // a system's legs wait for its own archive alone, and every system's jobs run the same steps
     assert.deepEqual(needsOf(own), ['changes', `core-build-${os}`]);
@@ -221,6 +227,28 @@ test('release-gate.yml: the Rust core is built once per system and its tests run
   assert.match(runOf(tests), /--archive-file core-tests\.tar\.zst/);
   assert.match(runOf(tests), /--partition "slice:\$\{PART\}\/\$\{OF\}"/);
   assert.match(runOf(tests), /--profile ci/);
+  // Windows: one job builds, lists and tests, so no later run's build stands between its build and its tests; every nextest
+  // command after the build is given that build and compiles nothing
+  const windows = gate.jobs['core-tests-windows'];
+  assert.deepEqual(needsOf(windows), ['changes']);
+  assert.match(windows.if, /core_windows == 'true'/);
+  assert.equal(windows['runs-on'], '${{ needs.changes.outputs.windows_build }}');
+  assert.equal(gate.jobs['core-build-windows'], undefined);
+  const nextest = stepsOf(windows).filter((step) => /cargo nextest|run-nextest\.mjs/.test(step.run ?? ''));
+  const builds = nextest.filter((step) => !/--binaries-metadata /.test(step.run));
+  assert.deepEqual(
+    builds.map((step) => step.name),
+    ['Build the test binaries once']
+  );
+  assert.match(
+    builds[0].run,
+    /cargo nextest list .*--list-type binaries-only --message-format json > target\/nextest\/binaries-metadata\.json/
+  );
+  assert.ok(
+    nextest.indexOf(builds[0]) === 0 && nextest.length === 4,
+    'the build, the listing, the tests and the hand-off'
+  );
+  assert.doesNotMatch(JSON.stringify(windows), /core-tests\.tar\.zst|download-artifact/);
 });
 
 test('release-gate.yml: only a push to main writes the Rust dependency cache', () => {
@@ -234,7 +262,7 @@ test('release-gate.yml: only a push to main writes the Rust dependency cache', (
   for (const name of [
     'core-build-linux',
     'core-build-macos',
-    'core-build-windows',
+    'core-tests-windows',
     'mixdogd-linux',
     'mixdogd-windows',
     'core-lint',
@@ -253,8 +281,7 @@ test('release-gate.yml: only a push to main writes the Rust dependency cache', (
   }
 
   // mixdogd-linux and mixdogd-windows each save their pruned third-party cache on hosted main runs under their own
-  // mixdogd-deps-<os>-* key family (never restorable by core-build, core-doctests or any other job, exact or by prefix),
-  // restore that family first and fall back to core-deps-<os>-*
+  // mixdogd-deps-<os>-* key family, restore that family first and fall back to core-deps-<os>-*
   for (const os of ['linux', 'windows']) {
     const jobName = `mixdogd-${os}`;
     const mixdogdSteps = stepsOf(gate.jobs[jobName]);
@@ -277,23 +304,35 @@ test('release-gate.yml: only a push to main writes the Rust dependency cache', (
       restoreKeys.slice(1).some((line) => line.startsWith(`core-deps-${os}-`)),
       `${jobName} falls back to core-deps-${os}-*`
     );
+    // No other job can take the entry as an exact hit (a partial one that would stop it building and saving the rest).
+    // The archive builds alone (one list of steps, each its own system's entry) read it by prefix, after their own family:
+    // a system whose archive no push builds has no other entry.
+    const inFamily = (candidate) => {
+      const prefix = candidate.replace('${{ matrix.os }}', os).split('${{')[0];
+      return prefix.length === 0 || savedFamily.startsWith(prefix) || prefix.startsWith(savedFamily);
+    };
     for (const [otherName, otherJob] of Object.entries(gate.jobs)) {
       if (otherName === jobName) continue;
       for (const step of stepsOf(otherJob)) {
         if (!step.uses?.startsWith('actions/cache/restore@')) continue;
-        const candidates = [
-          step.with.key,
-          ...(step.with['restore-keys'] ?? '')
-            .split(/\r?\n/)
-            .map((line) => line.trim())
-            .filter(Boolean),
-        ];
-        for (const candidate of candidates) {
-          const prefix = candidate.split('${{')[0];
-          assert.ok(
-            prefix.length > 0 && !savedFamily.startsWith(prefix) && !prefix.startsWith(savedFamily),
-            `${otherName} (${step.name ?? step.id}) could restore ${jobName} cache via ${candidate}`
+        const fallbacks = (step.with['restore-keys'] ?? '')
+          .split(/\r?\n/)
+          .map((line) => line.trim())
+          .filter(Boolean);
+        assert.ok(
+          !inFamily(step.with.key),
+          `${otherName} (${step.name ?? step.id}) could take ${jobName} cache as its own`
+        );
+        const reads = fallbacks.filter(inFamily);
+        if ((otherName.startsWith('core-build-') || otherName === 'core-tests-windows') && step.id === 'deps') {
+          assert.deepEqual(
+            reads,
+            [fallbacks.at(-1)],
+            `${otherName} reads ${jobName} cache last, after its own family`
           );
+          assert.ok(fallbacks.length > 1 && fallbacks[0].startsWith('core-deps-'));
+        } else {
+          assert.deepEqual(reads, [], `${otherName} (${step.name ?? step.id}) could restore ${jobName} cache`);
         }
       }
     }
@@ -308,7 +347,7 @@ test('release-gate.yml: only a push to main writes the Rust dependency cache', (
 test('release-gate.yml: the desktop replays and fast shards build no Rust and depend on no producer', () => {
   // the pretest of the lanes builds the main native module through the cache steps; no step of these jobs runs cargo itself
   for (const name of ['desktop-slow', 'desktop-tests'])
-    assert.ok(!stepsOf(gate.jobs[name]).some((step) => /cargo/.test(step.run ?? '')), name);
+    assert.ok(!stepsOf(gate.jobs[name]).some((step) => /\bcargo\s/.test(step.run ?? '')), name);
   assert.doesNotMatch(JSON.stringify(gate.jobs['desktop-slow']), /MIXDOGD_BIN|mixdogd/);
   assert.deepEqual(gate.jobs['desktop-slow'].needs, 'changes');
   assert.deepEqual(gate.jobs['desktop-slow'].strategy.matrix, { shard: [1, 2, 3] });
@@ -328,7 +367,7 @@ test('release-gate.yml: desktop-computer builds the Computer Use helper once, be
     suite.env.MIXDOG_COMPUTER_BIN,
     '${{ github.workspace }}/native/mixdog-computer/target/debug/mixdog-computer.exe'
   );
-  assert.ok(!desktop.steps.some((step) => step !== helper && /cargo/.test(step.run ?? '')), 'the helper is built by this step only');
+  assert.ok(!desktop.steps.some((step) => step !== helper && /\bcargo\s/.test(step.run ?? '')), 'the helper is built by this step only');
   const restore = desktop.steps.find((step) => step.id === 'computer-cargo');
   assert.ok(desktop.steps.indexOf(restore) < desktop.steps.indexOf(helper), 'the helper starts from the restored target');
   assert.doesNotMatch(JSON.stringify(helper), /MIXDOGD_BIN/);
@@ -449,13 +488,12 @@ test('release-gate.yml: a pull request restores shared caches and never saves on
     }
   }
   const action = parse(read('.github/actions/setup-node-ci/action.yml'));
-  const restore = action.runs.steps.find((step) => step.uses?.startsWith('actions/cache/restore@'));
-  assert.equal(restore.if, "github.event_name == 'pull_request' && runner.environment == 'github-hosted'");
-  // a push saves the entry from a hosted runner only: one of the project's own machines keeps its npm cache on its disk
   assert.equal(
-    action.runs.steps[0].with.cache,
-    "${{ github.event_name != 'pull_request' && runner.environment == 'github-hosted' && 'npm' || '' }}"
+    action.runs.steps.some((step) => step.uses?.startsWith('actions/cache')),
+    false,
+    'setup-node-ci does not restore or save an npm download cache'
   );
+  assert.equal(action.runs.steps[0].with?.cache, undefined, 'setup-node-ci disables setup-node npm cache');
 });
 
 test('release-gate.yml: release-profile builds run on a push to main or a manual run, not on a pull request', () => {
@@ -469,16 +507,18 @@ test('release-gate.yml: release-profile builds run on a push to main or a manual
   const relay = stepsOf(gate.jobs['relay-rust']);
   const release = relay.find((step) => step.name === 'Build the relay as it ships');
   const debug = relay.find((step) => /test profile \(pull request\)/.test(step.name ?? ''));
-  assert.equal(release.if, "github.event_name != 'pull_request' && steps.store.outputs.cache-hit != 'true'");
+  assert.equal(
+    release.if,
+    "github.event_name != 'pull_request' && env.SHIPPED_BUILD != 'true' && steps.store.outputs.cache-hit != 'true'"
+  );
   assert.equal(debug.if, "github.event_name == 'pull_request' && steps.store.outputs.cache-hit != 'true'");
   assert.doesNotMatch(debug.run, /--release/);
   // The pull request reads the entry core-build writes (same key formula, the dev profile's family).
   const restore = relay.find((step) => step.name === 'Restore the compiled test dependencies');
   const buildKey = stepsOf(gate.jobs['core-build-linux'])
     .find((step) => step.id === 'deps')
-    .with.key.split('-${{ hashFiles')[1]
-    .replace('${{ env.HALF }}', '');
-  assert.ok(restore.with.key.includes(buildKey), 'relay-rust and core-build hash the same inputs');
+    .with.key.replace('core-deps-${{ matrix.os }}-', 'core-deps-linux-');
+  assert.equal(restore.with.key, buildKey, 'relay-rust and core-build hash the same inputs');
   assert.match(restore.with.key, /^core-deps-linux-/);
 });
 
@@ -532,11 +572,20 @@ test('release-gate.yml: a split cache restore never falls back to an entry built
     assert.ok(fallback.endsWith('-') && step.with.key.startsWith(fallback), `${step.name} falls back to its own prefix`);
   }
   const real = stepsOf(gate.jobs['core-real']).find((step) => step.id === 'deps');
-  const relayRelease = restores('relay-rust').find((step) => step.name === 'Restore the compiled release dependencies')
-    .with.key;
+  const realSave = stepsOf(gate.jobs['core-real']).find(
+    (step) =>
+      step.uses?.startsWith('actions/cache/save@') && step.with.key === '${{ steps.deps.outputs.cache-primary-key }}'
+  );
+  const relayReleaseStep = restores('relay-rust').find(
+    (step) => step.name === 'Restore the compiled release dependencies'
+  );
+  const relayRelease = relayReleaseStep.with.key;
   // the shipping profile's entry and the one of a run without a release build each have a segment of their own, so that
   // neither is a prefix of the other
-  assert.match(real.with.key, /-\$\{\{ env\.SHIPPING == 'true' && 'shipping' \|\| 'nolto' \}\}-\$\{\{ hashFiles/);
+  assert.match(
+    real.with.key,
+    /-\$\{\{ env\.SHIPPING == 'true' && 'shipping' \|\| 'nolto' \}\}-\$\{\{ steps\.cargo-key\.outputs\.key \}\}-\$\{\{ hashFiles/
+  );
   assert.equal(
     relayRelease.replace('core-release-linux-', ''),
     real.with.key
@@ -544,7 +593,169 @@ test('release-gate.yml: a split cache restore never falls back to an entry built
       .replace("${{ env.SHIPPING == 'true' && 'shipping' || 'nolto' }}", 'shipping'),
     'relay-rust reads the entry core-real (linux) writes in the shipping profile'
   );
+  // actions/cache hashes the path list into the cache version: restoring fewer paths than the writer saved never hits
+  const cachePaths = (step) =>
+    step.with.path
+      .split(/\r?\n/)
+      .map((line) => line.trim())
+      .filter(Boolean);
+  assert.deepEqual(
+    cachePaths(relayReleaseStep),
+    cachePaths(real),
+    'relay-rust restores the exact same four paths core-real restores'
+  );
+  assert.deepEqual(
+    cachePaths(relayReleaseStep),
+    cachePaths(realSave),
+    'relay-rust restores the exact same four paths core-real saves'
+  );
   assert.equal(real.if.includes("env.SHIPPED_BUILD != 'true'"), true, 'the release call restores no dependency cache');
+});
+
+test('release-gate.yml: release calls take the shipped relay and use version-neutral Cargo cache keys without saving', () => {
+  const relayJob = gate.jobs['relay-rust'];
+  const relaySteps = stepsOf(relayJob);
+  assert.equal(relayJob['timeout-minutes'], "${{ inputs.gate == 'release' && 120 || 45 }}");
+  assert.equal(relayJob.permissions?.actions, 'read', 'relay-rust needs actions: read to wait for the shipped relay');
+  assert.equal(relayJob.env.SHIPPED_BUILD, "${{ inputs.gate == 'release' }}");
+  const waitRelay = relaySteps.find((step) => /wait-for-artifact\.sh/.test(step.run ?? ''));
+  const downloadRelay = relaySteps.find(
+    (step) => step.uses?.startsWith('actions/download-artifact@') && step.with.name === SHIPPED_RELAY
+  );
+  const chmodRelay = relaySteps.find((step) => step.name === 'Name the shipped relay executable');
+  assert.ok(waitRelay && downloadRelay && chmodRelay, 'relay-rust waits for, downloads, and prepares the shipped relay');
+  assert.equal(waitRelay.if, "env.SHIPPED_BUILD == 'true'");
+  assert.match(waitRelay.run, /wait-for-artifact\.sh mixdog-relay-x86_64-unknown-linux-gnu mixdogd-x86_64-unknown-linux-gnu 100/);
+  assert.equal(downloadRelay.if, "env.SHIPPED_BUILD == 'true'");
+  assert.equal(downloadRelay.with.path, 'native/core/target/release');
+  assert.equal(chmodRelay.if, "env.SHIPPED_BUILD == 'true'");
+  assert.match(chmodRelay.run, /chmod \+x native\/core\/target\/release\/mixdog-relay/);
+  assert.match(chmodRelay.run, /touch native\/core\/target\/release\/mixdog-relay/);
+  assert.ok(
+    relaySteps.indexOf(waitRelay) < relaySteps.indexOf(downloadRelay) &&
+      relaySteps.indexOf(downloadRelay) < relaySteps.indexOf(chmodRelay)
+  );
+  for (const name of [
+    'Take the relay of these inputs from the store',
+    'Restore the compiled release dependencies',
+    'Build the relay as it ships',
+    'Keep the relay in the store',
+    'Place the stored relay',
+  ]) {
+    const step = relaySteps.find((candidate) => candidate.name === name);
+    assert.match(step.if ?? '', /env\.SHIPPED_BUILD != 'true'/, `relay-rust skips "${name}" on a release call`);
+  }
+
+  // Caches whose files are rewritten by scripts/set-core-version.mjs must key on scripts/cargo-cache-key.mjs
+  // rather than raw hashFiles() over those version-bumped files, and must never save on a release call.
+  const versionBumped = /hashFiles\([^)]*(?:native\/core\/Cargo\.(?:toml|lock)|native\/mixdog-main-native\/Cargo\.lock)/;
+  for (const [jobName, prefix, keyStepId, args, saves] of [
+    ['core-build-linux', 'core-deps-', 'cargo-key', 'native/core/Cargo.toml native/core/Cargo.lock', true],
+    ['core-build-macos', 'core-deps-', 'cargo-key', 'native/core/Cargo.toml native/core/Cargo.lock', true],
+    ['core-tests-windows', 'core-deps-', 'cargo-key', 'native/core/Cargo.toml native/core/Cargo.lock', true],
+    ['mixdogd-linux', 'mixdogd-deps-', 'cargo-key', 'native/core/Cargo.toml native/core/Cargo.lock', true],
+    ['mixdogd-windows', 'mixdogd-deps-', 'cargo-key', 'native/core/Cargo.toml native/core/Cargo.lock', true],
+    ['core-doctests', 'core-deps-', 'cargo-key', 'native/core/Cargo.toml native/core/Cargo.lock', false],
+    ['core-lint', 'core-clippy-', 'cargo-key', 'native/core/Cargo.toml native/core/Cargo.lock', true],
+    ['core-real', 'core-release-', 'cargo-key', 'native/core/Cargo.toml native/core/Cargo.lock', true],
+    ['relay-rust', 'core-release-', 'cargo-key', 'native/core/Cargo.toml native/core/Cargo.lock', false],
+    ['relay-rust', 'core-deps-', 'cargo-key', 'native/core/Cargo.toml native/core/Cargo.lock', false],
+    [
+      'desktop-tests',
+      'main-native-cargo-',
+      'main-native-key',
+      'native/core/Cargo.toml native/mixdog-main-native/Cargo.lock',
+      true,
+    ],
+    [
+      'desktop-computer',
+      'main-native-cargo-',
+      'main-native-key',
+      'native/core/Cargo.toml native/mixdog-main-native/Cargo.lock',
+      true,
+    ],
+    [
+      'desktop-slow',
+      'main-native-cargo-',
+      'main-native-key',
+      'native/core/Cargo.toml native/mixdog-main-native/Cargo.lock',
+      true,
+    ],
+  ]) {
+    const steps = stepsOf(gate.jobs[jobName]);
+    const keyStep = steps.find((step) => step.id === keyStepId);
+    assert.ok(keyStep, `${jobName} resolves ${keyStepId}`);
+    assert.ok(
+      keyStep.run.includes(`key=$(node scripts/cargo-cache-key.mjs ${args})`),
+      `${jobName} assigns ${keyStepId} directly so a digest failure aborts the step`
+    );
+    assert.match(keyStep.run, /\btest -n "\$key"/, `${jobName} refuses an empty ${keyStepId}`);
+    assert.doesNotMatch(
+      keyStep.run,
+      /echo\s+"key=\$\(/,
+      `${jobName} must not swallow cargo-cache-key.mjs exit status inside echo`
+    );
+    const restore = steps.find(
+      (step) => step.uses?.startsWith('actions/cache/restore@') && step.with.key.startsWith(prefix)
+    );
+    assert.ok(restore, `${jobName} restores ${prefix}`);
+    assert.ok(steps.indexOf(keyStep) < steps.indexOf(restore), `${jobName} computes ${keyStepId} before restore`);
+    assert.ok(
+      restore.with.key.includes(`\${{ steps.${keyStepId}.outputs.key }}`),
+      `${jobName} ${prefix} key uses steps.${keyStepId}.outputs.key`
+    );
+    assert.doesNotMatch(restore.with.key, versionBumped, `${jobName} ${prefix} key does not hashFiles version-bumped files`);
+    assert.doesNotMatch(
+      restore.with['restore-keys'] ?? '',
+      versionBumped,
+      `${jobName} ${prefix} restore-keys do not hashFiles version-bumped files`
+    );
+    if (saves) {
+      const save = steps.find(
+        (step) =>
+          step.uses?.startsWith('actions/cache/save@') &&
+          step.with.key === `\${{ steps.${restore.id}.outputs.cache-primary-key }}`
+      );
+      assert.ok(save, `${jobName} saves ${prefix}`);
+      assert.match(
+        save.if,
+        /inputs\.gate != 'release'|env\.SHIPPED_BUILD != 'true'/,
+        `${jobName} does not save ${prefix} from a release call`
+      );
+    }
+  }
+
+  // No Cargo cache in release-gate.yml is saved from a release's call (even outside the converted families).
+  for (const [jobName, job] of Object.entries(gate.jobs)) {
+    for (const step of stepsOf(job)) {
+      if (!step.uses?.startsWith('actions/cache/save@')) continue;
+      if (!/\.cargo\/|\/target\b/.test(step.with?.path ?? '')) continue;
+      assert.match(
+        step.if ?? '',
+        /inputs\.gate != 'release'|env\.SHIPPED_BUILD != 'true'/,
+        `${jobName}: "${step.name}" must not save a Cargo cache on a release call`
+      );
+    }
+  }
+
+  // suite-health.yml restores the gate's main-native-cargo cache by the exact same key formula.
+  const suiteHealth = parse(read('.github/workflows/suite-health.yml'));
+  const sweepSteps = stepsOf(suiteHealth.jobs.sweep);
+  const gateDesktopSteps = stepsOf(gate.jobs['desktop-tests']);
+  const suiteKey = sweepSteps.find((step) => step.id === 'main-native-key');
+  const gateKey = gateDesktopSteps.find((step) => step.id === 'main-native-key');
+  const suiteRestore = sweepSteps.find((step) => step.id === 'main-native');
+  const gateRestore = gateDesktopSteps.find((step) => step.id === 'main-native');
+  assert.ok(suiteKey && suiteRestore, 'suite-health.yml resolves and restores main-native-cargo');
+  assert.ok(sweepSteps.indexOf(suiteKey) < sweepSteps.indexOf(suiteRestore));
+  assert.equal(suiteKey.run, gateKey.run, 'suite-health.yml computes main-native-key the same way as release-gate.yml');
+  assert.equal(suiteRestore.with.key, gateRestore.with.key, 'suite-health.yml restores main-native-cargo by the gate key');
+  assert.equal(
+    suiteRestore.with['restore-keys'],
+    gateRestore.with['restore-keys'],
+    'suite-health.yml uses the same main-native-cargo restore-keys as release-gate.yml'
+  );
+  assert.equal(suiteRestore.with.path, gateRestore.with.path, 'suite-health.yml uses the same main-native-cargo paths');
 });
 
 test('release-gate.yml: every lane filter is checked against the compiled test list of the archive core-build makes, before a release', () => {
@@ -788,7 +999,7 @@ test('release-gate.yml: the build is a clean checkout and no tracked script read
   for (const name of [
     'core-build-linux',
     'core-build-macos',
-    'core-build-windows',
+    'core-tests-windows',
     'mixdogd-linux',
     'mixdogd-windows',
     'core-lint',
@@ -805,7 +1016,7 @@ test('release-gate.yml: the build is a clean checkout and no tracked script read
 // (run 46204864593: mixdog 1.5.1 beside mixdogd 1.5.0; cargo names an MSVC program without its build's hash).
 //
 // Scope: every job of every workflow whose build folder outlives the run (its checkout keeps ignored files, `clean` not true, or
-// CARGO_TARGET_DIR names a folder) and whose steps start cargo build, test, run, nextest run or nextest archive, on their own line
+// CARGO_TARGET_DIR names a folder) and whose steps start cargo build, test, run, nextest run, archive or list, on their own line
 // or through a script or composite action of the repository they run. Each such build must follow the removal of the programs
 // (scripts/ci/forget-kept-programs.mjs) for exactly the manifest it builds (its --manifest-path, else the Cargo.toml cargo finds
 // from the step's working directory and `cd`). The removal clears every profile folder of that manifest's target folder, so the
@@ -817,7 +1028,8 @@ const LINUX_ONLY_BUILDS = {
   'mixdogd-build.yml#build step "Build the programs (glibc 2.28)"': 'the Linux legs, in their container (matrix.image)',
   'linux-arm-push.yml#core': 'the Linux arm64 machine',
 };
-const CARGO_BUILD = /\bcargo\s+(?:\+\S+\s+)?(?:build|test|run|nextest\s+(?:run|archive))\b/;
+// `nextest list` builds what it lists, as `run` does, unless it is given a build (the exemption below).
+const CARGO_BUILD = /\bcargo\s+(?:\+\S+\s+)?(?:build|test|run|nextest\s+(?:run|archive|list))\b/;
 const SCRIPT_BUILD = new RegExp(`${CARGO_BUILD.source}|['"]cargo['"]\\s*,\\s*\\[\\s*['"](?:build|test|run|nextest)['"]`);
 const SCRIPT_PATH = /(?:^|[\s"'/=])((?:apps|scripts|bin|native|\.github)\/[\w./-]+\.(?:sh|mjs|cjs|js|ps1|py))\b/g;
 const unquote = (word) => word.replace(/^["']|["']$/g, '');
@@ -889,8 +1101,13 @@ test('every workflow: a build in a kept build folder is preceded by the removal 
       let starts = false;
       const builds = steps.flatMap((step, at) => {
         const label = `${ref} step ${JSON.stringify(step.name ?? step.uses ?? String(at + 1))}`;
-        // nextest runs the binaries of an archive as they are: it compiles nothing into the folder
-        if (/--archive-file\b/.test(step.run ?? '') && !/\bnextest\s+archive\b/.test(step.run)) return [];
+        // nextest runs the binaries of an archive, or of a build named by its two metadata files, as they are: it compiles
+        // nothing into the folder
+        if (
+          /--(?:archive-file|binaries-metadata)\b/.test(step.run ?? '') &&
+          !/\bnextest\s+archive\b/.test(step.run)
+        )
+          return [];
         const own = cargoBuilds(step.run, step['working-directory'] ?? base);
         const scripts = scriptBuilds(step);
         if (!own.length && !scripts.length) return [];
@@ -924,7 +1141,7 @@ test('every workflow: a build in a kept build folder is preceded by the removal 
     'mixdogd-build.yml#build',
     'release-gate.yml#core-build-linux',
     'release-gate.yml#core-build-macos',
-    'release-gate.yml#core-build-windows',
+    'release-gate.yml#core-tests-windows',
     'release-gate.yml#mixdogd-linux',
     'release-gate.yml#mixdogd-windows',
   ]);
@@ -932,7 +1149,7 @@ test('every workflow: a build in a kept build folder is preceded by the removal 
 
 // The `paths` step of `changes`, run over a two-commit repository: which selector outputs a change turns on.
 // `renames` are files of the base commit moved by the change; `changedOut` receives the list the step selected from.
-function selected(changedPaths, { renames = [], changedOut, eventName = 'pull_request' } = {}) {
+function selected(changedPaths, { renames = [], changedOut, eventName = 'pull_request', proven = '' } = {}) {
   const script = stepsOf(gate.jobs.changes).find((step) => step.id === 'paths').run;
   const dir = mkdtempSync(join(tmpdir(), 'gate-select-'));
   const slash = (path) => path.replaceAll('\\', '/');
@@ -963,14 +1180,9 @@ function selected(changedPaths, { renames = [], changedOut, eventName = 'pull_re
     git('add', '.');
     git('commit', '-q', '-m', 'change');
     const sha = git('rev-parse', 'HEAD').trim();
-    const bin = join(dir, 'bin');
-    mkdirSync(bin);
     if (eventName === 'push') {
       git('config', 'uploadpack.allowAnySHA1InWant', 'true');
       git('remote', 'add', 'origin', slash(dir));
-      writeFileSync(join(bin, 'gh'), `#!/bin/sh\necho ${base}\n`, { mode: 0o755 });
-      mkdirSync(join(dir, 'scripts/ci'), { recursive: true });
-      writeFileSync(join(dir, 'scripts/ci/core-base.mjs'), `console.log(${JSON.stringify(base)});\n`);
     }
     const output = join(dir, 'github-output');
     writeFileSync(output, '');
@@ -984,14 +1196,13 @@ function selected(changedPaths, { renames = [], changedOut, eventName = 'pull_re
       stdio: 'pipe',
       env: {
         ...process.env,
-        PATH: eventName === 'push' ? `${bin}${process.platform === 'win32' ? ';' : ':'}${process.env.PATH}` : process.env.PATH,
+        PROVEN: proven,
         EVENT_NAME: eventName,
         FULL_GATE: 'false',
         PR_BASE: eventName === 'pull_request' ? base : '',
         PUSH_BASE: eventName === 'push' ? base : '',
         HEAD_MESSAGE: '',
         ACTOR: 'someone',
-        BRANCH: 'main',
         GITHUB_REPOSITORY: 'o/r',
         GITHUB_SHA: sha,
         GITHUB_OUTPUT: slash(output),
@@ -1164,22 +1375,26 @@ test('release-gate.yml: every system lists its archive unfiltered for the reconc
   const rust = stepsOf(gate.jobs['core-list-linux']).find(
     (step) => step.name === 'List the archive (unfiltered, and per profile that runs ignored tests)'
   );
-  // Linux and Windows list their archives in jobs of their own; macOS folds its listing into core-pg-macos so the freed
-  // runner slot becomes a fourth test leg.
+  // Linux lists its archive in a job of its own; macOS folds its listing into core-pg-macos so the freed runner slot becomes
+  // a fourth test leg, and Windows lists in the job that builds.
   assert.equal(rust.if, undefined);
   assert.equal(rust.env.OS, '${{ matrix.os }}');
   assert.equal(gate.jobs['core-list-macos'], undefined, 'macOS listing is folded into core-pg-macos');
-  for (const os of ['linux', 'windows']) {
-    const list = gate.jobs[`core-list-${os}`];
-    assert.deepEqual(needsOf(list), ['changes', `core-build-${os}`]);
-    assert.equal(list.if, gate.jobs[`core-tests-${os}`].if);
-    assert.deepEqual(
-      list.strategy.matrix.include.map((entry) => entry.os),
-      [os]
-    );
-    assert.deepEqual(list.steps, gate.jobs['core-list-linux'].steps);
-    assert.ok(needsOf(gate.jobs.complete).includes(`core-list-${os}`));
-  }
+  const list = gate.jobs['core-list-linux'];
+  assert.deepEqual(needsOf(list), ['changes', 'core-build-linux']);
+  assert.equal(list.if, gate.jobs['core-tests-linux'].if);
+  assert.ok(needsOf(gate.jobs.complete).includes('core-list-linux'));
+  assert.equal(gate.jobs['core-list-windows'], undefined, 'Windows listing is folded into core-tests-windows');
+  const winSteps = stepsOf(gate.jobs['core-tests-windows']);
+  const winList = winSteps.findIndex((step) => step.id === 'ignored-audit');
+  const winUpload = winSteps.findIndex(
+    (step) => step.uses?.startsWith('actions/upload-artifact@') && /rust-lists/.test(step.with.name)
+  );
+  assert.ok(winList >= 0 && winUpload > winList);
+  assert.equal(winSteps[winList].if, undefined);
+  assert.equal(winSteps[winUpload].with.name, 'rust-lists-${{ env.GATE_KEY }}-${{ matrix.os }}');
+  assert.match(winSteps[winList].run, /printf '\{"leg":"%s","sha":"%s"\}\\n' "windows\/core-list\/1of1"/);
+  assert.match(winSteps[winList].run, /--message-format json > rust-lists\/all\.json/);
   const macSteps = stepsOf(gate.jobs['core-pg-macos']);
   const macListIndex = macSteps.findIndex(
     (step) => step.name === 'List the archive (unfiltered, and per profile that runs ignored tests)'
@@ -1208,7 +1423,6 @@ test('release-gate.yml: every system lists its archive unfiltered for the reconc
     assert.ok(read('scripts/ci/core-select.mjs').includes(`name: '${profile}'`), profile);
   assert.match(rust.run, /for profile in pg services-pg/);
   assert.match(rust.run, /--profile "\$profile" --run-ignored only --message-format json/);
-  assert.match(rust.run, /\[\[ "\$OS" != windows \]\]/);
   assert.doesNotMatch(
     JSON.stringify(gate.jobs['core-list-linux']),
     /check-skips\.mjs rust/,
@@ -1241,20 +1455,23 @@ test('release-gate.yml: every system lists its archive unfiltered for the reconc
   const plan = JSON.parse(read('scripts/ci/coverage/plan.json'));
   const handoffSet = String.raw`package\(mixdog-entry\) & \(binary\(handoff\) \| \(binary\(node_free\) & test\(\/\^exec_\/\)\)\)`;
   const handoffFilter = new RegExp(`-E '${handoffSet}' -- --run-ignored only --no-tests=fail`);
-  for (const [os, job, leg] of [
-    ['linux', 'core-entry', 'linux/core-entry/1of1'],
-    ['macos', 'core-pg-macos', 'macos/core-pg/1of1'],
-    ['windows', 'core-list-windows', 'windows/core-entry/1of1'],
+  // Linux and macOS run them from their archive; Windows from the build its one job made, named by its two metadata files
+  const archived = /--archive-file core-tests\.tar\.zst --workspace-remap native\/core/;
+  const builtHere =
+    /--binaries-metadata native\/core\/target\/nextest\/binaries-metadata\.json --cargo-metadata native\/core\/target\/nextest\/cargo-metadata\.json/;
+  for (const [os, job, leg, source] of [
+    ['linux', 'core-entry', 'linux/core-entry/1of1', archived],
+    ['macos', 'core-pg-macos', 'macos/core-pg/1of1', archived],
+    ['windows', 'core-tests-windows', 'windows/core-tests/1of1', builtHere],
   ]) {
     const handoff = stepsOf(gate.jobs[job]).find((step) => step.env?.MIXDOG_SLOT === 'handoff');
     assert.match(handoff?.run ?? '', handoffFilter, os);
-    assert.match(handoff.run, /--archive-file core-tests\.tar\.zst --workspace-remap native\/core/, os);
+    assert.match(handoff.run, source, os);
     assert.equal(gate.jobs[job].env.MIXDOG_LEG, leg, os);
     const variant = plan.rust.variants.find((entry) => entry.name === os);
     assert.deepEqual(variant.profileLegs.handoff, [`${leg}#handoff`], os);
   }
   assert.match(stepsOf(gate.jobs['core-entry']).find((step) => step.id === 'handoff').run, /MIXDOGD_BIN="\$PWD\/native-dev\/mixdogd"/);
-  assert.equal(stepsOf(gate.jobs['core-list-windows']).find((step) => step.id === 'handoff').if, "matrix.os == 'windows'");
   for (const text of [rust.run, macList.run])
     assert.match(
       text,
@@ -1407,18 +1624,19 @@ test('the core inputs cover every path outside native/core that a tracked core s
   );
 });
 
-test('release-gate.yml: the core runs on Linux for a push and a pull request, on three systems in the full gate, which every call is', () => {
+test('release-gate.yml: the core runs on Linux for a pull request, on three systems in the full gate, which every push and call is', () => {
   assert.equal(gate.on.schedule, undefined, 'a release is gated once: no nightly run repeats it');
   assert.equal(gate.on.workflow_dispatch.inputs.full_gate.type, 'boolean');
-  const paths = stepsOf(gate.jobs.changes).find((step) => step.id === 'paths');
   assert.equal(
-    paths.env.FULL_GATE,
-    "${{ github.event_name == 'workflow_dispatch' && inputs.full_gate }}"
+    gate.jobs.changes.outputs.full,
+    "${{ inputs.ref != '' && steps.proof.outputs.proven != 'true' && 'true' || steps.paths.outputs.full }}"
   );
-  assert.equal(gate.jobs.changes.outputs.full, "${{ inputs.ref != '' && 'true' || steps.paths.outputs.full }}");
   const core = stepsOf(gate.jobs.changes).find((step) => step.id === 'core');
-  assert.equal(core.env.FULL, "${{ inputs.ref != '' || steps.paths.outputs.full == 'true' }}");
-  // a push selects the crates as a pull request does; only the full gate builds every crate whatever changed
+  assert.equal(
+    core.env.FULL,
+    "${{ (inputs.ref != '' && steps.proof.outputs.proven != 'true') || steps.paths.outputs.full == 'true' }}"
+  );
+  // only the full gate builds every crate whatever changed
   assert.match(core.run, /if \[\[ "\$FULL" == true \]\]; then args\+=\(--all\); fi\n/);
   assert.doesNotMatch(core.run, /--push/);
   // a full run requires every job: a skipped macOS or Windows job fails `complete`, so no release passes a Linux-only gate
@@ -1427,7 +1645,6 @@ test('release-gate.yml: the core runs on Linux for a push and a pull request, on
   assert.match(script, /if \[\[ "\$FULL" == true \|\| "\$2" == true \]\]; then\s+\[\[ "\$3" == success \]\]/);
   for (const job of [
     'core-build-macos',
-    'core-build-windows',
     'core-tests-macos',
     'core-tests-windows',
     'core-real',
@@ -1514,9 +1731,9 @@ test('release-gate.yml: the core builds compile the workspace crates with the pa
     );
   }
   for (const [name, job] of Object.entries(gate.jobs)) {
-    if (!/^(core-build-|mixdogd-(linux|windows))/.test(name))
+    if (!/^(core-build-|core-tests-windows$|mixdogd-(linux|windows))/.test(name))
       assert.doesNotMatch(JSON.stringify(job), /rustc-threads|RUSTC_BOOTSTRAP|-Zthreads/, name);
-    if (!/^(core-build-|mixdogd-(linux|windows)|core-lint$)/.test(name))
+    if (!/^(core-build-|core-tests-windows$|mixdogd-(linux|windows)|core-lint$)/.test(name))
       assert.doesNotMatch(JSON.stringify(job), /RUSTC_WORKSPACE_WRAPPER/, name);
   }
   for (const file of readdirSync(new URL('.github/workflows/', ROOT)).filter((name) => name !== 'release-gate.yml'))
@@ -1621,16 +1838,16 @@ test('release-gate.yml: the core builds compile the workspace crates with the pa
   assert.match(source, /if code == 101 \{/);
 });
 
-test('release-gate.yml: a push selects against the last commit the gate passed on, and a rename by both of its paths', () => {
+test('release-gate.yml: a push is a full run, and a pull request selects a rename by both of its paths', () => {
   const paths = stepsOf(gate.jobs.changes).find((step) => step.id === 'paths');
   assert.deepEqual(gate.jobs.changes.permissions, { contents: 'read', actions: 'read' });
-  assert.equal(paths.env.GH_TOKEN, '${{ github.token }}');
-  assert.match(
-    paths.run,
-    /if \[\[ "\$EVENT_NAME" == push \]\]; then\s+BASE=\$\(gh api "repos\/\$GITHUB_REPOSITORY\/actions\/workflows\/release-gate\.yml\/runs\?branch=\$BRANCH&status=success/
+  // a release commit whose base passed the full gate selects no lane, whatever it changed
+  assert.deepEqual(selected(['native/core/Cargo.toml', 'package.json'], { eventName: 'push', proven: 'true' }), []);
+  assert.equal(
+    paths.env.FULL_GATE,
+    "${{ github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.full_gate) }}"
   );
-  // no answer is no base, which selects every file
-  assert.match(paths.run, /\|\| BASE=""/);
+  assert.match(paths.run, /if \[\[ "\$FULL_GATE" == true \]\]; then echo "full=true" >> "\$GITHUB_OUTPUT"/);
   const changed = [];
   selected([], {
     renames: [['native/core/crates/a/tests/moved.rs', 'native/core/crates/b/tests/moved.rs']],
@@ -1874,4 +2091,109 @@ test('release-gate.yml: `changes` resolves a partial selection against the whole
   assert.equal(gate.jobs.changes.outputs.core_build_features, '${{ steps.align.outputs.features }}');
   // no job builds part of an archive or merges one
   for (const name of Object.keys(gate.jobs)) assert.doesNotMatch(name, /merge|half/, name);
+});
+
+test('kept build folders survive lockfile changes, libvpx builds in parallel, macOS uploads its archive, core-lint keeps target outside checkout, and PC avoids drive D', () => {
+  const mixdogdBuild = parse(read('.github/workflows/mixdogd-build.yml'));
+  const linuxBuildScript = read('apps/desktop/scripts/linux-build-core-old-glibc.sh');
+
+  // Kept build folder stamps must depend on compiler/image only (not Cargo.lock / cargo-cache-key.mjs)
+  for (const [label, step] of [
+    [
+      'mixdogd-build.yml#build',
+      stepsOf(mixdogdBuild.jobs.build).find((s) => /\.build-stamp/.test(s.run ?? '')),
+    ],
+    [
+      'release-gate.yml#core-build-linux',
+      stepsOf(gate.jobs['core-build-linux']).find((s) => /\.build-stamp/.test(s.run ?? '')),
+    ],
+    [
+      'release-gate.yml#mixdogd-linux',
+      stepsOf(gate.jobs['mixdogd-linux']).find((s) => /\.build-stamp/.test(s.run ?? '')),
+    ],
+    [
+      'release-gate.yml#mixdogd-windows',
+      stepsOf(gate.jobs['mixdogd-windows']).find((s) => /\.build-stamp/.test(s.run ?? '')),
+    ],
+    [
+      'release-gate.yml#core-lint',
+      stepsOf(gate.jobs['core-lint']).find((s) => /\.build-stamp/.test(s.run ?? '')),
+    ],
+  ]) {
+    assert.ok(step, `${label} has a .build-stamp step`);
+    assert.doesNotMatch(step.run, /cargo-cache-key|cargo-lock\.outputs\.key|Cargo\.lock/, `${label} stamp ignores Cargo.lock`);
+    assert.match(step.run, /rustc\b.*--version/, `${label} stamp tracks compiler version`);
+  }
+  const lintTargetStep = stepsOf(gate.jobs['core-lint']).find((s) => /CARGO_TARGET_DIR=/.test(s.run ?? ''));
+  assert.ok(lintTargetStep, 'core-lint keeps its target folder outside the checkout on self-hosted runners');
+  assert.equal(lintTargetStep.if, "runner.environment == 'self-hosted'");
+  assert.match(lintTargetStep.run, /\$HOME\/mixdog-lint-build\/target-/);
+  const linuxContainerStep = stepsOf(mixdogdBuild.jobs.build).find((s) =>
+    /linux-build-core-old-glibc\.sh/.test(s.run ?? '')
+  );
+  assert.doesNotMatch(
+    linuxContainerStep.run,
+    /cargo-lock\.outputs\.key|cargo-cache-key/,
+    'Linux container build stamp ignores Cargo.lock'
+  );
+  assert.match(linuxContainerStep.run, /MIXDOG_BUILD_STAMP=\$IMAGE/);
+  assert.match(linuxContainerStep.run, /mixdog-build-\$\{\{ matrix\.target \}\}:/);
+  assert.match(linuxContainerStep.run, /docker build --no-cache/);
+  assert.match(linuxContainerStep.run, /rust-toolchain\.toml/);
+  assert.match(linuxBuildScript, /stamp="\$MIXDOG_BUILD_STAMP \$\(rustc --version\)"/);
+  assert.match(linuxBuildScript, /MIXDOG_PREPARED_TOOLCHAIN/);
+  const crossDockerfile = read('apps/desktop/scripts/linux-cross-arm64.Dockerfile');
+  assert.match(crossDockerfile, /ARG RUST_TOOLCHAIN/);
+  assert.match(crossDockerfile, /MIXDOG_PREPARED_TOOLCHAIN="\$\{RUST_TOOLCHAIN\}"/);
+
+  // x86_64 macOS libvpx source build runs make across all cores
+  const nativeBuildStep = stepsOf(mixdogdBuild.jobs.build).find((s) => s.name === 'Build the programs');
+  assert.match(nativeBuildStep.run, /export CHOST=x86_64-apple-darwin19\s+export MAKEFLAGS="-j\$\(sysctl -n hw\.ncpu\)"/);
+
+  // macOS archive build still uploads core-tests.tar.zst so overlapping full gates can recover via download
+  const archiveUpload = stepsOf(gate.jobs['core-build-macos']).find((s) => s.name === 'Upload the test archive');
+  assert.equal(archiveUpload.if, undefined);
+
+  // Self-hosted PC never touches drive D
+  for (const jobName of ['core-tests-windows', 'mixdogd-windows', 'core-lint']) {
+    const driveDStep = stepsOf(gate.jobs[jobName]).find((s) => s.name === 'Put the Rust homes on drive D (Windows)');
+    assert.ok(driveDStep, `${jobName} has drive D step`);
+    assert.match(driveDStep.if, /runner\.environment == 'github-hosted'/, `${jobName} never sets drive D on self-hosted PC`);
+  }
+
+  // Only core-real (macos) can route to mixdog-m4-gate (via core_real_matrix); no static gate job targets it
+  for (const [name, job] of Object.entries(gate.jobs))
+    assert.doesNotMatch(String(job['runs-on'] ?? ''), /mixdog-m4-gate/, `${name} must not target mixdog-m4-gate`);
+
+  // Behavioral check: the kept build folder stamp survives a Cargo.lock change and empties on a compiler change
+  const stampStep = stepsOf(gate.jobs['core-build-linux']).find((s) => /\.build-stamp/.test(s.run ?? ''));
+  const dir = mkdtempSync(join(tmpdir(), 'build-stamp-'));
+  const slash = (p) => p.replaceAll('\\', '/');
+  try {
+    const bin = join(dir, 'bin');
+    mkdirSync(bin, { recursive: true });
+    mkdirSync(join(dir, 'native/core/target'), { recursive: true });
+    writeFileSync(join(bin, 'rustc'), '#!/bin/sh\necho "$FAKE_RUSTC_VERSION"\n', { mode: 0o755 });
+    const scriptPath = join(dir, 'stamp.sh');
+    writeFileSync(scriptPath, stampStep.run);
+    const runStamp = (version) =>
+      execFileSync(bashPath(), [slash(scriptPath)], {
+        cwd: dir,
+        encoding: 'utf8',
+        env: {
+          ...process.env,
+          PATH: `${bin}${process.platform === 'win32' ? ';' : ':'}${process.env.PATH}`,
+          FAKE_RUSTC_VERSION: version,
+        },
+      });
+    runStamp('rustc 1.99.1 (abc)');
+    writeFileSync(join(dir, 'native/core/target/kept.rlib'), 'compiled');
+    writeFileSync(join(dir, 'native/core/Cargo.lock'), 'changed-lockfile-with-memchr');
+    runStamp('rustc 1.99.1 (abc)');
+    assert.equal(existsSync(join(dir, 'native/core/target/kept.rlib')), true, 'lockfile change keeps compiled target');
+    runStamp('rustc 1.99.2 (def)');
+    assert.equal(existsSync(join(dir, 'native/core/target/kept.rlib')), false, 'compiler change empties target');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });

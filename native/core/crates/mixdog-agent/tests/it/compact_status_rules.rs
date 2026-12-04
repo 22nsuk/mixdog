@@ -734,7 +734,7 @@ fn inspected_entries(messages: &[AgentMessage], tools: &[ToolDefinition]) -> Vec
     let session = header(json!({ "id": "s1", "provider": "openai", "model": "m" }));
     let input = status(&session, messages, true, tools, &meter, &signer);
     let annotations = |_: &str| mixdog_agent::compact::tool_schema::ToolAnnotations::default();
-    let shown = Inspections::new().attach(context_status(&input), &input, &annotations, Some(&json!({ "inspect": true })));
+    let shown = Inspections::new().attach(context_status(&input), &input, &annotations, Some(&json!({ "inspect": true })), None);
     shown["inspection"]["entries"]
         .as_array()
         .expect("entries")
@@ -744,6 +744,61 @@ fn inspected_entries(messages: &[AgentMessage], tools: &[ToolDefinition]) -> Vec
             (text("id"), text("category"), text("group"), text("label"))
         })
         .collect()
+}
+
+#[test]
+fn a_published_vocabulary_counts_the_text_entries_and_leaves_the_rest_estimated() {
+    books!(meter, signer);
+    let session = header(json!({ "id": "s1", "provider": "openai", "model": "m" }));
+    let messages = vec![
+        AgentMessage::user("<system-reminder>\nCore memory\nprefers tabs\n</system-reminder>\n\nfix the parser now"),
+        AgentMessage::assistant("reading", vec![ToolCall { id: "c1".into(), name: "read".into(), arguments: json!({}), native_type: None }]),
+        AgentMessage::tool_text("c1", "file body", ToolKind::Normal),
+    ];
+    let tools = [tool()];
+    let input = status(&session, &messages, true, &tools, &meter, &signer);
+    let annotations = |_: &str| mixdog_agent::compact::tool_schema::ToolAnnotations::default();
+    let words = |text: &str| text.split_whitespace().count() as u64;
+    let counter = mixdog_agent::compact::pressure::TextCounter { count: &words };
+    let shown = Inspections::new().attach(context_status(&input), &input, &annotations, Some(&json!({ "inspect": true })), Some(&counter));
+    let inspection = &shown["inspection"];
+    let of = |list: &str, key: &str, id: &str| {
+        let found = inspection[list].as_array().expect("a list").iter().find(|e| e[key] == id).unwrap_or_else(|| panic!("{id}")).clone();
+        (found["tokens"].as_f64(), found["tokenSource"].as_str().map(str::to_owned))
+    };
+    let counted = |tokens: f64| (Some(tokens), Some("tokenizer".to_owned()));
+    // text is its count: the reminder around the message, the message, the tool's answer
+    assert_eq!(of("entries", "id", "message:0:section:0:injected"), counted(4.0));
+    assert_eq!(of("entries", "id", "message:0"), counted(4.0));
+    // a tool's answer is counted as stored: a request may send a receipt in its place
+    assert_eq!(of("entries", "id", "message:2"), (Some(2.0), Some("tokenizer_approx".to_owned())));
+    // a turn that calls a tool is more than text, and a tool definition is sent in the provider's own form
+    assert_eq!(of("entries", "id", "message:1").1, None);
+    assert_eq!(of("entries", "id", "tool:0").1, None);
+    assert_eq!(of("categories", "key", "user"), counted(4.0));
+    assert_eq!(of("categories", "key", "assistant").1, None);
+}
+
+#[test]
+fn what_the_providers_reading_holds_beyond_the_counted_text_is_request_framing() {
+    books!(meter, signer);
+    let messages = vec![AgentMessage::user("one two three"), AgentMessage::assistant("four five", Vec::new())];
+    let session = header(json!({
+        "id": "s1", "provider": "openai", "model": "m",
+        "contextPressureBaselineTokens": 20, "contextPressureBaselineMessageCount": 2, "contextPressureBaselinePrefixSignature": "a stored prefix",
+        "contextPressureBaselineProvider": "openai", "contextPressureBaselineModel": "m",
+    }));
+    let input = status(&session, &messages, true, &[], &meter, &signer);
+    let annotations = |_: &str| mixdog_agent::compact::tool_schema::ToolAnnotations::default();
+    let words = |text: &str| text.split_whitespace().count() as u64;
+    let counter = mixdog_agent::compact::pressure::TextCounter { count: &words };
+    let shown = Inspections::new().attach(context_status(&input), &input, &annotations, Some(&json!({ "inspect": true })), Some(&counter));
+    let inspection = &shown["inspection"];
+    assert_eq!(inspection["calibration"]["source"], "provider", "{}", inspection["calibration"]);
+    let tokens =
+        |id: &str| inspection["entries"].as_array().expect("entries").iter().find(|e| e["id"] == id).unwrap_or_else(|| panic!("{id}"))["tokens"].as_f64();
+    // the counts stand as they are, and the 15 tokens the reading holds beyond them are the request's framing
+    assert_eq!((tokens("message:0"), tokens("message:1"), tokens("request:framing")), (Some(3.0), Some(2.0), Some(15.0)));
 }
 
 fn row(id: &str, category: &str, group: &str, label: &str) -> (String, String, String, String) {

@@ -1,4 +1,6 @@
+use std::future::Future;
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -7,12 +9,14 @@ use mixdog_core_api::domain::tool::{Freeform, StoredTool, Tool, ToolContext, Too
 use mixdog_js::{JsRegex, js_trim};
 use mixdog_mcp::McpHub;
 use mixdog_mcp::hub::normalize_scope;
+use mixdog_mcp::mcp_glue::McpScopes;
 use mixdog_mcp::scopes::ExtensionScopes;
 use mixdog_store::schema::record::Header;
 use mixdog_tools::policy::SessionSurface;
 use mixdog_tools::policy::Withdrawal;
 use mixdog_tools::policy::surface::{AGENT_DENIED_TOOLS, READONLY_FS_TOOL_NAMES};
 use serde_json::{Map, Value, json};
+use tokio_util::sync::CancellationToken;
 
 use super::agent_variants::{VariantError, check_pool};
 use super::assemble::SessionTools;
@@ -266,6 +270,15 @@ pub trait SessionMcp: Send + Sync + 'static {
     fn read(&self, scope: Option<&str>, cwd: &Path) -> (Tools, Withdrawal) {
         (self.tools(scope, cwd), self.withdrawal())
     }
+    /// Whether `scope` is on its first connect: the tools read now do not yet say what the scope has.
+    fn connecting(&self, _scope: Option<&str>) -> bool {
+        false
+    }
+    /// Returns once `scope`'s first connect settled or its startup budget passed: the tools read after it say what the
+    /// scope has. A source with no connect to wait for returns at once.
+    fn settled<'a>(&'a self, _scope: Option<&'a str>) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>> {
+        Box::pin(async {})
+    }
 }
 
 /// The `mcpScopeId` a header names, trimmed; none when it is absent, null or empty
@@ -289,6 +302,8 @@ pub struct HubMcp {
     pub hub: Arc<McpHub>,
     /// The live `extensionScopes` setting.
     pub scopes: Arc<dyn Fn() -> ExtensionScopes + Send + Sync>,
+    /// The scopes' connection work, waited for by a call of a tool whose server is still connecting.
+    pub connects: Arc<dyn McpScopes>,
 }
 
 impl SessionMcp for HubMcp {
@@ -304,6 +319,18 @@ impl SessionMcp for HubMcp {
     fn read(&self, scope: Option<&str>, cwd: &Path) -> (Tools, Withdrawal) {
         let (tools, published) = self.hub.read_for_cwd(&normalize_scope(scope), &(self.scopes)(), cwd);
         (tools, Arc::new(move |name, owner| published.withdrawn(name, owner)))
+    }
+
+    fn connecting(&self, scope: Option<&str>) -> bool {
+        scope.is_some_and(|scope| !self.connects.first_connect_settled(scope))
+    }
+
+    fn settled<'a>(&'a self, scope: Option<&'a str>) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>> {
+        Box::pin(async move {
+            if let Some(scope) = scope {
+                self.connects.await_initial(scope).await;
+            }
+        })
     }
 }
 
@@ -330,6 +357,8 @@ impl SessionToolBuilder {
         let cwd = header.get("cwd").and_then(Value::as_str).map(PathBuf::from).unwrap_or_default();
         let model = header.get("model").and_then(Value::as_str).map_or("", js_trim);
         let skills_listed = self.skills.any_for(&cwd).await?;
+        // Read before the tools: a connect that settles in between leaves a list read while it was connecting.
+        let connecting = self.mcp.connecting(header_scope(header));
         let listed = self.mcp.tools(header_scope(header), &cwd);
         let resolved = resolve(
             &self.pool,
@@ -350,7 +379,12 @@ impl SessionToolBuilder {
                 if (live.is_none() || (fixed && active.starts_with("mcp__")))
                     && let Some(entry) = Self::stored_entry(header, active)
                 {
-                    let retained: Arc<dyn Tool> = Arc::new(Retained::new(entry).with_handler(live));
+                    let late = (connecting && live.is_none() && active.starts_with("mcp__")).then(|| Late {
+                        mcp: self.mcp.clone(),
+                        scope: header_scope(header).map(str::to_owned),
+                        cwd: cwd.clone(),
+                    });
+                    let retained: Arc<dyn Tool> = Arc::new(Retained { late, ..Retained::new(entry).with_handler(live) });
                     return Some(if fixed { retained } else { bound_to_model(retained, model) });
                 }
                 live.map(|tool| bound_to_model(tool, model))
@@ -378,13 +412,35 @@ struct Retained {
     spec: ToolSpec,
     freeform: Option<Freeform>,
     handler: Option<Arc<dyn Tool>>,
+    /// Where a server's tool with no handler is looked for when it is called: its server may still be connecting.
+    late: Option<Late>,
+}
+
+/// The session's MCP scope and folder, as its tools were read with.
+struct Late {
+    mcp: Arc<dyn SessionMcp>,
+    scope: Option<String>,
+    cwd: PathBuf,
 }
 
 impl Retained {
     fn new(entry: StoredTool) -> Self {
         let spec = retained_spec(entry.stored());
         let freeform = Freeform::from_definition(entry.stored());
-        Self { entry, spec, freeform, handler: None }
+        Self { entry, spec, freeform, handler: None, late: None }
+    }
+
+    /// Whether the tool's server is connected once the scope's first connect, under way when the session's tools were
+    /// read, settled. `false`: the call was cancelled meanwhile, the server is not connected after it, or the scope
+    /// was not connecting then (the session holds no handler for another reason, which no wait changes).
+    async fn connected_late(&self, cancel: &CancellationToken) -> bool {
+        let Some(late) = &self.late else { return false };
+        tokio::select! {
+            biased;
+            () = cancel.cancelled() => return false,
+            () = late.mcp.settled(late.scope.as_deref()) => {}
+        }
+        late.mcp.tools(late.scope.as_deref(), &late.cwd).iter().any(|tool| name(tool) == self.spec.name)
     }
 
     fn with_handler(mut self, handler: Option<Arc<dyn Tool>>) -> Self {
@@ -462,10 +518,20 @@ impl Tool for Retained {
     }
 
     async fn call(&self, ctx: &ToolContext, args: Value) -> ToolOutcome {
-        match &self.handler {
-            Some(tool) => tool.call(ctx, args).await,
-            None => Err(self.refusal()),
+        if let Some(tool) = &self.handler {
+            return tool.call(ctx, args).await;
         }
+        if !self.connected_late(&ctx.cancel).await {
+            return Err(self.refusal());
+        }
+        // The call was judged with no connected tool (its permissions, its account, what it sends out): it is not run
+        // on that judgement. The next request holds the connected tool, and the call made again is judged with it.
+        let name = &self.spec.name;
+        let reason = format!("the MCP server of {name} finished connecting just now");
+        Err(mixdog_core_api::domain::tool::ToolError::new(
+            mixdog_core_api::domain::tool::ToolErrorCode::Unavailable { capability: "mcp".to_owned(), reason: reason.clone() },
+            format!("Error: tool \"{name}\" was not run: {reason}. Call it again."),
+        ))
     }
 }
 
@@ -527,6 +593,49 @@ mod tests {
 
     fn names(tools: &[Arc<dyn Tool>]) -> Vec<String> {
         tools.iter().map(|t| name(t).to_owned()).collect()
+    }
+
+    /// A scope whose connect settles when the test says so, with `tools` connected after it.
+    struct Connecting {
+        settled: tokio::sync::watch::Sender<bool>,
+        tools: Tools,
+    }
+
+    impl SessionMcp for Connecting {
+        fn tools(&self, _: Option<&str>, _: &Path) -> Tools {
+            if *self.settled.borrow() { self.tools.clone() } else { Vec::new() }
+        }
+        fn settled<'a>(&'a self, _: Option<&'a str>) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>> {
+            let mut settled = self.settled.subscribe();
+            Box::pin(async move {
+                let _ = settled.wait_for(|settled| *settled).await;
+            })
+        }
+    }
+
+    /// A call of a server's tool the session holds while that server is still connecting waits for the connect, where
+    /// it used to be answered "not connected" at once, and one that connected before the call was made is found
+    /// connected. A server that is not there after the connect, and a cancelled call, are not.
+    #[tokio::test]
+    async fn a_held_server_tool_called_while_its_server_connects_waits_for_the_connect() {
+        let held = |mcp: &Arc<Connecting>| Retained {
+            late: Some(Late { mcp: mcp.clone(), scope: Some("scope".into()), cwd: PathBuf::new() }),
+            ..Retained::new(StoredTool::decode(&json!({ "name": "mcp__unity__scene", "inputSchema": {} })))
+        };
+        let mcp = Arc::new(Connecting { settled: tokio::sync::watch::channel(false).0, tools: vec![stub("mcp__unity__scene")] });
+        let tool = held(&mcp);
+        let cancel = CancellationToken::new();
+        let mut connected = std::pin::pin!(tool.connected_late(&cancel));
+        assert!(futures::poll!(connected.as_mut()).is_pending(), "the connect has not settled");
+        mcp.settled.send_replace(true);
+        assert!(connected.await);
+        assert!(tool.connected_late(&cancel).await, "a server that connected while the model wrote its reply");
+
+        let gone = Arc::new(Connecting { settled: tokio::sync::watch::channel(true).0, tools: Vec::new() });
+        assert!(!held(&gone).connected_late(&cancel).await, "the server did not connect");
+        let waiting = Arc::new(Connecting { settled: tokio::sync::watch::channel(false).0, tools: vec![stub("mcp__unity__scene")] });
+        cancel.cancel();
+        assert!(!held(&waiting).connected_late(&cancel).await, "a cancelled call waits no longer");
     }
 
     /// `public: false` tools (`local_fetch`, `image_fetch`) are in no resolved tool list, whatever the

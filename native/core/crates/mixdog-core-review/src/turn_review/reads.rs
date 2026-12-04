@@ -25,8 +25,11 @@ use super::patch::clean;
 use super::patch::count_of;
 use super::patch::file_state;
 use super::patch::find_change_file;
+use super::patch::is_outside_change_file;
+use super::patch::is_relative_outside_file;
 use super::patch::is_unmeasured_file;
 use super::patch::obj_str;
+use super::patch::record_change_path;
 use super::patch::split_patch_sections;
 use super::patch::turn_changes_reply;
 use super::patch::unknown_state_change_file;
@@ -101,16 +104,6 @@ fn files_value(files: Vec<Obj>) -> Value {
 
 fn record_patch_omitted(file: &Obj, patch: &str) -> bool {
     file.get("patchOmitted") == Some(&Value::Bool(true)) && patch.is_empty()
-}
-
-/// `value` as `findChangeFile` reads it: relative to the record's root.
-fn relative_record_path(record: &Obj, value: &str) -> String {
-    let target = clean(value).replace('\\', "/");
-    let root = obj_str(record, "root");
-    if nodepath::is_absolute_host(&target) && !root.is_empty() {
-        return nodepath::relative_host(root, &nodepath::resolve_host(&[&target])).replace('\\', "/");
-    }
-    target
 }
 
 impl Inner {
@@ -266,7 +259,7 @@ impl Inner {
         let record = self.latest_turn_record(&owner).await;
         let matched = record.as_ref().and_then(|r| find_change_file(r, &path));
         let Some((record, matched)) = record.as_ref().zip(matched) else { return file_patch_reply(&path, "", REVIEW_FILE_PATCH_SHOW_MAX_BYTES) };
-        if file_state(matched) != "applied" || change_path_key(obj_str(matched, "path")) != change_path_key(&relative_record_path(record, &path)) {
+        if file_state(matched) != "applied" || change_path_key(obj_str(matched, "path")) != change_path_key(&record_change_path(record, &path)) {
             return file_patch_reply(&path, "", REVIEW_FILE_PATCH_SHOW_MAX_BYTES);
         }
         let patch = change_display_patch(matched);
@@ -381,7 +374,7 @@ impl Inner {
     /// A legacy record kept no counts or diff for a new file it could not replay (outside the
     /// root): measure the file as it is on disk now.
     pub(super) async fn measure_legacy_change_file(&self, file: Obj, root: &str, budget: &mut LineDiffBudget) -> Obj {
-        if !is_unmeasured_file(&file) {
+        if !is_unmeasured_file(&file) || is_relative_outside_file(&file, false) {
             return file;
         }
         let CurrentText::Text(text) = self.disk.current_text(root, obj_str(&file, "path")).await else { return file };
@@ -507,7 +500,12 @@ impl Inner {
     pub(super) async fn with_ignored_change_files(&self, owner: &str, mut reply: Obj) -> Obj {
         let files: Vec<Obj> =
             reply.get("files").and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_object).cloned().collect()).unwrap_or_default();
-        let paths: Vec<String> = files.iter().map(|f| obj_str(f, "path").to_owned()).filter(|p| !p.is_empty() && !nodepath::is_absolute_host(p)).collect();
+        let paths: Vec<String> = files
+            .iter()
+            .filter(|f| !is_outside_change_file(f))
+            .map(|f| obj_str(f, "path").to_owned())
+            .filter(|p| !p.is_empty() && !nodepath::is_absolute_host(p))
+            .collect();
         let root = obj_str(&reply, "root").to_owned();
         if root.is_empty() || paths.is_empty() {
             return reply;
@@ -521,7 +519,7 @@ impl Inner {
         let flagged: Vec<Value> = files
             .into_iter()
             .map(|mut file| {
-                if ignored.contains(obj_str(&file, "path")) {
+                if !is_outside_change_file(&file) && ignored.contains(obj_str(&file, "path")) {
                     file.insert("ignored".into(), Value::Bool(true));
                 }
                 Value::Object(file)

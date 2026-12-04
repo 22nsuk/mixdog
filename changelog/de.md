@@ -4,6 +4,60 @@ Wichtige Änderungen, die neuesten zuerst. Die Deploy-Pipeline verweigert einen 
 
 ## Unreleased
 
+## v1.5.3 - 2026-12-03
+
+Diese Version fügt den Dreamina-Konnektor hinzu, erweitert Studio um Bild- und Videobearbeitung, ergänzt Antwortzitate mit Seitenchat und Vorschlägen für die nächste Nachricht und überarbeitet die mobile Oberfläche neben der Isolation von Antigravity, der Komprimierung und der Medienzuverlässigkeit.
+
+### Neue Funktionen
+
+- **Erweitertes Studio und Medienwerkzeug** — Bild- und Videobearbeitung, geteilte Studio-Ansichten und Galerie-Boards, Live-Fortschritt über Neustarts hinweg sowie passende `media`-Werkzeugaktionen hinzugefügt.
+- **Dreamina-Konnektor** — Dreamina unter Erweiterungen › Konnektoren hinzugefügt, um Bilder, Videos und Audio in Studio und über das `media`-Werkzeug zu erstellen und zu bearbeiten.
+- **Zitate und Seitenchat** — Ein Auswahlmenü für Antworten hinzugefügt, um Textstellen als entfernbare Blöcke zu zitieren oder Rückfragen in einem `/btw`-Seitenchat zu stellen (#346).
+- **Vorschläge für die nächste Nachricht** — Einen optionalen Vorschlag im Nachrichtenfeld nach Antworten unter Einstellungen › Anzeige › Unterhaltung hinzugefügt, der per Tab oder rechter Pfeiltaste übernommen wird (#443).
+- **Telegram-Webhooks** — Einen Webhook-Typ `telegram` hinzugefügt, der seinen eigenen `X-Telegram-Bot-Api-Secret-Token`-Header prüft, ohne das Geheimnis für Durchläufe offenzulegen (#464).
+- **Bilder aus der Zwischenablage unter Android einfügen** — Einfügen von Bildern aus der Zwischenablage über die Android-Tastatur und das Hinzufügen-Menü des Nachrichtenfelds hinzugefügt.
+
+### Änderungen
+
+- Mobile Menüs, Einstellungen, Befehlsbildschirme und Studio so geändert, dass Bottom-Sheets, eine zweistufige Navigation in den Einstellungen, Vollbild-Paletten und Safe-Area-Layouts verwendet werden.
+- Fortgesetzte Unterhaltungen so geändert, dass ihr erster Durchgang startet, ohne auf die Verbindung von MCP-Servern zu warten; Aufrufe an gerade verbindende Server warten und werden sauber wiederholt.
+- Antigravity-Sitzungen so geändert, dass sie in isolierten Serverprozessen laufen und ein einzelner Standby-Server für neue Aufgaben vorgewärmt wird, was Startwartezeiten und übrig gebliebene Prozesse reduziert.
+- Spracheingabe so geändert, dass Ordner, Dateien und kürzlich verwendete Begriffe der Sitzung als Kontext genutzt werden, während Geräusche ohne Sprache und Wiederholungsschleifen herausgefiltert werden.
+- Übergroße lokale Dateien so geändert, dass sie per Pfad angehängt werden, sodass die KI sie direkt von der Festplatte lesen kann, statt mit einem Größenfehler abzubrechen (#463).
+- GPT-Token-Zählungen in der Ansicht „Kontext“ so geändert, dass sie das veröffentlichte Tokenizer-Vokabular nutzen und als ein einzelner kombinierter Wert angezeigt werden.
+- Die aktiven Sitzungsfelder `provider` und `model` zu `PreToolUse`-Hook-Payloads hinzugefügt (#332).
+- Desktop-Layouts, Einstellungen, Dialoge, den Routen-Editor, Studio-Modellmenüs sowie die Übersetzungen für 11 Sprachen angepasst, um schmale Bildschirme aufgeräumter und Hinweise klarer darzustellen.
+
+### Fehlerbehebungen
+
+- Behoben, dass Passwort- und Cookie-Importe aus Chrome 157+ unter Windows mit einem einzigen allgemeinen Fehler bei der Rechteerweiterung fehlschlugen, indem das Hilfsprogramm aktualisiert und die Fehlermeldungen bei fehlgeschlagener Rechteerweiterung getrennt wurden (#468).
+- Behoben, dass Browser-Genehmigungen zusätzlich als doppelte `approval requested by hook`-Werkzeugkarte erschienen und externe ACP-Genehmigungen ihren Agentennamen oder nur dauerhaft geltende Zustimmungsregeln verloren.
+- Behoben, dass Antigravity-Kontingentprüfungen im Leerlauf CLI-Prozesse im Hintergrund starteten; die Nutzung fragt den laufenden offiziellen Server nun nur noch bei aktiver Sitzung ab (#461).
+- Behoben, dass die ACP-Komprimierung bei Fehlern Sitzungen verwarf oder Werkzeugergebnisse verlor; Zusammenfassungen werden nun atomar gespeichert und behalten ausführlichere Werkzeugergebnisse bei.
+- Behoben, dass Gemini-Bilderzeugung und Mediendownloads mit HTTP/2-Fehlern und unklaren `fetch failed`-Meldungen fehlschlugen.
+- Behoben, dass Skills ohne `when_to_use`-Auslöser ihre Beschreibung wegließen, und die Obergrenze von 80 Skills in der Liste entfernt (#459).
+- Behoben, dass die ChatGPT-Modellliste hinter neu veröffentlichten Modellen zurückblieb.
+- Behoben, dass das Transkript beim Ziehen der Bildlaufleiste oder beim Markieren von Text sprang und beim Zurückwechseln in eine Sitzung kurz über einer leeren Lücke gezeichnet wurde.
+- Behoben, dass das Scrollen in Transkripten mit Tabellen den Seitenspeicher auf dem Desktop stetig anwachsen ließ.
+- Behoben, dass nicht reagierende Fenster oder vom System beendete Renderer leer blieben, indem zum Neuladen aufgefordert und eine Aktion zum Neuladen der Oberfläche im Infobereich ergänzt wurde.
+- Behoben, dass Visualize-Seiten während des Wartens auf Ihre Eingabe ausgeblendet blieben und per Skript eingefügte Bilder in der Smartphone-App nicht geladen wurden.
+- Behoben, dass die Einstellungen auf dem Smartphone den Tastaturfokus festhielten, statt beim Drücken von Escape sauber zurückzugehen.
+- Behoben, dass der Speicher-Start unter Windows minutenlang hängen blieb, wenn das Betriebssystem Ports im Scanbereich reserviert.
+- Behoben, dass `<br>`-Tags aus einer Modellantwort wortwörtlich in generierten Sitzungstiteln landeten.
+- Behoben, dass sich Sitzungen unter „Wartet auf Sie“ oder „Arbeitet“ in der Seitenleiste nicht auf „Favoriten“ oder Projektordner ziehen ließen.
+- Behoben, dass die Modellauswahl geöffnet wurde, während das gewählte Modell außerhalb des sichtbaren Bereichs lag, und ein Mittelklick die Liste verschob.
+- Behoben, dass Vorschauen für von Agenten außerhalb des Projektordners bearbeitete Dateien nicht geöffnet werden konnten, und Hinweise auf fehlende Dateien sowie fehlgeschlagene Vorschauen neben das Panel verschoben.
+- Behoben, dass die Tipp-Anzeige in Bot-Chats nicht der letzten Antwort des Durchgangs folgte.
+- Behoben, dass beendende Agenten kurz den Status `unknown` anzeigten, bevor sich der Status stabilisierte.
+- Behoben, dass mobile Symbolschaltflächen eine hängen gebliebene Hover-Hervorhebung behielten, die `+`-Schaltfläche im Drawer auf schmalen Smartphones abgeschnitten wurde und Zeilen in den Einstellungen nicht umbrachen.
+- Behoben, dass die Befehlspalette unterhalb schmaler Desktop-Fenster abgeschnitten wurde, und die doppelte Aktualisieren-Schaltfläche über verbundenen Antigravity-ACP-Konten entfernt.
+- Behoben, dass Überschreitungen des Anhangsbudgets zu viele frühere Anhänge verwarfen, statt sie sauber über Verweise zu verkleinern.
+- Behoben, dass eine leere Liste unter „Meine Skills“ die Hinzufügen-Schaltfläche wiederholte, statt eine Meldung für den leeren Zustand anzuzeigen.
+- Behoben, dass lange laufende Antigravity-Fragen und -Übergaben wie beantwortet aussahen; die Karte bleibt nun offen, bis Sie antworten.
+- Behoben, dass reguläre Coding-Sitzungen bei jedem nicht klassifizierten Antigravity-Werkzeugaufruf um Genehmigung baten.
+
+## v1.5.2 - 2026-12-01
+
 Diese Version teilt die Reihenfolge der Seitenleiste „Sitzungen“ zwischen Desktop und Smartphone und behebt Probleme mit der Bildschirmansicht auf dem Smartphone, einer Konnektor-Anmeldung und einer leeren Agentenliste.
 
 ### Änderungen
@@ -17,6 +71,15 @@ Diese Version teilt die Reihenfolge der Seitenleiste „Sitzungen“ zwischen De
 - Behoben, dass die Liste „Agenten“ unter „Workflows“ leer war, wenn die Anweisungen der Agenten lang waren (#446).
 - Behoben, dass das Entfernen eines Anhangs-Chips aufeinanderfolgende Leerzeichen in der gerade getippten Nachricht zusammenzog (#447, danke an @22nsuk).
 - Behoben, dass eine OpenAI-Antwort abgeschnitten wurde, wenn sie kurz vor dem 60-Minuten-Limit der Verbindung begann (#449).
+- Behoben, dass `/resume` im Terminal nicht den ausgewählten Chat öffnete und das Beenden des Terminals mehr als 2,5 Sekunden dauerte (#452).
+- Behoben, dass die Optionen der Nutzungsleiste, wie der Prozentwert und die Anzahl der Plätze, nach einem Neustart der Desktop-App auf ihre Standardwerte zurückgesetzt wurden (#451).
+- Behoben, dass jede Websuche fehlschlug, wenn sie an Antigravity weitergeleitet wurde (#453).
+- Behoben, dass Antigravity bei einem Google-Konto, das nur über Gemini-Modelle verfügt, „Keine Modelle“ anzeigte (#454).
+- Behoben, dass OpenAI-API-Modelle wie GPT-6.2 Sol und GPT-6.2 Astra in der Modellliste fehlten (#457).
+- Behoben, dass eine vom Smartphone gesendete Nachricht erst bei der Rückkehr in die App zugestellt wurde, wenn die App direkt nach dem Senden verlassen wurde (#427).
+- Behoben, dass der für ein Projekt angezeigte Branch auf einem Mac nach zwei kurz aufeinanderfolgenden Branch-Wechseln auf dem alten stehen blieb.
+- Behoben, dass die Mikrofon-Schaltfläche auf dem Desktop und dem Smartphone nach einem Update aus dem Nachrichtenfeld verschwand, wenn die Sprachtranskription zuvor installiert worden war.
+- Behoben, dass die Änderungen eines Durchlaufs für eine außerhalb des Projektordners bearbeitete Datei einen Fehler statt des Diffs anzeigten.
 - Behoben, dass ein Mac für Dutzende Sekunden einfror, wenn mehrere Office-Dokumente gleichzeitig konvertiert oder in der Vorschau angezeigt wurden.
 - Behoben, dass die Statusanzeige laufender Werkzeuge die bisherigen Meldungen eines Werkzeugs verlor, sobald der nächste Werkzeugaufruf startete.
 - Behoben, dass die iOS-App mit 1.5.1 nicht aktualisiert wurde; der TestFlight-Build entspricht nun der Android-App.

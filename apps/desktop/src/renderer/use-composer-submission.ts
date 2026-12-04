@@ -20,6 +20,7 @@ import { t } from './i18n';
 import { composerSubmitErrorText } from './composer-submit-error';
 import { requestOpenModelPicker } from './model-picker-event';
 import { recognisedAgentRoomSlash, recognisedSlashSpan } from './slash-commands';
+import { consumeReplyQuotes, draftWithReplyQuotes, replyQuotesFor, restoreReplyQuotes } from './reply-quotes';
 import { registerSentImages } from './transcript-metrics';
 import { MAX_SUBMIT_TEXT_LENGTH, type ComposerAttachment } from './composer-support';
 import {
@@ -345,10 +346,14 @@ export function useComposerSubmission({
     ) => {
       const origin = routeRef.current;
       const editorDraft = textarea.current?.value ?? draftRef.current;
-      const submittedDraft = submitted?.draft ?? editorDraft;
+      const typedDraft = submitted?.draft ?? editorDraft;
       const submittedAttachments = [...attachmentsRef.current];
-      const text = (slashOverride || submittedDraft).trim();
-      const slashCommand = plainText ? recognisedAgentRoomSlash(text) : recognisedSlashSpan(text) !== null;
+      const typed = (slashOverride || typedDraft).trim();
+      const slashCommand = plainText ? recognisedAgentRoomSlash(typed) : recognisedSlashSpan(typed) !== null;
+      // Passages quoted from a reply lead the message that answers them (never a slash command).
+      const quotes = slashCommand ? [] : replyQuotesFor(sessionId);
+      const submittedDraft = draftWithReplyQuotes(quotes, typedDraft);
+      const text = slashCommand ? typed : submittedDraft.trim();
       // An attachment still reading would be left out of the message. Keep the
       // draft in place and say so; the user sends once the chip has landed.
       if (!slashCommand && pendingLoads.current > 0 && !transitioningRef.current) {
@@ -449,10 +454,12 @@ export function useComposerSubmission({
         retainComposerSubmissionRecovery({
           id: submissionId,
           scope: recoveryScope,
-          text: submittedDraft,
+          // The quotes go back to their blocks on a failed send, never into the text.
+          text: typedDraft,
           attachments: committedAttachments,
         });
         setDraft((current) => (current === editorDraft ? '' : current));
+        if (quotes.length && sessionId) consumeReplyQuotes(sessionId, quotes);
         // Only the chips that went out: same id and the same content as was
         // sent (one edited meanwhile stays in the editor).
         const sentContent = new Map(committedAttachments.map((sent) => [sent.id, sent.data]));
@@ -466,6 +473,7 @@ export function useComposerSubmission({
         submitted?.settle(true);
         historyNavigation.current = { index: -1, seed: '' };
         const restoreSubmitted = () => {
+          if (quotes.length && sessionId) restoreReplyQuotes(sessionId, quotes);
           rejectComposerSubmissionRecovery(submissionId);
           if (mountedRef.current) setSubmissionRecoveryVersion((current) => current + 1);
         };

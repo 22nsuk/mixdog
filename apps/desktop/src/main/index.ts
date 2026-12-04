@@ -1197,14 +1197,25 @@ localProtocol.onEvent((event) => {
     () => endSessionRuntime(threadId),
   ]);
 });
-// Visualize holds the panel for each Lead turn: a row's own edge says when a turn starts and ends (the roster below
-// coalesces turns that follow one another).
+// Visualize holds the panel for each Lead turn while it is working (releasing on user wait or turn end): a row's own
+// edge says when a turn starts, waits, resumes and ends (the roster below coalesces turns that follow one another).
 localProtocol.onEvent((event) => {
   if (event.type !== 'notification') return;
   const { method, params } = (event as { notification: { method: string; params?: unknown } }).notification;
   if (method !== 'thread/started' && method !== 'thread/summary/updated') return;
   void visualize.observeTurnEdge(
-    (params as { thread?: { id?: unknown; leadWorking?: unknown } } | undefined)?.thread ?? {}
+    (
+      params as
+        | {
+            thread?: {
+              id?: unknown;
+              leadWorking?: unknown;
+              awaitingApproval?: unknown;
+              awaitingQuestion?: unknown;
+            };
+          }
+        | undefined
+    )?.thread ?? {}
   );
 });
 // The core owns a takeover card as a server request: it starts the takeover here, and its resolution - an answer, or the
@@ -1239,6 +1250,8 @@ let runInBackground = true;
 // A quit is under way (any quit entry, relaunch, failed start, OS session
 // end): windows close for real instead of hiding to the tray.
 let quitApproved = false;
+/** Each window's reload of its interface on the user's request (the hang prompt, the tray). */
+const interfaceReloads = new WeakMap<BrowserWindow, () => void>();
 let desktopTray: DesktopTray | null = null;
 const backgroundWindow = createBackgroundWindow({
   enabled: () => runInBackground,
@@ -1268,6 +1281,13 @@ function syncDesktopTray(): void {
   desktopTray = createDesktopTray({
     iconPath,
     open: activatePrimaryWindow,
+    reload: () => {
+      const reload = mainWindow && interfaceReloads.get(mainWindow);
+      if (!reload) return;
+      diagnostics?.write('renderer-reload-from-tray');
+      reload();
+      activatePrimaryWindow();
+    },
     quit: () => {
       noteQuitCause('tray');
       app.quit();
@@ -1955,12 +1975,15 @@ function rendererDiagnosticListener(
 function installRendererCrashRecovery(
   window: BrowserWindow,
   reloadRenderer: () => void,
-  followsStorageLoss: () => boolean
+  followsStorageLoss: () => boolean,
+  /** Whether this end is the one the user asked for to reload a hung interface, asked once: it is no failure to count. */
+  followsReloadRequest: () => boolean
 ): void {
   let rendererFailureTimes: number[] = [];
   let rendererRecoveryPromptOpen = false;
   window.webContents.on('render-process-gone', (_event, details) => {
-    if (followsStorageLoss()) {
+    const requested = followsReloadRequest();
+    if (followsStorageLoss() || requested) {
       reloadRenderer();
       return;
     }
@@ -2000,6 +2023,54 @@ function installRendererCrashRecovery(
       .finally(() => {
         rendererRecoveryPromptOpen = false;
       });
+  });
+}
+
+/** A window whose renderer stopped answering says so: the user reloads the interface or keeps waiting, and the prompt goes
+ *  when the renderer answers again or a quit begins. */
+function installRendererHangPrompt(window: BrowserWindow, reloadInterface: () => void): void {
+  let open: AbortController | null = null;
+  window.on('unresponsive', () => {
+    // A renderer paused in the developer tools is not hung.
+    if (
+      open ||
+      quitApproved ||
+      quitAfterDispose ||
+      window.isDestroyed() ||
+      window.webContents.isDevToolsOpened()
+    ) {
+      return;
+    }
+    const prompt = new AbortController();
+    open = prompt;
+    void dialog
+      .showMessageBox(window, {
+        type: 'warning',
+        title: nativeT('Mixdog needs to recover'),
+        message: nativeT('Mixdog needs to recover'),
+        detail: nativeT('Your active task remains in the desktop host. Reload the interface to continue.'),
+        buttons: [nativeT('Reload interface'), nativeT('Cancel')],
+        defaultId: 0,
+        cancelId: 1,
+        noLink: true,
+        signal: prompt.signal,
+      })
+      .then(({ response }) => {
+        if (response !== 0 || prompt.signal.aborted) return;
+        diagnostics?.write('renderer-unresponsive-reload');
+        reloadInterface();
+      })
+      .catch(() => {})
+      .finally(() => {
+        if (open === prompt) open = null;
+      });
+  });
+  const dismiss = () => open?.abort();
+  window.on('responsive', dismiss);
+  app.on('before-quit', dismiss);
+  window.on('closed', () => {
+    dismiss();
+    app.off('before-quit', dismiss);
   });
 }
 
@@ -2581,7 +2652,7 @@ async function createWindow(connection: DesktopConnection): Promise<void> {
   });
   pinShellZoom(window);
   const reloadRenderer = () => {
-    if (quitAfterDispose || window.isDestroyed() || window.webContents.isDestroyed()) return;
+    if (quitApproved || quitAfterDispose || window.isDestroyed() || window.webContents.isDestroyed()) return;
     window.webContents.reload();
   };
   const localStorageRescue = createLocalStorageRescue({
@@ -2622,7 +2693,25 @@ async function createWindow(connection: DesktopConnection): Promise<void> {
   installDefaultContextMenu(window.webContents);
 
   installRendererLoadDiagnostics(window, local, startupStartedAt, () => presentation);
-  installRendererCrashRecovery(window, reloadRenderer, localStorageRescue.exited);
+  let reloadRequested = false;
+  installRendererCrashRecovery(window, reloadRenderer, localStorageRescue.exited, () => {
+    const requested = reloadRequested;
+    reloadRequested = false;
+    return requested;
+  });
+  // A reload the user asked for. A hung renderer loads nothing, so a live one is ended and the recovery above loads the
+  // interface in a new one; one that already ended is loaded again as it is.
+  const reloadInterface = () => {
+    if (quitApproved || quitAfterDispose || window.isDestroyed() || window.webContents.isDestroyed()) return;
+    if (window.webContents.isCrashed()) {
+      reloadRenderer();
+      return;
+    }
+    reloadRequested = true;
+    window.webContents.forcefullyCrashRenderer();
+  };
+  interfaceReloads.set(window, reloadInterface);
+  installRendererHangPrompt(window, reloadInterface);
 
   installNavigationGuards(window, isAllowedNavigation);
   const presentation = createWindowPresentation(

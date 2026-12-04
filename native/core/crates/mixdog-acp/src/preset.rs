@@ -189,14 +189,25 @@ pub struct Location {
     pub path: String,
 }
 
-/// How many sessions one process of the agent serves.
+/// How many sessions one process of the agent serves, and how its process ends.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ProcessScope {
     /// A process of its own for each session, ended by force with it.
     PerSession,
+    /// A process tree of its own for each live session, kept warm across that session's turns: it runs in a temporary
+    /// folder of its own and is closed by the end of its stdin so it reaps its helpers and unpacked files. Used by
+    /// servers that cannot release sessions individually.
+    PerSessionServer,
     /// One process, started when the first session needs it, serves every later session of the preset, each with its own
     /// folder, tool server and settings. It runs with a temporary folder of its own and is closed by the end of its stdin.
     Shared,
+}
+
+impl ProcessScope {
+    /// Whether processes for this preset unpack into a private temporary folder and close gracefully via stdin EOF.
+    pub fn uses_server_lifecycle(self) -> bool {
+        matches!(self, Self::PerSessionServer | Self::Shared)
+    }
 }
 
 /// How the agent's program gets onto this machine and stays current.
@@ -311,6 +322,15 @@ pub enum UsageReport {
     FromPreset { preset_id: String },
 }
 
+/// A running server that answers the quota itself: the server of the preset `preset_id` lists the slash command
+/// `command` among a session's commands and answers a prompt of it with the account's quota as text, with no model
+/// turn and no process started. While it serves a session it is asked instead of [`UsageReport::Command`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UsageServer {
+    pub preset_id: String,
+    pub command: String,
+}
+
 /// How an agent runs with none of its own tools, for a session that is handed Mixdog's.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum OwnToolsOff {
@@ -396,6 +416,8 @@ pub struct AgentPreset {
     pub login: Option<Login>,
     /// `None` for an agent whose CLI reports no quota.
     pub usage: Option<UsageReport>,
+    /// A running server that is asked the quota instead of the CLI's report, while it serves a session.
+    pub usage_server: Option<UsageServer>,
     /// The provider of Mixdog's own that signs in with the same vendor and reads the same quota: the agent's usage is
     /// priced as that provider's, and an account connected both ways is one quota entry, the provider's.
     pub same_quota_as: Option<String>,
@@ -497,8 +519,9 @@ pub fn builtin() -> Vec<AgentPreset> {
         provider: "acp-antigravity".into(),
         command: "agy_acp_server".into(),
         args: Vec::new(),
-        // It takes 4-6 s to start and about 300 MB, and each start unpacks about 137 MB into its temporary folder.
-        scope: ProcessScope::Shared,
+        // The official server advertises no `session/close` and keeps each session's `localharness_external` helper alive
+        // until the server exits: each live session owns its own server tree, closed via stdin EOF when discarded.
+        scope: ProcessScope::PerSessionServer,
         // With every built-in tool off, the server offers its model the MCP tools and its resource reads alone.
         own_tools_off: Some(OwnToolsOff::SessionMeta(SessionMeta {
             path: vec!["antigravity".into()],
@@ -581,6 +604,7 @@ pub fn builtin() -> Vec<AgentPreset> {
             link_line: "Open the following link to authenticate the ACP server:".into(),
         }),
         usage: Some(UsageReport::FromPreset { preset_id: "antigravity-cli".into() }),
+        usage_server: None,
         same_quota_as: Some("antigravity-oauth".into()),
     };
     let cli = AgentPreset {
@@ -628,6 +652,9 @@ pub fn builtin() -> Vec<AgentPreset> {
             env_remove: if cfg!(target_os = "linux") { vec!["DISPLAY".into(), "WAYLAND_DISPLAY".into()] } else { Vec::new() },
             no_child_processes: cfg!(windows),
         }),
+        // Measured: agy_acp_server 1.5.2 lists `usage` among its commands and answers it itself in under a second;
+        // `agy acp` 1.5.21 does not list it and hands the same text to its model (a 25 s turn of about 49k tokens).
+        usage_server: Some(UsageServer { preset_id: "antigravity".into(), command: "usage".into() }),
         same_quota_as: Some("antigravity-oauth".into()),
         // Below it the CLI lists only Gemini models to a client that is not an allowed editor.
         minimum_version: Version::new(1, 5, 1),
@@ -676,6 +703,7 @@ mod tests {
                 no_child_processes: cfg!(windows),
             })
         );
+        assert_eq!(cli.usage_server, Some(UsageServer { preset_id: "antigravity".into(), command: "usage".into() }));
         assert!(matches!(official.distribution, Distribution::Registry { .. }) && official.version_args.is_empty());
         assert!(matches!(cli.distribution, Distribution::Cli { .. }));
     }

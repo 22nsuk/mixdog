@@ -234,6 +234,13 @@ impl TurnSurface for Accounted {
         self.inner.commit(item).await
     }
 
+    async fn commit_final(&self, item: ItemCommit) -> Result<(), RunError> {
+        if item.visible {
+            self.report.mark_output();
+        }
+        self.inner.commit_final(item).await
+    }
+
     async fn notice(&self, text: String, warn: bool) -> Result<(), RunError> {
         self.inner.notice(text, warn).await
     }
@@ -464,6 +471,17 @@ impl OutsideAgents for AgentTurns {
         self.preset_of(header).is_some()
     }
 
+    fn reserve_standby(&self, thread: &ThreadId, header: &Header) -> Option<Box<dyn Send + Sync>> {
+        let provider = header
+            .get("pendingRoute")
+            .and_then(|route| route.get("provider"))
+            .and_then(Value::as_str)
+            .filter(|provider| !provider.is_empty())
+            .or_else(|| header.get("provider").and_then(Value::as_str).filter(|provider| !provider.is_empty()))?;
+        let preset = self.agents.preset_of_route(provider)?;
+        self.agents.reserve_standby(preset, thread).map(|hold| Box::new(hold) as Box<dyn Send + Sync>)
+    }
+
     /// An agent still being checked has no refusal yet: its own turn waits for the check. Nor has a route on a model of
     /// another preset of the agent, whatever this preset's state: its own turn refuses it naming that preset, and it does
     /// not hop to a fallback provider as a route on an agent that cannot run does.
@@ -493,6 +511,7 @@ impl OutsideAgents for AgentTurns {
             return RunOutcome::Failed(TurnError { message: "The session's route names no agent.".to_owned(), data: Value::Null, provider_error: None });
         };
         let output_produced = report.output_produced.clone();
+        let defer_final = report.pending_final.clone();
         let surface = Accounted {
             inner: Arc::new(port),
             ledger: self.ledger.clone(),
@@ -519,6 +538,7 @@ impl OutsideAgents for AgentTurns {
                     as mixdog_acp::turn::ToolResultHook
             }),
             output_produced: Some(output_produced),
+            defer_final,
         };
         mixdog_acp::runs::drive(&self.agents, &preset, self.now_ms.clone(), begun).await
     }

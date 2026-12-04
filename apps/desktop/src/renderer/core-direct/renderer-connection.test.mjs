@@ -5,6 +5,8 @@ import test from 'node:test';
 
 import { createCapabilityLane } from '../../shared/core-lanes/capability-route.ts';
 import { createServiceLane } from '../../shared/core-lanes/service-route.ts';
+import { createSessionLane } from '../../shared/core-lanes/session-lane.ts';
+import { createSettingsApi } from './api-settings.ts';
 import { createRendererConnection } from './renderer-connection.ts';
 import { createDirectContext } from './context.ts';
 
@@ -12,12 +14,13 @@ function fakeClient(answer = async () => ({ ok: true })) {
   const calls = [];
   const listeners = new Set();
   const storeListeners = new Set();
+  const entries = [];
   return {
     calls,
     status: { state: 'ready' },
     store: {
-      sections: () => [],
-      section: () => undefined,
+      sections: (name) => entries.filter((e) => e.section === name),
+      section: (name, key = null) => entries.find((e) => e.section === name && e.key === key),
       appFeed: () => ({ epoch: 'e1' }),
       subscribe: (l) => {
         storeListeners.add(l);
@@ -42,6 +45,17 @@ function fakeClient(answer = async () => ({ ok: true })) {
       return () => listeners.delete(l);
     },
     close: async () => undefined,
+    foldAppSnapshot: (next = []) => {
+      entries.splice(0, entries.length, ...next);
+      for (const entry of next) {
+        storeListeners.forEach((l) => {
+          l({ type: 'section', section: entry.section, key: entry.key });
+        });
+      }
+      storeListeners.forEach((l) => {
+        l({ type: 'appSnapshot' });
+      });
+    },
     emit: (event) =>
       listeners.forEach((l) => {
         l(event);
@@ -271,6 +285,76 @@ test('activity_rate_limited', async () => {
   connection.noteUserInput(30_000);
   connection.noteUserInput(61_000);
   assert.equal(client.calls.filter((c) => c.notify === 'client/activity').length, 2);
+});
+
+test('draft_providers_dedup_release_and_resync_on_reconnect', async () => {
+  const clients = [];
+  const connection = createRendererConnection({
+    open: async () => {
+      const next = fakeClient();
+      clients.push(next);
+      return next;
+    },
+  });
+  await connection.start();
+  const first = clients[0];
+
+  // Initial empty set sends nothing; non-empty sends once and deduplicates repeats/reordering.
+  connection.noteDraftProviders([]);
+  connection.noteDraftProviders(['acp-antigravity']);
+  connection.noteDraftProviders([' acp-antigravity ', 'acp-antigravity']);
+  assert.deepEqual(
+    first.calls.filter((c) => c.notify === 'client/draftRoute'),
+    [{ notify: 'client/draftRoute', params: { providers: ['acp-antigravity'] } }]
+  );
+
+  // Reconnecting the same client re-sends the active draft providers once ready again.
+  first.emit({ type: 'status', status: { state: 'reconnecting', attempt: 1 } });
+  first.emit({ type: 'status', status: { state: 'ready' } });
+  assert.deepEqual(
+    first.calls.filter((c) => c.notify === 'client/draftRoute'),
+    [
+      { notify: 'client/draftRoute', params: { providers: ['acp-antigravity'] } },
+      { notify: 'client/draftRoute', params: { providers: ['acp-antigravity'] } },
+    ]
+  );
+
+  // Reopening with a new client replays the active demand on the new handshake.
+  await connection.reopen();
+  const second = clients[1];
+  assert.deepEqual(
+    second.calls.filter((c) => c.notify === 'client/draftRoute'),
+    [{ notify: 'client/draftRoute', params: { providers: ['acp-antigravity'] } }]
+  );
+
+  // Clearing sends [] once and deduplicates subsequent empty updates.
+  connection.noteDraftProviders([]);
+  connection.noteDraftProviders([]);
+  assert.deepEqual(
+    second.calls.filter((c) => c.notify === 'client/draftRoute'),
+    [
+      { notify: 'client/draftRoute', params: { providers: ['acp-antigravity'] } },
+      { notify: 'client/draftRoute', params: { providers: [] } },
+    ]
+  );
+
+  // Clearing desired providers while disconnected prevents replaying stale demand on reconnect.
+  connection.noteDraftProviders(['acp-antigravity']);
+  const countBeforeDrop = second.calls.filter((c) => c.notify === 'client/draftRoute').length;
+  second.emit({ type: 'status', status: { state: 'reconnecting', attempt: 1 } });
+  connection.noteDraftProviders([]);
+  assert.equal(
+    second.calls.filter((c) => c.notify === 'client/draftRoute').length,
+    countBeforeDrop,
+    'clearing while disconnected must not transmit until ready'
+  );
+  second.emit({ type: 'status', status: { state: 'ready' } });
+  assert.equal(
+    second.calls.filter((c) => c.notify === 'client/draftRoute').length,
+    countBeforeDrop,
+    'reconnecting after clearing while disconnected must not replay stale ACP provider'
+  );
+  await connection.close();
 });
 
 const absent = Object.assign(new Error('x'), {
@@ -609,4 +693,136 @@ test('close clears onEvent listeners so they are not retained or invoked after r
 
   assert.equal(seenBeforeClose.length, 1, 'listener registered before close must be cleared by close()');
   assert.equal(seenAfterRestart.length, 1, 'listener registered after restart receives events');
+});
+
+test('settings read waits past subscribeApp until the first appSnapshot is folded on start and reopen, while session-lane live calls do not wait, and link drop/close settle without hanging', async () => {
+  const clients = [fakeClient(), fakeClient(), fakeClient(), fakeClient()];
+  let opens = 0;
+  const connection = createRendererConnection({ open: async () => clients[opens++] });
+  const api = createSettingsApi(createDirectContext(connection));
+  const sessionLane = createSessionLane({ protocol: connection });
+
+  try {
+    await connection.start();
+    let initialRead = null;
+    const reading = api.readSettings().then((settings) => (initialRead = settings));
+    await new Promise((r) => setImmediate(r));
+    assert.equal(initialRead, null, 'readSettings must stay pending past subscribeApp until appSnapshot folds');
+
+    // Open-only callers (whenSynced / session-lane live()) must not block on the app snapshot.
+    const chat = await sessionLane.chat();
+    assert.ok(chat, 'session-lane live() resolves once subscribed without waiting for appSnapshot');
+    assert.equal(initialRead, null, 'readSettings is still waiting for appSnapshot');
+
+    clients[0].foldAppSnapshot([
+      {
+        section: 'config',
+        key: 'desktop',
+        revision: 1,
+        value: { usageRailPercent: true, usageRailSlotsThree: true },
+      },
+    ]);
+    const settings = await reading;
+    assert.equal(settings.usageRailPercent, true);
+    assert.equal(settings.usageRailSlotsThree, true);
+
+    await connection.reopen();
+    let reopenRead = null;
+    const readingAfterReopen = api.readSettings().then((s) => (reopenRead = s));
+    await new Promise((r) => setImmediate(r));
+    assert.equal(reopenRead, null, 'readSettings after reopen must wait for the new client appSnapshot');
+    clients[1].foldAppSnapshot([
+      {
+        section: 'config',
+        key: 'desktop',
+        revision: 1,
+        value: { usageRailPercent: true, usageRailSlotsThree: false },
+      },
+    ]);
+    const afterReopen = await readingAfterReopen;
+    assert.equal(afterReopen.usageRailPercent, true);
+    assert.equal(afterReopen.usageRailSlotsThree, false);
+
+    await connection.reopen();
+    const droppedRead = api.readSettings();
+    clients[2].emit({ type: 'status', status: { state: 'closed' } });
+    await assert.rejects(droppedRead, /closed/);
+
+    await connection.reopen();
+    const closedRead = api.readSettings();
+    await connection.close();
+    await assert.rejects(closedRead, /closed/);
+  } finally {
+    sessionLane.dispose();
+  }
+});
+
+test('leaving or dropping a per-job feed does not remove keys still held by media:jobs, and empty snapshots/absent replays emit lifecycle signals', async () => {
+  let rejectAllJobs = false;
+  const { client, connection } = await opened(async (method, params) => {
+    if (method === 'feed/subscribe' && params.feedId === 'media:jobs' && rejectAllJobs) throw absent;
+    return { ok: true };
+  });
+  const w = win();
+  connection.attach(w);
+
+  await connection.watchFeed(w, 'media:jobs');
+  await connection.watchFeed(w, 'media:j1');
+
+  client.emit({
+    type: 'notification',
+    notification: {
+      method: 'feed/snapshot',
+      feed: { id: 'media:jobs' },
+      params: {
+        feedId: 'media:jobs',
+        state: {
+          sections: [{ section: 'mediaJobs', key: 'j1', revision: 2, value: { id: 'j1', status: 'running' } }],
+        },
+      },
+    },
+  });
+  assert.deepEqual(w.pushes.at(-1).scopedFeed, { feedId: 'media:jobs', event: 'snapshot' });
+
+  client.emit({
+    type: 'notification',
+    notification: {
+      method: 'feed/snapshot',
+      feed: { id: 'media:j1' },
+      params: {
+        feedId: 'media:j1',
+        state: {
+          sections: [{ section: 'mediaJobs', key: 'j1', revision: 1, value: { id: 'j1', status: 'queued' } }],
+        },
+      },
+    },
+  });
+
+  // Unwatching media:j1 while media:jobs still holds j1 pushes no removal.
+  const countBeforeUnwatch = w.pushes.length;
+  await connection.unwatchFeed(w, 'media:j1');
+  assert.equal(w.pushes.length, countBeforeUnwatch, 'leaving media:j1 keeps j1 held by media:jobs');
+
+  // Empty snapshot evicts j1 and still signals snapshot applied.
+  client.emit({
+    type: 'notification',
+    notification: {
+      method: 'feed/snapshot',
+      feed: { id: 'media:jobs' },
+      params: { feedId: 'media:jobs', state: { sections: [] } },
+    },
+  });
+  assert.deepEqual(w.pushes.at(-1).scopedFeed, { feedId: 'media:jobs', event: 'snapshot' });
+
+  // Reconnect where media:jobs is now absent signals reset then absent even when held is empty.
+  rejectAllJobs = true;
+  client.emit({ type: 'status', status: { state: 'reconnecting' } });
+  client.emit({ type: 'status', status: { state: 'ready' } });
+  await new Promise((r) => setImmediate(r));
+  assert.deepEqual(w.pushes.at(-2)?.scopedFeed, { feedId: 'media:jobs', event: 'reset' });
+  assert.deepEqual(w.pushes.at(-1), {
+    kind: 'sections',
+    changes: [],
+    scopedFeed: { feedId: 'media:jobs', event: 'absent' },
+  });
 });

@@ -69,6 +69,16 @@ pub enum Ask {
     Reply,
 }
 
+/// A completed Mixdog tool call whose result was committed locally, then withheld from the agent with a compaction
+/// refusal so the turn could roll over. If mid-turn compaction fails and the turn continues on the same session,
+/// these results are delivered in the continuation prompt so the agent sees them without re-running the call.
+#[derive(Clone, Debug, PartialEq)]
+pub struct WithheldToolResult {
+    pub tool_name: String,
+    pub is_error: bool,
+    pub content: Vec<Value>,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum TurnEnd {
     Completed {
@@ -83,6 +93,7 @@ pub enum TurnEnd {
         due: crate::runs::Due,
         effective_window: u64,
         tool_calls: u64,
+        withheld_tool_results: Vec<WithheldToolResult>,
     },
     Interrupted,
     Failed {
@@ -145,6 +156,9 @@ pub struct TurnContext {
     pub output_produced: Option<Arc<std::sync::atomic::AtomicBool>>,
     /// Live automatic compaction policy for mid-turn `usage_update` readings; `None` when mid-turn compaction is off.
     pub mid_turn_compaction: Option<MidTurnCompaction>,
+    /// Slot for an outer turn loop that may continue after this round (steers, completion reminder, Stop hook):
+    /// a normal completion hands its trailing assistant commit here instead of committing before the outer loop decides.
+    pub defer_final: Option<Arc<std::sync::Mutex<Option<ItemCommit>>>>,
     /// The lane the images of the turn's tool results are fitted on.
     pub fit: Arc<dyn mixdog_core_api::domain::ext::ToolImageFitter>,
 }
@@ -158,7 +172,7 @@ pub struct Pictures {
     pub homes: Vec<AbsPath>,
 }
 
-/// The largest picture file of the agent's that is kept, matching `MediaStore::MAX_INLINE_BYTES`.
+/// The largest picture file of the agent's that is kept: the attachment intake's encoded image limit.
 pub const PICTURE_MAX_BYTES: u64 = 48 * 1024 * 1024;
 
 fn hex_val(byte: u8) -> Option<u8> {
@@ -369,6 +383,8 @@ struct LaunchedResult {
     row: ItemCommit,
     /// Loaded `<skill>` bodies returned by `Skill` / `skill_view` calls, committed as sourced `Source::Skill` rows.
     skill_bodies: Vec<String>,
+    /// Signaled once `row` is durably committed, so a detached background task amends it strictly after commit.
+    committed: Option<tokio::sync::oneshot::Sender<()>>,
     reply: Option<LaunchedAnswer>,
 }
 
@@ -436,6 +452,11 @@ fn image_output_for<'a>(session: &AgentSession, fit: &'a dyn mixdog_core_api::do
     }
 }
 
+fn is_user_input_tool(name: &str, arguments: &Value) -> bool {
+    let target = if name == "call_tool" { arguments.get("name").and_then(Value::as_str).map_or(name, mixdog_js::js_trim) } else { name };
+    matches!(target, "ask_user" | "handoff_user")
+}
+
 impl Launch {
     /// Runs the call until `due` where there is one, its tool's own hold ending by then, and hands the turn its result
     /// row and answer: its result; for a call not over by then, or one the turn ends without, the answer that it goes
@@ -456,7 +477,7 @@ impl Launch {
         };
         let image_output = image_output_for(&session, fit.as_ref());
         let artifacts = calls.artifacts();
-        let (row, skill_bodies, answer, handed_off, aborted) = match over {
+        let (row, skill_bodies, committed, answer, handed_off, aborted) = match over {
             Ok(outcome) => {
                 let skill_bodies = if is_skill_call(&ask.name, &ask.arguments) {
                     outcome.follow_ups.iter().filter(|text| text.trim_start().starts_with("<skill>")).cloned().collect()
@@ -466,23 +487,45 @@ impl Launch {
                 let fallback = crate::runs::NoAttachments;
                 let attachments: &dyn crate::runs::Attachments = attachments.as_deref().unwrap_or(&fallback);
                 let answer = crate::mcp::rendered(&outcome, &ask.name, image_output, attachments, artifacts.as_deref()).await;
-                (rows::tool_message(new_item_id(), &outcome.message), skill_bodies, answer, false, false)
+                (rows::tool_message(new_item_id(), &outcome.message), skill_bodies, None, answer, false, false)
             }
             Err(Some(text)) => {
                 drop(running);
-                (rows::tool_result(new_item_id(), &id, text.to_owned(), true, None), Vec::new(), crate::mcp::result_text(text.to_owned(), true), false, true)
+                (
+                    rows::tool_result(new_item_id(), &id, text.to_owned(), true, None),
+                    Vec::new(),
+                    None,
+                    crate::mcp::result_text(text.to_owned(), true),
+                    false,
+                    true,
+                )
             }
             Err(None) => {
                 calls.let_go(&id).await;
-                let task = keep(&handover, &cwd, &ask.name, (calls, id.clone()), (image_output, fit.clone()), attachments, artifacts, running);
+                let result_iid = new_item_id();
+                let (committed_tx, pending) = if is_user_input_tool(&ask.name, &ask.arguments) {
+                    let (tx, rx) = tokio::sync::oneshot::channel();
+                    (Some(tx), Some((result_iid.clone(), rx)))
+                } else {
+                    (None, None)
+                };
+                let task = keep(&handover, &cwd, &ask.name, (calls, id.clone(), pending), (image_output, fit.clone()), attachments, artifacts, running);
                 session.keep_call(ask.name.clone(), ask.arguments.clone(), task.clone());
                 let text = crate::mcp::kept(&ask.name, &task);
-                (rows::tool_result(new_item_id(), &id, text.clone(), false, None), Vec::new(), crate::mcp::result_text(text, false), true, false)
+                let row = if committed_tx.is_some() {
+                    rows::tool_result_pending(result_iid, &id, text.clone())
+                } else {
+                    rows::tool_result(result_iid, &id, text.clone(), false, None)
+                };
+                (row, Vec::new(), committed_tx, crate::mcp::result_text(text, false), true, false)
             }
         };
-        let _ = ended.send(LaunchedResult { row, skill_bodies, reply: Some(LaunchedAnswer { ask, answer, due, handed_off, aborted }) });
+        let _ = ended.send(LaunchedResult { row, skill_bodies, committed, reply: Some(LaunchedAnswer { ask, answer, due, handed_off, aborted }) });
     }
 }
+
+/// The provisional result row of a call gone on in the background, and the signal that it is stored.
+type PendingRow = (ItemId, tokio::sync::oneshot::Receiver<()>);
 
 /// Lets `running`, a call of the Mixdog tool `tool` that the turn's `calls` let go of under its id, go on as a
 /// background task of the session on its table of tool calls, which its `task` tool reads: the task ends with the call
@@ -493,7 +536,7 @@ fn keep(
     handed: &Handover,
     cwd: &str,
     tool: &str,
-    (calls, id): (Arc<HandedCalls>, String),
+    (calls, id, pending): (Arc<HandedCalls>, String, Option<PendingRow>),
     (image_output, fit): (crate::mcp::ImageOutput<'_>, Arc<dyn mixdog_core_api::domain::ext::ToolImageFitter>),
     attachments: Option<Arc<dyn crate::runs::Attachments>>,
     artifacts: Option<Arc<dyn mixdog_agent::offload::ArtifactStore>>,
@@ -515,6 +558,15 @@ fn keep(
     };
     let started = handed.tools.tasks().start(job, move |_| async move {
         let ended = call.await;
+        if let Some((result_iid, committed_rx)) = pending
+            && committed_rx.await.is_ok()
+        {
+            let body = match &ended {
+                Ok(ended) => rows::tool_message(result_iid.clone(), &ended.message).body,
+                Err(_) => rows::tool_result(result_iid.clone(), &id, "Cancelled".to_owned(), true, None).body,
+            };
+            calls.settle_detached_result(&id, result_iid.as_str(), body).await;
+        }
         calls.released(&id).await;
         let image_output = crate::mcp::ImageOutput { supports_images, max_raw_bytes, max_inline_text_bytes, fit: fit.as_ref() };
         let fallback = crate::runs::NoAttachments;
@@ -646,6 +698,8 @@ struct Reply<'a> {
     saw_live_usage: bool,
     /// Set when a fresh post-rollover session's first live `usage_update` is already at or over the trigger.
     mid_turn_disabled: bool,
+    /// Completed Mixdog tool results committed locally and withheld with a compaction refusal.
+    withheld_tool_results: Vec<WithheldToolResult>,
     /// The cost the agent reported in `usage_update` during this turn.
     cost: Option<UsdTicks>,
     /// The last text chunk, held back while it has the form of the agent's notice of a failure of its own: the prompt's
@@ -914,6 +968,34 @@ impl Reply<'_> {
         self.blank.clear();
         let Some((item, text)) = self.text.take() else { return Ok(()) };
         self.commit_assistant(surface, item, &text, Vec::new()).await
+    }
+
+    /// Closes trailing text at turn end: plain commit on error/cancel/compact/refusal/cut-short, final commit when the
+    /// turn ends here, or deferred into `context.defer_final` when an outer loop still decides whether to continue.
+    async fn end_text_close(&mut self, surface: &dyn TurnSurface, mode: TextClose) -> Result<(), RunError> {
+        self.blank.clear();
+        let Some((item, text)) = self.text.take() else { return Ok(()) };
+        self.mark_output();
+        self.draft.message_committed();
+        if !text.trim().is_empty() {
+            self.last_text = text.to_owned();
+        }
+        let commit = rows::assistant(item, &text, Vec::new());
+        if matches!(mode, TextClose::FinalOrDefer)
+            && let Some(slot) = &self.context.defer_final
+        {
+            *slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(commit);
+            return Ok(());
+        }
+        let res = match mode {
+            TextClose::Plain => surface.commit(commit.clone()).await,
+            TextClose::FinalOrDefer => surface.commit_final(commit.clone()).await,
+        };
+        if matches!(res, Err(RunError::Cancelled)) {
+            let _ = surface.closing().commit(commit).await;
+            return Err(RunError::Cancelled);
+        }
+        res
     }
 
     /// Writes the turn's progress record of what it streamed since the last one, when that is due or `now`.
@@ -1567,6 +1649,9 @@ impl Reply<'_> {
         self.context.mark(|progress, now| progress.tool_call(None, now));
         let mut stored = self.commit_result(finished.row).await;
         if stored.is_ok() {
+            if let Some(committed) = finished.committed {
+                let _ = committed.send(());
+            }
             for body in finished.skill_bodies {
                 if let Err(err) = self.commit_result(rows::skill_body(new_item_id(), body)).await {
                     stored = Err(err);
@@ -1587,6 +1672,15 @@ impl Reply<'_> {
         let handing = answer_tokens(&reply.answer);
         self.next_request_due(handing);
         if self.is_quiet() && matches!(self.mid_turn_compact, Some(MidTurnCompact::Trigger { .. })) {
+            let mut answer = reply.answer;
+            let base_len = answer.get("content").and_then(Value::as_array).map_or(0, Vec::len);
+            if let Some(max_bytes) = self.session.preset.quirks.max_inline_text_bytes.filter(|b| *b > 0) {
+                let artifacts = self.context.calls.as_ref().and_then(|calls| calls.artifacts());
+                crate::mcp::enforce_answer_text_budget(&mut answer, &reply.ask.name, base_len, max_bytes, artifacts.as_deref()).await;
+            }
+            let content = answer.get("content").and_then(Value::as_array).cloned().unwrap_or_default();
+            let is_error = answer.get("isError").and_then(Value::as_bool).unwrap_or(false);
+            self.withheld_tool_results.push(WithheldToolResult { tool_name: reply.ask.name.clone(), is_error, content });
             return Ok(Some(reply.ask));
         }
         self.appended += handing;
@@ -1605,6 +1699,9 @@ impl Reply<'_> {
         let (Some(used), Some((_, context)), Some(compaction)) = (self.occupancy, self.seen_context, self.context.mid_turn_compaction.as_ref()) else {
             return;
         };
+        if compaction.after_rollover && !self.saw_live_usage {
+            return;
+        }
         let effective = self.context.selected_window.map_or(context.size, |selected| selected.min(context.size));
         let Some(trigger) = (compaction.trigger)(effective) else { return };
         let next = used + self.appended + handing;
@@ -1637,7 +1734,11 @@ impl Reply<'_> {
         while let Ok(finished) = rows.try_recv() {
             self.running = self.running.saturating_sub(1);
             self.result_told(finished.row.body.get("uiDiff").and_then(Value::as_str).map(str::to_owned));
-            let _ = surface.commit(finished.row).await;
+            if surface.commit(finished.row).await.is_ok()
+                && let Some(committed) = finished.committed
+            {
+                let _ = committed.send(());
+            }
             for body in finished.skill_bodies {
                 let _ = surface.commit(rows::skill_body(new_item_id(), body)).await;
             }
@@ -1747,7 +1848,7 @@ impl Reply<'_> {
                             Some(written) => rows::tool_message(new_item_id(), &written.message),
                             None => rows::tool_result(new_item_id(), &id, text, false, None),
                         };
-                        let _ = ended.send(LaunchedResult { row, skill_bodies: Vec::new(), reply: None });
+                        let _ = ended.send(LaunchedResult { row, skill_bodies: Vec::new(), committed: None, reply: None });
                     }),
                 ));
                 Ok(())
@@ -1835,16 +1936,29 @@ impl Reply<'_> {
         let name = call.tool.name(self.cards());
         let key = call.tool.grant_key(self.agent());
         // Work of a kind Mixdog has a tool for (a read, an edit, a command) is judged first, as a call of that tool is
-        // in this session: its surface, its PreToolUse hooks and its human gate, on every file the call touches. What
+        // in this session: its surface, its PreToolUse hooks and its human gate, on every file the call touches. In
+        // non-bot sessions where plain tool calls pass unless a hook or surface stops them, unclassified agent tools
+        // (e.g. external MCP resources) go through the same session gate instead of forcing an approval card. What
         // they allow or refuse is answered so, for this one call; what they would ask the user about is asked on the
         // call's card, and so is what they would run only changed, as the agent's call cannot be.
         let mut remembered = true;
-        if let (Some(allow), Some(calls), Some((tool, arguments))) = (once.clone(), self.context.calls.clone(), call.tool.as_session_call()) {
+        if let Some(calls) = self.context.calls.clone() {
             let (id, shown) = (call.id.clone(), if call.tool.title.is_empty() { name.clone() } else { call.tool.title.clone() });
-            match self.piped(calls.judge(&id, tool, &arguments)).await {
+            let judged = match call.tool.as_session_call() {
+                Some((tool, arguments)) => self.piped(calls.judge(&id, tool, &arguments)).await,
+                None => {
+                    let tool = call.tool.outside_policy_name(self.agent());
+                    let arguments = call.tool.outside_arguments();
+                    self.piped(calls.judge_outside(&id, &tool, &arguments)).await
+                }
+            };
+            match judged {
                 Judged::Allowed => {
-                    self.mark(CallMark::ToolCall).await;
-                    return Ok(outcome(Some(allow)));
+                    // Only auto-approve one-call options; lasting-only requests still ask on the card.
+                    if let Some(allow) = once.clone() {
+                        self.mark(CallMark::ToolCall).await;
+                        return Ok(outcome(Some(allow)));
+                    }
                 }
                 Judged::Refused(refusal) => {
                     self.mark(CallMark::ToolCall).await;
@@ -1929,7 +2043,7 @@ impl Reply<'_> {
     /// calls it closed that way are returned by the agent's id of each. Every close step is attempted even after an
     /// earlier write failure, and the first error (if any) is returned so normal completion can fail honestly instead
     /// of silently dropping the terminal reply.
-    async fn close(&mut self, surface: &dyn TurnSurface, open_calls: (&str, bool)) -> Result<Vec<(String, Background)>, RunError> {
+    async fn close(&mut self, surface: &dyn TurnSurface, open_calls: (&str, bool), text: TextClose) -> Result<Vec<(String, Background)>, RunError> {
         let mut first_err: Option<RunError> = None;
         if let Some((item, text)) = self.reasoning.take()
             && let Err(err) = surface.reasoning_completed(item, text).await
@@ -1945,7 +2059,8 @@ impl Reply<'_> {
                 first_err = Some(err);
             }
         }
-        if let Err(err) = self.end_text(surface).await
+        let text_mode = if first_err.is_some() { TextClose::Plain } else { text };
+        if let Err(err) = self.end_text_close(surface, text_mode).await
             && first_err.is_none()
         {
             first_err = Some(err);
@@ -1957,6 +2072,12 @@ impl Reply<'_> {
             None => Ok(background),
         }
     }
+}
+
+#[derive(Clone, Copy)]
+enum TextClose {
+    Plain,
+    FinalOrDefer,
 }
 
 enum Ended {
@@ -2122,6 +2243,7 @@ pub async fn run(session: &Arc<AgentSession>, surface: Arc<dyn TurnSurface>, ask
         mid_turn_compact: None,
         saw_live_usage: false,
         mid_turn_disabled: false,
+        withheld_tool_results: Vec::new(),
         cost: None,
         held: None,
         draft: Draft::default(),
@@ -2183,7 +2305,7 @@ pub async fn run(session: &Arc<AgentSession>, surface: Arc<dyn TurnSurface>, ask
             session.cancel(prompt);
             let closing = surface.closing();
             reply.launches_ended(closing.as_ref(), &stop, &mut launched_rows).await;
-            let _ = reply.close(closing.as_ref(), ("Cancelled", true)).await;
+            let _ = reply.close(closing.as_ref(), ("Cancelled", true), TextClose::Plain).await;
             session.detach(stream, Vec::new()).await;
             context.mark(|progress, now| progress.settle("done", now, false));
             return TurnEnd::Interrupted;
@@ -2427,7 +2549,7 @@ pub async fn run(session: &Arc<AgentSession>, surface: Arc<dyn TurnSurface>, ask
             reply.launches_ended(surface.as_ref(), &stop, &mut launched_rows).await;
             reply.report_tool_exclusions().await;
             let _ = reply.show_held().await;
-            let _ = reply.close(surface.as_ref(), ("The agent's turn failed before this call ended.", true)).await;
+            let _ = reply.close(surface.as_ref(), ("The agent's turn failed before this call ended.", true), TextClose::Plain).await;
             session.detach(stream, Vec::new()).await;
             let timing = timing_of(started_at_ms, reply.model_time.worked_ms(answered_at), (context.now_ms)());
             if let Some(usage) = usage_of(&Value::Null, reported, reply.cost, &context, timing, tool_calls) {
@@ -2452,20 +2574,27 @@ pub async fn run(session: &Arc<AgentSession>, surface: Arc<dyn TurnSurface>, ask
             let stop_reason = answer.as_ref().and_then(|answer| answer.get("stopReason").and_then(Value::as_str)).map(str::to_owned);
             let short = cut_short(stop_reason.as_deref());
             reply.report_tool_exclusions().await;
+            let refuses = |said: &str| {
+                let said = said.to_lowercase();
+                quirks.account_refusals.iter().any(|refusal| said.contains(&refusal.to_lowercase()))
+            };
+            let refused_by_text = notice.is_none() && tool_calls == 0 && refuses(&reply.said);
             // A call still open when the agent closes its turn normally is work it keeps running in its own process;
             // on a refusal, token/request limit, or failure notice, open calls are closed with why it stopped.
             let (background, close_err) = if let Some(why) = short {
                 reply.launches_ended(surface.as_ref(), &stop, &mut launched_rows).await;
                 let text = format!("{} stopped before this call ended ({why}).", session.preset.label);
-                let close_err = reply.close(surface.as_ref(), (&text, true)).await.err();
+                // The "stopped early" notice follows the reply below, so this reply is committed unmarked.
+                let close_err = reply.close(surface.as_ref(), (&text, true), TextClose::Plain).await.err();
                 (Vec::new(), close_err)
             } else if notice.is_some() {
                 reply.launches_ended(surface.as_ref(), &stop, &mut launched_rows).await;
-                let _ = reply.close(surface.as_ref(), ("The agent's turn failed before this call ended.", true)).await;
+                let _ = reply.close(surface.as_ref(), ("The agent's turn failed before this call ended.", true), TextClose::Plain).await;
                 (Vec::new(), None)
             } else {
                 reply.launches_ended(surface.as_ref(), &release, &mut launched_rows).await;
-                match reply.close(surface.as_ref(), ("Still running in the agent's background.", false)).await {
+                let mode = if refused_by_text { TextClose::Plain } else { TextClose::FinalOrDefer };
+                match reply.close(surface.as_ref(), ("Still running in the agent's background.", false), mode).await {
                     Ok(background) => (background, None),
                     Err(err) => (Vec::new(), Some(err)),
                 }
@@ -2478,15 +2607,12 @@ pub async fn run(session: &Arc<AgentSession>, surface: Arc<dyn TurnSurface>, ask
             }
             // A reply, or a notice, that is the agent's word that the account may not use it is no answer to the
             // prompt: the turn is refused, in the agent's own words. A notice of another failure fails the turn.
-            let refuses = |said: &str| {
-                let said = said.to_lowercase();
-                quirks.account_refusals.iter().any(|refusal| said.contains(&refusal.to_lowercase()))
-            };
             match (notice, close_err) {
                 (Some(notice), _) if refuses(&notice) => TurnEnd::Refused { message: notice },
                 (Some(notice), _) => failure(quirks, notice, None, None),
+                (None, Some(RunError::Cancelled)) => TurnEnd::Interrupted,
                 (None, Some(err)) => TurnEnd::Failed { message: format!("The turn's final reply could not be saved: {err:?}"), code: None, reported: false },
-                (None, None) if tool_calls == 0 && refuses(&reply.said) => TurnEnd::Refused { message: reply.said.trim().to_owned() },
+                (None, None) if refused_by_text => TurnEnd::Refused { message: reply.said.trim().to_owned() },
                 (None, None) => {
                     if let Some(why) = short {
                         let _ = surface.notice(format!("{} stopped early: {why}.", session.preset.label), true).await;
@@ -2498,18 +2624,18 @@ pub async fn run(session: &Arc<AgentSession>, surface: Arc<dyn TurnSurface>, ask
         Ended::Compact(due, effective_window, answer) => {
             reply.launches_ended(surface.as_ref(), &stop, &mut launched_rows).await;
             let _ = reply.show_held().await;
-            let _ = reply.close(surface.as_ref(), ("Cancelled", true)).await;
+            let _ = reply.close(surface.as_ref(), ("Cancelled", true), TextClose::Plain).await;
             session.detach(stream, Vec::new()).await;
             let timing = timing_of(started_at_ms, reply.model_time.worked_ms(answered_at), (context.now_ms)());
             if let Some(usage) = usage_of(&answer, reported, reply.cost, &context, timing, tool_calls) {
                 let _ = surface.usage(usage).await;
             }
-            TurnEnd::CompactNeeded { due, effective_window, tool_calls }
+            TurnEnd::CompactNeeded { due, effective_window, tool_calls, withheld_tool_results: std::mem::take(&mut reply.withheld_tool_results) }
         }
         Ended::Gone => {
             reply.launches_ended(surface.as_ref(), &stop, &mut launched_rows).await;
             let _ = reply.show_held().await;
-            let _ = reply.close(surface.as_ref(), ("The agent's process ended before this call did.", true)).await;
+            let _ = reply.close(surface.as_ref(), ("The agent's process ended before this call did.", true), TextClose::Plain).await;
             session.detach(stream, Vec::new()).await;
             TurnEnd::Failed { message: session.closed().to_string(), code: None, reported: false }
         }
@@ -2518,7 +2644,7 @@ pub async fn run(session: &Arc<AgentSession>, surface: Arc<dyn TurnSurface>, ask
             let answer = answer.and_then(Result::ok).unwrap_or(Value::Null);
             let closing = surface.closing();
             reply.launches_ended(closing.as_ref(), &stop, &mut launched_rows).await;
-            let _ = reply.close(closing.as_ref(), ("Cancelled", true)).await;
+            let _ = reply.close(closing.as_ref(), ("Cancelled", true), TextClose::Plain).await;
             session.detach(stream, Vec::new()).await;
             let timing = timing_of(started_at_ms, reply.model_time.worked_ms(answered_at), (context.now_ms)());
             if let Some(usage) = usage_of(&answer, reported, reply.cost, &context, timing, tool_calls) {
@@ -2532,7 +2658,7 @@ pub async fn run(session: &Arc<AgentSession>, surface: Arc<dyn TurnSurface>, ask
             session.cancel(prompt);
             let closing = surface.closing();
             reply.launches_ended(closing.as_ref(), &stop, &mut launched_rows).await;
-            let _ = reply.close(closing.as_ref(), ("Cancelled", true)).await;
+            let _ = reply.close(closing.as_ref(), ("Cancelled", true), TextClose::Plain).await;
             session.detach(stream, Vec::new()).await;
             let timing = timing_of(started_at_ms, reply.model_time.worked_ms(answered_at), (context.now_ms)());
             if let Some(usage) = usage_of(&Value::Null, reported, reply.cost, &context, timing, tool_calls) {
@@ -2735,6 +2861,7 @@ mod tests {
             mid_turn_compact: None,
             saw_live_usage: false,
             mid_turn_disabled: false,
+            withheld_tool_results: Vec::new(),
             cost: None,
             held: None,
             draft: Draft::default(),
@@ -2749,6 +2876,7 @@ mod tests {
         let finished = LaunchedResult {
             row: rows::tool_result(new_item_id(), "call-1", "read ran".to_owned(), false, None),
             skill_bodies: Vec::new(),
+            committed: None,
             reply: Some(LaunchedAnswer {
                 ask,
                 answer: crate::mcp::result_text("read ran".into(), false),
@@ -3013,6 +3141,7 @@ mod tests {
             transcript: None,
             output_produced: None,
             mid_turn_compaction: None,
+            defer_final: None,
             fit: crate::mcp::in_process_fit(),
         }
     }
@@ -3401,6 +3530,7 @@ mod tests {
             mid_turn_compact: None,
             saw_live_usage: false,
             mid_turn_disabled: false,
+            withheld_tool_results: Vec::new(),
             cost: None,
             held: None,
             draft: Draft::default(),
@@ -3525,6 +3655,7 @@ mod tests {
             mid_turn_compact: None,
             saw_live_usage: false,
             mid_turn_disabled: false,
+            withheld_tool_results: Vec::new(),
             cost: None,
             held: None,
             draft: Draft::default(),
@@ -4156,5 +4287,228 @@ mod tests {
         // On the "default" route with no live model yet, a Gemini-only preset declares Normalized1000; others keep FramePixels.
         assert_eq!(coordinate_space_for(None, crate::agents::DEFAULT_MODEL, &gemini_only), CoordinateSpace::Normalized1000);
         assert_eq!(coordinate_space_for(None, crate::agents::DEFAULT_MODEL, &non_gemini), CoordinateSpace::FramePixels);
+    }
+
+    #[derive(Clone)]
+    struct CloseProbeSurface {
+        events: Arc<std::sync::Mutex<Vec<String>>>,
+        fail_reasoning: Option<RunError>,
+        fail_commit: Option<RunError>,
+        closing: bool,
+    }
+
+    impl CloseProbeSurface {
+        fn new(fail_reasoning: Option<RunError>, fail_commit: Option<RunError>) -> Self {
+            Self { events: Arc::default(), fail_reasoning, fail_commit, closing: false }
+        }
+
+        fn events(&self) -> Vec<String> {
+            self.events.lock().unwrap().clone()
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl TurnSurface for CloseProbeSurface {
+        async fn item_started(&self, _: ThreadItem) -> Result<(), RunError> {
+            Ok(())
+        }
+        async fn delta(&self, _: ItemId, _: String) -> Result<(), RunError> {
+            Ok(())
+        }
+        async fn text_settled(&self, _: ItemId) -> Result<(), RunError> {
+            Ok(())
+        }
+        async fn reasoning_delta(&self, _: ItemId, _: String) -> Result<(), RunError> {
+            Ok(())
+        }
+        async fn reasoning_completed(&self, _: ItemId, _: String) -> Result<(), RunError> {
+            if !self.closing
+                && let Some(err) = self.fail_reasoning.clone()
+            {
+                return Err(err);
+            }
+            Ok(())
+        }
+        async fn commit(&self, item: mixdog_core_session::session::ItemCommit) -> Result<(), RunError> {
+            if !self.closing
+                && let Some(err) = self.fail_commit.clone()
+            {
+                return Err(err);
+            }
+            let text = item.body["content"].as_str().unwrap_or_default();
+            let prefix = if self.closing { "closing_commit" } else { "commit" };
+            self.events.lock().unwrap().push(format!("{prefix}:{text}"));
+            Ok(())
+        }
+        async fn commit_final(&self, item: mixdog_core_session::session::ItemCommit) -> Result<(), RunError> {
+            if !self.closing
+                && let Some(err) = self.fail_commit.clone()
+            {
+                return Err(err);
+            }
+            let text = item.body["content"].as_str().unwrap_or_default();
+            let prefix = if self.closing { "closing_commit_final" } else { "commit_final" };
+            self.events.lock().unwrap().push(format!("{prefix}:{text}"));
+            Ok(())
+        }
+        async fn notice(&self, text: String, _: bool) -> Result<(), RunError> {
+            self.events.lock().unwrap().push(format!("notice:{text}"));
+            Ok(())
+        }
+        async fn usage(&self, _: TurnUsage) -> Result<(), RunError> {
+            Ok(())
+        }
+        async fn draft(&self, _: Value) -> Result<(), RunError> {
+            Ok(())
+        }
+        async fn save_header(&self, _: HeaderChange) -> Result<(), RunError> {
+            Ok(())
+        }
+        async fn approve(&self, _: ApprovalAsk) -> ApprovalResolution {
+            ApprovalResolution::Unavailable { at: 0 }
+        }
+        async fn stage(&self, _: &str) -> Result<(), RunError> {
+            Ok(())
+        }
+        async fn compact_event(&self, _: crate::surface::CompactEvent) -> Result<(), RunError> {
+            Ok(())
+        }
+        async fn call_mark(&self, _: CallMark) -> Result<(), RunError> {
+            Ok(())
+        }
+        fn call_epoch(&self) -> u64 {
+            0
+        }
+        fn closing(&self) -> Arc<dyn TurnSurface> {
+            Arc::new(Self { closing: true, ..self.clone() })
+        }
+    }
+
+    #[tokio::test]
+    async fn close_error_commits_trailing_text_unmarked_instead_of_deferring() {
+        let gated = gated_session().await;
+        let text = agent_says(json!({ "sessionUpdate": "agent_message_chunk", "content": { "type": "text", "text": "partial answer" } }));
+        let thought = agent_says(json!({ "sessionUpdate": "agent_thought_chunk", "content": { "type": "text", "text": "thinking" } }));
+        let feeder = gated.reply_to_next_prompt(vec![text, thought, prompt_ends(1, "end_turn")]);
+        let probe = CloseProbeSurface::new(Some(RunError::NotApplied), None);
+        let slot = Arc::new(std::sync::Mutex::new(None));
+        let mut ctx = test_context(CancellationToken::new());
+        ctx.defer_final = Some(slot.clone());
+
+        let end = run(&gated.session, Arc::new(probe.clone()), hi(), ctx).await;
+        feeder.await.expect("feeder");
+        assert!(matches!(end, TurnEnd::Failed { .. }), "expected close error failure, got {end:?}");
+        assert!(slot.lock().unwrap().is_none(), "failed close must not leave trailing text stranded in defer_final");
+        assert_eq!(probe.events(), vec!["commit:partial answer"]);
+    }
+
+    #[tokio::test]
+    async fn close_cancelled_persists_trailing_text_on_closing_and_ends_interrupted() {
+        let gated = gated_session().await;
+        let text = agent_says(json!({ "sessionUpdate": "agent_message_chunk", "content": { "type": "text", "text": "saved on cancel" } }));
+        let feeder = gated.reply_to_next_prompt(vec![text, prompt_ends(1, "end_turn")]);
+        let probe = CloseProbeSurface::new(None, Some(RunError::Cancelled));
+
+        let end = run(&gated.session, Arc::new(probe.clone()), hi(), test_context(CancellationToken::new())).await;
+        feeder.await.expect("feeder");
+        assert!(matches!(end, TurnEnd::Interrupted), "cancelled close must end Interrupted, got {end:?}");
+        assert_eq!(probe.events(), vec!["closing_commit:saved on cancel"]);
+    }
+
+    #[tokio::test]
+    async fn max_tokens_commits_unmarked_before_stopped_early_notice() {
+        let gated = gated_session().await;
+        let text = agent_says(json!({ "sessionUpdate": "agent_message_chunk", "content": { "type": "text", "text": "cut off text" } }));
+        let feeder = gated.reply_to_next_prompt(vec![text, prompt_ends(1, "max_tokens")]);
+        let probe = CloseProbeSurface::new(None, None);
+        let slot = Arc::new(std::sync::Mutex::new(None));
+        let mut ctx = test_context(CancellationToken::new());
+        ctx.defer_final = Some(slot.clone());
+
+        let end = run(&gated.session, Arc::new(probe.clone()), hi(), ctx).await;
+        feeder.await.expect("feeder");
+        assert!(matches!(end, TurnEnd::Completed { .. }), "expected completed cut-short turn, got {end:?}");
+        assert!(slot.lock().unwrap().is_none(), "cut-short turn must not leave reply in defer_final");
+        let events = probe.events();
+        assert_eq!(events.len(), 2, "{events:?}");
+        assert_eq!(events[0], "commit:cut off text", "cut-short reply must commit unmarked before the stopped-early notice");
+        assert!(events[1].starts_with("notice:") && events[1].contains("stopped early"), "{events:?}");
+    }
+
+    #[tokio::test]
+    async fn next_request_due_waits_for_first_live_usage_after_rollover() {
+        let gated = gated_session().await;
+        let surface: Arc<dyn TurnSurface> = Arc::new(CloseProbeSurface::new(None, None));
+        let (launched, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut ctx = test_context(CancellationToken::new());
+        ctx.mid_turn_compaction =
+            Some(MidTurnCompaction { trigger: Arc::new(Some), after_rollover: true, left_behind: Arc::new(std::sync::atomic::AtomicBool::new(false)) });
+
+        let mut reply = Reply {
+            session: &gated.session,
+            surface,
+            context: &ctx,
+            replying: false,
+            cwd: String::new(),
+            epoch: 0,
+            text: None,
+            blank: String::new(),
+            reasoning: None,
+            calls: HashMap::new(),
+            order: Vec::new(),
+            late: 0,
+            last_text: String::new(),
+            marked: None,
+            model_time: ModelTime::starting(0),
+            plans: 0,
+            handed: 0,
+            running: 0,
+            planning: 0,
+            launches: Vec::new(),
+            launched,
+            stop: CancellationToken::new(),
+            release: CancellationToken::new(),
+            pictures: 0,
+            shown: HashSet::new(),
+            reports: HashSet::new(),
+            listed: None,
+            tools_digest: None,
+            said: String::new(),
+            differ: LineDiffer::new(),
+            seen_context: Some((1, ContextUse { used: 255_999, size: 256_000 })),
+            window: Some(256_000),
+            occupancy: Some(255_999),
+            appended: 0,
+            mid_turn_compact: None,
+            saw_live_usage: false,
+            mid_turn_disabled: false,
+            withheld_tool_results: Vec::new(),
+            cost: None,
+            held: None,
+            draft: Draft::default(),
+        };
+
+        // Pre-live (backlog/owed) occupancy after a rollover must NOT trigger mid-turn compaction before first live usage.
+        reply.next_request_due(500);
+        assert!(reply.mid_turn_compact.is_none(), "next_request_due must wait for saw_live_usage after rollover");
+
+        // Once a live usage_update below the trigger arrives, a tool answer crossing the trigger (256,000) triggers compaction.
+        reply.context_reported(&Value::Null, Some((2, ContextUse { used: 255_900, size: 256_000 })), true).await.expect("context_reported");
+        assert!(reply.saw_live_usage && !reply.mid_turn_disabled);
+        reply.next_request_due(500);
+        assert!(
+            matches!(reply.mid_turn_compact, Some(MidTurnCompact::Trigger { due, effective_window: 256_000 }) if due.trigger == 256_000 && due.used == 256_400)
+        );
+    }
+
+    #[test]
+    fn user_input_tool_detection_covers_direct_and_bridged_calls() {
+        assert!(is_user_input_tool("ask_user", &json!({})));
+        assert!(is_user_input_tool("handoff_user", &json!({})));
+        assert!(is_user_input_tool("call_tool", &json!({ "name": "ask_user", "arguments": {} })));
+        assert!(is_user_input_tool("call_tool", &json!({ "name": "handoff_user", "arguments": {} })));
+        assert!(is_user_input_tool("call_tool", &json!({ "name": "handoff_user ", "arguments": {} })));
+        assert!(!is_user_input_tool("shell", &json!({})));
+        assert!(!is_user_input_tool("call_tool", &json!({ "name": "browser", "arguments": {} })));
     }
 }

@@ -175,6 +175,10 @@ pub struct ThreadAskSideParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thread_id: Option<ThreadId>,
     pub question: String,
+    /// A question the client asks on its own, not one the user typed (a guess at the user's next message): it goes out
+    /// as written, never compacts the session to make room, and a reply that is no answer is the empty text.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub background: Option<bool>,
 }
 
 impl crate::common::HasOpId for ThreadAskSideParams {
@@ -3040,6 +3044,45 @@ pub struct MediaOpenMediaFolderParams {
 }
 
 impl crate::common::HasOpId for MediaOpenMediaFolderParams {
+    fn op_id(&self) -> &OpId {
+        &self.op_id
+    }
+}
+
+/// Params of `media/getMediaPrice`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "codegen", derive(schemars::JsonSchema, ts_rs::TS))]
+#[serde(rename_all = "camelCase")]
+#[cfg_attr(feature = "codegen", ts(optional_fields))]
+pub struct MediaGetMediaPriceParams {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thread_id: Option<ThreadId>,
+    pub input: JsonValue,
+}
+
+/// Params of `media/getDreaminaConnector`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "codegen", derive(schemars::JsonSchema, ts_rs::TS))]
+#[serde(rename_all = "camelCase")]
+#[cfg_attr(feature = "codegen", ts(optional_fields))]
+pub struct MediaGetDreaminaConnectorParams {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thread_id: Option<ThreadId>,
+}
+
+/// Params of `media/setDreaminaConnector`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "codegen", derive(schemars::JsonSchema, ts_rs::TS))]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[cfg_attr(feature = "codegen", ts(optional_fields))]
+pub struct MediaSetDreaminaConnectorParams {
+    pub op_id: OpId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thread_id: Option<ThreadId>,
+    pub input: JsonValue,
+}
+
+impl crate::common::HasOpId for MediaSetDreaminaConnectorParams {
     fn op_id(&self) -> &OpId {
         &self.op_id
     }

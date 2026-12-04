@@ -2,14 +2,14 @@
 // Prints, as `name=value` lines (GitHub's output file format): core, core_scope (all | packages | none), core_packages,
 // core_archive_args, core_filter, core_features, core_pg, core_pg_matrix, core_pg_macos, core_pg_macos_profiles, core_entry,
 // core_tests, core_build, mixdogd_linux, mixdogd_windows, mixdogd_matrix_linux, mixdogd_matrix_windows, test_matrix_linux,
-// test_matrix_macos, test_matrix_windows, core_systems, core_macos, core_windows, build_matrix_<os>, core_real_matrix,
+// test_matrix_macos, core_systems, core_macos, core_windows, windows_build, build_matrix_<os>, core_real_matrix,
 // lint_matrix, core_doctests, core_daemon, store_key_<program>.
 //
 // --all is the full gate (every crate, three systems); without it a push or a pull request (the crates the change can affect,
-// Linux). Also store_key_<program>: the content key of each program a job keeps in its store (STORES).
+// Linux). --shipped is a release commit whose base passed the full gate: core-real on the three systems and no crate. Also store_key_<program>: the content key of each program a job keeps in its store (STORES).
 //
 // Usage: node scripts/ci/core-select.mjs --changed <file with one path per line> [--all] [--mixdogd-dev true|false] [--mixdogd-windows true|false]
-//          [--metadata <cargo metadata json>] [--root <repository root>]
+//          [--shipped] [--metadata <cargo metadata json>] [--root <repository root>]
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { readdirSync, readFileSync } from 'node:fs';
@@ -30,8 +30,6 @@ export const TESTS_PER_LEG = 4000;
 // while the archive builds. With four legs plus core-pg-macos (five jobs), runs 46204864593, 46230793486, 46198890570 and
 // 46259283175 queued 1–2 shards for 273–618 s (exceeding shard run time of 352–527 s, turning the ~1350 s of macOS tests into
 // two waves over 895 s). Three legs (~450 s tests + ~130 s setup = ~580 s) plus core-pg-macos and core-lint fit all five slots.
-// Windows runs a partition of 4,000 tests in 8-9 minutes where Linux takes 3-4 (run 44959677392),
-// after the longest archive build: it takes 3,000 tests a leg and up to six legs, when the Linux runners the other lanes used are free.
 // Linux takes 3,000 a leg and up to six too: its legs end a push's run, each pays about a minute of setup, and four legs of 19,085
 // tests ran partitions of 116-199 s (run 45068609184), so six bring the slowest near two minutes of tests beside that minute.
 export const SYSTEMS = [
@@ -41,37 +39,38 @@ export const SYSTEMS = [
     os: 'linux',
     runner: 'ubuntu-22.04',
     buildRunner: 'mixdog-pc-linux',
-    testsOnBuildRunner: true,
+    testRunner: 'mixdog-pc-linux',
+    daemonRunner: 'mixdog-pc-linux',
     nextest: 'linux',
     exe: '',
     maxLegs: 6,
     testsPerLeg: 3000,
   },
   // The macOS archive is built on the project's own M4 (ten cores; the hosted runner's three took 36-40 minutes, run
-  // 46049828800) and its tests run there too, in one leg after the build (`testsOnBuildRunner`): an account runs five hosted
+  // 46049828800) and its tests run there too, in one leg after the build (`testRunner`): an account runs five hosted
   // macOS jobs at once, and the three hosted legs waited 10-16 minutes for a slot behind the gate's other macOS jobs (run
   // 46419042163). With the M4 off, the hosted legs, which answer at the path the M4 checks out at (release-gate.yml, "Give
   // the checkout the path the macOS archive was built at").
   {
     os: 'macos',
     runner: 'macos-15',
-    buildRunner: 'mixdog-m4-gate',
-    testsOnBuildRunner: true,
+    buildRunner: 'mixdog-m4-build',
+    testRunner: 'mixdog-m4-build',
     nextest: 'mac',
     exe: '',
     maxLegs: 3,
   },
-  // The Windows archive is built on the project's own PC (twenty cores; the hosted runner's four took 24-29 minutes), at
-  // D:\a\mixdog\mixdog, the hosted runner's own checkout path.
+  // Windows builds and tests in one job (release-gate.yml core-tests-windows), which has no legs here (no `maxLegs`): on the
+  // project's own PC (`mixdog-pc`; `mixdog-pc2` stays free for mixdogd-build), with the PC off on the hosted runner. The
+  // hosted runner's four cores took 47 minutes for the build (run 46606774374); an archive handed from a build job to test
+  // jobs cost the PC 12 minutes to pack and 10 to upload (run 46677447914), or 20.8 to download one built elsewhere (run
+  // 46517243897).
   {
     os: 'windows',
     runner: 'windows-2022',
     buildRunner: 'mixdog-pc',
-    testsOnBuildRunner: true,
     nextest: 'windows-tar',
     exe: '.exe',
-    maxLegs: 6,
-    testsPerLeg: 3000,
   },
 ];
 
@@ -318,14 +317,16 @@ const DOCTEST_DIRS = JSON.parse(
 
 // Where the macOS jobs outside the core's matrices run while the project's own Mac is on (GitHub's macOS runners are few: a
 // job waiting for one was cancelled unacquired, run 46456221656, and a release failed for it): the runner that built the
-// archive, for the job that reads it in place (core-pg-macos), and the Mac's two other runners.
-const OWN_MACS = { macos_gate: 'mixdog-m4-gate', macos_side: 'mixdog-m4-build', macos_side2: 'mixdog-m4-build2' };
+// archive, for the job that reads it in place (core-pg-macos), and the Mac's second build runner for the remaining gate jobs.
+// `mixdog-m4-gate` is reserved for signing and packaging, except `core-real (macos)` below.
+const OWN_MACS = { macos_gate: 'mixdog-m4-build', macos_side: 'mixdog-m4-build2' };
 
 // core-real's systems, with the target of the shipped mixdogd the release's call boots (release.yml `mixdogd`).
 const REAL = {
   linux: { runner: 'ubuntu-22.04', unix: true, target: 'x86_64-unknown-linux-gnu' },
-  // On the Mac's runner that builds no arm64 mixdogd (mixdogd-build.yml `own`): the job waits for a release's.
-  macos: { runner: 'macos-15', ownRunner: 'mixdog-m4-build', unix: true, target: 'aarch64-apple-darwin' },
+  // On mixdog-m4-gate (the one gate job allowed there): on mixdog-m4-build2 it could take the runner before release.yml's
+  // aarch64 mixdogd leg and deadlock waiting for its artifact; holding mixdog-m4-gate only delays the iOS archive.
+  macos: { runner: 'macos-15', ownRunner: 'mixdog-m4-gate', unix: true, target: 'aarch64-apple-darwin' },
   windows: { runner: 'windows-2022', unix: false, target: 'x86_64-pc-windows-msvc' },
 };
 function jobMatrices({ scope, tests, entry, mixdogdDev, mixdogdWindows, systems, ownMachines }) {
@@ -335,37 +336,42 @@ function jobMatrices({ scope, tests, entry, mixdogdDev, mixdogdWindows, systems,
   const wantsDaemon = (system) =>
     ((mixdogdDev || entry) && system.os === 'linux') || (mixdogdWindows && system.os === 'windows');
   const mixdogd = SYSTEMS.filter(wantsDaemon).map(
-    ({ maxLegs, testsPerLeg, buildRunner, testsOnBuildRunner, ...system }) => system
+    ({ maxLegs, testsPerLeg, buildRunner, testRunner, daemonRunner, ...system }) => system
   );
   // One test job per system, each needing only its own system's archive.
   const test = {};
   const build = {};
-  for (const { maxLegs, testsPerLeg = TESTS_PER_LEG, buildRunner, testsOnBuildRunner = false, ...system } of SYSTEMS) {
+  for (const { maxLegs, testsPerLeg = TESTS_PER_LEG, buildRunner, testRunner, daemonRunner, ...system } of SYSTEMS) {
     const on = scope !== 'none' && systems.includes(system.os);
-    const own = ownMachines.includes(buildRunner);
+    const buildOwn = Boolean(buildRunner) && ownMachines.includes(buildRunner);
     // One build of the selection per system, on one runner.
-    const runner = own ? buildRunner : system.runner;
+    const runner = buildOwn ? buildRunner : system.runner;
     build[system.os] = on ? [{ os: system.os, runner }] : [];
-    // The machine that built the archive runs every test of it in one leg: it is one runner, so more legs would only queue.
-    const there = own && testsOnBuildRunner;
-    const legs = !on ? 0 : there ? 1 : Math.min(maxLegs, Math.max(1, Math.ceil(tests / testsPerLeg)));
+    // An own test runner runs every test of its system in one leg: it is one runner, so more legs would only queue.
+    const testOwn = Boolean(testRunner) && ownMachines.includes(testRunner);
+    let legs = 0;
+    if (on && maxLegs) legs = testOwn ? 1 : Math.min(maxLegs, Math.max(1, Math.ceil(tests / testsPerLeg)));
     test[system.os] = Array.from({ length: legs }, (_, index) => ({
       ...system,
-      runner: there ? buildRunner : system.runner,
+      runner: testOwn ? testRunner : system.runner,
       part: index + 1,
       of: legs,
     }));
   }
   // When core-build-<os> already takes the project's own machine, keep mixdogd-<os> on the hosted runner so the two jobs run
-  // in parallel instead of queueing behind each other on the one machine.
+  // in parallel instead of queueing behind each other on the one machine. A system that names no `daemonRunner` (Windows)
+  // builds its daemon on the hosted runner always.
   const daemonMatrixFor = (os, wanted) => {
     if (!wanted) return [];
     const system = SYSTEMS.find((entry) => entry.os === os);
-    const archiveOnOwn = build[os].some((entry) => entry.runner === system.buildRunner);
+    const archiveOnOwn = build[os].some((entry) => entry.runner === system.daemonRunner);
     return [
       {
         os: system.os,
-        runner: !archiveOnOwn && ownMachines.includes(system.buildRunner) ? system.buildRunner : system.runner,
+        runner:
+          !archiveOnOwn && system.daemonRunner && ownMachines.includes(system.daemonRunner)
+            ? system.daemonRunner
+            : system.runner,
         exe: system.exe,
       },
     ];
@@ -512,6 +518,8 @@ function storeKey(options) {
  * @param {object} options
  * @param {boolean} [options.all] the full gate: every crate on the three systems, whatever changed (otherwise a push or a pull
  *   request: the crates the change can affect, on Linux)
+ * @param {boolean} [options.shipped] a release commit whose base passed the full gate: no crate is selected, and core-real
+ *   runs on the three systems, on the release's own build
  * @param {string[]} [options.stage] the tracked files (`git ls-files -s`), for the store keys
  * @param {string[]} [options.ownMachines] the project's own runners that are online now (SYSTEMS `buildRunner`): a system
  *   whose machine is among them builds its archive (and its dev daemon when core-build-<os> is not using that machine)
@@ -521,6 +529,7 @@ export function selectCore({
   root,
   changed,
   all = false,
+  shipped = false,
   ownMachines = [],
   mixdogdDev = false,
   mixdogdWindows = false,
@@ -556,7 +565,9 @@ export function selectCore({
     .flatMap((crate) => crate.requiredFeatures.map((feature) => `${crate.name}/${feature}`))
     .join(',');
   const pgProfiles = pgProfilesOf(selected);
-  const [linuxSystem] = SYSTEMS.filter((system) => system.os === 'linux').map(({ maxLegs, buildRunner, ...system }) => system);
+  const [linuxSystem] = SYSTEMS.filter((system) => system.os === 'linux').map(
+    ({ maxLegs, buildRunner, testRunner, daemonRunner, ...system }) => system
+  );
   const pgMatrix = pgProfiles.map((profile) => ({ ...linuxSystem, profile }));
   // The full gate tests on the three systems; a push and a pull request on Linux.
   const systems = all ? SYSTEMS.map((system) => system.os) : ['linux'];
@@ -571,7 +582,7 @@ export function selectCore({
     systems,
     ownMachines,
   });
-  const real = systems.map((os) => {
+  const real = (shipped ? SYSTEMS.map((system) => system.os) : systems).map((os) => {
     const { ownRunner, ...system } = REAL[os];
     return { os, ...system, runner: ownMachines.includes(ownRunner) ? ownRunner : system.runner };
   });
@@ -579,13 +590,11 @@ export function selectCore({
   const lint =
     scope === 'none'
       ? []
-      : // The Mac that runs the macOS tests checks macOS too, one job after another: a hosted macOS runner is not always to be
-        // had, and beside the tests, on the Mac's other runner, the check took the processors a test of live connections
-        // needed (run 46463257833). Linux and Windows are checked on hosted runners: on the PC the check took the runner
-        // the archive build was waiting for (run 46478208640).
-        SYSTEMS.filter((system) => systems.includes(system.os)).map(({ os, runner, buildRunner }) => ({
+      : // macOS lint runs on the M4's second build runner (`mixdog-m4-build2`), never on the archive build's runner
+        // (`mixdog-m4-build`), so it never delays core-build-macos. Linux and Windows are checked on hosted runners.
+        SYSTEMS.filter((system) => systems.includes(system.os)).map(({ os, runner }) => ({
           os,
-          runner: os === 'macos' && ownMachines.includes(buildRunner) ? buildRunner : runner,
+          runner: os === 'macos' && ownMachines.includes(OWN_MACS.macos_side) ? OWN_MACS.macos_side : runner,
         }));
   // The doctest packages (coverage/plan.json rust.doctests) the selection holds.
   const doctests = selected.filter((crate) => DOCTEST_DIRS.includes(crate.dir)).map((crate) => crate.name);
@@ -596,7 +605,6 @@ export function selectCore({
     core_windows: scope !== 'none' && systems.includes('windows'),
     build_matrix_linux: JSON.stringify({ include: build.linux }),
     build_matrix_macos: JSON.stringify({ include: build.macos }),
-    build_matrix_windows: JSON.stringify({ include: build.windows }),
     core_real_matrix: JSON.stringify({ include: real }),
     lint_matrix: JSON.stringify({ include: lint }),
     core_doctests: JSON.stringify(doctests),
@@ -620,10 +628,11 @@ export function selectCore({
     mixdogd_matrix_windows: JSON.stringify({ include: mixdogdWindowsMatrix }),
     test_matrix_linux: JSON.stringify({ include: test.linux }),
     test_matrix_macos: JSON.stringify({ include: test.macos }),
-    test_matrix_windows: JSON.stringify({ include: test.windows }),
     ...Object.fromEntries(
       Object.entries(OWN_MACS).map(([output, runner]) => [output, ownMachines.includes(runner) ? runner : 'macos-15'])
     ),
+    // Where Windows builds and tests (core-tests-windows): the PC while it is on.
+    windows_build: build.windows[0]?.runner ?? SYSTEMS.find((system) => system.os === 'windows').runner,
     ...(stage
       ? {
           store_key_mixdogd_dev: storeKey({ root, crates, stage, packages: STORES.mixdogd_dev }),
@@ -640,6 +649,7 @@ function parseArgs(argv) {
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
     if (arg === '--all') out.all = true;
+    else if (arg === '--shipped') out.shipped = true;
     else if (arg === '--own-machines') out.ownMachines = argv[++i].split(',').filter(Boolean);
     else if (arg === '--changed') out.changed = argv[++i];
     else if (arg === '--mixdogd-dev') out.mixdogdDev = argv[++i] === 'true';
@@ -659,6 +669,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
     root,
     changed,
     all: args.all,
+    shipped: args.shipped,
     ownMachines: args.ownMachines,
     mixdogdDev: args.mixdogdDev,
     mixdogdWindows: args.mixdogdWindows,
@@ -670,7 +681,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
   const { reasons, ...outputs } = result;
   for (const reason of reasons) console.error(`[core-select] ${reason}`);
   console.error(
-    `[core-select] scope ${result.core_scope}: ${result.core_packages || '(every crate)'}; ${result.core_tests} tests, legs ${SYSTEMS.map((system) => `${system.os} ${JSON.parse(result[`test_matrix_${system.os}`]).include.length}`).join(', ')}`
+    `[core-select] scope ${result.core_scope}: ${result.core_packages || '(every crate)'}; ${result.core_tests} tests, legs ${SYSTEMS.filter((system) => system.maxLegs).map((system) => `${system.os} ${JSON.parse(result[`test_matrix_${system.os}`]).include.length}`).join(', ')}`
   );
   for (const [name, value] of Object.entries(outputs)) console.log(`${name}=${value}`);
 }

@@ -16,11 +16,13 @@
 pub mod agents;
 pub mod connection;
 pub mod files;
+mod host;
 pub mod image;
 pub mod login;
 pub mod mcp;
 pub mod mcp_bridge;
 pub mod preset;
+mod quota;
 pub mod registry;
 pub mod routes;
 pub mod rows;

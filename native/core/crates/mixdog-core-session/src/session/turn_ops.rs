@@ -200,6 +200,8 @@ pub trait SideQuestions: Send + Sync {
     async fn has_request(&self, thread: &ThreadId) -> bool;
     /// `beginSideQuestion`: aborts the session's question still in flight.
     fn begin(&self, thread: &ThreadId) -> SideRun;
+    /// A run for a question that takes nobody's place: `None` while the session has one in flight.
+    fn begin_free(&self, thread: &ThreadId) -> Option<SideRun>;
     /// `cancelSideQuestion`: whether a question was in flight.
     fn cancel(&self, thread: &ThreadId) -> bool;
     /// `forgetSideQuestion(sessionId, { cancel })` for `end` ([`SideEnd`]: what of the session's cache warm ends with it).
@@ -403,7 +405,29 @@ fn side_question_prompt(question: &str) -> String {
 /// `askSideQuestion`: the answer text. Rejects with Node's messages.
 pub async fn ask_side_question(side: &dyn SideQuestions, thread: &ThreadId, question: &str, idle: bool) -> Result<String, CoreError> {
     let text = mixdog_js::js_trim(question);
-    if text.is_empty() {
+    validate_side_question(side, thread, text).await?;
+    let run = side.begin(thread);
+    let reply = send_side_question(side, thread, &side_question_prompt(text), idle, run).await?;
+    if reply.tool_call {
+        return Ok(SIDE_QUESTION_TOOL_ATTEMPT.to_owned());
+    }
+    let answer = mixdog_js::js_trim(&reply.content);
+    Ok(if answer.is_empty() { SIDE_QUESTION_EMPTY_ANSWER } else { answer }.to_owned())
+}
+
+/// A question the client asks on its own (`ThreadAskSideParams::background`): `prompt` goes to the fork as written, the
+/// session is never compacted to make room for it, it never takes the side run from a question in flight, and a reply
+/// that is no answer (a tool call, nothing, no run to ask it on) is the empty text instead of words for the user.
+pub async fn ask_in_background(side: &dyn SideQuestions, thread: &ThreadId, prompt: &str) -> Result<String, CoreError> {
+    let text = mixdog_js::js_trim(prompt);
+    validate_side_question(side, thread, text).await?;
+    let Some(run) = side.begin_free(thread) else { return Ok(String::new()) };
+    let reply = send_side_question(side, thread, text, false, run).await?;
+    Ok(if reply.tool_call { String::new() } else { mixdog_js::js_trim(&reply.content).to_owned() })
+}
+
+async fn validate_side_question(side: &dyn SideQuestions, thread: &ThreadId, question: &str) -> Result<(), CoreError> {
+    if question.is_empty() {
         return Err(failure("Side question is empty."));
     }
     if let Some(refusal) = side.refusal(thread).await {
@@ -412,23 +436,20 @@ pub async fn ask_side_question(side: &dyn SideQuestions, thread: &ThreadId, ques
     if !side.has_request(thread).await {
         return Err(failure(SIDE_QUESTION_NO_REQUEST));
     }
-    let run = side.begin(thread);
-    let sent = side.send(thread, &side_question_prompt(text), SIDE_QUESTION_TOOL_STUB, idle, &run.cancel).await;
+    Ok(())
+}
+
+async fn send_side_question(side: &dyn SideQuestions, thread: &ThreadId, prompt: &str, idle: bool, run: SideRun) -> Result<SideReply, CoreError> {
+    let sent = side.send(thread, prompt, SIDE_QUESTION_TOOL_STUB, idle, &run.cancel).await;
     // A cancel that raced the reply wins over it (`if (run.signal.aborted) throw ...`).
     if run.cancel.is_cancelled() || matches!(sent, Err(SideFailure::Aborted)) {
         return Err(failure(SIDE_QUESTION_CANCELED));
     }
-    let reply = match sent {
-        Ok(reply) => reply,
-        Err(SideFailure::Failed(message)) => return Err(failure(&message)),
+    match sent {
+        Ok(reply) => Ok(reply),
+        Err(SideFailure::Failed(message)) => Err(failure(&message)),
         Err(SideFailure::Aborted) => unreachable!("handled above"),
-    };
-    drop(run);
-    if reply.tool_call {
-        return Ok(SIDE_QUESTION_TOOL_ATTEMPT.to_owned());
     }
-    let answer = mixdog_js::js_trim(&reply.content);
-    Ok(if answer.is_empty() { SIDE_QUESTION_EMPTY_ANSWER } else { answer }.to_owned())
 }
 
 /// A refusal as the wire carries it: Node's plain `Error`, its message the whole answer.

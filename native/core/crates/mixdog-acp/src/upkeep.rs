@@ -10,7 +10,6 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use mixdog_core_api::domain::common::AbsPath;
-use mixdog_protocol::ThreadId;
 use mixdog_rt::TaskClass;
 use serde_json::Value;
 use serde_json::json;
@@ -267,7 +266,7 @@ pub(crate) struct Slot {
     pub(crate) running: Option<Running>,
     fault: Option<(Action, String)>,
     /// Sessions being started on the CLI: it is not replaced under them.
-    starting: usize,
+    pub(crate) starting: usize,
     /// What the last check that opened a session learned of the signed-in account.
     pub(crate) account: Account,
     /// The quota reads running on the CLI, by id: the feature's switch and a sign-out end every one.
@@ -333,6 +332,12 @@ impl Slot {
 pub(crate) struct Starting {
     agents: Arc<Agents>,
     preset: String,
+}
+
+impl Starting {
+    pub(crate) fn new(agents: Arc<Agents>, preset: String) -> Self {
+        Self { agents, preset }
+    }
 }
 
 impl Drop for Starting {
@@ -713,16 +718,44 @@ impl Agents {
         }
     }
 
+    /// Reaps any idle standby server when no active session/start blocks an update, then claims the update slot.
+    pub(crate) async fn prepare_update(&self, preset: &AgentPreset, check: u64) -> bool {
+        let blocked = {
+            let slots = lock(&self.slots);
+            slots.get(&preset.id).is_none_or(|slot| slot.starting > 0)
+                || lock(&self.sessions).values().any(|session| session.preset.id == preset.id && !session.connection.exited().is_cancelled())
+                || lock(&self.shared).contains_key(&preset.id)
+                || self.has_active_own_server_of(&preset.id)
+                || self.draining_of(&preset.id)
+                || lock(&self.stops).iter().any(|stop| {
+                    !stop.handle.is_finished()
+                        && stop.preset.as_deref().is_none_or(|id| id == preset.id)
+                        && !stop.owner.as_ref().is_some_and(crate::host::OwnHostOwner::is_standby)
+                })
+        };
+        if blocked {
+            return false;
+        }
+        self.await_standby_stops(&preset.id).await;
+        self.begin_update(preset, check)
+    }
+
     /// Whether the program may be replaced now: no session's agent runs on it, none is being started or waits for the
     /// check to start, no server of it runs, starts or is still ending, and no sign-in runs on it.
+    /// Holds `self.slots` across the usage checks so `standby_program` / `hold_program` cannot acquire+drop `starting`
+    /// while inserting a new `OwnHostSlot::Starting` between `in_use` and `slot.starting == 0`.
     pub(crate) fn begin_update(&self, preset: &AgentPreset, check: u64) -> bool {
-        let in_use = lock(&self.sessions).values().any(|session| session.preset.id == preset.id && !session.connection.exited().is_cancelled())
-            || lock(&self.shared).contains_key(&preset.id)
-            || self.draining_of(&preset.id)
-            || lock(&self.stops).iter().any(|stop| !stop.is_finished());
         let mut slots = lock(&self.slots);
         let Some(slot) = slots.get_mut(&preset.id) else { return false };
-        if in_use || slot.starting > 0 {
+        if slot.starting > 0 {
+            return false;
+        }
+        let in_use = lock(&self.sessions).values().any(|session| session.preset.id == preset.id && !session.connection.exited().is_cancelled())
+            || lock(&self.shared).contains_key(&preset.id)
+            || self.has_own_server_of(&preset.id)
+            || self.draining_of(&preset.id)
+            || lock(&self.stops).iter().any(|stop| !stop.handle.is_finished() && stop.preset.as_deref().is_none_or(|id| id == preset.id));
+        if in_use {
             return false;
         }
         match slot.running.as_mut().filter(|running| running.id == check) {
@@ -754,7 +787,7 @@ impl Agents {
             (Err(Fault::NotFound), None, _) if plan == Plan::Install => {
                 self.set_fault(preset, Some((Action::Install, format!("{} has no installer for this system", preset.label))));
             }
-            (Ok(found), _, Some(update)) if plan != Plan::Look && self.begin_update(preset, check) => {
+            (Ok(found), _, Some(update)) if plan != Plan::Look && self.prepare_update(preset, check).await => {
                 (self.parts.changed)();
                 // A failed update leaves the CLI that was there, which the check goes on with.
                 let updated = succeeded(run_within(&self.parts.processes, Self::plain(&found.program, update, cwd), UPKEEP_LIMIT).await);
@@ -1012,6 +1045,7 @@ impl Agents {
             && self.keep_told(preset, probed, epoch, Some(sign_in)).await
         {
             (self.parts.changed)();
+            self.warm_demanded_standby(preset);
             return;
         }
         {
@@ -1133,6 +1167,7 @@ impl Agents {
             *epoch += 1;
             *epoch
         };
+        self.release_standby(&preset.id);
         self.write_told(preset, None).await;
         if let Some(slot) = lock(&self.slots).get_mut(&preset.id) {
             if let Some(running) = slot.running.take() {
@@ -1265,7 +1300,12 @@ impl Agents {
             // before the first check never started); one found signed out has no account to keep a reading of.
             match event {
                 Some(AccountEvent::Left) => agents.account_left(&preset.id, AccountEvent::Left),
-                Some(event) => agents.tell(&preset.id, event),
+                Some(event) => {
+                    agents.tell(&preset.id, event);
+                    if event == AccountEvent::Askable {
+                        agents.warm_demanded_standby(&preset);
+                    }
+                }
                 None => {}
             }
             let _ = finished.send(true);
@@ -1289,6 +1329,7 @@ impl Agents {
         for preset in &self.parts.presets {
             self.share_check(&mut lock(&self.slots), preset, Plan::Refresh);
         }
+        self.warm_all_demanded_standbys();
         (self.parts.changed)();
     }
 
@@ -1417,10 +1458,16 @@ impl Agents {
         if !self.enabled() {
             return Err("ACP agents are turned off in Settings.".to_owned());
         }
-        // One sign-out of an agent at a time; no session opens on it, and so no server starts for it, until the sign-in's
-        // files are gone.
-        if !lock(&self.signing_out).insert(preset.id.clone()) {
-            return Err(format!("{} is already signing out.", preset.label));
+        // One sign-out of an agent at a time; taken under `shared`'s lock so every concurrent open either fails
+        // `may_open` or is already registered in `shared` / `own_servers` before `stop_preset` reaps them.
+        {
+            let _shared = lock(&self.shared);
+            if self.stopping.load(Ordering::SeqCst) {
+                return Err("ACP agents are stopping.".to_owned());
+            }
+            if !lock(&self.signing_out).insert(preset.id.clone()) {
+                return Err(format!("{} is already signing out.", preset.label));
+            }
         }
         let gate = SigningOut { agents: self.as_ref(), preset: &preset.id };
         // Held against an update of the CLI, as a session's start is.
@@ -1435,27 +1482,32 @@ impl Agents {
             (slot.program.clone().unwrap_or_else(|| Program::at(preset.command.clone())), Starting { agents: self.clone(), preset: preset.id.clone() })
         };
         let Some(cwd) = AbsPath::new(self.parts.probe_cwd.clone()) else { return Err("ACP agents have no folder to start in.".to_owned()) };
-        // A shared server that runs is asked itself, held open for it however its sessions leave it; else a process of
-        // the agent's own, which on such a preset runs in a temporary folder of its own and is closed as the end of its
-        // input closes it.
-        let running = match preset.scope {
+        // A running shared or dedicated server is asked itself, held open for it however its sessions leave it; else a
+        // short-lived process of the agent's own, which on a server-lifecycle preset runs in a temporary folder of its
+        // own and is closed as the end of its input closes it.
+        let running_shared = match preset.scope {
             ProcessScope::Shared => self.lease_shared(&preset.id),
-            ProcessScope::PerSession => None,
+            ProcessScope::PerSession | ProcessScope::PerSessionServer => None,
+        };
+        let running_own = match preset.scope {
+            ProcessScope::PerSessionServer => self.hold_running_own_server(&preset.id),
+            ProcessScope::PerSession | ProcessScope::Shared => None,
         };
         let asked = async {
-            if let Some(held) = &running {
+            if let Some(held) = &running_shared {
                 return held.server().connection.request("logout", json!({})).await.map(drop);
             }
-            let temp = match preset.scope {
-                ProcessScope::Shared => Some(Temp { folder: self.server_temp().await?, files: self.parts.files.clone() }),
-                ProcessScope::PerSession => None,
-            };
-            let graceful = temp.is_some();
-            let (connection, _incoming) = Connection::start_in(self.parts.processes.clone(), launch(preset, &program, cwd), temp).await?;
+            if let Some(held) = &running_own {
+                return held.connection().request("logout", json!({})).await.map(drop);
+            }
+            let host = self.start_logout_server(preset, &program, cwd).await?;
+            let connection = host.connection().clone();
             let mut lines = connection.stderr_lines();
             let link = preset.login.as_ref().and_then(Login::link_line);
             let done = tokio::select! {
                 biased;
+                () = self.stop_token.cancelled() => Err(Fault::Start("ACP agents are stopping".to_owned())),
+                () = host.closing().cancelled() => Err(Fault::Start("ACP agents are stopping".to_owned())),
                 // An agent that asks for a sign-in has none to leave.
                 () = asks_sign_in(&mut lines, link) => Ok(()),
                 () = mixdog_rt::time::sleep(PROBE_LIMIT) => Err(Fault::Start(format!("it did not sign out within {} s", PROBE_LIMIT.as_secs()))),
@@ -1464,32 +1516,26 @@ impl Agents {
                     connection.request("logout", json!({})).await.map(drop)
                 } => done,
             };
-            if graceful {
-                connection.close_gracefully(crate::shared::grace(0)).await;
-            } else {
-                connection.kill();
-            }
+            drop(host);
+            self.await_preset_stops(&preset.id).await;
             done
         };
         asked.await.map_err(|fault: Fault| fault.to_string())?;
         drop(starting);
+        drop(running_own);
         // Nothing a server or a check started before learns of the account left is kept from here.
         self.hand_over(preset, None).await;
         self.account_left(&preset.id, AccountEvent::Left);
-        // The agents that ran under the account hold a session of it no longer. A shared server leaves use before its
-        // sessions leave it, and the files of the sign-in go only once the server asked has exited.
-        if preset.scope == ProcessScope::Shared {
-            self.stop_shared(&preset.id).await;
-        }
-        if let Some(held) = running {
+        // Every opening, running, and already-stopping tree of the old account exits before its credentials go.
+        self.stop_preset(&preset.id).await;
+        if let Some(held) = running_shared {
             held.server().connection.exited().cancelled().await;
-        }
-        let ran: Vec<ThreadId> = lock(&self.sessions).iter().filter(|(_, session)| session.preset.id == preset.id).map(|(thread, _)| thread.clone()).collect();
-        for thread in &ran {
-            self.end_process(thread);
         }
         self.forget_sign_in(preset).await;
         drop(gate);
+        if self.stopping.load(Ordering::SeqCst) {
+            return Ok(());
+        }
         // Whoever signs in next is not the account the agent refused.
         self.answered(preset).await;
         self.look(preset).await;
@@ -1508,12 +1554,20 @@ impl Agents {
                 read.cancel();
             }
         }
+        if event == AccountEvent::Left {
+            self.release_standby(preset_id);
+        }
         self.tell(preset_id, event);
     }
 
     fn tell(&self, preset_id: &str, event: AccountEvent) {
-        if let Some(told) = self.account_changed.get() {
-            told(preset_id, event);
+        let Some(told) = self.account_changed.get() else { return };
+        told(preset_id, event);
+        // The quota a server answers is kept under the preset that asks it there: that reading is of this account too.
+        if event != AccountEvent::Askable {
+            for owner in self.parts.presets.iter().filter(|other| other.usage_server.as_ref().is_some_and(|server| server.preset_id == preset_id)) {
+                told(&owner.id, event);
+            }
         }
     }
 
@@ -1531,6 +1585,15 @@ impl Agents {
                 }
             }
         }
+    }
+
+    /// Whether an agent that reads `preset`'s quota runs a session now: the quota moves only while one does.
+    pub fn usage_in_use(&self, preset: &AgentPreset) -> bool {
+        let Some((source, _, _, _)) = self.usage_command(preset) else { return false };
+        let reads_it = |id: &str| {
+            self.parts.presets.iter().any(|other| other.id == id && self.usage_command(other).is_some_and(|(theirs, _, _, _)| theirs.id == source.id))
+        };
+        lock(&self.sessions).values().any(|session| !session.gone().is_cancelled() && reads_it(&session.preset.id))
     }
 
     /// Whether `preset`'s quota can be read now: the feature is on, the preset (and the CLI preset it reads through,
@@ -1564,11 +1627,17 @@ impl Agents {
         let cwd = AbsPath::new(self.parts.probe_cwd.clone())?;
         let (read, cancel) = (self.next_check.fetch_add(1, Ordering::Relaxed), CancellationToken::new());
         // A run of the CLI is held against an update of it, as a session's start is.
-        let (program, restrict_children, _starting) = {
+        let (program, restrict_children, server, _starting) = {
             let mut slots = lock(&self.slots);
             if source.id != preset.id && !matches!(slots.get(&preset.id).and_then(|slot| slot.readiness.as_ref()), Some(Readiness::Ready { .. })) {
                 return None;
             }
+            // The server that answers the quota itself, where it is ready: asked first, while it serves a session.
+            let server = source.usage_server.as_ref().and_then(|server| {
+                let ready = matches!(slots.get(&server.preset_id).and_then(|slot| slot.readiness.as_ref()), Some(Readiness::Ready { .. }));
+                let preset = self.parts.presets.iter().find(|other| other.id == server.preset_id)?;
+                ready.then_some((preset, server.command.as_str()))
+            });
             let slot = slots.get_mut(&source.id)?;
             if slot.running.is_some() || !matches!(slot.readiness, Some(Readiness::Ready { .. })) {
                 return None;
@@ -1587,8 +1656,17 @@ impl Agents {
             {
                 target.usage_reads.push((read, cancel.clone()));
             }
-            (program, restrict_children, starting)
+            // A read the server answers ends with that server's account as well.
+            if let Some((server, _)) = server
+                && server.id != preset.id
+                && server.id != source.id
+                && let Some(asked) = slots.get_mut(&server.id)
+            {
+                asked.usage_reads.push((read, cancel.clone()));
+            }
+            (program, restrict_children, server, starting)
         };
+        let asked_preset = server.map(|(server, _)| server.id.as_str());
         let mut full_args = program.args;
         full_args.extend(args.iter().cloned());
         let launch = Launch {
@@ -1599,7 +1677,14 @@ impl Agents {
             cwd,
             no_child_processes: restrict_children,
         };
-        let asked = async { command_report(run_to_exit(&self.parts.processes, launch).await) };
+        let asked = async {
+            if let Some((server, command)) = server
+                && let Some(report) = self.asked_report(server, command).await
+            {
+                return Ok(report);
+            }
+            command_report(run_to_exit(&self.parts.processes, launch).await)
+        };
         // An ended read drops the run, which ends the CLI's process.
         let answered = tokio::select! {
             biased;
@@ -1612,13 +1697,10 @@ impl Agents {
         };
         {
             let mut slots = lock(&self.slots);
-            if let Some(slot) = slots.get_mut(&source.id) {
-                slot.usage_reads.retain(|(id, _)| *id != read);
-            }
-            if source.id != preset.id
-                && let Some(slot) = slots.get_mut(&preset.id)
-            {
-                slot.usage_reads.retain(|(id, _)| *id != read);
+            for id in [Some(source.id.as_str()), Some(preset.id.as_str()), asked_preset].into_iter().flatten() {
+                if let Some(slot) = slots.get_mut(id) {
+                    slot.usage_reads.retain(|(id, _)| *id != read);
+                }
             }
         }
         answered

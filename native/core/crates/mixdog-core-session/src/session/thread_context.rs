@@ -9,6 +9,7 @@ use mixdog_agent::compact::pressure::ImageIdentities;
 use mixdog_agent::compact::pressure::Inspections;
 use mixdog_agent::compact::pressure::Route;
 use mixdog_agent::compact::pressure::StatusInput;
+use mixdog_agent::compact::pressure::TextCounter;
 use mixdog_agent::compact::pressure::TranscriptSigner;
 use mixdog_agent::compact::pressure::context_status;
 use mixdog_agent::compact::tool_schema::RequestTools;
@@ -189,7 +190,10 @@ impl LiveContextStatus {
             env: &mixdog_ai::registry::keys::ProcessEnv,
         };
         let annotations_of = |name: &str| snapshot.annotations.get(name).cloned().unwrap_or_default();
-        self.inspections.attach(context_status(&input), &input, &annotations_of, options)
+        let count = mixdog_ai::tokenizer::vocabulary(&snapshot.provider, &snapshot.model)
+            .map(|vocabulary| move |text: &str| mixdog_ai::tokenizer::count(vocabulary, text));
+        let counter = count.as_ref().map(|count| TextCounter { count });
+        self.inspections.attach(context_status(&input), &input, &annotations_of, options, counter.as_ref())
     }
 }
 

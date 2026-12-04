@@ -220,7 +220,7 @@ pub fn picture_result(kept: &KeptImage, prompt: &str, (lane, model): (&str, &str
 pub fn picture_card(kept: &KeptImage, prompt: &str, aspect: Option<&str>, (lane, model): (&str, &str)) -> (String, Value, String) {
     let mut arguments = json!({ "action": "generate", "kind": "image", "prompt": prompt });
     if let Some(aspect) = aspect {
-        arguments["aspect"] = json!(aspect);
+        arguments["options"] = json!({ "aspectRatio": aspect });
     }
     ("media".to_owned(), arguments, picture_result(kept, prompt, (lane, model)))
 }
@@ -270,7 +270,7 @@ impl AgentTool {
             let (prompt, aspect) = self.picture_request();
             let mut arguments = json!({ "action": "generate", "kind": "image", "prompt": prompt });
             if let Some(aspect) = aspect {
-                arguments["aspect"] = json!(aspect);
+                arguments["options"] = json!({ "aspectRatio": aspect });
             }
             return ("media".to_owned(), arguments);
         }
@@ -317,6 +317,33 @@ impl AgentTool {
         }
         let name = format!("{agent}_{}", if self.kind.is_empty() { "tool" } else { &self.kind });
         name.chars().map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '-' { c } else { '_' }).take(64).collect()
+    }
+
+    /// Policy name used when judging an unclassified outside agent call through the session's tool gate:
+    /// file-mutating kinds map to `"edit"`, bare `"execute"` maps to `"shell"`, and any other agent tool uses its
+    /// distinct `<agent>:<tool>` identifier (matching [`Self::grant_key`]) or falls back to [`Self::name`] when
+    /// `tool` is absent.
+    pub fn outside_policy_name(&self, agent: &str) -> String {
+        match self.kind.as_str() {
+            "edit" | "delete" | "move" => "edit".to_owned(),
+            "execute" => "shell".to_owned(),
+            _ if self.is_generate_image() => format!("{agent}:generate_image"),
+            _ if !self.tool.is_empty() => format!("{agent}:{}", self.tool),
+            _ => self.name(agent),
+        }
+    }
+
+    /// Arguments passed to the session gate for an unclassified outside agent call: file-mutating kinds
+    /// (`edit`, `delete`, `move`) expose every reported file path (including ACP `locations`) as `{ "file_path": ... }`
+    /// so path-sensitive hooks enforce their rules uniformly; all other calls pass [`Self::arguments`].
+    pub fn outside_arguments(&self) -> Vec<Value> {
+        if matches!(self.kind.as_str(), "edit" | "delete" | "move") {
+            let files: Vec<Value> = self.files().into_iter().map(|(file, _)| json!({ "file_path": file })).collect();
+            if !files.is_empty() {
+                return files;
+            }
+        }
+        vec![self.arguments()]
     }
 
     /// What an approval of this call for the rest of the session is remembered under, by the policy's own key of an
@@ -413,6 +440,17 @@ pub fn tool_result(iid: ItemId, call: &str, text: String, failed: bool, diff: Op
     let mut message = AgentMessage::tool_text(call, text, if failed { ToolKind::Error } else { ToolKind::Normal });
     message.ui_diff = diff;
     commit(iid, "tool", row_of(&message))
+}
+
+/// Provisional tool row for a user-input call (`ask_user`, `handoff_user`) handed off to a background task: paired in
+/// model history, yet skipped by transcript result projection until the background call amends it with its real result.
+pub fn tool_result_pending(iid: ItemId, call: &str, text: String) -> ItemCommit {
+    let message = AgentMessage::tool_text(call, text, ToolKind::Normal);
+    let mut body = row_of(&message);
+    if let Some(obj) = body.as_object_mut() {
+        obj.insert("meta".into(), json!({ "backgroundPending": true }));
+    }
+    commit(iid, "tool", body)
 }
 
 /// The tool row of a call Mixdog's own pipeline ran: the loop's tool message as it is, with its card diff and timing.

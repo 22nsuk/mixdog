@@ -1,13 +1,17 @@
 import type { ProtocolClient, SessionFold } from '../../../../../packages/protocol-client/src/index.ts';
-import type {
-  DesktopProtocolStatus,
-  DesktopSectionChange,
-  DesktopSectionsSnapshot,
-} from '../../shared/contract-sections.ts';
+import type { DesktopProtocolStatus, DesktopSectionsSnapshot } from '../../shared/contract-sections.ts';
 import { isScopedSectionFeed, SECTION_NAMES } from '../../shared/contract-sections.ts';
 import type { DesktopCoreLink } from '../../shared/contract-sections.ts';
 import { closedLink, linkOfStatus, UP } from './link-state.ts';
-import { scopedSectionChanges, type ScopedFeedRoute } from '../../shared/core-lanes/scoped-sections.ts';
+import {
+  filterScopedRemovals,
+  scopedFeedPush,
+  scopedHeldEntries,
+  scopedNotificationFeedId,
+  scopedRemovalsExcluding,
+  scopedSectionUpdate,
+  type ScopedFeedRoute,
+} from '../../shared/core-lanes/scoped-sections.ts';
 import {
   LOGIN_CANCEL_METHODS,
   LOGIN_START_METHODS,
@@ -43,33 +47,26 @@ const isAbsentFeed = (error: unknown): boolean => {
 /** The core answered the request with a refusal; any other failure (the connection ended first) brought no answer. */
 const isRefusal = (error: unknown): boolean =>
   (error as { detail?: { kind?: unknown } } | null)?.detail?.kind === 'rpc';
-const removalsOf = (route: ScopedFeedRoute): DesktopSectionChange[] =>
-  [...route.held.values()].map(({ section, key }) => ({ section, key, entry: null }));
 const toStatus = (state: string): DesktopProtocolStatus => {
   if (state === 'ready' || state === 'closed') return state;
   return 'reconnecting';
-};
-const notificationFeedId = (notification: {
-  method: string;
-  params?: unknown;
-  feed?: { id: string };
-}): string | undefined => {
-  if (notification.feed?.id !== undefined) return notification.feed.id;
-  const { method, params } = notification;
-  if (
-    (method === 'feed/snapshot' || method === 'feed/closed' || method === 'feed/ended') &&
-    params &&
-    typeof params === 'object' &&
-    typeof (params as { feedId?: unknown }).feedId === 'string'
-  ) {
-    return (params as { feedId: string }).feedId;
-  }
-  return undefined;
 };
 const listenSet = <T>(listeners: Set<T>, listener: T): (() => void) => {
   listeners.add(listener);
   return () => void listeners.delete(listener);
 };
+
+const normalizeDraftProviders = (providers: readonly string[]): string[] => {
+  const unique = new Set<string>();
+  for (const provider of providers) {
+    const trimmed = String(provider || '').trim();
+    if (trimmed) unique.add(trimmed);
+  }
+  return [...unique].sort();
+};
+
+const sameStringList = (a: readonly string[], b: readonly string[]): boolean =>
+  a.length === b.length && a.every((value, index) => value === b[index]);
 
 /** What a window of this connection hears: the scoped-feed notifications (`fs/changed`, `system/ports/updated`, login
  *  updates), the loss of a sign-in feed, the section changes of the scoped feeds it watches (`push`), and optionally
@@ -118,6 +115,7 @@ export type RendererConnection = Pick<
   | 'status'
   | 'snapshot'
   | 'whenSynced'
+  | 'whenAppSnapshot'
   | 'attach'
   | 'call'
   | 'client'
@@ -134,6 +132,7 @@ export type RendererConnection = Pick<
   | 'respond'
   | 'pendingServerRequests'
   | 'noteUserInput'
+  | 'noteDraftProviders'
   | 'close'
 > & {
   watchFeed(window: RendererWindow, feedId: string, options?: { refresh?: boolean }): Promise<{ absent: boolean }>;
@@ -173,8 +172,8 @@ export function createRendererConnection({
   >();
   const loginFeeds = new Map<string, LoginFeedState>();
   // Scoped feeds that carry sections (`media:<jobId>`), by feed id: who watches them and the sections each holds. The
-  // client's store folds no scoped feed, so this connection folds them (scopedSectionChanges) and pushes the changes.
-  const feedWatches = new Map<string, ScopedFeedRoute>();
+  // client's store folds no scoped feed, so this connection folds them (scopedSectionUpdate) and pushes the changes.
+  const feedWatches = new Map<string, ScopedFeedRoute<RendererWindow>>();
   let raw: ProtocolClient<SessionFold> | null = null;
   let client: ConnectionClient | null = null;
   let status: DesktopProtocolStatus = 'reconnecting';
@@ -189,10 +188,23 @@ export function createRendererConnection({
   let newest: Promise<void> | null = null;
   let inflight: Promise<void> | null = null;
   let lastActivityAt = Number.NEGATIVE_INFINITY;
+  let draftProviders: readonly string[] = [];
+  let sentDraftProviders: readonly string[] | null = null;
+  const syncDraftProviders = (target: ConnectionClient): void => {
+    if (status !== 'ready' || target !== client) return;
+    if (sentDraftProviders !== null && sameStringList(sentDraftProviders, draftProviders)) return;
+    if (sentDraftProviders === null && draftProviders.length === 0) return;
+    target.notify('client/draftRoute', { providers: [...draftProviders] });
+    sentDraftProviders = draftProviders;
+  };
   let syncedSettled = true;
   let resolveSynced!: () => void;
   let rejectSynced!: (error: unknown) => void;
   let synced!: Promise<void>;
+  let appSnapshotSettled = true;
+  let resolveAppSnapshot!: (live: ConnectionClient) => void;
+  let rejectAppSnapshot!: (error: unknown) => void;
+  let appSnapshot!: Promise<ConnectionClient>;
 
   const track = (run: Promise<void>): Promise<void> => {
     inflight = run;
@@ -217,7 +229,37 @@ export function createRendererConnection({
     else rejectSynced(error);
     publishState();
   };
+  const pendingAppSnapshot = (): void => {
+    if (!appSnapshotSettled) return;
+    appSnapshotSettled = false;
+    appSnapshot = new Promise<ConnectionClient>((resolve, reject) => {
+      resolveAppSnapshot = resolve;
+      rejectAppSnapshot = reject;
+    });
+    appSnapshot.catch(() => undefined);
+  };
+  const settleAppSnapshot = (live?: ConnectionClient, error?: unknown): void => {
+    if (appSnapshotSettled) return;
+    appSnapshotSettled = true;
+    if (live !== undefined) resolveAppSnapshot(live);
+    else rejectAppSnapshot(error);
+  };
   pendingSync();
+  pendingAppSnapshot();
+
+  const snapshotOf = (live: ConnectionClient | null): DesktopSectionsSnapshot => {
+    if (!live) return { status, link, entries: [] };
+    const { store } = live;
+    // The store folds no scoped feed: what the watched feeds hold is part of the window's state, so a mirror replaced
+    // from this snapshot keeps it (the main connection put it into the replace itself).
+    const held = scopedHeldEntries(feedWatches.values());
+    return {
+      status,
+      link,
+      entries: [...SECTION_NAMES.flatMap((name) => store.sections(name)), ...held],
+      epoch: store.appFeed()?.epoch,
+    };
+  };
 
   const connected = (): ConnectionClient => {
     if (!client) throw new Error('The core connection is not open.');
@@ -304,6 +346,8 @@ export function createRendererConnection({
       );
     }
     for (const [feedId, route] of [...feedWatches]) {
+      route.snapshotApplied = false;
+      for (const window of [...route.windows]) window.push(scopedFeedPush([], { feedId, event: 'reset' }));
       tally.push(
         restored.call('feed/subscribe', { feedId }).then(
           () => {
@@ -329,15 +373,26 @@ export function createRendererConnection({
       note('core-scoped-feeds-restore-settled', { epoch: owner, attempted, ...settled })
     );
   };
-  /** Forgets a feed the core no longer has and removes the sections it held from its watchers. */
+  const otherRoutesFor = (window: RendererWindow, excludeFeedId: string): ScopedFeedRoute<RendererWindow>[] => {
+    const routes: ScopedFeedRoute<RendererWindow>[] = [];
+    for (const [id, route] of feedWatches) {
+      if (id !== excludeFeedId && route.windows.has(window)) routes.push(route);
+    }
+    return routes;
+  };
+  /** Forgets a feed the core no longer has and removes the sections it held from its watchers unless another watched feed holds them. */
   const dropFeed = (feedId: string, skipNotifyWindow?: RendererWindow): void => {
     const route = feedWatches.get(feedId);
     feedWatches.delete(feedId);
     if (!route) return;
-    const changes = removalsOf(route);
     for (const window of [...route.windows]) {
-      if (changes.length) window.push({ kind: 'sections', changes });
-      if (window !== skipNotifyWindow) window.feedLost?.(feedId);
+      const changes = scopedRemovalsExcluding(route, otherRoutesFor(window, feedId));
+      if (window !== skipNotifyWindow) {
+        window.push(scopedFeedPush(changes, { feedId, event: 'absent' }));
+        window.feedLost?.(feedId);
+      } else if (changes.length) {
+        window.push({ kind: 'sections', changes });
+      }
     }
   };
   const watchFeed = async (
@@ -358,12 +413,14 @@ export function createRendererConnection({
     if (known && !refresh) {
       known.windows.add(window);
       const changes = [...known.held.values()].map((entry) => ({ section: entry.section, key: entry.key, entry }));
-      if (changes.length) window.push({ kind: 'sections', changes });
+      if (changes.length || known.snapshotApplied) {
+        window.push(scopedFeedPush(changes, known.snapshotApplied ? { feedId, event: 'snapshot' } : undefined));
+      }
       return { absent: false };
     }
-    const route: ScopedFeedRoute = known
-      ? { windows: new Set([...known.windows, window]), held: known.held }
-      : { windows: new Set([window]), held: new Map() };
+    const route: ScopedFeedRoute<RendererWindow> = known
+      ? { windows: new Set([...known.windows, window]), held: known.held, snapshotApplied: false }
+      : { windows: new Set([window]), held: new Map(), snapshotApplied: false };
     feedWatches.set(feedId, route);
     try {
       await live.call('feed/subscribe', { feedId });
@@ -377,7 +434,7 @@ export function createRendererConnection({
       throw directError(error);
     }
   };
-  const leaveFeed = (window: RendererWindow, feedId: string): ScopedFeedRoute | undefined => {
+  const leaveFeed = (window: RendererWindow, feedId: string): ScopedFeedRoute<RendererWindow> | undefined => {
     const route = feedWatches.get(feedId);
     if (!route?.windows.delete(window)) return undefined;
     if (route.windows.size === 0) {
@@ -404,6 +461,7 @@ export function createRendererConnection({
     unsubscribeStore?.();
     unsubscribeClient = null;
     unsubscribeStore = null;
+    sentDraftProviders = null;
     for (const [flowId, feed] of loginFeeds) loseLoginFeed(flowId, feed);
     const closing = client;
     client = null;
@@ -424,10 +482,21 @@ export function createRendererConnection({
     client = loose;
     everOpened = true;
     status = toStatus(loose.status.state);
+    sentDraftProviders = null;
     const owns = (): boolean => mine === epoch && client === loose;
+    let subscribed = false;
+    let snapshotFolded = false;
     unsubscribeStore = loose.store.subscribe((change) => {
       if (!owns()) return;
       for (const listener of [...storeListeners]) listener(change);
+      if (!owns()) return;
+      if (change.type === 'appSnapshot') {
+        snapshotFolded = true;
+        if (subscribed) settleAppSnapshot(loose);
+      }
+      // A refused restore leaves the client open without the app feed: no snapshot will come.
+      else if (change.type === 'subscription' && change.feedId === 'app' && change.state === 'lost')
+        settleAppSnapshot(undefined, new Error('The app subscription was lost.'));
     });
     unsubscribeClient = loose.on((event) => {
       if (!owns()) return;
@@ -438,8 +507,16 @@ export function createRendererConnection({
         const wasReady = status === 'ready';
         status = next;
         link = linkOfStatus((event as { status: { state: string; attempt?: number; reason?: unknown } }).status);
-        if (next === 'ready' && !wasReady) restoreScopedFeeds(loose);
-        if (next !== 'ready') for (const [flowId, feed] of loginFeeds) loseLoginFeed(flowId, feed);
+        if (next === 'ready' && !wasReady) {
+          restoreScopedFeeds(loose);
+          syncDraftProviders(loose);
+        }
+        if (next !== 'ready') {
+          for (const route of feedWatches.values()) route.snapshotApplied = false;
+          sentDraftProviders = null;
+          for (const [flowId, feed] of loginFeeds) loseLoginFeed(flowId, feed);
+        }
+        if (subscribed && next === 'closed') settleAppSnapshot(undefined, new Error('The core connection is closed.'));
         publishState();
       } else if (event.type === 'notification') {
         const notification = (event as { notification: { method: string; params?: unknown; feed?: { id: string } } })
@@ -449,20 +526,32 @@ export function createRendererConnection({
         const followed = login ? loginFeeds.get(login.flowId) : undefined;
         if (login && followed) followed.state = login.state;
         for (const window of [...windows]) window.notification(method, params);
-        const feedId = notificationFeedId(notification);
+        const feedId = scopedNotificationFeedId(notification);
         const route = feedId === undefined ? undefined : feedWatches.get(feedId);
         if (route && feedId !== undefined) {
           if (method === 'feed/closed' || method === 'feed/ended') {
             dropFeed(feedId);
           } else {
-            const changes = scopedSectionChanges(route, method, params);
-            if (changes.length) for (const window of [...route.windows]) window.push({ kind: 'sections', changes });
+            const { changes, snapshot } = scopedSectionUpdate(route, method, params);
+            if (changes.length || snapshot) {
+              for (const window of [...route.windows]) {
+                const windowChanges = filterScopedRemovals(changes, otherRoutesFor(window, feedId));
+                if (windowChanges.length || snapshot) {
+                  window.push(scopedFeedPush(windowChanges, snapshot ? { feedId, event: 'snapshot' } : undefined));
+                }
+              }
+            }
           }
         }
       }
     });
     await loose.subscribeApp();
-    return mine === epoch;
+    if (!owns()) return false;
+    subscribed = true;
+    syncDraftProviders(loose);
+    if (snapshotFolded) settleAppSnapshot(loose);
+    else if (status === 'closed') settleAppSnapshot(undefined, new Error('The core connection is closed.'));
+    return true;
   };
   /** What a caller superseded by a newer open gets: that open outcome. */
   const supersededBy = async (): Promise<void> => {
@@ -484,16 +573,21 @@ export function createRendererConnection({
       return status;
     },
     whenSynced: () => synced,
+    whenAppSnapshot: () => appSnapshot.then((live) => snapshotOf(live)),
     start() {
       if (client) return Promise.resolve();
       if (inflight) return inflight;
       const mine = ++epoch;
+      pendingAppSnapshot();
       return track(
         (async (): Promise<void> => {
           try {
             await connect(mine);
           } catch (error) {
-            if (mine === epoch) settleSynced(error);
+            if (mine === epoch) {
+              settleSynced(error);
+              settleAppSnapshot(undefined, error);
+            }
             throw error;
           }
           if (mine === epoch) settleSynced();
@@ -510,6 +604,7 @@ export function createRendererConnection({
       const mine = ++epoch;
       note('core-connection-replace', { epoch: mine, status, hadClient: client !== null });
       pendingSync();
+      pendingAppSnapshot();
       const run = (async (): Promise<void> => {
         await release('reconnecting');
         link = UP;
@@ -519,7 +614,10 @@ export function createRendererConnection({
         try {
           await connect(mine);
         } catch (error) {
-          if (mine === epoch) settleSynced(error);
+          if (mine === epoch) {
+            settleSynced(error);
+            settleAppSnapshot(undefined, error);
+          }
           throw error;
         }
         if (mine !== epoch) return;
@@ -533,19 +631,7 @@ export function createRendererConnection({
     onState: (listener) => listenSet(stateListeners, listener),
     onReopening: (listener) => listenSet(reopeningListeners, listener),
     onReplaced: (listener) => listenSet(replacedListeners, listener),
-    snapshot(): DesktopSectionsSnapshot {
-      if (!client) return { status, link, entries: [] };
-      const { store } = client;
-      // The store folds no scoped feed: what the watched feeds hold is part of the window's state, so a mirror replaced
-      // from this snapshot keeps it (the main connection put it into the replace itself).
-      const held = [...feedWatches.values()].flatMap((route) => [...route.held.values()]);
-      return {
-        status,
-        link,
-        entries: [...SECTION_NAMES.flatMap((name) => store.sections(name)), ...held],
-        epoch: store.appFeed()?.epoch,
-      };
-    },
+    snapshot: () => snapshotOf(client),
     attach(window) {
       windows.add(window);
       return () => {
@@ -574,7 +660,7 @@ export function createRendererConnection({
     watchFeed,
     async unwatchFeed(window, feedId) {
       const route = leaveFeed(window, feedId);
-      const changes = route ? removalsOf(route) : [];
+      const changes = route ? scopedRemovalsExcluding(route, otherRoutesFor(window, feedId)) : [];
       if (changes.length) window.push({ kind: 'sections', changes });
     },
     async call(method, params) {
@@ -628,6 +714,10 @@ export function createRendererConnection({
       lastActivityAt = at;
       client.notify('client/activity', { at });
     },
+    noteDraftProviders(providers) {
+      draftProviders = normalizeDraftProviders(providers);
+      if (client && status === 'ready') syncDraftProviders(client);
+    },
     async close() {
       unsubscribeClient?.();
       unsubscribeStore?.();
@@ -641,10 +731,13 @@ export function createRendererConnection({
       stateListeners.clear();
       storeListeners.clear();
       eventListeners.clear();
+      draftProviders = [];
+      sentDraftProviders = null;
       closedByOwner = true;
       epoch += 1;
       newest = null;
       if (!syncedSettled) settleSynced(new Error('The core connection is closed.'));
+      if (!appSnapshotSettled) settleAppSnapshot(undefined, new Error('The core connection is closed.'));
       const closing = client;
       client = null;
       raw = null;

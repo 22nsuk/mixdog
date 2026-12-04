@@ -548,7 +548,7 @@
       ]
     },
     {
-      "id": "windows/core-tests/1of6",
+      "id": "windows/core-tests/1of1",
       "os": "windows",
       "workflow": "release-gate.yml",
       "job": "core-tests-windows",
@@ -556,65 +556,9 @@
         {
           "id": "ci",
           "producer": "nextest"
-        }
-      ]
-    },
-    {
-      "id": "windows/core-tests/2of6",
-      "os": "windows",
-      "workflow": "release-gate.yml",
-      "job": "core-tests-windows",
-      "slots": [
+        },
         {
-          "id": "ci",
-          "producer": "nextest"
-        }
-      ]
-    },
-    {
-      "id": "windows/core-tests/3of6",
-      "os": "windows",
-      "workflow": "release-gate.yml",
-      "job": "core-tests-windows",
-      "slots": [
-        {
-          "id": "ci",
-          "producer": "nextest"
-        }
-      ]
-    },
-    {
-      "id": "windows/core-tests/4of6",
-      "os": "windows",
-      "workflow": "release-gate.yml",
-      "job": "core-tests-windows",
-      "slots": [
-        {
-          "id": "ci",
-          "producer": "nextest"
-        }
-      ]
-    },
-    {
-      "id": "windows/core-tests/5of6",
-      "os": "windows",
-      "workflow": "release-gate.yml",
-      "job": "core-tests-windows",
-      "slots": [
-        {
-          "id": "ci",
-          "producer": "nextest"
-        }
-      ]
-    },
-    {
-      "id": "windows/core-tests/6of6",
-      "os": "windows",
-      "workflow": "release-gate.yml",
-      "job": "core-tests-windows",
-      "slots": [
-        {
-          "id": "ci",
+          "id": "handoff",
           "producer": "nextest"
         }
       ]
@@ -645,18 +589,6 @@
           "id": "entry",
           "producer": "nextest"
         },
-        {
-          "id": "handoff",
-          "producer": "nextest"
-        }
-      ]
-    },
-    {
-      "id": "windows/core-entry/1of1",
-      "os": "windows",
-      "workflow": "release-gate.yml",
-      "job": "core-list-windows",
-      "slots": [
         {
           "id": "handoff",
           "producer": "nextest"
@@ -725,10 +657,23 @@
       "id": "windows/core-list/1of1",
       "os": "windows",
       "workflow": "release-gate.yml",
-      "job": "core-list-windows"
+      "job": "core-tests-windows"
     }
   ],
   "joinLegs": [
+    {
+      "id": "windows/desktop-prepare/1of1",
+      "os": "windows",
+      "workflow": "desktop-package.yml",
+      "job": "prepare",
+      "caller": "release.yml#desktop-windows-prepare",
+      "slots": [
+        {
+          "id": "windows-runtime",
+          "producer": "node"
+        }
+      ]
+    },
     {
       "id": "windows/desktop-package/1of1",
       "os": "windows",
@@ -736,10 +681,6 @@
       "job": "package",
       "caller": "release.yml#desktop-windows",
       "slots": [
-        {
-          "id": "windows-runtime",
-          "producer": "node"
-        },
         {
           "id": "packaged-artifact",
           "producer": "node"
@@ -1510,16 +1451,9 @@
         "name": "windows",
         "os": "windows",
         "listLeg": "windows/core-list/1of1",
-        "testLegs": [
-          "windows/core-tests/1of6#ci",
-          "windows/core-tests/2of6#ci",
-          "windows/core-tests/3of6#ci",
-          "windows/core-tests/4of6#ci",
-          "windows/core-tests/5of6#ci",
-          "windows/core-tests/6of6#ci"
-        ],
+        "testLegs": ["windows/core-tests/1of1#ci"],
         "profileLegs": {
-          "handoff": ["windows/core-entry/1of1#handoff"]
+          "handoff": ["windows/core-tests/1of1#handoff"]
         }
       }
     ],
@@ -1641,11 +1575,9 @@
     "runtime",
     "core-tests-linux",
     "core-tests-macos",
-    "core-tests-windows",
     "core-pg",
     "core-build-linux",
     "core-build-macos",
-    "core-build-windows",
     "mixdogd-linux",
     "mixdogd-windows",
     "core-lint",
@@ -1818,7 +1750,7 @@
     }
   ],
   "wiring": {
-    "fullOutput": "${{ inputs.ref != '' && 'true' || steps.paths.outputs.full }}",
+    "fullOutput": "${{ inputs.ref != '' && steps.proof.outputs.proven != 'true' && 'true' || steps.paths.outputs.full }}",
     "fullCondition": "needs.changes.outputs.full == 'true'",
     "verdictJobs": {
       "release-gate.yml#inventory": {
@@ -1835,7 +1767,7 @@
         "commands": [
           "node scripts/ci/coverage/cli.mjs reconcile --root . --manifest coverage/manifest.json --evidence evidence --rust-lists rust-lists --sha \"$EXPECTED_SHA\" --run-id \"$GITHUB_RUN_ID\" --attempt \"$GITHUB_RUN_ATTEMPT\" --repository \"$GITHUB_REPOSITORY\" --workflow \"$GITHUB_WORKFLOW_REF\""
         ],
-        "digest": "750d5f1f54569eb46a323fdfdf84226d00c49f5e154bfc0d799507f34fd80a11"
+        "digest": "6fbe99644aaafc8b214aa8eabf7dedc36de503ef0ce1e4ea3b1ab928885f1b9c"
       },
       "release.yml#prepared-runtime-join": {
         "if": "",
@@ -2106,6 +2038,36 @@
       "workflow": "release.yml",
       "job": "server-cores",
       "reason": "calls a build workflow that makes run artifacts; no release-visible effect",
+      "owner": "release-engineering"
+    },
+    {
+      "workflow": "release.yml",
+      "job": "desktop-windows-prepare",
+      "reason": "prepares and verifies the Windows runtime and its join receipt into run artifacts with read access only; desktop-windows packages and signs it",
+      "owner": "release-engineering"
+    },
+    {
+      "workflow": "release.yml",
+      "job": "desktop-darwin-arm64-prepare",
+      "reason": "prepares the macOS arm64 runtime into a run artifact with read access only and no signing secrets; desktop-darwin-arm64 packages and signs it",
+      "owner": "release-engineering"
+    },
+    {
+      "workflow": "release.yml",
+      "job": "desktop-darwin-x64-prepare",
+      "reason": "prepares the macOS x64 runtime into a run artifact with read access only and no signing secrets; desktop-darwin-x64 packages and signs it",
+      "owner": "release-engineering"
+    },
+    {
+      "workflow": "release.yml",
+      "job": "desktop-linux-x64-prepare",
+      "reason": "prepares the Linux x64 runtime into a run artifact with read access only; desktop-linux-x64 packages it",
+      "owner": "release-engineering"
+    },
+    {
+      "workflow": "release.yml",
+      "job": "desktop-linux-arm64-prepare",
+      "reason": "prepares the Linux arm64 runtime into a run artifact with read access only; desktop-linux-arm64 packages it",
       "owner": "release-engineering"
     }
   ]

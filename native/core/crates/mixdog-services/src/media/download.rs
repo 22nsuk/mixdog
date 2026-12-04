@@ -33,6 +33,11 @@ impl AdapterError {
         Self { message: message.into(), code: None, status: None, usage: None, resets_at: None, refusal: None }
     }
 
+    pub fn from_http(failure: super::catalog_fetch::HttpFailure) -> Self {
+        let code = failure.code.or_else(|| failure.timed_out.then(|| "MEDIA_TIMEOUT".to_owned()));
+        Self { message: failure.message, code, status: None, usage: None, resets_at: None, refusal: None }
+    }
+
     fn invalid_url() -> Self {
         Self { message: "Invalid URL".to_owned(), code: Some("ERR_INVALID_URL".to_owned()), status: None, usage: None, resets_at: None, refusal: None }
     }
@@ -137,6 +142,27 @@ pub async fn download_public_media(fetch: &dyn PublicFetch, input: &str, limits:
         return read_response_buffer(response.as_mut(), limits, cancel).await;
     }
     Err(failed(format!("{} download redirected too many times", limits.label), 502))
+}
+
+/// A file served by the provider's own API: its bearer goes with the first request only, so a redirect to
+/// where the file is stored never carries it.
+#[allow(clippy::result_large_err, reason = "preserve the canonical media AdapterError payload and existing caller/error contract without API boxing")]
+pub async fn download_bearer_media(
+    fetch: &dyn PublicFetch,
+    input: &str,
+    token: &str,
+    limits: &Limits<'_>,
+    cancel: &CancellationToken,
+) -> Result<Vec<u8>, AdapterError> {
+    let mut response = fetch.get(input, &[("Authorization".to_owned(), format!("Bearer {token}"))], cancel).await?;
+    if let Some(next) = redirect_target(response.as_ref(), input)? {
+        return download_public_media(fetch, &next, limits, cancel).await;
+    }
+    let status = response.status();
+    if !(200..300).contains(&status) {
+        return Err(failed(format!("{} download failed ({status})", limits.label), status));
+    }
+    read_response_buffer(response.as_mut(), limits, cancel).await
 }
 
 /// `downloadGeminiMedia(input, { key, signal, label, maxBytes })`: the key travels in a header and

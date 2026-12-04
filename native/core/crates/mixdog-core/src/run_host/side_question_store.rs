@@ -364,6 +364,16 @@ impl SideQuestions for SideQuestionService {
         SideRun { cancel, end: Box::new(RunEnd { runs: self.runs.clone(), thread: thread.as_str().to_owned(), id }) }
     }
 
+    fn begin_free(&self, thread: &ThreadId) -> Option<SideRun> {
+        let mut runs = self.runs();
+        if runs.contains_key(thread.as_str()) {
+            return None;
+        }
+        let (id, cancel) = (self.seq.fetch_add(1, Ordering::Relaxed), CancellationToken::new());
+        runs.insert(thread.as_str().to_owned(), (id, cancel.clone()));
+        Some(SideRun { cancel, end: Box::new(RunEnd { runs: self.runs.clone(), thread: thread.as_str().to_owned(), id }) })
+    }
+
     fn cancel(&self, thread: &ThreadId) -> bool {
         let run = self.runs().remove(thread.as_str());
         run.map(|(_, cancel)| cancel.cancel()).is_some()
@@ -611,6 +621,28 @@ mod tests {
         let next = Arc::new(Compacts(Arc::new(ColdOnce { cold: true.into(), inner: inner.clone() }), AtomicU64::new(0)));
         let side = service(&store, next.clone());
         let declined = format!("{:?}", ask_side_question(&side, &thread(), "x", false).await.unwrap_err());
+        assert!(declined.contains("Not asked: the transcript's prompt cache expired"), "{declined}");
+        assert_eq!((next.1.load(Ordering::SeqCst), inner.sent.lock().unwrap().len()), (0, 0));
+    }
+
+    /// A question the client asks on its own reaches the fork as written, an empty reply is the empty text and not words
+    /// for the user, and a cold transcript declines it without compacting the idle session.
+    #[tokio::test]
+    async fn a_background_question_is_sent_as_written_and_never_compacts_the_session() {
+        use mixdog_core_session::session::turn_ops::ask_in_background;
+        let store = Arc::new(SideQuestionStore::new());
+        let provider = Recording::new([MockAttempt::Body(b"t: run the tests \ndone\n".to_vec()), MockAttempt::Body(b"done\n".to_vec())]);
+        store.capture(&thread(), request(1), Arc::new(Tagged("a")), material(provider.clone()), false);
+        let side = service(&store, Arc::new(NoNext));
+        assert_eq!(ask_in_background(&side, &thread(), "  guess the next message  ").await.unwrap(), "run the tests");
+        assert_eq!(ask_in_background(&side, &thread(), "guess again").await.unwrap(), "");
+        let asked = format!("{:?}", provider.sent.lock().unwrap()[0].messages.last().unwrap());
+        assert!(asked.contains("guess the next message") && !asked.contains("side-question"), "{asked}");
+
+        let inner = Recording::new([]);
+        let next = Arc::new(Compacts(Arc::new(ColdOnce { cold: true.into(), inner: inner.clone() }), AtomicU64::new(0)));
+        let cold = service(&Arc::new(SideQuestionStore::new()), next.clone());
+        let declined = format!("{:?}", ask_in_background(&cold, &thread(), "guess").await.unwrap_err());
         assert!(declined.contains("Not asked: the transcript's prompt cache expired"), "{declined}");
         assert_eq!((next.1.load(Ordering::SeqCst), inner.sent.lock().unwrap().len()), (0, 0));
     }

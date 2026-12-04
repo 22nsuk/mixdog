@@ -227,8 +227,9 @@ jobs:
 
   # The full-release gate for the exact release commit (release-gate.yml, called with the immutable SHA this run was started for):
   # every lane of the gate on that commit, then the reconciliation of what the tracked source defines with what the lanes executed.
-  # It replaces the source-critical re-runs this workflow used to select from run history; there is no input that says a commit was
-  # already verified. `publish` and every other release sink of this run lists it in `needs` with the default success semantics
+  # A release commit that is its base with the release stamp alone, where that base passed the full gate, is the one case that
+  # runs less: the gate proves both itself (`base` below) and then runs the shipped programs' checks only. No input says a commit
+  # was already verified: the gate reads the commits and the base's run. `publish` and every other release sink of this run lists it in `needs` with the default success semantics
   # (scripts/ci/coverage/wiring.mjs checks that, and the sink list, on every change to a workflow).
   coverage-gate:
     name: full-release-coverage
@@ -239,6 +240,9 @@ jobs:
       actions: read
     with:
       ref: ${{ inputs.ref }}
+      # The deploy's commit, which a push's full gate tested: when it passed and the release commit is it with the release
+      # stamp alone, the gate runs the release's own checks and not every lane again (scripts/ci/gate-proof.mjs).
+      base: ${{ inputs.base }}
       gate: release
       joins: true
     secrets:
@@ -324,9 +328,8 @@ jobs:
   # main/preload/renderer output is platform-neutral. Build it once, cache it
   # by the exact desktop/shared source inputs, then feed the same verified
   # artifact to every native packager instead of running Vite four times.
-  # The packagers `need` this job (and server-cores, the Windows one mixdogd) instead of
-  # polling for their artifacts on a macOS or Windows runner that bills while it
-  # idles; publish and stage-relay need it directly too.
+  # The packagers `need` this job (alongside their prepare job and server-cores,
+  # plus mixdogd on Windows); publish and stage-relay need this job directly too.
   desktop-build:
     name: build-desktop-once
     runs-on: ubuntu-22.04
@@ -511,6 +514,7 @@ jobs:
     timeout-minutes: 20
     permissions:
       contents: write # upload the bundles to the hidden draft release
+      actions: read # the run's mixdogd artifacts
     outputs:
       manifest: ${{ steps.manifest.outputs.manifest }}
     steps:
@@ -530,6 +534,12 @@ jobs:
           path: server-cores-in
       - name: Check every bundle against the manifest, unpacked as the ssh install unpacks it
         run: node apps/desktop/scripts/verify-staged-package.mjs --server-set=server-cores-in
+      # Once for the release, where the bundles are: the packages carry the manifest alone (desktop-package.yml).
+      - uses: ./.github/actions/stage-mixdogd
+        with:
+          pattern: mixdogd-*-{linux-gnu,apple-darwin}
+      - name: Check that each bundle holds the mixdogd this run built for its platform
+        run: node apps/desktop/scripts/stage-core.mjs --servers-only --server-cores=server-cores-in
       - name: Upload the bundles to the hidden draft
         env:
           GH_TOKEN: ${{ github.token }}
@@ -616,7 +626,7 @@ jobs:
       matrix:
         include:
           - { key: linux-arm64, runner: ubuntu-22.04-arm }
-          - { key: darwin-arm64, runner: macos-15 }
+          - { key: darwin-arm64, runner: mixdog-m4-gate }
           - { key: win32-x64, runner: windows-2022 }
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
@@ -626,6 +636,14 @@ jobs:
       - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
         with:
           node-version: "22"
+      - name: Give the check a home of its own (the project's own machine)
+        if: runner.environment == 'self-hosted' && runner.os != 'Windows'
+        shell: bash
+        run: |
+          home="$RUNNER_TEMP/verify-npm-home"
+          rm -rf "$home"
+          mkdir -p "$home"
+          printf 'HOME=%s\nMIXDOG_HOME=%s\n' "$home" "$home/.mixdog" >> "$GITHUB_ENV"
       - name: Require the verified npm artifact ID
         env:
           NPM_ARTIFACT: ${{ needs.pack-npm.outputs.artifact_id }}
@@ -638,22 +656,42 @@ jobs:
           path: npm-package
       - name: Start the launcher from the packed package and the archive of this platform
         run: node scripts/check-npm-packages.mjs --dir npm-package/npm-tarballs --runtime npm-package/npm-runtime --run ${{ matrix.key }}
+      - name: Remove the scratch home
+        if: always() && runner.environment == 'self-hosted' && runner.os != 'Windows'
+        shell: bash
+        run: rm -rf "$RUNNER_TEMP/verify-npm-home"
 
   # Desktop update feed. electron-updater reads latest.yml from the LATEST
   # GitHub release, so a tag without these assets leaves every installed app
   # stranded on its current version ("no update available" forever).
-  # Each packager starts once the common desktop output, the mixdogd builds it
-  # stages and the server set whose manifest it stages exist. The Windows one
-  # takes the Windows build (`mixdogd`, every leg); a Unix one takes only the
-  # four Unix builds, which server-cores waited for and bundled, so it does not
-  # wait for the Windows leg (desktop-package.yml downloads just those).
+  # Each lane splits into a prepare job (needs only what it uses, so runtime
+  # preparation and the Windows join suite run beside mixdogd and server-cores)
+  # and a package job (needs its prepare job, prepare-github-release,
+  # desktop-build, server-cores, and on Windows mixdogd). Prepare hands its
+  # prepared runtime (and Windows join receipt) to package by artifact ID with
+  # digest verification. Calling desktop-package.yml asks statically for
+  # contents: write because its `package` job declares it, while `prepare`
+  # narrows its own token to contents: read and receives no signing secrets.
+  desktop-windows-prepare:
+    needs: [identity]
+    uses: ./.github/workflows/desktop-package.yml
+    permissions:
+      contents: write
+    with:
+      phase: prepare
+      ref: ${{ inputs.ref }}
+      runner: windows-2022
+      platform: win32
+      arch: x64
+
   desktop-windows:
-    needs: [prepare-github-release, desktop-build, mixdogd, server-cores]
+    needs: [prepare-github-release, desktop-build, mixdogd, server-cores, desktop-windows-prepare]
     uses: ./.github/workflows/desktop-package.yml
     permissions:
       contents: write
       actions: read
     with:
+      phase: package
       ref: ${{ inputs.ref }}
       tag: ${{ needs.prepare-github-release.outputs.tag }}
       release_id: ${{ needs.prepare-github-release.outputs.release_id }}
@@ -662,26 +700,42 @@ jobs:
       arch: x64
       artifact_arch: x64
       target: win
+      prepared_runtime_id: ${{ needs.desktop-windows-prepare.outputs.prepared_runtime_id }}
+      windows_runtime_receipt_id: ${{ needs.desktop-windows-prepare.outputs.windows_runtime_receipt_id }}
     secrets:
       AZURE_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
       AZURE_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
       AZURE_CLIENT_SECRET: ${{ secrets.AZURE_CLIENT_SECRET }}
 
+  desktop-darwin-arm64-prepare:
+    needs: [identity]
+    uses: ./.github/workflows/desktop-package.yml
+    permissions:
+      contents: write
+    with:
+      phase: prepare
+      ref: ${{ inputs.ref }}
+      runner: mixdog-m4-gate
+      platform: darwin
+      arch: arm64
+
   desktop-darwin-arm64:
-    needs: [prepare-github-release, desktop-build, server-cores]
+    needs: [prepare-github-release, desktop-build, server-cores, desktop-darwin-arm64-prepare]
     uses: ./.github/workflows/desktop-package.yml
     permissions:
       contents: write
       actions: read
     with:
+      phase: package
       ref: ${{ inputs.ref }}
       tag: ${{ needs.prepare-github-release.outputs.tag }}
       release_id: ${{ needs.prepare-github-release.outputs.release_id }}
-      runner: macos-15
+      runner: mixdog-m4-gate
       platform: darwin
       arch: arm64
       artifact_arch: arm64
       target: mac
+      prepared_runtime_id: ${{ needs.desktop-darwin-arm64-prepare.outputs.prepared_runtime_id }}
     secrets:
       MAC_CERTIFICATE_P12_BASE64: ${{ secrets.MAC_CERTIFICATE_P12_BASE64 }}
       MAC_CERTIFICATE_PASSWORD: ${{ secrets.MAC_CERTIFICATE_PASSWORD }}
@@ -689,21 +743,35 @@ jobs:
       APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
       APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
 
+  desktop-darwin-x64-prepare:
+    needs: [identity]
+    uses: ./.github/workflows/desktop-package.yml
+    permissions:
+      contents: write
+    with:
+      phase: prepare
+      ref: ${{ inputs.ref }}
+      runner: mixdog-m4-gate
+      platform: darwin
+      arch: x64
+
   desktop-darwin-x64:
-    needs: [prepare-github-release, desktop-build, server-cores]
+    needs: [prepare-github-release, desktop-build, server-cores, desktop-darwin-x64-prepare]
     uses: ./.github/workflows/desktop-package.yml
     permissions:
       contents: write
       actions: read
     with:
+      phase: package
       ref: ${{ inputs.ref }}
       tag: ${{ needs.prepare-github-release.outputs.tag }}
       release_id: ${{ needs.prepare-github-release.outputs.release_id }}
-      runner: macos-15-intel
+      runner: mixdog-m4-gate
       platform: darwin
       arch: x64
       artifact_arch: x64
       target: mac
+      prepared_runtime_id: ${{ needs.desktop-darwin-x64-prepare.outputs.prepared_runtime_id }}
     secrets:
       MAC_CERTIFICATE_P12_BASE64: ${{ secrets.MAC_CERTIFICATE_P12_BASE64 }}
       MAC_CERTIFICATE_PASSWORD: ${{ secrets.MAC_CERTIFICATE_PASSWORD }}
@@ -725,13 +793,26 @@ jobs:
     with:
       ref: ${{ inputs.ref }}
 
+  desktop-linux-x64-prepare:
+    needs: [identity, linux-native-tools]
+    uses: ./.github/workflows/desktop-package.yml
+    permissions:
+      contents: write
+    with:
+      phase: prepare
+      ref: ${{ inputs.ref }}
+      runner: ubuntu-22.04
+      platform: linux
+      arch: x64
+
   desktop-linux-x64:
-    needs: [prepare-github-release, linux-native-tools, desktop-build, server-cores]
+    needs: [prepare-github-release, linux-native-tools, desktop-build, server-cores, desktop-linux-x64-prepare]
     uses: ./.github/workflows/desktop-package.yml
     permissions:
       contents: write
       actions: read
     with:
+      phase: package
       ref: ${{ inputs.ref }}
       tag: ${{ needs.prepare-github-release.outputs.tag }}
       release_id: ${{ needs.prepare-github-release.outputs.release_id }}
@@ -740,14 +821,28 @@ jobs:
       arch: x64
       artifact_arch: x86_64
       target: linux
+      prepared_runtime_id: ${{ needs.desktop-linux-x64-prepare.outputs.prepared_runtime_id }}
+
+  desktop-linux-arm64-prepare:
+    needs: [identity, linux-native-tools]
+    uses: ./.github/workflows/desktop-package.yml
+    permissions:
+      contents: write
+    with:
+      phase: prepare
+      ref: ${{ inputs.ref }}
+      runner: ubuntu-22.04-arm
+      platform: linux
+      arch: arm64
 
   desktop-linux-arm64:
-    needs: [prepare-github-release, linux-native-tools, desktop-build, server-cores]
+    needs: [prepare-github-release, linux-native-tools, desktop-build, server-cores, desktop-linux-arm64-prepare]
     uses: ./.github/workflows/desktop-package.yml
     permissions:
       contents: write
       actions: read
     with:
+      phase: package
       ref: ${{ inputs.ref }}
       tag: ${{ needs.prepare-github-release.outputs.tag }}
       release_id: ${{ needs.prepare-github-release.outputs.release_id }}
@@ -756,13 +851,16 @@ jobs:
       arch: arm64
       artifact_arch: arm64
       target: linux
+      prepared_runtime_id: ${{ needs.desktop-linux-arm64-prepare.outputs.prepared_runtime_id }}
 
   # All full Linux checks use the immutable artifacts of the two packagers.
   # Their byte records, not merely the shared source SHA, also gate publication.
   # The x64 root and desktop suites are not repeated here (arm64_tests_only): the
   # gate ran them on this source, and only arm64 is exercised nowhere else.
+  # server-cores already waited for the four Unix mixdogd builds, so this never
+  # waits for the Windows mixdogd leg.
   linux-verify-full:
-    needs: [identity, linux-native-tools, mixdogd, server-cores, desktop-linux-x64, desktop-linux-arm64]
+    needs: [identity, linux-native-tools, server-cores, desktop-linux-x64, desktop-linux-arm64]
     uses: ./.github/workflows/linux-desktop-verify.yml
     permissions:
       contents: read
@@ -1167,7 +1265,7 @@ jobs:
     name: publish-mobile-ios
     needs: [coverage-gate, push-release-refs, publish, mobile-ios]
     if: ${{ !inputs.rehearsal && inputs.mobile_version != '' }}
-    runs-on: macos-15
+    runs-on: mixdog-m4-gate
     timeout-minutes: 45
     permissions:
       contents: read
@@ -1185,12 +1283,39 @@ jobs:
           sparse-checkout: apps/mobile/scripts
           persist-credentials: false
 
+      - name: Prepare runner PATH and keychain search list
+        run: |
+          set -euo pipefail
+          if [ -d /opt/homebrew/bin ]; then
+            echo "/opt/homebrew/bin" >> "$GITHUB_PATH"
+          fi
+          keep=()
+          while IFS= read -r line; do
+            kc="$(printf '%s' "$line" | sed -E 's/^[[:space:]]*"//; s/"[[:space:]]*$//')"
+            if [ -n "$kc" ] && [ -e "$kc" ]; then keep+=("$kc"); fi
+          done < <(security list-keychains -d user)
+          if [ "${#keep[@]}" -gt 0 ]; then
+            security list-keychains -d user -s "${keep[@]}"
+          fi
+
       - name: Select Xcode 26 (App Store Connect requires the iOS 26 SDK)
         run: |
           set -euo pipefail
-          xcode="$(ls -d /Applications/Xcode_26*.app | sort -V | tail -n 1)"
-          sudo xcode-select -s "$xcode/Contents/Developer"
-          xcodebuild -version
+          shopt -s nullglob
+          xcode=""
+          for candidate in /Applications/Xcode.app /Applications/Xcode_26*.app; do
+            [ -d "$candidate/Contents/Developer" ] || continue
+            ver="$(DEVELOPER_DIR="$candidate/Contents/Developer" xcodebuild -version | awk 'NR==1 { print $2 }')"
+            case "$ver" in
+              26.*) xcode="$candidate" ;;
+            esac
+          done
+          if [ -z "$xcode" ]; then
+            echo "::error title=Xcode 26 not found::No Xcode 26.x installation found under /Applications."
+            exit 1
+          fi
+          echo "DEVELOPER_DIR=$xcode/Contents/Developer" >> "$GITHUB_ENV"
+          DEVELOPER_DIR="$xcode/Contents/Developer" xcodebuild -version
 
       - name: Download the iOS archive
         uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
@@ -1236,16 +1361,38 @@ jobs:
             if [ -z "${!name}" ]; then echo "Missing secret $name" >&2; exit 1; fi
           done
           (umask 077; printf '%s' "$IOS_DIST_P12_BASE64" | base64 --decode > "$RUNNER_TEMP/dist.p12")
-          # No --upgrade: the runner's Homebrew cryptography already satisfies
-          # the floor, and pip cannot uninstall a package Homebrew installed.
-          python3 -m pip install --quiet --break-system-packages pyjwt "cryptography>=42"
+          venv="$RUNNER_TEMP/ios-signing-venv"
+          rm -rf "$venv"
+          python3 -m venv --system-site-packages "$venv"
+          if ! "$venv/bin/python" -c 'import jwt, cryptography, sys; sys.exit(0 if int(cryptography.__version__.split(".")[0]) >= 42 else 1)' 2>/dev/null; then
+            rm -rf "$venv"
+            python3 -m venv "$venv"
+            "$venv/bin/pip" install --quiet pyjwt "cryptography>=42"
+          fi
+          echo "IOS_SIGNING_PYTHON=$venv/bin/python" >> "$GITHUB_ENV"
 
       - name: App Store profiles for the distribution certificate
         env:
           APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
           APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
           IOS_DIST_P12_PASSWORD: ${{ secrets.IOS_DIST_P12_PASSWORD }}
-        run: python3 apps/mobile/scripts/ios-ci-signing.py setup
+        run: |
+          set -euo pipefail
+          for dir in \
+            "$HOME/Library/MobileDevice/Provisioning Profiles" \
+            "$HOME/Library/Developer/Xcode/UserData/Provisioning Profiles"; do
+            [ -d "$dir" ] || continue
+            for profile in "$dir"/*.mobileprovision; do
+              [ -f "$profile" ] || continue
+              name="$(security cms -D -i "$profile" 2>/dev/null | plutil -extract Name raw - 2>/dev/null || true)"
+              case "$name" in
+                "Mixdog CI App Store"|"Mixdog CI NotificationService App Store")
+                  rm -f "$profile"
+                  ;;
+              esac
+            done
+          done
+          "$IOS_SIGNING_PYTHON" apps/mobile/scripts/ios-ci-signing.py setup
 
       - name: Signing keychain
         env:
@@ -1253,14 +1400,36 @@ jobs:
         run: |
           set -euo pipefail
           keychain="$RUNNER_TEMP/signing.keychain-db"
+          security delete-keychain "$keychain" 2>/dev/null || true
+          rm -f "$keychain"
           keychain_password="$(uuidgen)"
           security create-keychain -p "$keychain_password" "$keychain"
           security set-keychain-settings -lut 21600 "$keychain"
           security unlock-keychain -p "$keychain_password" "$keychain"
-          security import "$RUNNER_TEMP/dist.p12" -P "$IOS_DIST_P12_PASSWORD" -A -t cert -f pkcs12 -k "$keychain"
+          security import "$RUNNER_TEMP/dist.p12" -P "$IOS_DIST_P12_PASSWORD" -T /usr/bin/codesign -t cert -f pkcs12 -k "$keychain"
+          rm -f "$RUNNER_TEMP/dist.p12"
           security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$keychain_password" "$keychain" > /dev/null
-          security list-keychains -d user -s "$keychain" $(security list-keychains -d user | tr -d '"')
-          security find-identity -v -p codesigning "$keychain"
+          kc_real="$(cd "$(dirname "$keychain")" && pwd -P)/$(basename "$keychain")"
+          keep=("$kc_real")
+          while IFS= read -r line; do
+            kc="$(printf '%s' "$line" | sed -E 's/^[[:space:]]*"//; s/"[[:space:]]*$//')"
+            [ -n "$kc" ] || continue
+            [ "$kc" = "$keychain" ] && continue
+            [ "$kc" = "$kc_real" ] && continue
+            [ -e "$kc" ] || continue
+            keep+=("$kc")
+          done < <(security list-keychains -d user)
+          security list-keychains -d user -s "${keep[@]}"
+          security find-identity -v -p codesigning "$kc_real"
+          identity="$(security find-identity -v -p codesigning "$kc_real" | awk '/"Apple Distribution:/ { print $2; exit }')"
+          if [ -z "$identity" ]; then
+            echo "::error title=Missing Apple Distribution identity::No valid Apple Distribution signing identity found in $kc_real"
+            exit 1
+          fi
+          {
+            echo "SIGNING_KEYCHAIN=$kc_real"
+            echo "SIGNING_IDENTITY=$identity"
+          } >> "$GITHUB_ENV"
 
       - name: Export and upload to TestFlight
         env:
@@ -1277,7 +1446,7 @@ jobs:
             <key>destination</key><string>upload</string>
             <key>teamID</key><string>${DEVELOPMENT_TEAM}</string>
             <key>signingStyle</key><string>manual</string>
-            <key>signingCertificate</key><string>Apple Distribution</string>
+            <key>signingCertificate</key><string>${SIGNING_IDENTITY}</string>
             <key>provisioningProfiles</key>
             <dict>
               <key>io.mixdog.app</key><string>Mixdog CI App Store</string>
@@ -1308,8 +1477,33 @@ jobs:
       - name: Remove signing keychain and .p12
         if: always()
         run: |
-          security delete-keychain "$RUNNER_TEMP/signing.keychain-db" 2>/dev/null || true
-          rm -f "$RUNNER_TEMP/dist.p12"
+          set -euo pipefail
+          keychain="$RUNNER_TEMP/signing.keychain-db"
+          security delete-keychain "$keychain" 2>/dev/null || true
+          rm -f "$keychain" "$RUNNER_TEMP/dist.p12" "$RUNNER_TEMP/ExportOptions.plist"
+          rm -rf "$RUNNER_TEMP/ios-signing-venv" "$RUNNER_TEMP/export" "$RUNNER_TEMP/Mixdog.xcarchive"
+          keep=()
+          while IFS= read -r line; do
+            kc="$(printf '%s' "$line" | sed -E 's/^[[:space:]]*"//; s/"[[:space:]]*$//')"
+            if [ -n "$kc" ] && [ "$kc" != "$keychain" ] && [ -e "$kc" ]; then keep+=("$kc"); fi
+          done < <(security list-keychains -d user)
+          if [ "${#keep[@]}" -gt 0 ]; then
+            security list-keychains -d user -s "${keep[@]}"
+          fi
+          for dir in \
+            "$HOME/Library/MobileDevice/Provisioning Profiles" \
+            "$HOME/Library/Developer/Xcode/UserData/Provisioning Profiles"; do
+            [ -d "$dir" ] || continue
+            for profile in "$dir"/*.mobileprovision; do
+              [ -f "$profile" ] || continue
+              name="$(security cms -D -i "$profile" 2>/dev/null | plutil -extract Name raw - 2>/dev/null || true)"
+              case "$name" in
+                "Mixdog CI App Store"|"Mixdog CI NotificationService App Store")
+                  rm -f "$profile"
+                  ;;
+              esac
+            done
+          done
 
       - name: Remove API key
         if: always()

@@ -16,25 +16,52 @@
 # with a glibc 2.28 sysroot; it sets CARGO_BUILD_TARGET and the target's compiler variables): the programs are the
 # target's, built at the speed of the machine that runs the container.
 set -euo pipefail
-if command -v dnf >/dev/null; then dnf install -y cmake pkgconf-pkg-config; fi
-curl -fsSL -o /tmp/rustup-init.sh https://sh.rustup.rs
-sh /tmp/rustup-init.sh -y --profile minimal --default-toolchain 1.99.1
+toolchain=$(sed -n 's/^[[:space:]]*channel[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' /w/rust-toolchain.toml | head -n 1)
+if [ -z "$toolchain" ]; then
+	echo "could not read toolchain channel from /w/rust-toolchain.toml" >&2
+	exit 1
+fi
 export PATH=$HOME/.cargo/bin:$PATH
+if [ -n "${MIXDOG_PREPARED_TOOLCHAIN:-}" ]; then
+	if [ "$MIXDOG_PREPARED_TOOLCHAIN" != "$toolchain" ]; then
+		echo "prepared image toolchain $MIXDOG_PREPARED_TOOLCHAIN does not match /w/rust-toolchain.toml ($toolchain)" >&2
+		exit 1
+	fi
+	if command -v dnf >/dev/null; then
+		command -v cmake >/dev/null
+		command -v pkg-config >/dev/null
+	fi
+else
+	if command -v dnf >/dev/null; then dnf install -y cmake pkgconf-pkg-config; fi
+	curl -fsSL -o /tmp/rustup-init.sh https://sh.rustup.rs
+	sh /tmp/rustup-init.sh -y --profile minimal --default-toolchain "$toolchain"
+	rm -f /tmp/rustup-init.sh
+fi
+actual_rustc=$(rustc --version | awk '{print $2}')
+if [ "$actual_rustc" != "$toolchain" ]; then
+	echo "container rustc is $actual_rustc, expected $toolchain" >&2
+	exit 1
+fi
 arch=$(uname -m)
 release=/tmp/target/release
 if [ -n "${CARGO_BUILD_TARGET:-}" ]; then
-	rustup target add "$CARGO_BUILD_TARGET"
+	if [ -n "${MIXDOG_PREPARED_TOOLCHAIN:-}" ]; then
+		installed_targets=$(rustup target list --installed)
+		grep -Fxq "$CARGO_BUILD_TARGET" <<<"$installed_targets"
+	else
+		rustup target add "$CARGO_BUILD_TARGET"
+	fi
 	arch=${CARGO_BUILD_TARGET%%-*}
 	release=/tmp/target/$CARGO_BUILD_TARGET/release
 fi
 export RUSTFLAGS="-C link-arg=-Wl,--build-id=sha1"
 export CARGO_TARGET_DIR=/tmp/target
-# The project's own machine mounts a build folder it keeps at /tmp/target and names what that folder was built of (the
-# image, the third-party packages, this script): with another name nothing in it is read again, so it is emptied here,
-# where its files are this user's.
+# The project's own machine mounts a build folder it keeps at /tmp/target and names the container image; empty it only when
+# the image or rustc changes (cargo already rebuilds what Cargo.lock changed).
 if [ -n "${MIXDOG_BUILD_STAMP:-}" ]; then
-	if [ "$(cat /tmp/target/.build-stamp 2>/dev/null)" != "$MIXDOG_BUILD_STAMP" ]; then find /tmp/target -mindepth 1 -delete; fi
-	printf '%s' "$MIXDOG_BUILD_STAMP" >/tmp/target/.build-stamp
+	stamp="$MIXDOG_BUILD_STAMP $(rustc --version)"
+	if [ "$(cat /tmp/target/.build-stamp 2>/dev/null)" != "$stamp" ]; then find /tmp/target -mindepth 1 -delete; fi
+	printf '%s' "$stamp" >/tmp/target/.build-stamp
 fi
 # The prebuilt static libvpx is published per Ubuntu release, which this container is not: the oldest one is named.
 # A symbol it needed past glibc 2.28 would fail the link here.

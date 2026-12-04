@@ -405,6 +405,48 @@ struct Direct {
     local_relay: RelayTally,
     /// The pair selected when the path opened; `None` until it opens.
     selected_at_open: Option<String>,
+    steps: Steps,
+}
+
+/// When an attempt reached each step, in milliseconds from its start, for its close line: the first step with no time
+/// is where an attempt that never carried anything stopped.
+#[derive(Default)]
+struct Steps {
+    /// The offer went out on the relay.
+    offer: Option<u64>,
+    /// The client's answer came back.
+    answer: Option<u64>,
+    /// The client's first candidate came: there is an address to check from here.
+    candidate: Option<u64>,
+    /// ICE found a pair and DTLS completed on it.
+    connected: Option<u64>,
+    /// Both channels opened.
+    open: Option<u64>,
+    /// The validation ping came back and the path took the traffic.
+    promoted: Option<u64>,
+}
+
+impl std::fmt::Display for Steps {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let steps = [
+            ("offer", self.offer),
+            ("answer", self.answer),
+            ("candidate", self.candidate),
+            ("connected", self.connected),
+            ("open", self.open),
+            ("promoted", self.promoted),
+        ];
+        for (index, (name, at)) in steps.into_iter().enumerate() {
+            if index > 0 {
+                f.write_str(",")?;
+            }
+            match at {
+                Some(at) => write!(f, "{name}:{at}")?,
+                None => write!(f, "{name}:-")?,
+            }
+        }
+        Ok(())
+    }
 }
 
 impl Direct {
@@ -1057,7 +1099,23 @@ impl<C: StreamChannel, H: Host> Coordinator<C, H> {
 
     // ---- path changes ---------------------------------------------------------------------------
 
+    /// The live attempt reached a step now.
+    fn reached(&mut self, step: impl FnOnce(&mut Steps) -> &mut Option<u64>) {
+        let at = self.host.now();
+        if let Some(direct) = self.direct.as_mut() {
+            step(&mut direct.steps).get_or_insert(at.saturating_sub(direct.started_at));
+        }
+    }
+
+    /// ICE selected a pair and DTLS completed on it.
+    pub fn peer_connected(&mut self, connection_id: &str) {
+        if self.live(connection_id) {
+            self.reached(|steps| &mut steps.connected);
+        }
+    }
+
     fn promote(&mut self, at: u64) {
+        self.reached(|steps| &mut steps.promoted);
         let Some(direct) = self.direct.as_ref() else { return };
         let lane = direct.lane.clone();
         let _ = self.channel.activate_control_lane(&lane);
@@ -1155,7 +1213,7 @@ impl<C: StreamChannel, H: Host> Coordinator<C, H> {
         self.next_attempt_at = at.max(state.started_at + retry_window(self.direct_failures));
         let tail = detail.filter(|detail| !detail.is_empty()).map(|detail| format!(" detail={detail}")).unwrap_or_default();
         let summary = format!(
-            "{} direct-closed reason={}{tail} generation={} opened={} local={} remote={} local-relay={} selected-at-open={}",
+            "{} direct-closed reason={}{tail} generation={} opened={} local={} remote={} local-relay={} selected-at-open={} steps-ms={}",
             self.label,
             close_reason.wire_name(),
             state.generation,
@@ -1163,7 +1221,8 @@ impl<C: StreamChannel, H: Host> Coordinator<C, H> {
             state.local,
             state.remote,
             state.local_relay,
-            state.selected_at_open.as_deref().unwrap_or("none")
+            state.selected_at_open.as_deref().unwrap_or("none"),
+            state.steps
         );
         if let Some(offer) = self.last_offer.as_mut().filter(|offer| offer.connection_id == state.connection_id) {
             offer.closed_at = Some(at);
@@ -1217,10 +1276,18 @@ impl<C: StreamChannel, H: Host> Coordinator<C, H> {
             return;
         }
         let at = self.host.now();
+        self.reached(|steps| &mut steps.open);
         if let Some(direct) = self.direct.as_mut() {
             direct.open = true;
             direct.relayed = relayed;
-            direct.selected_at_open = Some(selected_at_open(pair.as_ref()));
+            // The peer's end as this side's stack classed it: a `prflx` one was learned from the peer's own check.
+            let remote = pair.as_ref().map_or("unknown", |pair| match pair.remote_type {
+                CandidateType::Host => "host",
+                CandidateType::Srflx => "srflx",
+                CandidateType::Prflx => "prflx",
+                CandidateType::Relay => "relay",
+            });
+            direct.selected_at_open = Some(format!("{} remote-at-open={remote}", selected_at_open(pair.as_ref())));
         }
         if relayed {
             self.turn_allocations += 1;
@@ -1289,6 +1356,7 @@ impl<C: StreamChannel, H: Host> Coordinator<C, H> {
             remote: Tally::default(),
             local_relay: RelayTally::default(),
             selected_at_open: None,
+            steps: Steps::default(),
         });
         self.attempt_started_at = at;
         match self.host.resolve_ice(&connection_id) {
@@ -1359,6 +1427,7 @@ impl<C: StreamChannel, H: Host> Coordinator<C, H> {
         self.previous_offer = self.last_offer.take();
         self.last_offer = Some(OfferRef { connection_id: connection_id.to_owned(), generation, closed_at: None });
         self.send_control(&offer.to_json(), &Carrier::Relay);
+        self.reached(|steps| &mut steps.offer);
         if self.offer_first {
             self.jobs.push_back(Job::OfferOut);
         }
@@ -1403,6 +1472,9 @@ impl<C: StreamChannel, H: Host> Coordinator<C, H> {
         let matches = self.direct.as_ref().is_some_and(|direct| direct.connection_id == at_ref.connection_id && direct.generation == at_ref.generation);
         match signal {
             Signal::Answer { sdp, fingerprints, .. } => {
+                if matches {
+                    self.reached(|steps| &mut steps.answer);
+                }
                 if matches && self.direct.as_ref().is_some_and(|direct| direct.peer) {
                     match self.host.peer_answer(&at_ref.connection_id, &sdp, &fingerprints) {
                         Settle::Now(Err(())) => self.jobs.push_back(Job::AnswerFailed { connection_id: at_ref.connection_id.clone() }),
@@ -1413,6 +1485,9 @@ impl<C: StreamChannel, H: Host> Coordinator<C, H> {
             Signal::Candidate { candidate, .. } => {
                 if matches && let Some(direct) = self.direct.as_mut() {
                     direct.remote.add(&candidate);
+                }
+                if matches && candidate.is_some() {
+                    self.reached(|steps| &mut steps.candidate);
                 }
                 if matches && self.direct.as_ref().is_some_and(|direct| direct.peer) {
                     let _ = self.host.peer_candidate(&at_ref.connection_id, &candidate);

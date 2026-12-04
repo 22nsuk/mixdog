@@ -5,6 +5,60 @@ la section Unreleased est vide, et l'estampille avec la version publiée.
 
 ## Unreleased
 
+## v1.5.3 - 2026-12-03
+
+Cette version ajoute le connecteur Dreamina, enrichit Studio avec l'édition d'images et de vidéos, ajoute la citation de réponses avec une discussion parallèle et les suggestions de message suivant, et rafraîchit l'interface mobile aux côtés de l'isolation d'Antigravity, du compactage et de la fiabilité des médias.
+
+### Nouvelles fonctionnalités
+
+- **Studio et outil média enrichis** — Ajout de l'édition d'images et de vidéos, de vues Studio scindées et de tableaux galerie, de la progression en direct conservée après redémarrage et d'actions correspondantes dans l'outil `media`.
+- **Connecteur Dreamina** — Ajout de Dreamina dans Extensions › Connecteurs pour générer et modifier des images, des vidéos et de l'audio dans Studio et avec l'outil `media`.
+- **Citation et discussion parallèle** — Ajout d'un menu de sélection sur les réponses pour citer des passages sous forme de blocs supprimables ou poser des questions complémentaires dans une discussion parallèle `/btw` (#346).
+- **Suggestions de message suivant** — Ajout d'une suggestion facultative dans la zone de message après les réponses sous Réglages › Affichage › Conversation, à accepter avec Tab ou la flèche droite (#443).
+- **Webhooks Telegram** — Ajout d'un type de webhook `telegram` qui vérifie lui-même son en-tête `X-Telegram-Bot-Api-Secret-Token` sans exposer le secret aux exécutions (#464).
+- **Collage d'images depuis le presse-papiers sur Android** — Ajout du collage d'images depuis le presse-papiers via le clavier Android et le menu d'ajout de la zone de message.
+
+### Modifications
+
+- Modification des menus mobiles, des Réglages, des écrans de commandes et de Studio pour utiliser des feuilles inférieures, une navigation dans les Réglages à deux niveaux, des palettes en plein écran et des mises en page respectant les zones sûres.
+- Modification des conversations reprises pour qu'elles démarrent leur premier tour sans attendre la connexion des serveurs MCP ; les appels vers des serveurs en cours de connexion attendent et réessaient proprement.
+- Modification des sessions Antigravity pour les exécuter dans des processus serveur isolés et préchauffer un unique serveur de réserve pour les nouvelles tâches, réduisant les temps d'attente au démarrage et les processus résiduels.
+- Modification de la dictée vocale pour utiliser le dossier, les fichiers et les termes récents de la session comme contexte, tout en filtrant les bruits hors parole et les boucles répétitives.
+- Modification des fichiers locaux trop volumineux pour qu'ils soient joints par leur chemin afin que l'IA puisse les lire directement sur le disque au lieu d'échouer avec une erreur de taille (#463).
+- Modification du décompte de tokens GPT dans la vue Contexte pour utiliser le vocabulaire publié du tokenizer et l'afficher sous forme d'un seul total combiné.
+- Ajout des champs actifs `provider` et `model` de la session aux charges utiles du hook `PreToolUse` (#332).
+- Ajustement des mises en page bureau, des Réglages, des boîtes de dialogue, de l'éditeur d'itinéraires, des menus de modèles de Studio et des traductions en 11 langues pour des écrans étroits plus nets et des avis plus clairs.
+
+### Corrections de bugs
+
+- Correction des importations de mots de passe et de cookies depuis Chrome 157+ sous Windows qui échouaient avec une seule erreur générique d'élévation, en mettant à jour le programme auxiliaire et en séparant les messages d'échec d'élévation (#468).
+- Correction des approbations du navigateur qui apparaissaient aussi en double sous forme de carte d'outil `approval requested by hook`, et des approbations ACP externes qui perdaient leur nom d'agent ou leurs règles de consentement uniquement persistantes.
+- Correction des vérifications de quota Antigravity qui lançaient des processus CLI en arrière-plan à l'état inactif ; l'utilisation n'interroge désormais le serveur officiel en cours d'exécution que lorsqu'une session est active (#461).
+- Correction du compactage ACP qui abandonnait des sessions ou perdait des résultats d'outils en cas d'échec ; les résumés sont désormais enregistrés de manière atomique et conservent des résultats d'outils plus complets.
+- Correction de la génération d'images Gemini et des téléchargements de médias qui échouaient avec des erreurs HTTP/2 et des messages `fetch failed` peu clairs.
+- Correction des compétences sans déclencheur `when_to_use` qui omettaient leur description et suppression de la limite d'affichage à 80 compétences (#459).
+- Correction de la liste des modèles ChatGPT qui prenait du retard sur les modèles nouvellement publiés.
+- Correction de la transcription qui sautait lors du glissement de la barre de défilement ou de la sélection de texte, et s'affichait brièvement au-dessus d'un espace vide lors du retour à une session.
+- Correction du défilement des transcriptions contenant des tableaux qui faisait croître continuellement la mémoire de la page sur le bureau.
+- Correction des fenêtres qui ne répondent plus ou des moteurs de rendu arrêtés par le système qui restaient vides, en proposant de recharger et en ajoutant une action de rechargement de l'interface dans la zone de notification.
+- Correction des pages de visualisation qui restaient masquées en attendant votre saisie et des images insérées par script qui ne se chargeaient pas dans l'application sur téléphone.
+- Correction des Réglages sur téléphone qui piégeaient le focus clavier au lieu de revenir proprement en arrière en appuyant sur Échap.
+- Correction du démarrage de la mémoire sous Windows qui se figeait pendant plusieurs minutes lorsque le système d'exploitation réserve des ports dans la plage d'analyse.
+- Correction des balises `<br>` issues d'une réponse de modèle qui se retrouvaient littéralement dans les titres de session générés.
+- Correction des sessions placées sous Action requise ou En cours qui ne pouvaient pas être glissées vers Favoris ou des dossiers de projet dans la barre latérale.
+- Correction du sélecteur de modèles qui s'ouvrait avec le modèle sélectionné hors de la vue et du clic central qui faisait défiler la liste.
+- Correction des aperçus de fichiers modifiés par un agent en dehors du dossier du projet qui ne s'ouvraient pas, et déplacement des avis de fichier manquant et d'échec d'aperçu à côté du panneau.
+- Correction de l'indicateur de saisie dans les discussions de bot qui ne suivait pas la dernière réponse du tour.
+- Correction des agents en cours de finalisation qui affichaient brièvement un état `unknown` avant de se stabiliser.
+- Correction des boutons d'icône mobiles conservant une surbrillance de survol bloquée, du bouton `+` du tiroir tronqué sur les téléphones étroits et des lignes des Réglages qui ne passaient pas à la ligne.
+- Correction de la palette de commandes tronquée sous les fenêtres de bureau étroites et suppression du bouton d'actualisation en double au-dessus des comptes Antigravity ACP connectés.
+- Correction des dépassements du budget de pièces jointes qui supprimaient trop de pièces jointes antérieures au lieu de les réduire proprement par référence.
+- Correction d'une liste Mes compétences vide qui répétait le bouton d'ajout au lieu d'afficher un message d'état vide.
+- Correction des questions et transferts Antigravity qui duraient longtemps et semblaient avoir déjà reçu une réponse ; la carte reste désormais ouverte jusqu'à ce que vous répondiez.
+- Correction des sessions de codage classiques qui demandaient une approbation pour chaque appel d'outil Antigravity non classifié.
+
+## v1.5.2 - 2026-12-01
+
 Cette version partage l'ordre de la barre latérale Sessions entre le bureau et le téléphone, et corrige la vue d'écran sur le téléphone, la connexion à un connecteur ainsi qu'une liste d'agents vide.
 
 ### Modifications
@@ -18,6 +72,15 @@ Cette version partage l'ordre de la barre latérale Sessions entre le bureau et 
 - Correction de la liste Agents dans Workflows qui restait vide lorsque les instructions des agents étaient longues (#446).
 - Correction de la suppression d'une puce de pièce jointe qui réduisait les espaces consécutifs dans le message en cours de saisie (#447, merci à @22nsuk).
 - Correction d'une réponse OpenAI interrompue lorsqu'elle commençait juste avant la limite de 60 minutes de la connexion (#449).
+- Correction de `/resume` dans le terminal qui n'ouvrait pas la conversation choisie, et de la fermeture du terminal qui prenait plus de 2,5 secondes (#452).
+- Correction des options de la barre Utilisation, telles que le pourcentage et le nombre d'emplacements, qui revenaient à leurs valeurs par défaut après le redémarrage de l'application de bureau (#451).
+- Correction de toutes les recherches web qui échouaient lorsqu'elles étaient redirigées vers Antigravity (#453).
+- Correction d'Antigravity qui affichait « Aucun modèle » pour un compte Google ne disposant que de modèles Gemini (#454).
+- Correction des modèles de l'API OpenAI tels que GPT-6.2 Sol et GPT-6.2 Astra qui manquaient dans la liste des modèles (#457).
+- Correction d'un message envoyé depuis le téléphone qui n'était pas remis avant votre retour dans l'application si vous la quittiez juste après l'envoi (#427).
+- Correction de la branche affichée pour un projet sur un Mac qui restait sur l'ancienne après deux changements de branche très rapprochés.
+- Correction du bouton du microphone qui disparaissait de la zone de message, sur le bureau et le téléphone, après une mise à jour pour ceux qui avaient installé la transcription vocale auparavant.
+- Correction des modifications d'un tour qui affichaient une erreur au lieu du diff pour un fichier modifié en dehors du dossier du projet.
 - Correction d'un Mac qui se figeait pendant des dizaines de secondes lorsque plusieurs documents Office étaient convertis ou prévisualisés en même temps.
 - Correction de l'état de l'outil en cours d'exécution qui perdait ce qu'un outil avait signalé au démarrage de l'appel d'outil suivant.
 - Correction de l'application iOS qui n'avait pas été mise à jour avec 1.5.1 ; le build TestFlight correspond désormais à l'application Android.

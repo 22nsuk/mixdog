@@ -351,6 +351,18 @@ fn open_mdns_socket(config: &PeerConfig) -> std::io::Result<std::net::UdpSocket>
     let _ = config;
     rtc::mdns::MulticastSocket::new().into_std()
 }
+/// How often the agent looks at its pairs while it connects: it checks the ones still unanswered and nominates the best
+/// answered one. 50 ms is RFC 8445's interval between checks (§14.2); the stack's own tick is 200 ms.
+const ICE_CHECK_INTERVAL: Duration = Duration::from_millis(50);
+/// Checks of one pair before it is given up: the stack's own 1.4 s of trying (7 checks of 200 ms) at this tick.
+const ICE_BINDING_REQUESTS: u16 = 28;
+/// A pair is nominated once it answered, whatever kind the phone's address is. The stack holds a pair whose remote
+/// address it learned from the phone's own check (before the phone's candidate arrived over the relay) for a second
+/// from the answer, and one through the phone's NAT for half a second, in case a better kind answers; the relay
+/// carries the session meanwhile. A relayed (TURN) pair keeps its two seconds: it runs through the relay's host and
+/// buys nothing over it.
+const ICE_REFLEXIVE_ACCEPTANCE_WAIT: Duration = Duration::ZERO;
+
 async fn build(
     config: &PeerConfig,
     media: Option<MediaSetup>,
@@ -371,7 +383,12 @@ async fn build(
     let policy = if config.hooks.relay_only { RTCIceTransportPolicy::Relay } else { policy };
     let rtc_config =
         RTCConfigurationBuilder::new().with_ice_servers(ice_servers).with_ice_transport_policy(policy).with_bundle_policy(RTCBundlePolicy::MaxBundle).build();
-    let settings = SettingEngineBuilder::new().with_include_loopback_candidate(config.include_loopback).with_multicast_dns_mode(mdns);
+    let settings = SettingEngineBuilder::new()
+        .with_include_loopback_candidate(config.include_loopback)
+        .with_multicast_dns_mode(mdns)
+        .with_ice_connection_attempts(Some(ICE_CHECK_INTERVAL), Some(ICE_BINDING_REQUESTS))
+        .with_srflx_acceptance_min_wait(Some(ICE_REFLEXIVE_ACCEPTANCE_WAIT))
+        .with_prflx_acceptance_min_wait(Some(ICE_REFLEXIVE_ACCEPTANCE_WAIT));
     #[cfg(test)]
     let settings = if let Some((disconnected, failed, keepalive)) = config.hooks.ice_timeouts {
         settings.with_ice_timeouts(disconnected, failed, keepalive)
@@ -399,8 +416,8 @@ async fn build(
         builder = builder.with_turn_reliable_transaction_timeout(timeout);
     }
     #[cfg(test)]
-    if let Some(gate) = &config.hooks.turn_udp_timeout_gate {
-        builder = builder.with_turn_udp_timeout_gate(Arc::clone(gate));
+    if let Some(gate) = &config.hooks.turn_timeout_gate {
+        builder = builder.with_turn_timeout_gate(Arc::clone(gate));
     }
     #[cfg(test)]
     if let Some(tx) = &config.hooks.turn_gatherer_finished {

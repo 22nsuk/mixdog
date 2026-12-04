@@ -5,6 +5,60 @@ the Unreleased section is empty, and stamps it with the released version.
 
 ## Unreleased
 
+## v1.5.3 - 2026-12-03
+
+This release adds the Dreamina connector, expands Studio with image and video editing, adds reply quoting with side chat and next-message suggestions, and refreshes mobile UI alongside Antigravity isolation, compaction, and media reliability.
+
+### New features
+
+- **Expanded Studio and media tool** — Added image and video editing, split Studio views and gallery boards, live progress across restarts, and matching `media` tool actions.
+- **Dreamina connector** — Added Dreamina under Extensions › Connectors to generate and edit images, videos, and audio in Studio and the `media` tool.
+- **Quote and side chat** — Added a reply selection menu to quote passages as removable blocks or ask follow-up questions in a `/btw` side chat (#346).
+- **Next-message suggestions** — Added an optional composer suggestion after replies under Settings › Display › Conversation, accepted with Tab or the right arrow (#443).
+- **Telegram webhooks** — Added a `telegram` webhook type that verifies its own `X-Telegram-Bot-Api-Secret-Token` header without exposing the secret to runs (#464).
+- **Android clipboard image paste** — Added pasting images from the clipboard via the Android keyboard and the composer's add menu.
+
+### Changes
+
+- Changed mobile menus, Settings, command screens, and Studio to use bottom sheets, two-level Settings drill-down, full-screen palettes, and safe-area layouts.
+- Changed resumed conversations to start their first turn without waiting for MCP servers to connect; calls to connecting servers wait and retry cleanly.
+- Changed Antigravity sessions to run in isolated server processes and prewarm a single standby server for new tasks, cutting startup waits and leftover processes.
+- Changed voice dictation to use the session's folder, files, and recent terms as context while filtering out non-speech noise and repeated loops.
+- Changed oversized local files to attach by path so the AI can read them directly from disk instead of failing with a size error (#463).
+- Changed GPT token counts in the Context view to use the published tokenizer vocabulary and display as a single combined count.
+- Added the session's live `provider` and `model` fields to `PreToolUse` hook payloads (#332).
+- Adjusted desktop layouts, Settings, dialogs, the route editor, Studio model menus, and 11-locale translations for cleaner narrow screens and clearer notices.
+
+### Bug fixes
+
+- Fixed Windows Chrome 157+ password and cookie imports failing with a single generic elevation error by updating the helper and separating elevation failure messages (#468).
+- Fixed browser approvals also appearing as a duplicate `approval requested by hook` tool card, and external ACP approvals losing their agent name or lasting-only consent rules.
+- Fixed Antigravity quota checks launching background CLI processes while idle; usage now queries the running official server only while a session is active (#461).
+- Fixed ACP compaction dropping sessions or losing tool findings on failure; summaries now save atomically and keep fuller tool results.
+- Fixed Gemini image generation and media downloads failing with HTTP/2 errors and unclear `fetch failed` messages.
+- Fixed skills without a `when_to_use` trigger omitting their description and removed the 80-skill listing cap (#459).
+- Fixed the ChatGPT model list falling behind newly released models.
+- Fixed the transcript jumping while dragging the scrollbar or selecting text, and briefly painting above an empty gap when switching back to a session.
+- Fixed scrolling transcripts with tables steadily growing page memory on desktop.
+- Fixed unresponsive windows or system-ended renderers staying blank by prompting to reload and adding an interface reload action to the system tray.
+- Fixed visualize pages staying hidden while waiting for your input and script-inserted images failing to load on the phone app.
+- Fixed phone Settings trapping keyboard focus instead of stepping back cleanly when pressing Escape.
+- Fixed Windows memory startup stalling for minutes when the OS reserves ports in the scan range.
+- Fixed `<br>` tags from a model reply ending up verbatim in generated session titles.
+- Fixed sessions under Needs you or Working not being draggable to Favorites or project folders in the sidebar.
+- Fixed the model picker opening with the selected model scrolled out of view and middle-clicking panning the list.
+- Fixed previews for agent-edited files outside the project folder failing to open, and moved missing-file and failed-preview notices beside the panel.
+- Fixed the typing indicator in bot chats not following the turn's last reply.
+- Fixed finishing agents briefly showing an `unknown` status before settling.
+- Fixed mobile icon buttons keeping a stuck hover highlight, the drawer `+` button clipping on narrow phones, and Settings rows failing to wrap.
+- Fixed the command palette clipping below narrow desktop windows and removed the duplicate refresh button above connected Antigravity ACP accounts.
+- Fixed attachment budget overruns trimming too many earlier attachments instead of referencing them down cleanly.
+- Fixed an empty My skills list repeating the add button instead of showing an empty-state message.
+- Fixed Antigravity questions and handoffs that ran long looking answered; the card now stays open until you answer.
+- Fixed regular coding sessions asking for approval on every unclassified Antigravity tool call.
+
+## v1.5.2 - 2026-12-01
+
 This release shares the Sessions sidebar order between the desktop and the phone and fixes the phone screen view, a connector sign-in and an empty agent list.
 
 ### Changes
@@ -18,6 +72,15 @@ This release shares the Sessions sidebar order between the desktop and the phone
 - Fixed the Agents list under Workflows being empty when the agents' instructions were long (#446).
 - Fixed removing an attachment chip collapsing repeated spaces in the message being typed (#447, thanks @22nsuk).
 - Fixed an OpenAI answer being cut off when it started just before the connection's 60-minute limit (#449).
+- Fixed `/resume` in the terminal not opening the chosen chat, and quitting the terminal taking more than 2.5 seconds (#452).
+- Fixed the Usage rail options, such as the percentage and the number of slots, resetting to their defaults after the desktop app was restarted (#451).
+- Fixed every web search failing when routed to Antigravity (#453).
+- Fixed Antigravity showing "No models" for a Google account that has Gemini models only (#454).
+- Fixed OpenAI API models such as GPT-6.2 Sol and GPT-6.2 Astra missing from the model list (#457).
+- Fixed a message sent from the phone not being delivered until you returned to the app if you left right after sending (#427).
+- Fixed the branch shown for a project on a Mac staying on the old one after switching branches twice in quick succession.
+- Fixed the microphone button disappearing from the message box, on the desktop and the phone, after an update for those who had installed voice transcription earlier.
+- Fixed a turn's changes showing an error instead of the diff for a file edited outside the project folder.
 - Fixed a Mac freezing for tens of seconds when several Office documents were converted or previewed at once.
 - Fixed the running-tool status losing what a tool had reported when the next tool call started.
 - Fixed the iOS app not being updated with 1.5.1; the TestFlight build now matches the Android app.

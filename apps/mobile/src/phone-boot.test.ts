@@ -502,6 +502,73 @@ test('going to background or screen lock suspends cleanly at once without a 30 s
   }
 });
 
+async function bootInstalledPhone() {
+  page.navigator = { userAgent: 'Mozilla/5.0 (Linux; Android 14) MixdogApp/1.5.0' };
+  const { bootPhone } = await import('./phone-boot.ts');
+  const identity = await generateRelayE2EEServerIdentity();
+  const far = readyRelaySocket(identity);
+  const ctx = makeCtx(identity);
+  const boot = bootPhone(ctx, {
+    version: conformanceOptions.clientInfo.version,
+    createSocket: () => {
+      far.start();
+      return far.ws;
+    },
+    suspendApplies: () => true,
+    visualizePanels: () => [],
+    random: () => 0.5,
+    updateRequired() {},
+  });
+  await boot.synced();
+  return { boot, ctx, far };
+}
+
+test('an installed app sent to the background with a send still out suspends when that send is over', async () => {
+  resetPage();
+  const { boot, ctx, far } = await bootInstalledPhone();
+  try {
+    const send = new AbortController();
+    boot.sendLink().pending?.(send.signal);
+    doc.visibilityState = 'hidden';
+    emit(windowListeners, NATIVE_BACKGROUND_EVENT);
+    emit(documentListeners, 'visibilitychange');
+    await new Promise((r) => setTimeout(r, 15));
+    assert.equal(ctx.backgroundSuspended, false, 'the send holds the suspension');
+    assert.deepEqual(far.closes, [], 'the socket stays open for the send');
+
+    send.abort();
+    await new Promise((r) => setTimeout(r, 15));
+    assert.equal(ctx.backgroundSuspended, true);
+    assert.deepEqual(far.closes, [[1000, 'background']]);
+  } finally {
+    boot.resetPairing();
+    resetPage();
+  }
+});
+
+test('the network coming back does not cancel a suspension that waits for a send', async () => {
+  resetPage();
+  const { boot, ctx, far } = await bootInstalledPhone();
+  try {
+    const send = new AbortController();
+    boot.sendLink().pending?.(send.signal);
+    // The native background signal arrives while the WebView document still reads visible, then the network returns.
+    emit(windowListeners, NATIVE_BACKGROUND_EVENT);
+    emit(windowListeners, 'online');
+    await new Promise((r) => setTimeout(r, 15));
+    assert.equal(ctx.backgroundSuspended, false, 'the send still holds the suspension');
+    assert.deepEqual(far.closes, []);
+
+    send.abort();
+    await new Promise((r) => setTimeout(r, 15));
+    assert.equal(ctx.backgroundSuspended, true, 'the suspension followed the send');
+    assert.deepEqual(far.closes, [[1000, 'background']]);
+  } finally {
+    boot.resetPairing();
+    resetPage();
+  }
+});
+
 test('returning after a freeze recycles straight away, while an unsuspended long hide keeps the wake probe', async () => {
   resetPage();
   const { bootPhone } = await import('./phone-boot.ts');

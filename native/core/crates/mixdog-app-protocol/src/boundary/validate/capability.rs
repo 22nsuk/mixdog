@@ -171,9 +171,11 @@ const CAPABILITIES: &[(&str, &str, &[&str])] = &[
     ("media/deleteMediaAsset", "deleteMediaAsset", &["id"]),
     ("media/deleteMediaAssets", "deleteMediaAssets", &["filter"]),
     ("media/deleteMediaBoard", "deleteMediaBoard", &["id"]),
+    ("media/getDreaminaConnector", "getDreaminaConnector", &[]),
     ("media/getMediaDefault", "getMediaDefault", &["kind"]),
     ("media/getMediaJob", "getMediaJob", &["id"]),
     ("media/getMediaPins", "getMediaPins", &[]),
+    ("media/getMediaPrice", "getMediaPrice", &["input"]),
     ("media/listMediaAssets", "listMediaAssets", &[]),
     ("media/listMediaBoards", "listMediaBoards", &[]),
     ("media/listMediaLanes", "listMediaLanes", &[]),
@@ -182,6 +184,7 @@ const CAPABILITIES: &[(&str, &str, &[&str])] = &[
     ("media/readMediaAsset", "readMediaAsset", &["id"]),
     ("media/renameMediaBoard", "renameMediaBoard", &["id", "name"]),
     ("media/resolveMediaFile", "resolveMediaFile", &["id"]),
+    ("media/setDreaminaConnector", "setDreaminaConnector", &["input"]),
     ("media/setMediaAssetBoard", "setMediaAssetBoard", &["ids", "boardId"]),
     ("media/setMediaDefault", "setMediaDefault", &["input"]),
     ("media/setMediaPin", "setMediaPin", &["input"]),
@@ -327,6 +330,9 @@ pub fn check(method: &str, given: Option<&Value>) -> Option<Result<(), ErrorData
         "askSide" => {
             if let Err(expected) = required_string(params.get("question"), "side question", MAX_SIDE_QUESTION_LENGTH) {
                 return refuse("/question", &expected);
+            }
+            if params.get("background").is_some_and(|background| !background.is_boolean() && !background.is_null()) {
+                return refuse("/background", "background must be a boolean.");
             }
         }
         "revertTurnChanges" | "reapplyTurnChanges" => {

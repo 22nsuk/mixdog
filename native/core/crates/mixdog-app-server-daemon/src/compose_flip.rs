@@ -2457,6 +2457,16 @@ pub async fn real_core(b: Built) -> Result<Real, ComposeError> {
     ));
     let acp_image: Arc<dyn mixdog_services::media::AcpImageBackend> =
         Arc::new(crate::acp_tools::AcpImageAdapter(mixdog_acp::image::AgentImageGen::new(acp_agents.clone())));
+    // The Dreamina connector: the lane's sign-in check and catalog, its generations, and the connector settings.
+    let dreamina = mixdog_services::media::Dreamina::new(
+        Arc::new(mixdog_services::media::ProcessCli::new(
+            b.tidy_processes.clone(),
+            (b.env)("USERPROFILE").or_else(|| (b.env)("HOME")).filter(|home| !home.is_empty()).map(std::path::PathBuf::from),
+            b.data_dir.clone(),
+        )),
+        &b.data_dir,
+        b.tokens.durability_io,
+    );
     let file_probe = Arc::new(mixdog_services::media::FileAccountProbe::new(mixdog_services::media::ProbeParts {
         data_dir: b.data_dir.clone(),
         lane: b.tokens.durability_io,
@@ -2483,6 +2493,7 @@ pub async fn real_core(b: Built) -> Result<Real, ComposeError> {
         http: Arc::new(mixdog_services::media::RoutedCatalogHttp::new(routed_clients.clone())),
         revision: mixdog_services::media::provider_layer::catalog_revision(registry.clone()),
         acp_image: Some(acp_image.clone()),
+        dreamina: Some(dreamina.clone()),
     }));
     let probe = Arc::new(mixdog_services::media::AccountedProbe(file_probe.clone()));
     // The layer's late cell: it asks this probe whether a login exists. Bound once, right here; `verify_bound` checks it.
@@ -2529,6 +2540,7 @@ pub async fn real_core(b: Built) -> Result<Real, ComposeError> {
             codex: codex_sessions,
             antigravity: antigravity_sessions,
             acp_image: Some(acp_image),
+            dreamina: Some(dreamina.clone()),
         }));
     let media_ledger: Arc<dyn mixdog_services::media::MediaUsageLedger> = Arc::new(mixdog_services::media::QueuedLedger {
         sink: usage_sink.clone(),
@@ -2617,13 +2629,16 @@ pub async fn real_core(b: Built) -> Result<Real, ComposeError> {
         local: crate::compose_domains::LocalSeams {
             media_generator,
             media_ledger,
+            dreamina: Some(dreamina.clone()),
             voice_installer,
             // wp-svc-misc-31: the hint line of the thread that asked for `voice/toggleVoice` (Node `setProgressHint`); published through the directory's ThreadState (late form here).
             voice_progress: Arc::new(crate::domain_seams::thread_progress_hints::ThreadProgressHints::new(Arc::new(
                 mixdog_core::run_host::compose_parts::LateThreads(late.clone()),
             ))),
+            voice_prompt: Some(Arc::new(DirectoryVoicePromptSource(late.clone()))),
         },
         user_activity: user_activity.clone(),
+        draft_routes: Arc::new(crate::compose_domains::AcpDraftStandby::new(acp_agents.clone())),
         remote: built_remote.runtime.clone(),
         connections_power: connections_power.clone(),
         local_target: late_dialer.clone(), // bound by `serving::start` once the connection hub exists (true cycle: hub is built after compose)
@@ -3223,6 +3238,7 @@ pub async fn real_core(b: Built) -> Result<Real, ComposeError> {
                     selected: selected_accounts.clone(),
                     probe: probe.clone(),
                 })),
+                dreamina: Some(dreamina),
             }),
             b.tokens.durability_io,
             // `getSession(sessionId)?.sourceType`: the loaded session's header (a session that is not loaded has none).
@@ -3852,6 +3868,7 @@ pub async fn real_core(b: Built) -> Result<Real, ComposeError> {
             let config = config.clone();
             move || mixdog_mcp::scopes::ExtensionScopes::from_config(config.agent().get("extensionScopes").unwrap_or(&serde_json::Value::Null))
         }),
+        connects: mcp.glue.clone(),
     });
     let hub_surface_host = Arc::new(mixdog_core::run_host::surface_host::HubSurfaceHost::new(&tool_pool, hub.clone())); // the bridge definitions and MCP instructions (`tool_surface::SurfaceHost`)
     let skill_arm = Arc::new(mixdog_core::run_host::skill_session::HeaderSkillArm::new(
@@ -4172,6 +4189,7 @@ pub async fn real_core(b: Built) -> Result<Real, ComposeError> {
                 let config = config.clone();
                 Arc::new(move || mixdog_mcp::scopes::ExtensionScopes::from_config(config.agent().get("extensionScopes").unwrap_or(&serde_json::Value::Null)))
             },
+            connects: mcp.glue.clone(),
         }),
         skills: mcp.catalog.clone(),
         ext_pool: b.ext_host.clone(),
@@ -6260,6 +6278,7 @@ pub async fn real_core(b: Built) -> Result<Real, ComposeError> {
             .with_owner(built_remote.runtime.clone())
             .with_owner(computer.scope_reports.clone())
             .with_owner(composed.host.clone())
+            .with_owner(composed.client.clone())
             .with_owner(composed.setup_requests.clone()),
         )
         .map_err(|_| ComposeError::AlreadyBound("connection owners"))?;
@@ -6401,4 +6420,66 @@ pub async fn real_core(b: Built) -> Result<Real, ComposeError> {
         #[cfg(test)]
         agent_registry,
     })
+}
+
+/// Reads session header and recent transcript items for per-request Whisper vocabulary hints.
+struct DirectoryVoicePromptSource(Arc<mixdog_core::run_host::compose_parts::LateDirectory>);
+
+#[async_trait::async_trait]
+impl mixdog_services::voice::SessionPromptSource for DirectoryVoicePromptSource {
+    async fn prompt_context(&self, thread: &mixdog_core_api::ids::ThreadId) -> mixdog_services::voice::PromptContext {
+        let Some(directory) = self.0.directory() else {
+            return mixdog_services::voice::PromptContext::default();
+        };
+        let header = match directory.loaded_fields(thread, &["cwd", "title"]) {
+            Some(fields) => Some(fields),
+            None => directory.stored_fields(thread, &["cwd", "title"]).await,
+        };
+        let mut context = mixdog_services::voice::PromptContext {
+            project_path: header.as_ref().and_then(|h| h.get("cwd")).and_then(serde_json::Value::as_str).map(str::to_owned),
+            session_title: header.as_ref().and_then(|h| h.get("title")).and_then(serde_json::Value::as_str).map(str::to_owned),
+            recent_files: Vec::new(),
+            recent_texts: Vec::new(),
+        };
+        if let Ok(items) = directory.transcript_tail_items(thread, 32).await {
+            for item in items.iter().rev() {
+                match item {
+                    mixdog_protocol::ThreadItem::UserMessage { display_text, .. } if context.recent_texts.len() < 10 => {
+                        if !display_text.trim().is_empty() {
+                            context.recent_texts.push(display_text.clone());
+                        }
+                    }
+                    mixdog_protocol::ThreadItem::AgentMessage { text: mixdog_protocol::MaybeBlob::Inline(text), .. } if context.recent_texts.len() < 10 => {
+                        if !text.trim().is_empty() {
+                            context.recent_texts.push(text.clone());
+                        }
+                    }
+                    mixdog_protocol::ThreadItem::ToolCall { input, .. } if context.recent_files.len() < 24 => {
+                        collect_tool_input_paths(input, &mut context.recent_files);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        context
+    }
+}
+
+fn collect_tool_input_paths(input: &serde_json::Value, out: &mut Vec<String>) {
+    let Some(map) = input.as_object() else { return };
+    for key in ["file_path", "filePath", "path", "target_file", "files", "paths"] {
+        match map.get(key) {
+            Some(serde_json::Value::String(s)) if !s.trim().is_empty() => out.push(s.clone()),
+            Some(serde_json::Value::Array(arr)) => {
+                for entry in arr {
+                    if let Some(s) = entry.as_str().filter(|s| !s.trim().is_empty()) {
+                        out.push(s.to_owned());
+                    } else if let Some(s) = entry.get("file_path").or_else(|| entry.get("path")).and_then(serde_json::Value::as_str) {
+                        out.push(s.to_owned());
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
 }
