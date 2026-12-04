@@ -1,0 +1,207 @@
+{
+  "baseCommit": "382057333e23bb93bc6747289e452ec3cc04cbca",
+  "codeCommit": "85941570b437fe555cf537aeaac44ab43fa1b553",
+  "testedSourceTree": "6410ac695a08836ccb288b2178435b592f981ce7",
+  "crash": {
+    "before": {
+      "status": "failed",
+      "appendCount": 1,
+      "result": "Cancelled",
+      "killed": {
+        "helperExit": {
+          "code": 0,
+          "signal": null
+        },
+        "tree": {
+          "launch": null,
+          "signal": null,
+          "escapes": "checked",
+          "escaped_ended": [
+            26,
+            143,
+            182,
+            187
+          ],
+          "failure": null,
+          "complete": true
+        }
+      }
+    },
+    "after": {
+      "status": "passed",
+      "appendCount": 1,
+      "result": "[status: cancel-unconfirmed]\nNo result was saved before the restart. Changes may already have taken effect.",
+      "killed": {
+        "helperExit": {
+          "code": 0,
+          "signal": null
+        },
+        "tree": {
+          "launch": null,
+          "signal": null,
+          "escapes": "checked",
+          "escaped_ended": [
+            26,
+            144,
+            183,
+            184
+          ],
+          "failure": null,
+          "complete": true
+        }
+      }
+    }
+  },
+  "ui": {
+    "before": {
+      "status": "passed",
+      "sourceCommit": "382057333e23bb93bc6747289e452ec3cc04cbca",
+      "binarySha256": "2f9e55aea5268556836a99bd42f0b0c5dbd90c61f2d93e158f11b06a3f20d3ff",
+      "stagedBinarySha256": "2f9e55aea5268556836a99bd42f0b0c5dbd90c61f2d93e158f11b06a3f20d3ff",
+      "mainSha256": "8b4db8dfaeb12117a6a45efe9de3cbdb5a6cfe6e3bc45b106a0b83c1976d4b47",
+      "preloadSha256": "82f41187d281e02625c06210d9315c72a0e09a4a1fde7c8331757dde78778861",
+      "rendererShellSha256": "36e3022132c917486e84dd1d7b96cb9b2579d3459d903023e4a05a1551cba5c2",
+      "method": "The normal built Electron main/preload/renderer opens the real crash-recovered store using the same core binary. No session snapshot or tool-result fixture is injected.",
+      "launcherAdaptation": "An owned dummy Xorg display provides actual GTK/window services, authenticated with an ephemeral random Xauthority cookie over local TCP. AF_UNIX is denied by this kernel: a parent flock holds the owned profile exclusively and the preload makes only app.requestSingleInstanceLock read that verified claim. Repository and built app files are unchanged.",
+      "launcherAdapterSha256": "db8853301362abcbbafa481c8d5c21b43ca930328897e3eadd5ec437cb425593",
+      "displayConfigSha256": "62d7dca86734a2f2f8d8e6ce84915844116a0561188eae15f7c312f6119ee6cf",
+      "displayDriverSha256": "31e8bb981321c2b37bc58fd6759a2c698693d9fd1424bd0e7db4700552556c21",
+      "captureDriverSha256": "5655017884eea1d1fcf1136f9c0e3072688497741a2dca1ede1d79f537633e37",
+      "pageErrors": [],
+      "rendererSourceSha256": {
+        "transcript-tool-core.ts": "28f8b8daa6bd0597752d2590eb549262a854dca56a54a1eb7c430c950fd533d8",
+        "transcript-tool-model.ts": "d86e59209e31e15af27652507958720f89379aa98b2459be46eff052bc20a35a",
+        "transcript-tool-ui.tsx": "d56ba059f98fd6b635d25fd046a065748f2f8b287d9955804044d6e21b86b609",
+        "transcript-tool-activity.test.mjs": "59777888870e82ac29556c4e334c789a1f9e7739d80f6e2d63a383659fffbe3e",
+        "transcript-tool-outcome.test.mjs": "4aec210dec114ccef015296a4db1df0f82182ca25d686cdd0afef48ab62a0baf"
+      },
+      "electronExit": {
+        "code": 0,
+        "signal": null
+      },
+      "effectAfter": "once\n",
+      "sideEffectUnchanged": true,
+      "screenshots": [
+        {
+          "file": "before-en-collapsed.png",
+          "width": 1440,
+          "height": 1000,
+          "sha256": "f7aee9061ed406791eed234165a570d381208bb47d42d689be65256a2c6e2a17",
+          "language": "en",
+          "title": "Run 1 command stopped",
+          "groupOpen": "false",
+          "results": []
+        },
+        {
+          "file": "before-en-expanded.png",
+          "width": 1440,
+          "height": 1000,
+          "sha256": "dcf1478a4727a69879bbaa6e3f5a55a48d3f801e9cc575e46caaac9b02ca20c3",
+          "language": "en",
+          "title": "Run 1 command stopped",
+          "groupOpen": "true",
+          "results": [
+            "Stopped"
+          ]
+        },
+        {
+          "file": "before-ko-collapsed.png",
+          "width": 1440,
+          "height": 1000,
+          "sha256": "0d93ebc5b70855717bc60e25859fb2f886959542857cd9a55b58301dbdb7053c",
+          "language": "ko",
+          "title": "커맨드 1회 실행 중지됨",
+          "groupOpen": "false",
+          "results": []
+        },
+        {
+          "file": "before-ko-expanded.png",
+          "width": 1440,
+          "height": 1000,
+          "sha256": "722cda97a6b48034f2355b4da17dada4b4653f9aef6cabec08cf408cb4c7be0d",
+          "language": "ko",
+          "title": "커맨드 1회 실행 중지됨",
+          "groupOpen": "true",
+          "results": [
+            "중지됨"
+          ]
+        }
+      ]
+    },
+    "after": {
+      "status": "passed",
+      "sourceCommit": "2ad2fa3d5c3668f3456a80c41ce0e1b3325238d1",
+      "binarySha256": "d82a03a2090e7cc825b43e36bd6f8cbaebb8cd20c4d25344b7ebc4d0fcc4d28b",
+      "stagedBinarySha256": "d82a03a2090e7cc825b43e36bd6f8cbaebb8cd20c4d25344b7ebc4d0fcc4d28b",
+      "mainSha256": "8b4db8dfaeb12117a6a45efe9de3cbdb5a6cfe6e3bc45b106a0b83c1976d4b47",
+      "preloadSha256": "82f41187d281e02625c06210d9315c72a0e09a4a1fde7c8331757dde78778861",
+      "rendererShellSha256": "a7c8af17c7e8f704131d72203e6ea0af0b229e8db3fc44a3c3ca8afff86656a0",
+      "method": "The normal built Electron main/preload/renderer opens the real crash-recovered store using the same core binary. No session snapshot or tool-result fixture is injected.",
+      "launcherAdaptation": "An owned dummy Xorg display provides actual GTK/window services, authenticated with an ephemeral random Xauthority cookie over local TCP. AF_UNIX is denied by this kernel: a parent flock holds the owned profile exclusively and the preload makes only app.requestSingleInstanceLock read that verified claim. Repository and built app files are unchanged.",
+      "launcherAdapterSha256": "db8853301362abcbbafa481c8d5c21b43ca930328897e3eadd5ec437cb425593",
+      "displayConfigSha256": "62d7dca86734a2f2f8d8e6ce84915844116a0561188eae15f7c312f6119ee6cf",
+      "displayDriverSha256": "31e8bb981321c2b37bc58fd6759a2c698693d9fd1424bd0e7db4700552556c21",
+      "captureDriverSha256": "5655017884eea1d1fcf1136f9c0e3072688497741a2dca1ede1d79f537633e37",
+      "pageErrors": [],
+      "rendererSourceSha256": {
+        "transcript-tool-core.ts": "a431d0a292d256843640fb95330daccbfe04254022ac945385e393c1bb513b8c",
+        "transcript-tool-model.ts": "e9e6e7149bccd3fd462bb81471035a506899ea4c9cc621f83e33a6887af85886",
+        "transcript-tool-ui.tsx": "d56ba059f98fd6b635d25fd046a065748f2f8b287d9955804044d6e21b86b609",
+        "transcript-tool-activity.test.mjs": "e8cd1939a1d7688b4a0a2660cc2a3caa731eeb91248ea9afa22ff8ef0aeb493f",
+        "transcript-tool-outcome.test.mjs": "b7a366d3e172200449f09d03d56242efe7d8cc53c58326bd52c16dbf2bc64c76"
+      },
+      "electronExit": {
+        "code": 0,
+        "signal": null
+      },
+      "effectAfter": "once\n",
+      "sideEffectUnchanged": true,
+      "screenshots": [
+        {
+          "file": "after-en-collapsed.png",
+          "width": 1440,
+          "height": 1000,
+          "sha256": "1b48713d7deba5a867e38b671c4a20635f1fc33dde67f4c66835b4b8b47ab38d",
+          "language": "en",
+          "title": "Run 1 command: Outcome unknown",
+          "groupOpen": "false",
+          "results": []
+        },
+        {
+          "file": "after-en-expanded.png",
+          "width": 1440,
+          "height": 1000,
+          "sha256": "e84ed2367c7981188d4ab8232fcd72f8d292cad636c466328ffd6e4b16715fa2",
+          "language": "en",
+          "title": "Run 1 command: Outcome unknown",
+          "groupOpen": "true",
+          "results": [
+            "Outcome unknown"
+          ]
+        },
+        {
+          "file": "after-ko-collapsed.png",
+          "width": 1440,
+          "height": 1000,
+          "sha256": "9fad1743d2532c30c35d53e22fd9620f7d16c0dabada591b6c0d17ffa03223a1",
+          "language": "ko",
+          "title": "커맨드 1회 실행: 결과 확인 불가",
+          "groupOpen": "false",
+          "results": []
+        },
+        {
+          "file": "after-ko-expanded.png",
+          "width": 1440,
+          "height": 1000,
+          "sha256": "d9919bdc592ae486c0843ff11c909ea26978de266e83738f07460361421da3ef",
+          "language": "ko",
+          "title": "커맨드 1회 실행: 결과 확인 불가",
+          "groupOpen": "true",
+          "results": [
+            "결과 확인 불가"
+          ]
+        }
+      ]
+    }
+  }
+}

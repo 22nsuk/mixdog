@@ -1,0 +1,48 @@
+--- original/main.rs
++++ validation/main.rs
+@@ -1160,25 +1160,29 @@
+         use std::collections::BTreeSet;
+         use std::os::fd::AsFd;
+ 
+-        /// The helper's own unreaped children, from every live thread (a child belongs to the thread that forked it, or to
+-        /// the thread it was re-parented to). A kernel without CONFIG_PROC_CHILDREN cannot answer: that is an error, never "none".
++        // Validation-only adaptation for a kernel without CONFIG_PROC_CHILDREN. PPid names
++        // the helper's own unreaped children. Ending them still uses the original pidfd path,
++        // and the independent waitid(P_ALL) == ECHILD check still establishes completion.
+         fn own_children() -> Result<Vec<u32>, String> {
+             let mut pids = BTreeSet::new();
+-            for task in std::fs::read_dir("/proc/self/task")
+-                .map_err(|e| format!("/proc/self/task cannot be read: {e}"))?
++            let parent = std::process::id();
++            for entry in std::fs::read_dir("/proc")
++                .map_err(|e| format!("/proc cannot be read: {e}"))?
+             {
+-                let dir = task
+-                    .map_err(|e| format!("/proc/self/task cannot be read: {e}"))?
+-                    .path();
+-                match std::fs::read_to_string(dir.join("children")) {
+-                    Ok(text) => {
+-                        for word in text.split_whitespace() {
+-                            pids.insert(word.parse::<u32>().map_err(|e| format!("{} is not a pid list: {e}", dir.join("children").display()))?);
+-                        }
+-                    }
+-                    // The thread ended between the listing and the read.
+-                    Err(error) if error.kind() == std::io::ErrorKind::NotFound && !dir.exists() => {}
+-                    Err(error) => return Err(format!("{} cannot be read ({error}): this kernel cannot list the helper's own children", dir.join("children").display())),
++                let entry = entry.map_err(|e| format!("/proc cannot be read: {e}"))?;
++                let Some(pid) = entry.file_name().to_str().and_then(|name| name.parse::<u32>().ok()) else {
++                    continue;
++                };
++                let status = match std::fs::read_to_string(entry.path().join("status")) {
++                    Ok(status) => status,
++                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
++                    Err(error) => return Err(format!("/proc/{pid}/status cannot be read: {error}")),
++                };
++                let owner = status.lines().find_map(|line| line.strip_prefix("PPid:"))
++                    .and_then(|value| value.trim().parse::<u32>().ok())
++                    .ok_or_else(|| format!("/proc/{pid}/status has no valid PPid"))?;
++                if owner == parent {
++                    pids.insert(pid);
+                 }
+             }
+             Ok(pids.into_iter().collect())
