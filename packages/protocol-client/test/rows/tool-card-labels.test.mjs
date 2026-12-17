@@ -1,5 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import { deriveToolCardModel } from '../../src/rows/tool-card-model.mjs';
 import { summarizeToolResult } from '../../src/rows/tool-result-summary.mjs';
 import { aggregateToolCategoryEntry, formatToolSurface } from '../../src/rows/tool-surface.mjs';
@@ -35,6 +36,18 @@ test('agent cards are call, check or response, never decided by result content',
     C('agent', { type: 'result', agent: 'worker', tag: 'x' }, notification).labelText,
     'Response Worker (x)'
   );
+});
+
+test('worker cards show the role name while retaining numbered custom identities', () => {
+  const shipped = ['advanced-worker-2', 'senior-worker-2'].map((id) => {
+    const file = new URL(`../../../../src/agents/${id}/agent.json`, import.meta.url);
+    return JSON.parse(readFileSync(file, 'utf8'));
+  });
+  for (const { id, name } of [...shipped, { id: 'my-worker-2', name: 'My Worker 2' }]) {
+    assert.equal(C('agent', { agent: id }, '').labelText, `Spawn ${name}`);
+    assert.equal(C('agent', { action: 'status', type: 'result', agent: id }, '').labelText, `Status ${name}`);
+    assert.equal(C('agent', { type: 'result' }, `agent: ${id}`).labelText, `Response ${name}`);
+  }
 });
 
 test('terminal status comes from the head envelope, never from file content', () => {

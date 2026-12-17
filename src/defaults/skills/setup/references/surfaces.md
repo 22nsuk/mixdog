@@ -35,7 +35,7 @@ An attached Desktop may navigate and return `opened:true`.
 
 - Settings → General: profile, the Memory master, Voice transcription,
   terminal scrollback (`set_appearance` `terminalScrollback`), session
-  retention (auto-archive / auto-delete), Auto cleanup of finished commands and
+  retention (auto-archive / auto-delete and checkpoint cleanup), Auto cleanup of finished commands and
   agents (`set_desktop_settings` `autoCleanupFinished`), and import
   conversations from other apps (UI-only).
 - Settings → Display: display language, time format, start screen, side panels

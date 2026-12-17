@@ -4,6 +4,8 @@
   an unmet requirement or demonstrated defect. Cleanup the request does not
   name is out of scope; cleanup it names is the requirement. Reuse
   functions; no heuristics, generalization or duplicate logic.
+- Change behavior at the boundary that owns it. For shared formats and
+  interfaces, check affected consumers and supported version combinations.
 - Keep what existing callers and stored data rely on; state stays consistent
   when a step fails, retries or runs twice.
 - Do not invent requirements or precautions that block or delay the work.

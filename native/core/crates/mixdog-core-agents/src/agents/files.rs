@@ -37,7 +37,7 @@ pub(super) const MIXY_BOT_ID: &str = "mixy";
 pub const FIXED_SLOTS: [(&str, &str, &str, &str); 2] =
     [("maintainer", "Maintainer", "Memory and upkeep", "memory"), ("explore", "Explore", "Codebase exploration", "explore")];
 /// `DEFAULT_DISABLED_AGENT_IDS`: the shipped starter roles, in their listing order.
-pub const STARTERS: [&str; 7] = ["worker", "heavy-worker", "reviewer", "advisor", "security", "front-worker", "writer"];
+pub const STARTERS: [&str; 9] = ["worker", "advanced-worker-2", "senior-worker-2", "heavy-worker", "reviewer", "advisor", "security", "front-worker", "writer"];
 
 fn is_role(id: &str) -> bool {
     FIXED_SLOTS.iter().any(|slot| slot.0 == id)

@@ -1749,7 +1749,12 @@ async fn open_state_and_config(b: &Built) -> Result<(Arc<StateRuntime>, Config, 
         routes,
         app: b.sections.clone(),
     });
-    // Node's `prepareStandaloneEnvironment` (once per process and data dir, at the first runtime start, before any config load) retires the user's untouched copies of
+    let (config, _config_changes) =
+        Config::open(config_file(&b.data_dir), state.publisher.clone(), ConfigLanes { read: b.tokens.interactive_io, write: b.tokens.durability_io })
+            .await
+            .map_err(|e| ComposeError::Config(format!("{e:?}")))?;
+    config.adopt_personal_worker_roster().await.map_err(|e| ComposeError::Config(format!("{e:?}")))?;
+    // The first runtime start retires the user's untouched copies of
     // shipped skills, workflows, agents, output styles and orchestration modes into `backups/`, so the shipped versions apply again.
     {
         let paths = retirement_paths(&b.package_root, &b.data_dir, &|name| (b.env)(name).map(std::ffi::OsString::from));
@@ -1762,10 +1767,6 @@ async fn open_state_and_config(b: &Built) -> Result<(Arc<StateRuntime>, Config, 
         .map_err(|e| ComposeError::Config(format!("{e:?}")))?
         .map_err(ComposeError::Config)?;
     }
-    let (config, _config_changes) =
-        Config::open(config_file(&b.data_dir), state.publisher.clone(), ConfigLanes { read: b.tokens.interactive_io, write: b.tokens.durability_io })
-            .await
-            .map_err(|e| ComposeError::Config(format!("{e:?}")))?;
     // Node's boot runs `ensureDefaultsSeparated` before any session reads the config: a file from before the separation is backed up and
     // rewritten with only what differs from the defaults (the agent roster as a delta: advisor starts off) and takes the marker.
     let boot_ms = mixdog_core_session::session::Clock::now_ms(&mixdog_core_session::session::SystemClock);

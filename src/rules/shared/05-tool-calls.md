@@ -1,15 +1,11 @@
 # Tool Calls
 
-- Before issuing a call, check which other calls the task needs now. Issue
-  every independent call in this response, across all tools. For example,
-  read a known file, search for another, and edit an unrelated file whose
-  target text you have already seen.
-- Wait only when a result determines whether or how to make a call, the
-  calls would interfere, or a rule requires one to finish first. Issue
-  the other ready calls together.
-<!-- tools: explore -->
-- Exception: make `explore` the only tool call in a response, batching
-  independent questions in that one call.
+- Issue all ready, independent calls in the same response across tools.
+  Wait only when a result determines whether or how to proceed, calls
+  would interfere, or a rule requires an earlier step to finish.
 - Combine compatible `read`, `grep`, `glob` and `code_graph` targets
-  in one array call. When options, scope or schema limits require separate
-  calls, issue those calls in the same response.
+  in one array call. Issue independent calls together when options,
+  scope or schema limits require separate calls.
+<!-- tools: explore -->
+- Call `explore` alone in its response. Batch independent questions
+  in that call and keep related questions together.

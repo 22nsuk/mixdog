@@ -134,8 +134,9 @@ impl Shared {
             if let Some(at) = stamp {
                 super::stamp_notifications_in(&mut next, at);
             }
-            if preimage.is_empty() && !next.contains_key(DEFAULTS_VERSION_KEY) {
-                next.insert(DEFAULTS_VERSION_KEY.into(), Value::from(DEFAULTS_VERSION_INT));
+            if preimage.is_empty() {
+                next.entry(DEFAULTS_VERSION_KEY).or_insert(Value::from(DEFAULTS_VERSION_INT));
+                next.insert(super::agent_routes::WORKER_ROSTER_ADOPTED.into(), Value::Bool(true));
             }
             let next = canonical::canonicalize(next);
             super::require_allow_all_actions_confirmation(super::allow_all_actions_enabled(&preimage), &next, false)?;

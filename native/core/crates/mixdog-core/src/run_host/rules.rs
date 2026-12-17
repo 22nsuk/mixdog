@@ -31,7 +31,7 @@ static LEAD_REPORT_PASSAGE: LazyLock<JsRegex> =
     LazyLock::new(|| JsRegex::new_static(r" (When\s+a\s+review\s+is\s+due,[\s\S]*?never\s+report\s+it\s+as\s+done\.)", ""));
 
 const AGENT_MODE_PROGRESS: &str = "- Answer chat directly. Quick tool use (checking memory, a lookup,\n  leaving a reaction) needs no announcement. When starting longer work\n  (research, delegation, multi-step tasks), say in one line what you are\n  doing, stay quiet between tool calls, and share the result when it\n  finishes.";
-const AGENT_MODE_REPORT: &str = "- Relay agent reports faithfully. Use a fresh, uninvolved reviewer for\n  the first review; send only concrete fixes back to that reviewer,\n  never rerun passing checks without new evidence, and check feature seams\n  before reporting done.";
+const AGENT_MODE_REPORT: &str = "- Relay agent reports faithfully, including failures and material gaps.\n  Resume feasible unfinished work. For a delegated review use a fresh,\n  uninvolved reviewer first, then send only fixes back to that reviewer.\n  Check affected interfaces and report remaining blockers.";
 
 /// `readOptional`: the trimmed file, `""` when it cannot be read.
 pub(super) fn read_optional(files: &dyn PromptFiles, path: &Path) -> String {
@@ -143,7 +143,7 @@ fn key_set(names: &[String]) -> std::collections::HashSet<String> {
     names.iter().map(|n| n.to_lowercase()).filter(|n| !n.is_empty()).collect()
 }
 
-/// `omitToolRoutes`: drops the marked blocks none of whose tools the session may call.
+/// A comma separates alternatives. A plus requires every tool in that group.
 pub fn omit_tool_routes(text: &str, omit_tools: &[String], allow_tools: Option<&[String]>, owner_is_agent: bool) -> String {
     let deny = key_set(omit_tools);
     let allow = allow_tools.map(key_set);
@@ -162,7 +162,7 @@ pub fn omit_tool_routes(text: &str, omit_tools: &[String], allow_tools: Option<&
             break;
         }
         let end = marked_block_end(&lines, index);
-        if tools.is_empty() || tools.iter().any(|t| permitted(t)) {
+        if tools.is_empty() || tools.iter().any(|group| group.split('+').all(|name| permitted(name.trim()))) {
             kept.extend_from_slice(&lines[index..end]);
         }
         index = end;
@@ -473,6 +473,26 @@ mod tests {
             split_lines(&raw).iter().all(|line| marker_tools(line).is_none_or(|tools| !tools.iter().any(|tool| tool == "git"))),
             "no rule is marked for git"
         );
+    }
+
+    #[test]
+    fn a_plan_waits_for_exploration_only_when_both_are_available() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../../src");
+        for owner in [true, false] {
+            for (todo, explore) in [(true, true), (true, false), (false, true), (false, false)] {
+                let deny: Vec<String> = [("todo", todo), ("explore", explore)].into_iter().filter(|(_, on)| !on).map(|(name, _)| name.to_owned()).collect();
+                let allow: Vec<String> = [("todo", todo), ("explore", explore)].into_iter().filter(|(_, on)| *on).map(|(name, _)| name.to_owned()).collect();
+                for rules in
+                    [build_shared_tool_content(&LiveFiles, &root, &deny, None, owner), build_shared_tool_content(&LiveFiles, &root, &[], Some(&allow), owner)]
+                {
+                    assert_eq!(rules.contains("defer initial or due plan updates"), todo && explore);
+                    assert_eq!(rules.contains("Call `explore` alone"), explore);
+                    assert_eq!(rules.contains("waitForUser: true"), todo);
+                    assert!(!rules.contains("<!-- tools:"));
+                }
+            }
+        }
+        assert_eq!(omit_tool_routes("<!-- tools: recall, memory -->\n- keep", &["memory".into()], None, false), "- keep");
     }
 
     #[test]

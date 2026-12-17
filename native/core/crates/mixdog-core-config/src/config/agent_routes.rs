@@ -46,6 +46,99 @@ const MIXY_BOT_ID: &str = "mixy";
 /// `DEFAULT_MIXY_NAME` (mixy-name.mjs).
 pub const DEFAULT_MIXY_NAME: &str = "Mixy";
 
+// Private profile marker, independent of upstream's defaultsVersion.
+pub(super) const WORKER_ROSTER_ADOPTED: &str = "personalWorkerRosterAdopted";
+const PERSONAL_WORKERS: [&str; 2] = ["advanced-worker-2", "senior-worker-2"];
+
+// Official builds rewrite enabledAgents against their smaller starter list.
+// Keep only personal opt-ins outside that delta, never a copy of the routes.
+const WORKER_OPT_INS: &str = "personalWorkerOptIns";
+
+fn opted_in(root: &super::Doc) -> Vec<String> {
+    let mut ids = id_list(root.get("agent").and_then(|agent| agent.get("enabledAgents")));
+    ids.retain(|id| PERSONAL_WORKERS.contains(&id.as_str()));
+    ids
+}
+
+pub(super) fn remember_worker_choices(root: &mut super::Doc) {
+    if root.get(WORKER_ROSTER_ADOPTED) == Some(&Value::Bool(true)) {
+        let ids = opted_in(root);
+        if ids.is_empty() {
+            root.shift_remove(WORKER_OPT_INS);
+        } else {
+            root.insert(WORKER_OPT_INS.into(), ids.into());
+        }
+    }
+}
+
+fn roster_current(root: &super::Doc) -> bool {
+    root.get(WORKER_ROSTER_ADOPTED) == Some(&Value::Bool(true)) && id_list(root.get(WORKER_OPT_INS)) == opted_in(root)
+}
+
+impl Config {
+    /// Before seed retirement can remove a user's identical AGENT.md, preserve the opted-in
+    /// roles that used to be on implicitly. The marker and choices are committed together.
+    #[allow(clippy::disallowed_methods, reason = "profile files are checked on the durability lane before seed retirement")]
+    pub async fn adopt_personal_worker_roster(&self) -> Result<(), ConfigError> {
+        if roster_current(&self.full()) {
+            return Ok(());
+        }
+        let shared = self.shared.clone();
+        on_lane(self.lanes.write, move |lane| {
+            let data_dir = shared.path.parent().unwrap_or_else(|| Path::new(""));
+            let mut local = Vec::new();
+            let mut archived = Vec::new();
+            for id in PERSONAL_WORKERS {
+                let dir = data_dir.join("agents").join(id);
+                if dir.join(".deleted").try_exists()? {
+                    archived.push(id);
+                } else if dir.join("AGENT.md").try_exists()? {
+                    local.push(id);
+                }
+            }
+            // A fresh profile is marked in its ordinary first write.
+            if shared.doc.load().is_empty() && local.is_empty() {
+                return Ok(());
+            }
+            shared.update_on(lane, move |root| {
+                if roster_current(root) {
+                    return Ok(());
+                }
+                let adopted = root.get(WORKER_ROSTER_ADOPTED) == Some(&Value::Bool(true));
+                let saved = id_list(root.get(WORKER_OPT_INS));
+                let enabled = opted_in(root);
+                let mut agent = root.get("agent").and_then(Value::as_object).cloned().unwrap_or_default();
+                let off = disabled_ids(&agent);
+                let retained: Vec<_> = PERSONAL_WORKERS
+                    .into_iter()
+                    .filter(|id| {
+                        !archived.contains(id)
+                            && !off.iter().any(|entry| entry == id)
+                            && if adopted {
+                                enabled.is_empty() && saved.iter().any(|entry| entry == id)
+                            } else {
+                                local.contains(id) || agent.get("agents").and_then(|routes| routes.get(id)).is_some_and(is_complete)
+                            }
+                    })
+                    .collect();
+                if !retained.is_empty() {
+                    if root.get("agent").is_some_and(Value::is_object) && super::separation::version_of(root) < 1.0 {
+                        separate_roster(&mut agent);
+                    }
+                    for id in retained {
+                        with_disabled(&mut agent, id, false);
+                    }
+                    root.insert("agent".into(), Value::Object(agent));
+                }
+                root.insert(WORKER_ROSTER_ADOPTED.into(), Value::Bool(true));
+                Ok(())
+            })?;
+            Ok(())
+        })
+        .await?
+    }
+}
+
 /// Where an agent's route lives.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RouteHome {

@@ -7,10 +7,10 @@
   unapproved destructive actions or blockers. If user input is needed
   (sign-in, code, credential, answer), report what is needed; never wait or
   poll for it.
-- Never repeat a failed action unchanged: diagnose the cause and take another
-  route. Report `blocked` or `partial` for a deliberate obstacle, a cause
-  still unknown after diagnosis or attempts that bring no new evidence, with
-  what you ruled out and what would settle it.
+- Follow the shared tool and verification retry rules. Finish independent
+  work if blocked. Report what you ruled out and what would settle it.
+- Decide what the goal and existing contracts settle. Escalate only choices
+  that remain open and change the outcome.
 - Complete the brief fully without gold-plating or leaving it half-done.
   Reuse facts the brief confirmed with `path:line` unless editing that file
   or reviewing/advising; stop once done-when is met. `partial` or `blocked`

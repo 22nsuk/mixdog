@@ -11,6 +11,11 @@
   steps open until the end. If the plan changes, set it again with nothing
   finished shown open. Keep waiting steps open. Name a dependency when it first
   blocks delivery, when it changes, or when the user asks.
+<!-- tools: todo+explore -->
+- Exception for `explore`: defer initial or due plan updates to the next
+  non-explore tool response, reflecting completed work. Never add a lookup
+  or a planning turn for this. If no work remains, settle an existing plan
+  without creating one.
 <!-- tools: todo -->
 - Before stopping for approval or an answer in chat with open steps, set
   `waitForUser: true` on the last `todo` update (or `view`), then ask once.

@@ -1004,9 +1004,11 @@ impl Shared {
             let fresh = next.is_empty();
             change(&mut next)?;
             // A file created by this code is born separated: the first write into an empty config stamps the current version.
-            if fresh && !next.contains_key(separation::DEFAULTS_VERSION_KEY) {
-                next.insert(separation::DEFAULTS_VERSION_KEY.into(), Value::from(separation::DEFAULTS_VERSION_INT));
+            if fresh {
+                next.entry(separation::DEFAULTS_VERSION_KEY).or_insert(Value::from(separation::DEFAULTS_VERSION_INT));
+                next.insert(agent_routes::WORKER_ROSTER_ADOPTED.into(), Value::Bool(true));
             }
+            agent_routes::remember_worker_choices(&mut next);
             // `writeAll`: a save writes the canonical document, whatever the edit put back.
             let next = canonical::canonicalize(next);
             require_allow_all_actions_confirmation(was_enabled, &next, confirmed)?;

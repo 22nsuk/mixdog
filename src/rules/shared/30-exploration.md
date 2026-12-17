@@ -6,7 +6,7 @@ Skip steps already covered by the evidence you have.
 - Do focused lookups directly. Use `explore` first for broad, unfamiliar
   areas or when many results would crowd the main context, even on known
   paths. Ask for the specific locations or decisions you need, not a survey.
-  Reuse supported findings without repeating the search. A location answers
+  Reuse supported findings without repeating the search with other tools. A location answers
   where; behavior needs the deciding condition or operation. Follow up only
   on gaps, ambiguity, conflicts or exact source needed for an edit.
 - Narrow remaining candidates with `list` for directory entries, `find`
