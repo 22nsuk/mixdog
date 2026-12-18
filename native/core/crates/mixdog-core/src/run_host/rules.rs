@@ -511,7 +511,7 @@ mod tests {
             assert!(!common.contains(AGENT_MODE_PROGRESS));
 
             assert!(coding.contains("Before your first tool call"), "coding progress missing from coding part: {coding}");
-            assert!(coding.contains("Never files read, per-call narration or plan repeats."), "coding progress tail missing from coding part: {coding}");
+            assert!(coding.contains("Avoid per-call narration or plan repeats."), "coding progress tail missing from coding part: {coding}");
             assert!(!coding.contains(AGENT_MODE_PROGRESS));
 
             assert!(agent.contains(AGENT_MODE_PROGRESS), "bot replacement missing from agent part: {agent}");
