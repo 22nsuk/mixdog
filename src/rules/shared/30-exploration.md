@@ -7,8 +7,18 @@ Use direct lookups for focused questions and known targets.
   Reuse supported findings. Check original source for exact behavior,
   edits, ambiguities or conflicting evidence.
 
-Narrow candidates with `list`, `find` or `glob`. Use `grep` for text and
-`code_graph` for definitions, callers, references and impact. A location
-alone cannot establish behavior. Reuse visible lines and `read` missing
-ranges together. Stop searching when further evidence would not change
-the decision or implementation.
+<!-- tools: list -->
+- Inspect directories with `list`.
+<!-- tools: find -->
+- Locate files with `find`.
+<!-- tools: glob -->
+- Match paths with `glob`.
+<!-- tools: grep -->
+- Search text with `grep`.
+<!-- tools: code_graph -->
+- Use `code_graph` for definitions, callers, references and impact.
+<!-- tools: read -->
+- Reuse visible lines and `read` missing ranges together.
+
+A location alone cannot establish behavior. Stop searching when further
+evidence would not change the decision or implementation.

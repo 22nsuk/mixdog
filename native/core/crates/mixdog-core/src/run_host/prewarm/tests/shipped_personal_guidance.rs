@@ -190,6 +190,35 @@ async fn coding_modes_keep_their_delegation_rules_and_one_reviewer_instruction()
 }
 
 #[tokio::test]
+async fn lead_rules_and_catalog_use_the_same_tool_limits_as_shared_rules() {
+    use std::sync::LazyLock;
+    static ALLOW: LazyLock<Vec<String>> = LazyLock::new(|| ["AGENT", "grep", "worktree"].map(String::from).to_vec());
+    static NO_WORKTREE: LazyLock<Vec<String>> = LazyLock::new(|| vec!["worktree".into()]);
+    static NO_AGENT: LazyLock<Vec<String>> = LazyLock::new(|| vec!["agent".into()]);
+    let shipped = ShippedPrompts::new().await;
+    for (denied, allow, delegate, manage) in [
+        (NO_WORKTREE.as_slice(), Some(ALLOW.as_slice()), true, false),
+        (NO_AGENT.as_slice(), Some(ALLOW.as_slice()), false, true),
+        (&[], Some(&[][..]), false, false),
+    ] {
+        let parts = shipped.lead.lead_prompt_parts("balanced", false, "lead").await.unwrap();
+        let prompt = shipped.render(SessionPromptInput { rule_omit_tools: denied, allow_tools: allow, ..session() }, parts).await;
+        let core = prompt.blocks.core.as_deref().unwrap();
+        let base = prompt.blocks.base.as_deref().unwrap();
+        assert_eq!(core.contains("In a managed worktree"), delegate && manage);
+        assert_eq!(core.contains("isolation: \"worktree\""), delegate);
+        assert_eq!(core.contains("one fresh Reviewer"), delegate);
+        assert_eq!(core.contains("- Reviewer (reviewer):"), delegate);
+        assert_eq!(core.contains("Delegate independent work"), delegate);
+        assert_eq!(base.contains("Separate-branch work"), manage);
+        assert_eq!(base.contains("`grep`"), delegate || manage);
+        for absent in ["`code_graph`", "`glob`", "`find`", "`list`", "`read`", "# Editing", "Author files", "Trust what a successful edit"] {
+            assert!(!base.contains(absent), "{absent}: {base}");
+        }
+    }
+}
+
+#[tokio::test]
 async fn turning_off_reviewer_keeps_each_leads_report_guidance() {
     let shipped = ShippedPrompts::new().await;
     shipped.routes.set_disabled("reviewer", true).await.unwrap();
@@ -257,7 +286,11 @@ async fn delegated_reviewer_and_advisor_keep_their_own_roles() {
     assert_eq!(reviewer.description, REVIEWER_DESCRIPTION);
     for (agent, role_text) in [("reviewer", "## reviewer\n\nFor analysis,"), ("advisor", "## advisor\n\nIndependent technical advisor.")] {
         assert!(shipped.definitions.load(agent).await.unwrap().unwrap().no_file_edits, "{agent} must exclude file editing tools");
-        let prompt = shipped.render(SessionPromptInput { owner_is_agent: true, agent: Some(agent), ..session() }, LeadParts::default()).await;
+        static NO_EDITS: std::sync::LazyLock<Vec<String>> = std::sync::LazyLock::new(|| vec!["edit".into(), "apply_patch".into()]);
+        let prompt = shipped
+            .render(SessionPromptInput { owner_is_agent: true, agent: Some(agent), rule_omit_tools: &NO_EDITS, ..session() }, LeadParts::default())
+            .await;
+        assert!(!prompt.blocks.base.as_deref().unwrap().contains("# Editing"));
         let core = prompt.blocks.core.as_deref().unwrap();
         assert!(core.contains(role_text), "{agent}: {core}");
         assert!(core.contains("Follow the shared tool and verification retry rules."), "{agent}: {core}");

@@ -26,8 +26,9 @@
   reasoning effort, pass only `effort`. Name a model only on explicit request.
 <!-- tools: agent+worktree -->
 - In a managed worktree, omit `cwd` to inherit the active workspace.
-  For concurrent edits needing separate copies, use
-  `isolation: "worktree"` without `cwd`.
+<!-- tools: agent -->
+- For concurrent edits needing separate copies, use the agent’s
+  `isolation: "worktree"` without `cwd` when supported.
 <!-- tools: agent -->
 - Read a prerequisite scope's result before dispatching dependent work.
 <!-- tools: agent -->

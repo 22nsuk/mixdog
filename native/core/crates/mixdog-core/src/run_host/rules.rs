@@ -296,13 +296,12 @@ pub enum LeadPart {
 }
 
 /// `buildLeadRoleContent`: LEAD.md split for BP3 prefix sharing.
-pub fn build_lead_role_content(files: &dyn PromptFiles, plugin_root: &Path, include_lead_brief: bool, part: LeadPart) -> String {
+pub fn build_lead_role_content(files: &dyn PromptFiles, plugin_root: &Path, omit_tools: &[String], allow_tools: Option<&[String]>, part: LeadPart) -> String {
     let raw = read_optional(files, &lead_role_file(plugin_root));
     if raw.is_empty() {
         return String::new();
     }
-    let omit: Vec<String> = if include_lead_brief { Vec::new() } else { vec!["agent".to_owned()] };
-    let lead = omit_tool_routes(&raw, &omit, None, false);
+    let lead = omit_tool_routes(&raw, omit_tools, allow_tools, false);
     if part == LeadPart::Identity {
         return LEAD_IDENTITY_LINE.captures(&lead).and_then(|c| c.get(1)).unwrap_or_default().to_owned();
     }
@@ -501,9 +500,10 @@ mod tests {
     fn bundled_lead_splits_progress_between_coding_and_agent_modes() {
         let plugin_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../../src");
         for include_lead_brief in [true, false] {
-            let common = build_lead_role_content(&LiveFiles, &plugin_root, include_lead_brief, LeadPart::Common);
-            let coding = build_lead_role_content(&LiveFiles, &plugin_root, include_lead_brief, LeadPart::Coding);
-            let agent = build_lead_role_content(&LiveFiles, &plugin_root, include_lead_brief, LeadPart::Agent);
+            let omit = if include_lead_brief { vec![] } else { vec!["agent".into()] };
+            let common = build_lead_role_content(&LiveFiles, &plugin_root, &omit, None, LeadPart::Common);
+            let coding = build_lead_role_content(&LiveFiles, &plugin_root, &omit, None, LeadPart::Coding);
+            let agent = build_lead_role_content(&LiveFiles, &plugin_root, &omit, None, LeadPart::Agent);
 
             assert!(!common.is_empty(), "bundled LEAD.md was not read");
             assert!(!common.contains("Before your first tool call"), "coding progress stayed in common (include_lead_brief={include_lead_brief}): {common}");
@@ -549,10 +549,10 @@ mod tests {
         LEAD_PROGRESS_MISSING_WARNED.store(false, Ordering::Relaxed);
         let (lines, _capture) = mixdog_rt::node_log::capture();
 
-        let common = build_lead_role_content(&files, Path::new("/plugin"), false, LeadPart::Common);
-        let coding = build_lead_role_content(&files, Path::new("/plugin"), false, LeadPart::Coding);
-        let agent = build_lead_role_content(&files, Path::new("/plugin"), false, LeadPart::Agent);
-        let agent_again = build_lead_role_content(&files, Path::new("/plugin"), false, LeadPart::Agent);
+        let common = build_lead_role_content(&files, Path::new("/plugin"), &["agent".into()], None, LeadPart::Common);
+        let coding = build_lead_role_content(&files, Path::new("/plugin"), &["agent".into()], None, LeadPart::Coding);
+        let agent = build_lead_role_content(&files, Path::new("/plugin"), &["agent".into()], None, LeadPart::Agent);
+        let agent_again = build_lead_role_content(&files, Path::new("/plugin"), &["agent".into()], None, LeadPart::Agent);
 
         assert!(common.contains(BODY), "unmatched paragraph must remain intact in common: {common}");
         assert!(coding.is_empty(), "coding part must not invent a progress bullet when unmatched: {coding}");

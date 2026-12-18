@@ -379,6 +379,13 @@ fn workspace_plan<'a>(facts: &WorkspaceFacts, cwd: &'a str) -> Option<(ShellCall
     (!facts.tool_free_role).then(|| (shell_calls(Some(cwd), None, facts.git_context), !(facts.skip_instruction_files || facts.agent_mode)))
 }
 
+impl SessionPromptInput<'_> {
+    fn can_delegate(&self) -> bool {
+        let agent = |name: &String| name.eq_ignore_ascii_case("agent");
+        !self.owner_is_agent && !self.delegation_free && !self.rule_omit_tools.iter().any(agent) && self.allow_tools.is_none_or(|tools| tools.iter().any(agent))
+    }
+}
+
 /// The rule slices of `sessionRolePromptFields` that depend on the role.
 struct RoleFields {
     role_rules: String,
@@ -392,14 +399,13 @@ struct RoleFields {
 
 fn role_fields(input: &SessionPromptInput, plan: &Plan<'_>, paths: &PromptPaths, sources: &dyn PromptSources) -> RoleFields {
     let (lead, agent_mode, agent, mixy) = (plan.lead, plan.agent_mode, plan.agent, plan.mixy);
-    let include_brief = !input.delegation_free;
     let (files, root) = (paths.files, paths.plugin_root);
     let role_rules = if plan.skip_rules {
         String::new()
     } else if input.owner_is_agent {
         build_agent_role_content(files, root)
     } else {
-        build_lead_role_content(files, root, include_brief, LeadPart::Common)
+        build_lead_role_content(files, root, input.rule_omit_tools, input.allow_tools, LeadPart::Common)
     };
     let mut fields = RoleFields {
         role_rules,
@@ -414,9 +420,10 @@ fn role_fields(input: &SessionPromptInput, plan: &Plan<'_>, paths: &PromptPaths,
         let identity = if agent_mode {
             sources.agent_mode_identity_line(agent.unwrap_or(MIXY_AGENT_ID))
         } else {
-            build_lead_role_content(files, root, include_brief, LeadPart::Identity)
+            build_lead_role_content(files, root, input.rule_omit_tools, input.allow_tools, LeadPart::Identity)
         };
-        fields.lead_mode_rules = build_lead_role_content(files, root, include_brief, if agent_mode { LeadPart::Agent } else { LeadPart::Coding });
+        fields.lead_mode_rules =
+            build_lead_role_content(files, root, input.rule_omit_tools, input.allow_tools, if agent_mode { LeadPart::Agent } else { LeadPart::Coding });
         if !identity.is_empty() {
             fields.identity_context = format!("# Identity\n\n{identity}");
         }
@@ -461,7 +468,7 @@ fn sections_of(input: &SessionPromptInput, plan: &Plan<'_>, paths: &PromptPaths,
         workflow: part(input.workflow_context).to_owned(),
         workflow_id: part(input.workflow_id).to_owned(),
         workflow_name: None,
-        orchestration: if coding_lead { input.orchestration_context.to_owned() } else { String::new() },
+        orchestration: if coding_lead && input.can_delegate() { input.orchestration_context.to_owned() } else { String::new() },
         orchestration_mode: if coding_lead { input.orchestration_mode.to_owned() } else { String::new() },
         skills: input.skill_manifest.to_owned(),
         language: language_context,
@@ -482,6 +489,14 @@ pub fn compose_session_prompt_sections(input: &SessionPromptInput, paths: &Promp
 /// `composeSessionSystem` + `seedSessionMessages` (without the reference-files messages, which
 /// are conversation rows): the four blocks and the prompt's header fields.
 pub fn compose_session_prompt(input: &SessionPromptInput, paths: &PromptPaths, sources: &dyn PromptSources) -> SessionPrompt {
+    let mut omit;
+    let mut effective = *input;
+    if input.delegation_free {
+        omit = input.rule_omit_tools.to_vec();
+        omit.push("agent".into());
+        effective.rule_omit_tools = &omit;
+    }
+    let input = &effective;
     let plan = Plan::of(input);
     let injected_rules = if plan.skip_rules {
         String::new()
@@ -508,6 +523,7 @@ pub fn compose_session_prompt(input: &SessionPromptInput, paths: &PromptPaths, s
     let environment_tail =
         [shell_environment.as_str(), sections.language.as_str()].into_iter().filter(|part| !part.is_empty()).collect::<Vec<_>>().join(PART_SEPARATOR);
     let part = |text| if input.owner_is_agent { "" } else { text };
+    let delegate = input.can_delegate();
     let slices = Slices {
         skip: input.profile_skip,
         agent_rules: &injected_rules,
@@ -520,10 +536,10 @@ pub fn compose_session_prompt(input: &SessionPromptInput, paths: &PromptPaths, s
         provider: Some(input.provider),
         workflow_context: &sections.workflow,
         role_rules: &role.role_rules,
-        orchestration_context: part(input.orchestration_context),
+        orchestration_context: if delegate { input.orchestration_context } else { "" },
         lead_mode_rules: &role.lead_mode_rules,
         agent_mode_rules: &role.agent_mode_rules,
-        agent_catalog_context: part(input.agent_catalog_context),
+        agent_catalog_context: if delegate { input.agent_catalog_context } else { "" },
         mixy_rules: &role.mixy_rules,
         contact_catalog_context: part(input.contact_catalog_context),
         identity_context: &role.identity_context,
