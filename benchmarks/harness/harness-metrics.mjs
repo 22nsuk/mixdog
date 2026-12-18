@@ -2,7 +2,7 @@
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { parseArgs } from 'node:util';
-import { attachCore } from './lib/core-session.mjs';
+import { attachCore } from '../../scripts/rust-core/lib/core-session.mjs';
 
 const { values } = parseArgs({ options: {
   runtime: { type: 'string', default: join(tmpdir(), 'mixdog') },
@@ -17,7 +17,7 @@ if (!Number.isSafeInteger(limit) || limit < 1 || limit > 100 || !Number.isFinite
 
 const known = new Set('read grep find glob code_graph list shell apply_patch edit agent explore todo task Skill load_tool web_search web_fetch'.split(' '));
 const nameOf = name => known.has(name) ? name : 'other';
-const counts = {};
+const counts = { immediateRereads: 0, unchangedAfterError: 0 };
 const tokens = {};
 function add(table, key, amount = 1) {
   table[key] = (table[key] ?? 0) + amount;
@@ -65,7 +65,7 @@ async function call(method, params) {
 try {
   const { data } = await call('thread/list', { limit: 100 });
   const sample = data.filter(t => !t.working && !t.agentWorking && !t.leadWorking && t.status?.type !== 'active'
-    && (!since || Number(t.createdAt) >= since)).slice(0, limit);
+    && (!since || (Number(t.createdAt) || Date.parse(t.createdAt)) >= since)).slice(0, limit);
   for (const t of sample) {
     const threadId = t.id;
     const { inspection, usage } = await call('thread/contextStatus', { threadId, options: { inspect: true } });
