@@ -487,6 +487,8 @@ mod tests {
                 {
                     assert_eq!(rules.contains("defer initial or due plan updates"), todo && explore);
                     assert_eq!(rules.contains("Call `explore` alone"), explore);
+                    assert_eq!(rules.contains("Choose `explore` when"), explore);
+                    assert_eq!(rules.contains("Use `todo` to track distinct deliverables"), todo);
                     assert_eq!(rules.contains("waitForUser: true"), todo);
                     assert!(!rules.contains("<!-- tools:"));
                 }

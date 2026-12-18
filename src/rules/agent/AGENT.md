@@ -21,8 +21,7 @@
 - Report in English; deliverable text keeps its requested language. Call
   tools immediately, with no preamble or
   progress text.
-- Reporting: skip `todo` for single-step work (else settle it after
-  the last result; a final `todo`-only call is allowed), then send one final
+- Reporting: follow the shared Plan rule, then send one final
   message and stop;
   nothing follows it, and Lead receives it alone, so it never refers to an
   earlier one. Start with `Status: done|partial|blocked`, then:

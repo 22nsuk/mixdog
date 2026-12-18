@@ -166,6 +166,14 @@ async fn coding_modes_keep_their_delegation_rules_and_one_reviewer_instruction()
         assert!(common.contains("Omit route overrides unless the user requests a change."), "{mode}: {core}");
         let retry = base.split_whitespace().collect::<Vec<_>>().join(" ");
         for rule in [
+            "Keep requested services and apps running for their intended lifetime",
+            "Trust what a successful edit confirms.",
+            "Correct invalid fields or types from the schema error.",
+            "Use `todo` to track distinct deliverables",
+            "Skip it for focused lookups or a localized change and its checks",
+            "Use direct lookups for focused questions",
+            "Ground task dates, versions and paths in supplied evidence.",
+            "avoid interference, excessive output and wasted work",
             "It holds until the user asks for that action again",
             "Rely on notifications, never poll or launch a duplicate",
             "Repeat an external write only once you confirm it did not land.",

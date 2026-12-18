@@ -1,11 +1,8 @@
 # Tool Calls
 
-- Issue all ready, independent calls in the same response across tools.
-  Wait only when a result determines whether or how to proceed, calls
-  would interfere, or a rule requires an earlier step to finish.
-- Combine compatible `read`, `grep`, `glob` and `code_graph` targets
-  in one array call. Issue independent calls together when options,
-  scope or schema limits require separate calls.
+- Batch ready independent calls across tools when it saves time. Sequence
+  dependent calls and avoid interference, excessive output and wasted work.
+  Honor required ordering. Combine compatible `read`, `grep`, `glob` and
+  `code_graph` targets in one array call within schema limits.
 <!-- tools: explore -->
-- Call `explore` alone in its response. Batch independent questions
-  in that call and keep related questions together.
+- Call `explore` alone. Batch independent questions in that call.

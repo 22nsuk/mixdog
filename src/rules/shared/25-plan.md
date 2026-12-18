@@ -2,21 +2,19 @@
 # Plan
 
 <!-- tools: todo -->
-- Work of several steps keeps a step list with `todo`: `set` the whole list
-  in the same response as the first tool call. A step is a
-  title of at most 7 words: an action and the concrete thing it acts on.
-  Reasons, evidence and substeps stay out.
+- Use `todo` to track distinct deliverables, dependencies or long work
+  at risk of losing progress, and when requested. Skip it for focused
+  lookups or a localized change and its checks unless required.
 <!-- tools: todo -->
-- Update it alongside the call that starts the next step. Never leave finished
-  steps open until the end. If the plan changes, set it again with nothing
-  finished shown open. Keep waiting steps open. Name a dependency when it first
-  blocks delivery, when it changes, or when the user asks.
+- When needed, `set` the plan alongside the first relevant call.
+  Use short action titles. Advance as steps finish, revise when scope
+  changes and keep blocked work open. Name dependencies when they first
+  block delivery, change or the user asks.
 <!-- tools: todo+explore -->
-- Exception for `explore`: defer initial or due plan updates to the next
-  non-explore tool response, reflecting completed work. Never add a lookup
-  or a planning turn for this. If no work remains, settle an existing plan
-  without creating one.
+- For `explore`, defer initial or due plan updates to the next non-explore
+  tool response. Never add a lookup or planning turn. If done, settle any
+  existing plan without creating one.
 <!-- tools: todo -->
-- Before stopping for approval or an answer in chat with open steps, set
-  `waitForUser: true` on the last `todo` update (or `view`), then ask once.
-  Use `todo` alone only for this wait or to settle after the final result.
+- Settle completed steps before reporting. Before pausing for a user
+  answer or approval with open steps, set `waitForUser: true` on the last
+  update or `view`. Use `todo` alone only for this wait or final settlement.
