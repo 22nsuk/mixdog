@@ -31,15 +31,16 @@ The tab keeps the aggregate in memory while open. Neither writes messages to a n
   Only reads, listings, todo and searches preserve the match. These are signals for inspection.
   They cannot establish a defect or task completion.
 
-## Compare candidate instructions
+## Compare the shipped retry instructions
 
 ```sh
 node --import tsx benchmarks/harness/measure-prompt.mjs <mixdogd> . --experiment
 ```
 
-The default run without the flag remains the E2 baseline. The experiment starts isolated profiles
-on a scripted loopback provider, copies the current source into a temporary package and adds the
-two route files only to the treatment. Each pair holds the executable, model ID, browser flag and
+The default E2 run uses the shipped rules. The experiment starts isolated profiles on a scripted
+loopback provider. It omits only `src/rules/routes/astra.md` and `src/rules/routes/git.md` from a
+temporary control package, then restores both files for the measured default (`candidate` in the
+JSON output). Each pair holds the executable, model ID, browser flag and
 Balanced mode constant. The check asserts which instructions actually reach the provider and
 rejects changed tool definitions. System token estimates depend on the binary and package.
 
@@ -47,10 +48,9 @@ The Git hypothesis is that Astra and Sol will locate an existing checkout after 
 error. The browser hypothesis is that Astra will resolve a stale target using current page state.
 Opus and Mythos are controls. The scripted provider exercises prompt delivery only.
 
-Before adopting either rule, compare matched runs with a real model at fixed effort, tool access
+To measure behavioral effects, compare matched runs with a real model at fixed effort, tool access
 and task state. Alternate the order and reset the fixture between runs. For Git, start one level
 above a checkout and verify the correct repository was read without creating another. For the
 browser, replace a target after navigation and verify the intended action occurred exactly once.
 Include a valid starting directory and a stable page as controls. Score task completion and side
-effects first, then errors, additional calls and token cost. Keep the candidates isolated until
-there is reproducible benefit.
+effects first, then errors, additional calls and token cost.

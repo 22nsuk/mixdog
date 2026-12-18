@@ -50,14 +50,19 @@ async function measure(staged, model, orchestrationMode, browser) {
 // Keep the control and treatment on the same binary and source tree.
 async function compareRoutes() {
   const source = join(scratch, 'package');
-  cpSync(resolve(root, 'src'), join(source, 'src'), { recursive: true });
+  const routes = resolve(root, 'src/rules/routes');
+  const files = ['astra.md', 'git.md'];
+  const excluded = new Set(files.map(file => join(routes, file)));
+  cpSync(resolve(root, 'src'), join(source, 'src'), {
+    recursive: true,
+    filter: path => !excluded.has(path),
+  });
   const staged = stageExecutable(join(scratch, 'bin'), resolve(binary), source);
   const cases = [['gpt-6.3-astra', true], ['gpt-6.3-astra', false], ['gpt-6.2-sol', true], ['claude-opus-5-5', true], ['claude-mythos-5-2', true]];
   const control = [];
   for (const [model, browser] of cases) control.push(await measure(staged, model, 'balanced', browser));
-  const candidates = new URL('./rules/routes/', import.meta.url);
-  cpSync(candidates, join(source, 'src/rules/routes'), { recursive: true });
-  const line = file => readFileSync(new URL(file, candidates), 'utf8').trim().split('\n').at(-1);
+  for (const file of files) cpSync(join(routes, file), join(source, 'src/rules/routes', file));
+  const line = file => readFileSync(join(routes, file), 'utf8').trim().split('\n').at(-1);
   for (const [index, [model, browser]] of cases.entries()) {
     const before = control[index];
     const after = await measure(staged, model, 'balanced', browser);
