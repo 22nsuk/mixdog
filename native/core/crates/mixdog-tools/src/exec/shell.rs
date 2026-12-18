@@ -890,18 +890,6 @@ fn render_foreground_result(
 
 /// The result of a command that outlived the hold (`renderBackgroundedResult`).
 #[allow(clippy::result_large_err, reason = "Preserve the canonical structured ToolError and ToolOutcome contract without per-error boxing.")]
-fn lifetime_hint(limit_ms: u64) -> String {
-    let limit = if limit_ms > 0 { format!(" Runtime limit: {limit_ms}ms from start.") } else { String::new() };
-    format!("Session-managed command; shutdown or cancellation may stop it.{limit} Backgrounding does not confirm readiness or persistence.")
-}
-
-#[test]
-fn promoted_task_describes_ownership_and_only_a_real_limit() {
-    assert!(lifetime_hint(0).contains("Session-managed"));
-    assert!(!lifetime_hint(0).contains("Runtime limit"));
-    assert!(lifetime_hint(41000).contains("41000ms from start"));
-}
-
 fn backgrounded(job: &Job, command: &str, guard_note: &str, message: &str) -> ToolOutcome {
     let block = job.render(true, None);
     let partial = job.read_output(ReadOptions { digest: true, initial: true, ..ReadOptions::default() });
@@ -911,7 +899,6 @@ fn backgrounded(job: &Job, command: &str, guard_note: &str, message: &str) -> To
     }
     lines.push(block);
     lines.push(message.to_owned());
-    lines.push(lifetime_hint(job.time_limit_ms));
     if !partial.is_empty() {
         lines.push(format!("\n{partial}"));
     }
@@ -1501,7 +1488,7 @@ async fn queue_saturated(
         }),
     ));
     let queued_msg = format!(
-        "shell admission wait exceeded {sat_ms}ms; queued as background task [task_id: {}] that starts when an execution slot frees. Not running yet. Session shutdown or cancellation may stop it. Completion arrives automatically; call task wait (not task read polling) when the result is due.",
+        "shell admission wait exceeded {sat_ms}ms; queued as background task [task_id: {}] that starts when an execution slot frees. The task start time records queue entry. Command execution is unconfirmed. Session shutdown or cancellation may stop it. Completion arrives automatically; call task wait (not task read polling) when the result is due.",
         job.id
     );
     backgrounded(&job, &command, guard_note, &queued_msg)
@@ -2042,10 +2029,15 @@ impl ShellTool {
             // Promoting to the background releases the foreground shell slot immediately so running
             // background jobs never count toward the concurrency limit.
             drop(lease);
-            if background_limit > 0 {
+            let mut limit = String::new();
+            if time_limit > 0 {
+                limit = format!(" Process timeout: {time_limit}ms.");
+            } else if background_limit > 0 {
                 let remaining = job.remaining_time_limit_ms(promoted);
                 // The process may exit between detach and arming the limit.
-                let _ = ctx.processes.arm_time_limit(&job.handle, Duration::from_millis(remaining));
+                if ctx.processes.arm_time_limit(&job.handle, Duration::from_millis(remaining)).is_ok() {
+                    limit = format!(" Background limit at promotion: {remaining}ms.");
+                }
             }
             runtime.promote(&job.id);
             if env(mixdog_spawn::priority::BG_PRIORITY_ENV).as_deref() != Some("0") {
@@ -2055,7 +2047,11 @@ impl ShellTool {
             if let Some(tee) = tee_path.clone() {
                 runtime.remove_when_settled(&job, tee).await;
             }
-            backgrounded(&job, &command, &guard_note, &background_message(reason, runtime.now_ms().saturating_sub(job.started_ms)))
+            let mut message = background_message(reason, runtime.now_ms().saturating_sub(job.started_ms));
+            message.push_str("\nSession-managed command; shutdown or cancellation may stop it.");
+            message.push_str(&limit);
+            message.push_str(" Backgrounding does not confirm readiness or persistence.");
+            backgrounded(&job, &command, &guard_note, &message)
         } else {
             drop(lease);
             runtime.release(&job);

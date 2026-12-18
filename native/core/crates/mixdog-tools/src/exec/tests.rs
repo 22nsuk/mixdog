@@ -1249,10 +1249,23 @@ async fn promotion_arms_the_background_limit_without_setting_a_foreground_deadli
     let shell = ShellTool::with_background(rig.runtime.clone(), true);
     let env = |key: &str| (key == "MIXDOG_SHELL_BACKGROUND_MAX_MS").then(|| "5000".to_owned());
     let out = shell.run(&ctx(&rig, "promo"), serde_json::json!({"command": "node fixture.js", "background": true}), false, &env).await;
-    assert!(body(out).contains("task_id: task-promo"));
+    let text = body(out);
+    assert!(text.contains("task_id: task-promo"), "{text}");
+    assert!(text.contains("Background limit at promotion:"), "{text}");
     assert_eq!(*rig.processes.spawn_limits.lock().unwrap(), [None]);
     let limits = rig.processes.promotion_limits.lock().unwrap();
     assert!(matches!(&limits[..], [(handle, limit)] if handle.0 == "task-promo" && !limit.is_zero() && limit.as_millis() <= 5000));
+    assert!(text.contains(&format!("Background limit at promotion: {}ms.", limits[0].1.as_millis())), "{text}");
+}
+
+#[tokio::test]
+async fn a_promoted_command_reports_its_existing_process_timeout() {
+    let rig = rig();
+    let args = serde_json::json!({"command":"node fixture.js","background":true,"timeout_ms":41000});
+    let text = body(rig.shell.call(&ctx(&rig, "timed"), args).await);
+    assert!(text.contains("Process timeout: 41000ms."), "{text}");
+    assert!(!text.contains("Background limit"), "{text}");
+    assert!(rig.processes.promotion_limits.lock().unwrap().is_empty());
 }
 
 #[tokio::test]
@@ -3207,10 +3220,12 @@ async fn saturated_shell_queues_as_background_task_and_runs_when_slot_frees() {
 
     // When admission wait expires, the call queues as a background task instead of failing.
     let short_wait = |k: &str| (k == "MIXDOG_SHELL_ADMISSION_WAIT_MS").then(|| "20".to_owned());
-    let queued_text = body(rig.shell.run(&ctx(&rig, "q1"), serde_json::json!({"command": "echo queued-ok"}), false, &short_wait).await);
+    let queued_text = body(rig.shell.run(&ctx(&rig, "q1"), serde_json::json!({"command": "echo queued-ok", "timeout_ms":41000}), false, &short_wait).await);
     assert!(queued_text.contains("task_id: task-q1"), "{queued_text}");
     assert!(queued_text.contains("queued as background task [task_id: task-q1] that starts when an execution slot frees"), "{queued_text}");
-    assert!(queued_text.contains("Not running yet. Session shutdown or cancellation may stop it."), "{queued_text}");
+    assert_eq!(queued_text.matches("cancellation may stop it").count(), 1, "{queued_text}");
+    assert!(queued_text.contains("Command execution is unconfirmed"), "{queued_text}");
+    assert!(!queued_text.contains("41000ms") && !queued_text.contains("still running"), "{queued_text}");
     assert!(!queued_text.contains("logs:"), "unstarted queued task has no log files yet: {queued_text}");
 
     let queued2_text = body(rig.shell.run(&ctx(&rig, "q2"), serde_json::json!({"command": "echo never-runs"}), false, &short_wait).await);
