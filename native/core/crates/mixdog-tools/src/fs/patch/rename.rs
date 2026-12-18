@@ -289,7 +289,7 @@ pub(in crate::fs) async fn delete_or_move(
     let base = &ctx.cwd;
     let opts = Options { fuzzy: false, reject_partial: true, dry: false, state };
     let src_text = src.as_path().to_string_lossy().into_owned();
-    let (mut notices, mut syntax_checks) = (Notices::default(), Vec::new());
+    let (mut notices, mut feedback) = (Notices::default(), PatchFeedback::default());
     let batch = async {
         let Some(dest) = dest else {
             // Removed through the call's file service, as the rest of the op is, never by the patch engine.
@@ -301,7 +301,7 @@ pub(in crate::fs) async fn delete_or_move(
             }
             tx.state = opts.state.clone();
             let outcome = apply_ops(ctx, base, &[], &entries, &opts, &mut tx).await;
-            return finish_batch(ctx, &mut tx, outcome, false, &mut notices, &mut syntax_checks).await;
+            return finish_batch(ctx, &mut tx, outcome, false, &mut notices, &mut feedback).await;
         };
         let section = Section {
             kind: Kind::Update,
@@ -336,7 +336,7 @@ pub(in crate::fs) async fn delete_or_move(
             dest: dest.clone(),
         };
         let outcome = apply_ops(ctx, base, std::slice::from_ref(&op), &[], &opts, &mut tx).await;
-        finish_batch(ctx, &mut tx, outcome, false, &mut notices, &mut syntax_checks).await
+        finish_batch(ctx, &mut tx, outcome, false, &mut notices, &mut feedback).await
     };
     match batch.await {
         Ok(text) => Ok(text.lines().filter(|line| line.starts_with("  WARN ")).map(|line| format!("\n{}", line.trim_start())).collect()),

@@ -5,6 +5,7 @@ pub(crate) mod common;
 mod edit;
 mod edit_lines;
 mod edit_plan;
+mod edit_preview;
 mod grep_context;
 mod hints;
 #[cfg(test)]

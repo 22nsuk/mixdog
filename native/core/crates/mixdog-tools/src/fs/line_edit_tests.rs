@@ -514,7 +514,7 @@ async fn with_the_setting_off_read_and_edit_answer_as_without_line_views() {
     assert!(failed && out.contains("edit by lines is off"), "the refusal names the setting, not a missing argument: {out}");
     assert_eq!(s.disk("a.txt"), numbered(3));
     let (failed, out) = s.edit(json!({ "file_path": "a.txt", "old_string": "l2", "new_string": "two" })).await;
-    assert_eq!((failed, out.as_str()), (false, "Updated a.txt (1 replacement)"));
+    assert_eq!((failed, out.as_str()), (false, "Updated a.txt (1 replacement)\n@@ 2\n-l2\n+two"));
 }
 
 #[tokio::test]

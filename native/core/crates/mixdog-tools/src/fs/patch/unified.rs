@@ -174,13 +174,13 @@ async fn unified_entries(ctx: &ToolContext, base: &AbsPath, files: Vec<UFile>, f
 
 /// A unified patch as one batch: validated in full, written as one unit.
 #[allow(clippy::result_large_err, reason = "preserve the canonical ToolError/FsError payload and exact filesystem-tool error contract without API boxing")]
-async fn run_unified(ctx: &ToolContext, base: &AbsPath, files: Vec<UFile>, opts: &Options, syntax_checks: &mut Vec<SyntaxCheckInput>) -> R<String> {
+async fn run_unified(ctx: &ToolContext, base: &AbsPath, files: Vec<UFile>, opts: &Options, feedback: &mut PatchFeedback) -> R<String> {
     let mut notices = Notices::default();
     let entries = unified_entries(ctx, base, files, opts.fuzzy).await?;
     let mut tx = if opts.dry { Tx::unit() } else { begin_tx(ctx, &entries, &[], base).await? };
     tx.state = opts.state.clone();
     let outcome = apply_ops(ctx, base, &[], &entries, opts, &mut tx).await;
-    finish_batch(ctx, &mut tx, outcome, opts.dry, &mut notices, syntax_checks).await
+    finish_batch(ctx, &mut tx, outcome, opts.dry, &mut notices, feedback).await
 }
 
 /// `canFallbackCountedUnified`'s error test: jsdiff refused the counts, not the shape.
@@ -215,7 +215,7 @@ const HEADERLESS: &str = "Error: apply_patch: a file section header could not be
 
 /// A unified patch in the explicit ordered mode: one unit per file, in listed order.
 #[allow(clippy::result_large_err, reason = "preserve the canonical ToolError/FsError payload and exact filesystem-tool error contract without API boxing")]
-async fn run_unified_sequence(ctx: &ToolContext, base: &AbsPath, files: Vec<UFile>, opts: &Options, syntax_checks: &mut Vec<SyntaxCheckInput>) -> R<String> {
+async fn run_unified_sequence(ctx: &ToolContext, base: &AbsPath, files: Vec<UFile>, opts: &Options, feedback: &mut PatchFeedback) -> R<String> {
     let mut notices = Notices::default();
     let count = files.len();
     let mut applied: Vec<String> = Vec::new();
@@ -264,9 +264,9 @@ async fn run_unified_sequence(ctx: &ToolContext, base: &AbsPath, files: Vec<UFil
     }
     .await;
     if !mutated.is_empty() {
-        let checks = committed_patch(ctx, opts.state.as_deref(), &before, &mutated, &[], false).await;
-        if !opts.dry {
-            syntax_checks.extend(checks);
+        *feedback = committed_patch(ctx, opts.state.as_deref(), &before, &mutated, &[], false).await;
+        if count != 1 {
+            feedback.preview = None;
         }
     }
     outcome?;
@@ -288,15 +288,12 @@ impl ApplyPatchTool {
                 touched.push(resolve_path(base, strip_diff_prefix(name))?);
             }
         }
-        let mut syntax_checks = Vec::new();
+        let mut feedback = PatchFeedback::default();
         let locked = lock_patch_targets(ctx, &touched).await?;
-        let outcome = if ordered {
-            run_unified_sequence(ctx, base, files, opts, &mut syntax_checks).await
-        } else {
-            run_unified(ctx, base, files, opts, &mut syntax_checks).await
-        };
+        let outcome =
+            if ordered { run_unified_sequence(ctx, base, files, opts, &mut feedback).await } else { run_unified(ctx, base, files, opts, &mut feedback).await };
         drop(locked);
         let text = into_text(outcome)?;
-        answer(ctx, text, opts.dry, syntax_checks).await
+        answer(ctx, text, opts.dry, feedback).await
     }
 }
