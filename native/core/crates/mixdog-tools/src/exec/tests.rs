@@ -1273,7 +1273,7 @@ async fn a_foreground_only_shell_rejects_background_options_before_starting() {
 async fn held_command_moves_to_background_and_task_cancels_it() {
     let rig = rig();
     let text = body(rig.shell.call(&ctx(&rig, "c1"), serde_json::json!({"command": "sleep 100", "background": true})).await);
-    assert!(text.ends_with("\nstarted in the background; still running. Its result is delivered automatically when it finishes."), "{text}");
+    assert!(text.ends_with("\nstarted in the background; still running. Its result is delivered automatically when it finishes.\nSession-managed command; shutdown or cancellation may stop it. Backgrounding does not confirm readiness or persistence."), "{text}");
     assert!(!text.contains("since you last saw it"), "{text}");
     let c = ctx(&rig, "c2");
     let cancelled = body(rig.task.call(&c, serde_json::json!({"action": "cancel", "task_id": "task-c1"})).await);
@@ -2612,13 +2612,13 @@ async fn a_timeout_a_cancel_a_hold_and_a_background_start_each_answer_with_their
     let held = body(rig.shell.call(&ctx(&rig, "g3"), serde_json::json!({"command": "echo tick; Start-Sleep 30", "wait_ms": 1000})).await);
     assert_eq!(
         normalize(&held),
-        "background task\ntask_id: JOB\nlabel: echo tick; Start-Sleep 30\nstatus: running\nstarted: TS\nlogs: LOGS\nmoved to background after the 1s hold; still running. Its result is delivered automatically when it finishes.\n\n[progress] 0.0 KB, 1 lines so far · last line: \"tick\" — still running, not an error\n\n[stdout]\ntick\n"
+        "background task\ntask_id: JOB\nlabel: echo tick; Start-Sleep 30\nstatus: running\nstarted: TS\nlogs: LOGS\nmoved to background after the 1s hold; still running. Its result is delivered automatically when it finishes.\nSession-managed command; shutdown or cancellation may stop it. Backgrounding does not confirm readiness or persistence.\n\n[progress] 0.0 KB, 1 lines so far · last line: \"tick\" — still running, not an error\n\n[stdout]\ntick\n"
     );
 
     let started = body(rig.shell.call(&ctx(&rig, "g4"), serde_json::json!({"command": "echo tick; Start-Sleep 30", "background": true})).await);
     assert_eq!(
         normalize(&started),
-        "background task\ntask_id: JOB\nlabel: echo tick; Start-Sleep 30\nstatus: running\nstarted: TS\nlogs: LOGS\nstarted in the background; still running. Its result is delivered automatically when it finishes.\n\n[progress] 0.0 KB, 1 lines so far · last line: \"tick\" — still running, not an error\n\n[stdout]\ntick\n"
+        "background task\ntask_id: JOB\nlabel: echo tick; Start-Sleep 30\nstatus: running\nstarted: TS\nlogs: LOGS\nstarted in the background; still running. Its result is delivered automatically when it finishes.\nSession-managed command; shutdown or cancellation may stop it. Backgrounding does not confirm readiness or persistence.\n\n[progress] 0.0 KB, 1 lines so far · last line: \"tick\" — still running, not an error\n\n[stdout]\ntick\n"
     );
 
     let c = ctx(&rig, "g5");
@@ -3210,6 +3210,7 @@ async fn saturated_shell_queues_as_background_task_and_runs_when_slot_frees() {
     let queued_text = body(rig.shell.run(&ctx(&rig, "q1"), serde_json::json!({"command": "echo queued-ok"}), false, &short_wait).await);
     assert!(queued_text.contains("task_id: task-q1"), "{queued_text}");
     assert!(queued_text.contains("queued as background task [task_id: task-q1] that starts when an execution slot frees"), "{queued_text}");
+    assert!(queued_text.contains("Not running yet. Session shutdown or cancellation may stop it."), "{queued_text}");
     assert!(!queued_text.contains("logs:"), "unstarted queued task has no log files yet: {queued_text}");
 
     let queued2_text = body(rig.shell.run(&ctx(&rig, "q2"), serde_json::json!({"command": "echo never-runs"}), false, &short_wait).await);
