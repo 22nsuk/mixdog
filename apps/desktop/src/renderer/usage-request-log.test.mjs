@@ -406,3 +406,85 @@ test('a request of an internal session shows its kind and an Internal tag, a ses
   assert.equal(session(7).textContent, `Dev session · ${t('Cache warm-up')}`);
   assertRowsSpanTheHeader();
 });
+
+test('quality is opt-in, connection scoped and never restored on opening', async (context) => {
+  const { render } = harness(context);
+  window.localStorage.clear();
+  const { api } = requestApi(context, 1);
+  const props = { surface: 'stats', open: true, onClose() {}, api };
+  await render(props);
+  assert.equal(tab('Quality'), undefined);
+  const signals = [];
+  const direct = {
+    ...api,
+    readUsageQuality: async (signal) => {
+      signals.push(signal);
+      return {
+        sessions: 1,
+        unavailable: 1,
+        counts: {
+          'calls.git': 4,
+          'completed.git': 4,
+          errors: 1,
+          'errors.git': 1,
+          completed: 4,
+          messagesSampled: 7,
+          messagesOutsideSample: 3,
+          compactions: 0,
+        },
+        byModel: { 'gpt-6.3-astra': { 'calls.git': 2, 'completed.git': 2, errors: 1, 'errors.git': 1, completed: 2 } },
+      };
+    },
+  };
+  await render({ ...props, api: direct });
+  assert.equal(signals.length, 0);
+  await act(async () => tab('Quality').click());
+  const quality = () => document.querySelector('.usage-quality');
+  assert.equal(signals.length, 1);
+  assert.match(quality().textContent, /25\.0%/);
+  assert.match(quality().textContent, /1 \/ 4/);
+  assert.match(quality().textContent, /7 \/ 10/);
+  assert.ok(quality().textContent.includes(t('Sessions unavailable')));
+  assert.ok(quality().textContent.includes('—'));
+  await act(async () => quality().querySelector('.stats-ranges button:last-child').click());
+  assert.match(quality().textContent, /50\.0%/);
+  await act(async () => quality().querySelector('.stats-controls button').click());
+  assert.equal(signals.length, 2);
+  await render({ ...props, api: direct, open: false });
+  assert.ok(signals.every((s) => s.aborted));
+  await render({ ...props, api: direct });
+  assert.equal(quality(), null);
+  assert.equal(signals.length, 2);
+});
+
+test('quality does not show stale results, raw errors or a misleading zero after a host failure', async (context) => {
+  const { render } = harness(context);
+  window.localStorage.clear();
+  const { api } = requestApi(context, 1);
+  const props = { surface: 'stats', open: true, onClose() {} };
+  let release;
+  await render({
+    ...props,
+    api: {
+      ...api,
+      readUsageQuality: () =>
+        new Promise((resolve) => {
+          release = resolve;
+        }),
+    },
+  });
+  await act(async () => tab('Quality').click());
+  await render({
+    ...props,
+    api: {
+      ...api,
+      readUsageQuality: async () => {
+        throw Error('private');
+      },
+    },
+  });
+  await act(async () => release({ sessions: 0, unavailable: 0 }));
+  const body = document.querySelector('.usage-quality');
+  assert.ok(body.textContent.includes(t("Couldn't load usage.")));
+  assert.doesNotMatch(body.textContent, /private|0%/);
+});

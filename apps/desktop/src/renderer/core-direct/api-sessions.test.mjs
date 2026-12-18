@@ -836,3 +836,17 @@ test('a favorite is sent for the trimmed session id with the boolean as given', 
   await api.setSessionFavorite(` ${S1} `, false);
   assert.deepEqual(sent(client), [['thread/metadata/update', { threadId: S1, favorite: false }]]);
 });
+
+test('quality uses only the current connection and a single bounded read per idle session', async () => {
+  const { api, client } = await opened((method) =>
+    method === 'thread/list'
+      ? { data: [{ id: S1 }, { id: 'running', working: true }] }
+      : { messages: [], messageCount: 0 }
+  );
+  const sample = await api.readUsageQuality(new AbortController().signal);
+  assert.equal(sample.sessions, 1);
+  assert.deepEqual(sent(client).slice(-2), [
+    ['thread/list', { limit: 100 }],
+    ['thread/modelMessages/list', { threadId: S1, start: 0, limit: 100 }],
+  ]);
+});
