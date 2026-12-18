@@ -475,6 +475,25 @@ mod tests {
     }
 
     #[test]
+    fn experimental_routes_follow_the_current_model_and_available_tools_only_in_the_fixture() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../..");
+        let fixture = root.join("benchmarks/harness");
+        let rules = |model: &str, deny: &[String], allow: Option<&[String]>| build_route_rules_content(&LiveFiles, &fixture, "fixture", model, deny, allow);
+        let page = "latest page state";
+        let checkout = "intended checkout";
+        let astra = "gpt-6.3-astra";
+        let both = rules(astra, &[], None);
+        assert!(both.contains(page) && both.contains(checkout));
+        let browser = rules("vendor/GPT-6.3-Astra", &[], Some(&["browser_devtools".into()]));
+        assert!(browser.contains(page) && !browser.contains(checkout));
+        assert!(rules(astra, &["browser".into(), "browser_devtools".into()], None) == rules("gpt-6.2-sol", &[], None));
+        assert!(rules("gpt-6.2-sol", &["git".into()], None).is_empty());
+        assert!(rules("claude-opus-5-5", &[], None).is_empty());
+        let shipped = build_route_rules_content(&LiveFiles, &root.join("src"), "fixture", astra, &[], None);
+        assert!(!shipped.contains(page) && !shipped.contains(checkout));
+    }
+
+    #[test]
     fn a_plan_waits_for_exploration_only_when_both_are_available() {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../../src");
         for owner in [true, false] {
