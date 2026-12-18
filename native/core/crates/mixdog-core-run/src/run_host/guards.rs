@@ -102,7 +102,9 @@ impl SessionGuards {
     }
 }
 
-const TODO_START_TEXT: &str = "Apply the Plan rule to this brief now, before your first tool call. Do not mention this reminder.";
+const PREVIOUS_TODO_START: &str =
+    "<system-reminder>\nApply the Plan rule to this brief now, before your first tool call. Do not mention this reminder.\n</system-reminder>";
+const TODO_START_TEXT: &str = "Apply the Plan rule when tracking deliverables, dependencies or long work. Skip todo for a focused lookup or localized change and its checks. Do not mention this reminder.";
 
 fn todo_start_block() -> String {
     format!("<system-reminder>\n{TODO_START_TEXT}\n</system-reminder>")
@@ -112,7 +114,10 @@ fn todo_start_block() -> String {
 /// reminder suffix (`meta.runtimeUserContext.suffix`, which the runtime writes and a retried message keeps), never in
 /// the words the user typed. A message stored without that suffix counts as not told.
 pub fn carries_todo_start(message: &JsonValue) -> bool {
-    message.pointer("/meta/runtimeUserContext/suffix").and_then(JsonValue::as_str).is_some_and(|suffix| suffix.contains(&todo_start_block()))
+    message
+        .pointer("/meta/runtimeUserContext/suffix")
+        .and_then(JsonValue::as_str)
+        .is_some_and(|suffix| suffix.contains(&todo_start_block()) || suffix.contains(PREVIOUS_TODO_START))
 }
 
 /// `todoStartReminder`: a delegated agent received a new brief with no open list — the hidden
@@ -277,6 +282,8 @@ mod tests {
         let reminder = todo_start_reminder(true, false, true, 0).unwrap();
         let sent = json!({ "role": "user", "content": format!("brief\n\n{reminder}"), "meta": { "runtimeUserContext": { "prefix": "", "suffix": format!("\n\n{reminder}") } } });
         assert!(carries_todo_start(&sent));
+        assert!(reminder.contains("Skip todo for a focused lookup"));
+        assert!(carries_todo_start(&json!({"meta":{"runtimeUserContext":{"suffix":PREVIOUS_TODO_START}}})));
         let quoted = json!({ "role": "user", "content": format!("what does this mean: {reminder}") });
         assert!(!carries_todo_start(&quoted), "the user's own words never count");
         let quoted_with_suffix =

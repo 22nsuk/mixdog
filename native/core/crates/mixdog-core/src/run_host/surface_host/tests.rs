@@ -390,7 +390,7 @@ mod unloading {
                 false,
             );
             assert_eq!(rules.contains(rule), kept, "{mode}: {:?}", request.denied);
-            for other in ["# Plan", "Work of several steps keeps a step list with `todo`", "`memory` holds durable user preferences"] {
+            for other in ["# Plan", "Use `todo` to track distinct deliverables", "`memory` holds durable user preferences"] {
                 assert!(rules.contains(other), "{mode}: {other}");
             }
         }

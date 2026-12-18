@@ -267,7 +267,7 @@ impl TurnGuards for TodoGuards {
         if phases.is_empty() {
             check.create_nudged = true;
             return Some(reminder([
-                "No todo list exists for this work yet. If more than one step is left, set one now with the steps left and advance it as you go; if it is a single step, ignore this. Keep working; do not mention this reminder.".to_owned(),
+                "No todo list exists for this work yet. Use todo for distinct deliverables, dependencies or long work that needs tracking. Skip it for a focused change and its checks. Keep working; do not mention this reminder.".to_owned(),
             ]));
         }
         let mut lines = vec![
@@ -436,7 +436,7 @@ mod tests {
 
         let untold = TodoGuards::new(empty(), false);
         untold.start_turn(true).await;
-        assert!(untold.stale_reminder(&calls, &results).await.is_some(), "without the start reminder the ten-call one still fires");
+        assert!(untold.stale_reminder(&calls, &results).await.unwrap().contains("Skip it for a focused change"));
     }
 
     /// `todo-check.mjs` `mutatingCall`: only a result whose `toolKind` is `error` or `skipped` keeps a mutating

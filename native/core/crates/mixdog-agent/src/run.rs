@@ -550,6 +550,7 @@ pub struct Run {
     pub(crate) cache_break_keys: std::collections::HashSet<String>,
     /// The provider's last measured context footprint (`session.lastContextTokens`).
     pub(crate) context: crate::boundary::ContextReading,
+    pub(crate) context_notice: crate::boundary::ContextNotice,
     pub(crate) no_tool: NoToolState,
     pub(crate) carry: RunCarry,
     /// Shared repeat guards used by concurrent [`crate::handed::HandedCalls`] lanes so skip/record mutate under one lock.
@@ -690,6 +691,7 @@ impl Run {
             open_run: std::sync::Mutex::new(None),
             provider_state,
             provider_state_changed: false,
+            context_notice: Default::default(),
             step: crate::execution::Step::over(&tool_env.progress, &cancel),
             env,
             provider_turn: cancel.child_token().drop_guard(),

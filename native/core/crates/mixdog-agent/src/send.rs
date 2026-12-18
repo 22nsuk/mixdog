@@ -407,9 +407,19 @@ impl Run {
         let messages = self.with_image_choices(messages);
         // The tail reminder rides on this request only; the assistant turn it
         // produces keeps its text.
-        let (request, reminder) = assemble_request(&self.model, options, messages, self.env.tail.as_deref(), self.request_tools());
+        let mut reminder = self.env.tail.as_ref().and_then(|tail| tail.text(&self.model));
+        if !self.config.hidden_agent
+            && !self.compaction_guard.is_stopped()
+            && let Some(settings) = self.config.compact.as_ref()
+            && let Some(notice) = self.context_notice.render(self.context, settings)
+        {
+            reminder = Some(match reminder {
+                Some(text) => format!("{text}\n{notice}"),
+                None => notice,
+            });
+        }
         self.last_reminder = reminder;
-        request
+        wire_request(&self.model, options, messages, self.last_reminder.as_deref(), self.request_tools())
     }
 
     /// `messages` as the session's image choices project them: an image the person chose to continue without is left out, a
@@ -559,6 +569,7 @@ impl Run {
                 Ok(response) => {
                     // A completed send ends the outage the budgets covered.
                     self.retry = RetryStates::new(&self.model);
+                    self.context_notice.delivered();
                     self.settle_prefix(&response);
                     // The re-issue of a spent ladder answered: the provider's line (`recoverCompatNonStreaming`).
                     if let Some(Reissue { ran: true, ladder_failure: Some(failure), .. }) = self.reissue.take()
@@ -628,6 +639,7 @@ impl Run {
                     // The send returned its (recovered) turn to the loop: the budgets and the overload count belong to
                     // this logical send and end with it, as with a completed one.
                     self.retry = RetryStates::new(&self.model);
+                    self.context_notice.delivered();
                     self.settle_prefix(&response);
                     return Ok(SendResult::Proceed(response));
                 }
@@ -1803,6 +1815,7 @@ impl Run {
             }
         }
         self.context = Default::default();
+        self.context_notice = Default::default();
         self.config.effort = switch.effort;
         self.config.text_only = switch.text_only;
         self.model = switch.model;

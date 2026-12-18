@@ -890,6 +890,18 @@ fn render_foreground_result(
 
 /// The result of a command that outlived the hold (`renderBackgroundedResult`).
 #[allow(clippy::result_large_err, reason = "Preserve the canonical structured ToolError and ToolOutcome contract without per-error boxing.")]
+fn lifetime_hint(limit_ms: u64) -> String {
+    let limit = if limit_ms > 0 { format!(" Runtime limit: {limit_ms}ms from start.") } else { String::new() };
+    format!("Session-managed command; shutdown or cancellation may stop it.{limit} Backgrounding does not confirm readiness or persistence.")
+}
+
+#[test]
+fn promoted_task_describes_ownership_and_only_a_real_limit() {
+    assert!(lifetime_hint(0).contains("Session-managed"));
+    assert!(!lifetime_hint(0).contains("Runtime limit"));
+    assert!(lifetime_hint(41000).contains("41000ms from start"));
+}
+
 fn backgrounded(job: &Job, command: &str, guard_note: &str, message: &str) -> ToolOutcome {
     let block = job.render(true, None);
     let partial = job.read_output(ReadOptions { digest: true, initial: true, ..ReadOptions::default() });
@@ -899,6 +911,7 @@ fn backgrounded(job: &Job, command: &str, guard_note: &str, message: &str) -> To
     }
     lines.push(block);
     lines.push(message.to_owned());
+    lines.push(lifetime_hint(job.time_limit_ms));
     if !partial.is_empty() {
         lines.push(format!("\n{partial}"));
     }
@@ -1488,7 +1501,7 @@ async fn queue_saturated(
         }),
     ));
     let queued_msg = format!(
-        "shell admission wait exceeded {sat_ms}ms; queued as background task [task_id: {}] that starts when an execution slot frees. Completion arrives automatically; call task wait (not task read polling) when the result is due.",
+        "shell admission wait exceeded {sat_ms}ms; queued as background task [task_id: {}] that starts when an execution slot frees. Not running yet. Session shutdown or cancellation may stop it. Completion arrives automatically; call task wait (not task read polling) when the result is due.",
         job.id
     );
     backgrounded(&job, &command, guard_note, &queued_msg)

@@ -152,6 +152,67 @@ impl ContextReading {
     }
 }
 
+/// Only the request tail carries this reading. A retry keeps it until the provider answers.
+#[derive(Default)]
+pub(crate) struct ContextNotice {
+    delivered: u64,
+    pending: u64,
+    compacted: Option<u64>,
+}
+
+impl ContextNotice {
+    pub(crate) fn render(&mut self, reading: ContextReading, settings: &CompactSettings) -> Option<String> {
+        let policy = CompactPolicy::resolve(settings);
+        let window = policy.as_ref().map(|p| p.boundary_tokens).or(settings.context_window).filter(|w| *w > 0)?;
+        let (used, source) = match self.compacted {
+            Some(n) => (n, "after compaction (estimated)"),
+            None if !reading.stale_after_compact => (reading.tokens?, "last measured"),
+            None => return None,
+        };
+        let pct = used.saturating_mul(100) / window;
+        self.pending = if pct >= 85 {
+            85
+        } else if pct >= 70 {
+            70
+        } else {
+            0
+        };
+        if self.compacted.is_none() && self.pending <= self.delivered {
+            return None;
+        }
+        let auto = policy.map_or_else(|| "off".to_owned(), |p| format!("trigger {} tokens", p.trigger_tokens));
+        Some(format!("[mixdog-runtime] Context {source}: {used}/{window} tokens ({pct}%). Automatic compaction: {auto}."))
+    }
+
+    pub(crate) fn delivered(&mut self) {
+        self.delivered = self.delivered.max(self.pending);
+        self.compacted = None;
+    }
+}
+
+#[test]
+fn pressure_notices_are_sparse_and_recover_after_compaction() {
+    let settings = CompactSettings { context_window: Some(1000), ..Default::default() };
+    let mut meter = ContextNotice::default();
+    let read = |n| ContextReading { tokens: Some(n), stale_after_compact: false };
+    assert!(meter.render(read(850), &CompactSettings::default()).is_none());
+    assert!(meter.render(read(699), &settings).is_none());
+    let first = meter.render(read(700), &settings).unwrap();
+    assert!(first.contains("70%"));
+    assert_eq!(meter.render(read(700), &settings).unwrap(), first);
+    meter.delivered();
+    assert!(meter.render(read(849), &settings).is_none());
+    assert!(meter.render(read(850), &settings).unwrap().contains("85%"));
+    meter.delivered();
+    assert!(meter.render(read(990), &settings).is_none());
+    meter = ContextNotice { compacted: Some(315), ..Default::default() };
+    let stale = ContextReading { tokens: Some(910), stale_after_compact: true };
+    assert!(meter.render(stale, &settings).unwrap().contains("estimated): 315/1000"));
+    meter.delivered();
+    assert!(meter.render(stale, &settings).is_none());
+    assert!(meter.render(read(701), &settings).is_some());
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct CompactPolicy {
     pub boundary_tokens: u64,
@@ -714,6 +775,9 @@ impl Run {
         // baseline died with the old transcript).
         self.prepare_compactor(compactor.as_ref()).await;
         let after_tokens = policy.estimate_with_reserve(compactor.estimate_tokens(&self.messages));
+        if changed {
+            self.context_notice = ContextNotice { compacted: Some(after_tokens), ..Default::default() };
+        }
         let status = if changed { CompactStatus::Compacted } else { CompactStatus::NoChange };
         if counts_against_guard {
             self.compaction_guard.record_compaction();
