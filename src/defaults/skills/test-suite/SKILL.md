@@ -52,9 +52,10 @@ Tests run on the user's working machine. These hold in every mode.
 - Never skip or disable a failing test: fix it, or report it and leave the
   decision to the user. Only a capability skip (a platform or tool the test
   needs is absent) is allowed, and its reason names that capability.
-- Confirm by PID or command line that detached processes you started are gone:
-  a load generator or server left detached outlives the agent and can freeze
-  the machine. Nothing detached survives a report.
+- Stop temporary test processes you started, including detached servers and
+  load generators. Confirm they exited by PID or command line. If the user
+  asked to leave an app or service running, keep it up for the requested
+  duration and verify availability.
 
 ## Run
 
