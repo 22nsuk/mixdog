@@ -50,7 +50,15 @@ node --import tsx benchmarks/harness/measure-notices.mjs <mixdogd>
 node --import tsx --test benchmarks/harness/recovery.test.mjs apps/desktop/src/shared/usage-quality.test.mjs
 ```
 
-The notice fixture uses isolated profiles and a loopback provider reporting 69%, 72% and 86%
+From `native/core`, run `cargo test --locked -p mixdog-ai --features test-support --test it context_notices_count -- --nocapture`
+to inspect the Anthropic request bodies offline. The four requests use a fixed history
+with two fresh notices, including a synthetic post-compaction notice. The direct Opus 4.8
+codec sends 1, 1, 2, 2 copies (two fresh, four historical). Each system reminder clears at
+the next user message. Sonnet 4.6 and a custom endpoint send 1, 0, 1, 0. Real compaction can
+discard earlier history. These counts describe serialized text only. The CLI reports cache
+reads and writes for whole threads. Per-notice cache hits and charges are unknown.
+
+The OpenAI Chat notice fixture uses isolated profiles and a loopback provider reporting 69%, 72% and 86%
 of a 200,000-token window. Each case has three user turns with a tool call and follow-up.
 Compare the wire count with the assistant's stored `turnReminder` metadata. The estimate for
 these ASCII lines uses four characters per token and excludes framing, caching and billing.

@@ -69,7 +69,7 @@ try {
       if (item.kind === 'tool') add(tokens, 'schema.' + toolBucket(item.label), item.tokens);
       if (item.kind === 'overhead') add(tokens, 'framing', item.tokens);
     }
-    for (const key of ['totalInputTokens', 'totalCachedReadTokens', 'totalOutputTokens']) {
+    for (const key of ['totalInputTokens', 'totalCachedReadTokens', 'totalCacheWriteTokens', 'totalOutputTokens']) {
       if (Number.isFinite(usage?.[key])) add(tokens, key, usage[key]);
     }
   }
@@ -81,7 +81,7 @@ try {
         before: values.before && new Date(before).toISOString(),
         position,
         ...metrics,
-        scope: `Up to 100 ${position} available model messages per idle thread after compaction. Standalone git/github are in legacy only. Context estimates and reported usage cover the thread snapshot.`,
+        scope: `Up to 100 ${position} available model messages per idle thread after compaction. Standalone git/github are in legacy only. Recorded notices count newly saved text. Wire replays and per-notice charges are unknown. Context estimates and reported cache and usage totals cover the thread snapshot.`,
         recovery,
         tokens,
       },
