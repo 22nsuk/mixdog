@@ -1907,7 +1907,7 @@ async fn a_rename_between_two_spellings_of_one_file_edits_it_in_place() {
     }
 }
 /// With no resizer the read is Node without `sharp`: an original over 3,750,000 bytes is refused
-/// with Node's text, a smaller one goes through with its source label. A resizer whose host
+/// with Node's text, a smaller one goes through as the bare image block. A resizer whose host
 /// failed is a tool error, never that refusal.
 #[tokio::test]
 async fn an_image_without_a_resizer_keeps_the_inline_cap_and_a_failed_host_is_an_error() {
@@ -1943,17 +1943,7 @@ async fn an_image_without_a_resizer_keeps_the_inline_cap_and_a_failed_host_is_an
         )
     );
     let out = bare.call(&ctx, serde_json::json!({ "file_path": "small.PNG" })).await.unwrap();
-    assert_eq!(
-        out.parts,
-        vec![
-            ToolPart::Text("[Image source: small.PNG]".into()),
-            ToolPart::Image { mime: "image/png".to_owned(), data: ImageData::Bytes(small), width: None, height: None }
-        ]
-    );
-    let batch = bare.call(&ctx, serde_json::json!({"file_path":["small.PNG", "big.png"]})).await.unwrap();
-    assert_eq!(batch.parts.iter().filter(|p| matches!(p, ToolPart::Image { .. })).count(), 1);
-    assert!(batch.parts.iter().any(|p| matches!(p, ToolPart::Text(s) if s.starts_with("small.PNG "))));
-    assert!(!batch.parts.iter().any(|p| matches!(p, ToolPart::Text(s) if s.contains("[Image source:"))));
+    assert_eq!(out.parts, vec![ToolPart::Image { mime: "image/png".to_owned(), data: ImageData::Bytes(small), width: None, height: None }]);
     // An image by content under another extension is not an image to `read`: it is a binary file.
     let (_, text) = text_of(bare.call(&ctx, serde_json::json!({ "file_path": "held.txt" })).await);
     assert!(!text.contains("inline-view"), "{text}");

@@ -2405,11 +2405,7 @@ impl ReadTool {
         let cacheable = stat.len <= CACHEABLE_BYTES;
         // An extensionless attachment may be a document or image. Reuse the same signature read.
         let (signature, image) = self.image_or_signature(ctx, &abs, &stat, raw, &shown).await?;
-        if let Some(mut image) = image {
-            // A batch already labels each entry. Only an unresized single image lacks its source.
-            if matches!(mode, Mode::Single { .. }) && matches!(image.parts.as_slice(), [ToolPart::Image { .. }]) {
-                image.parts.insert(0, ToolPart::Text(format!("[Image source: {shown}]")));
-            }
+        if let Some(image) = image {
             return Ok(image);
         }
         if let Some(document) = document_kind(&signature, raw) {
