@@ -1329,7 +1329,9 @@ async fn a_foreground_only_shell_rejects_background_options_before_starting() {
 #[tokio::test]
 async fn held_command_moves_to_background_and_task_cancels_it() {
     let rig = rig();
-    let text = body(rig.shell.call(&ctx(&rig, "c1"), serde_json::json!({"command": "sleep 100", "background": true})).await);
+    let result = rig.shell.call(&ctx(&rig, "c1"), serde_json::json!({"command": "sleep 100", "background": true})).await;
+    assert_eq!(result.as_ref().unwrap().meta, Some(serde_json::json!({"code":"shell_background"})));
+    let text = body(result);
     assert!(text.ends_with("\nstarted in the background; still running. Its result is delivered automatically when it finishes.\nSession-managed command; shutdown or cancellation may stop it. Backgrounding does not confirm readiness or persistence."), "{text}");
     assert!(!text.contains("since you last saw it"), "{text}");
     let c = ctx(&rig, "c2");
@@ -3264,7 +3266,9 @@ async fn saturated_shell_queues_as_background_task_and_runs_when_slot_frees() {
 
     // When admission wait expires, the call queues as a background task instead of failing.
     let short_wait = |k: &str| (k == "MIXDOG_SHELL_ADMISSION_WAIT_MS").then(|| "20".to_owned());
-    let queued_text = body(rig.shell.run(&ctx(&rig, "q1"), serde_json::json!({"command": "echo queued-ok", "timeout_ms":41000}), false, &short_wait).await);
+    let queued = rig.shell.run(&ctx(&rig, "q1"), serde_json::json!({"command": "echo queued-ok", "timeout_ms":41000}), false, &short_wait).await;
+    assert_eq!(queued.as_ref().unwrap().meta, Some(serde_json::json!({"code":"shell_queued"})));
+    let queued_text = body(queued);
     assert!(queued_text.contains("task_id: task-q1"), "{queued_text}");
     assert!(queued_text.contains("queued as background task [task_id: task-q1] that starts when an execution slot frees"), "{queued_text}");
     assert_eq!(queued_text.matches("cancellation may stop it").count(), 1, "{queued_text}");

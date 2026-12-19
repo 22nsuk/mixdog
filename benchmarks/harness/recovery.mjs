@@ -1,3 +1,5 @@
+import { modelBucket, routeKey } from '../../apps/desktop/src/shared/usage-quality.ts';
+
 // Observations within one page. Do not retain model text, action targets, IDs or arguments.
 export function recoverySample() {
   return {
@@ -9,9 +11,9 @@ export function recoverySample() {
       isolatedSignals: 0,
       freshSnapshots: 0,
       retriesAfterSnapshot: 0,
-      succeededAfterSnapshot: 0,
+      normalAfterSnapshot: 0,
       directRetries: 0,
-      directSuccesses: 0,
+      directNormal: 0,
     },
   };
 }
@@ -24,6 +26,7 @@ export function measureRecovery({ context, astraBrowser: browser }, messages) {
   let previous;
   let turn = 0;
   let signal;
+  let route;
   const pending = new Map();
   for (const message of messages) {
     if (message.role === 'user') {
@@ -47,7 +50,10 @@ export function measureRecovery({ context, astraBrowser: browser }, messages) {
       }
       if (pending.size) signal = undefined;
       pending.clear();
-      if (message.meta?.transcript?.modelId !== 'gpt-6.3-astra') {
+      const next = routeKey(message.meta?.transcript);
+      if (!next || route !== next) signal = undefined;
+      route = next;
+      if (modelBucket(message.meta?.transcript?.modelId) !== 'gpt-6.3-astra') {
         signal = undefined;
         continue;
       }
@@ -73,7 +79,7 @@ export function measureRecovery({ context, astraBrowser: browser }, messages) {
     } else {
       if (signal && single && (failed || ok) && call.name === signal.tool && action === signal.action) {
         browser[signal.refreshed ? 'retriesAfterSnapshot' : 'directRetries']++;
-        if (ok) browser[signal.refreshed ? 'succeededAfterSnapshot' : 'directSuccesses']++;
+        if (ok) browser[signal.refreshed ? 'normalAfterSnapshot' : 'directNormal']++;
       }
       signal = undefined;
     }
@@ -81,7 +87,7 @@ export function measureRecovery({ context, astraBrowser: browser }, messages) {
       browser.staleSignals++;
       if (single && typeof action === 'string' && action) {
         browser.isolatedSignals++;
-        signal = { tool: call.name, action, refreshed: false };
+        if (route) signal = { tool: call.name, action, refreshed: false };
       }
     }
   }

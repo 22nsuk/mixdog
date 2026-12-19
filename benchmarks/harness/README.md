@@ -29,17 +29,27 @@ available context. Session compactions and CLI token totals cover the thread sna
 
 - Top-level tool counters and model groups exclude retired standalone `git` and `github`.
   Their counters live under `legacy`. Git commands run with `shell` stay in the main group.
-  The recorded model ID determines the group. Missing IDs are `unknown`, unlisted IDs are
-  `other`. Neither the current route nor the model selected in the UI fills missing IDs.
+  The lowercase final segment of the recorded model ID determines the group, including
+  prefixed Astra IDs. Missing IDs are `unknown`, unlisted IDs are `other`. Matching across
+  batches requires the same nonempty original provider and model ID, even within a group.
 - Tool errors divide errors by matched normal and error results. Calls include skipped and
   pending calls. Todo share divides todo calls by all calls in the selected group.
 - A successful single-path edit counts as reread once if the next assistant batch reads
   the same literal path, including multi-path reads. Patches are outside this metric.
-- Compare adjacent assistant batches within one user turn for the same recorded model ID
-  and recognized tool. Match each failure once, reserving identical arguments first (sorted
-  JSON object keys, original array order). One remaining failure and one new candidate suggest
-  a changed retry. Count ambiguous failures separately. A changed retry contributes to the
-  success denominator only with a normal or error result. Different actions can share a tool.
+- Compare adjacent assistant batches within one user turn on the same route and recognized
+  tool. Reserve identical arguments first (sorted object keys, original array order). One
+  remaining failure and one new candidate form a changed pair. Count ambiguous failures
+  separately. The rate is `changedPairNormal / changedPairCompleted` (normal or error).
+  This includes state checks and other actions. It measures responses, not task completion.
+- For changed pairs, count a comparable retry only for the same action and identifiable
+  target (such as a literal path, task ID, tab and element, or identical command and cwd).
+  `sameTargetNormal` and `sameTargetErrors` report response kinds within that subset.
+  Count state checks, different actions, different targets and unknown targets separately.
+  Missing or skipped results and normal shell responses without structured facts contribute
+  to `followupUnknownResult`. This result dimension overlaps the target categories.
+- Shell facts describe the second call in any changed pair. Separate exit zero, nonzero,
+  queued and background using only structured tool metadata. An exit code alone does not
+  determine success. Output text, including exit markers in old sessions, is never parsed.
 - A repeat search matches a successful grep, glob, find or code_graph in the user turn.
   Only read, list, todo and search batches preserve matches.
 
@@ -67,9 +77,9 @@ The metrics CLI also reports `recovery.context` for recorded notices, counting i
 consecutive measurements separated by a user message and resetting at compaction notices.
 `recovery.astraBrowser` tracks Astra browser errors mentioning stale or detached references,
 a missing ref or a fresh snapshot. It separates single-browser-call cases from parallel
-ones and follows the next browser action within the same turn and model. For same-tool,
-same-action retries, compare successful results over completed attempts directly and after
-one successful snapshot. A missing follow-up contributes to neither denominator. These
+ones and follows the next browser action within the same turn and recorded route. For same-tool,
+same-action attempts, compare normal responses over completed attempts directly and after
+one normally returned snapshot. A missing follow-up contributes to neither denominator. These
 signals cannot establish the intended target, task completion or the effect of a rule.
 
 ## Compare shipped and experimental retry instructions

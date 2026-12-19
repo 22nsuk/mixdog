@@ -5,6 +5,8 @@ import React, { act } from 'react';
 import { createRoot } from 'react-dom/client';
 import { installTestDom } from './test-support/test-dom.mjs';
 import i18next from 'i18next';
+import { measurePage, qualitySample } from '../shared/usage-quality.ts';
+import { UsageQuality } from './UsageQuality.tsx';
 import { UsageStatsBody, resolveUsageTrendGrouping } from './UsageStatsSurface.tsx';
 import { CommandSurface } from './CommandSurface.tsx';
 import { holdStatsDataCache, refreshStatsDataCache } from './command-surface-cache.ts';
@@ -42,6 +44,38 @@ function harness(context, Component = UsageStatsBody) {
 }
 const snapshot = (view = 'hour', tokens = 1200, anchor, dates = {}) =>
   usageSnapshot(view, tokens, { anchor, ...dates });
+test('quality shows normal responses and separates state checks and queued shell work', async (context) => {
+  const sample = qualitySample();
+  const messages = [];
+  for (const [name, args, kind, toolMeta] of [
+    ['browser', { action: 'click' }, 'error'],
+    ['browser', { action: 'snapshot' }, 'normal'],
+    ['shell', { command: 'private' }, 'error'],
+    ['shell', { command: 'private', background: true }, 'normal', { code: 'shell_queued' }],
+  ]) {
+    const id = String(messages.length);
+    messages.push(
+      {
+        role: 'assistant',
+        toolCalls: [{ id, name, arguments: args }],
+        meta: { transcript: { modelId: 'vendor/GPT-6.3-Astra', provider: 'private' } },
+      },
+      { role: 'tool', toolCallId: id, toolKind: kind, toolMeta }
+    );
+  }
+  measurePage(sample, { messages, messageCount: messages.length });
+  await harness(context, UsageQuality)({ read: async () => sample });
+  const text = document.querySelector('main').textContent;
+  for (const label of ['Same action and target', 'State checks', 'Queued'])
+    assert.ok(text.includes(`${t(label)} 1`), label);
+  const card = [...document.querySelectorAll('.stats-card')].find((node) =>
+    node.textContent.includes(t('Normal tool responses after argument changes'))
+  );
+  assert.match(card.textContent, /2 \/ 2/);
+  assert.match(text, /gpt-6.3-astra/);
+  assert.doesNotMatch(text, /private|vendor/);
+});
+
 function button(label) {
   return [...document.querySelectorAll('button')].find((node) => node.textContent === t(label));
 }

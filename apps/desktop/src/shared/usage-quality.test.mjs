@@ -6,7 +6,7 @@ const astra = 'gpt-6.3-astra';
 const sol = 'gpt-6.2-sol';
 const call = (id, name, args, modelId = astra) => ({
   role: 'assistant',
-  meta: { transcript: { modelId } },
+  meta: { transcript: { modelId, provider: 'private' } },
   toolCalls: [{ id, name, arguments: args }],
 });
 const result = (toolCallId, toolKind = 'normal') => ({ role: 'tool', toolCallId, toolKind });
@@ -40,8 +40,8 @@ test('a changed retry needs a known result, and a route change cannot claim a re
   ]);
   assert.equal(counts.unchangedAfterError, 1);
   assert.equal(counts.changedAfterError, 2);
-  assert.equal(counts.changedRetryCompleted, 1);
-  assert.equal(counts.changedRetrySuccess, 1);
+  assert.equal(counts.changedPairCompleted, 1);
+  assert.equal(counts.changedPairNormal, 1);
   assert.equal(counts.completed, 6);
   assert.equal(byModel[astra]['errors.git'], 4);
   assert.equal(byModel[sol].skipped, 1);
@@ -147,8 +147,8 @@ test('the failed sibling can be anywhere in the batch and results can arrive out
       result('y'),
       result('x'),
     ]).counts;
-    assert.equal(counts.changedRetrySuccess, 1);
-    assert.equal(counts.changedRetryCompleted, 1);
+    assert.equal(counts.changedPairNormal, 1);
+    assert.equal(counts.changedPairCompleted, 1);
     assert.equal(counts.immediateRereads, 1);
     assert.equal(counts.calls, 8);
   }
@@ -168,7 +168,7 @@ test('reserve exact retries before assigning a unique correction, with no double
   ]).counts;
   assert.equal(counts.unchangedAfterError, 2);
   assert.equal(counts.changedAfterError, 1);
-  assert.equal(counts.changedRetrySuccess, 1);
+  assert.equal(counts.changedPairNormal, 1);
 });
 
 test('many-to-one, one-to-many and replay of a successful sibling are not evidence of a corrected retry', () => {
@@ -335,4 +335,95 @@ test('distinct path edits in one response can both be reread in a single read', 
   ]);
   assert.equal(counts.successfulPathEdits, 2);
   assert.equal(counts.immediateRereads, 2);
+});
+
+test('group by known leaf but require the same original provider and model for retries', () => {
+  const id = 'private/GPT-6.3-Astra';
+  const first = call('a', 'edit', { file_path: 'private-path' }, id);
+  for (const [provider, modelId, n] of [
+    ['private', id, 1],
+    ['else', id, 0],
+    [undefined, id, 0],
+    ['private', astra, 0],
+  ]) {
+    const second = call('b', 'edit', { file_path: 'private-path', new_string: 'private-text' }, modelId);
+    second.meta.transcript.provider = provider;
+    const out = sample([first, failed('a'), second, result('b')]);
+    assert.equal(out.byModel[astra].calls, 2);
+    assert.equal(out.counts.sameTargetNormal ?? 0, n);
+    assert.doesNotMatch(JSON.stringify(out), /private/);
+  }
+});
+
+test('separate state checks, other operations, changed targets and missing target information from comparable calls', () => {
+  const pairs = [
+    ['browser', { action: 'click' }, { action: 'snapshot' }, 'stateCheck'],
+    ['computer', { action: 'act' }, { action: 'capture' }, 'stateCheck'],
+    [
+      'computer',
+      { action: 'capture', window_id: 'private' },
+      { action: 'capture', input: { window_id: 'private', mode: 'ax' } },
+      'sameTarget',
+    ],
+    [
+      'browser',
+      { action: 'click', input: { tab: 'a', target: { role: 'button', name: 'private' } } },
+      { action: 'click', input: { tab: 'a', target: { name: 'private', role: 'button' }, timeoutMs: 100 } },
+      'sameTarget',
+    ],
+    ['browser', { action: 'click' }, { action: 'navigate' }, 'differentAction'],
+    ['task', { action: 'wait', task_id: 'private-a' }, { action: 'wait', task_id: 'private-b' }, 'differentTarget'],
+    [
+      'browser',
+      { action: 'click', input: { tab: 'a', ref: 'private' } },
+      { action: 'click', input: { tab: 'b', ref: 'private' } },
+      'differentTarget',
+    ],
+    [
+      'browser',
+      { action: 'click', input: { tab: 'a' } },
+      { action: 'click', input: { tab: 'a', timeoutMs: 10 } },
+      'unknownTarget',
+    ],
+    [
+      'browser',
+      { action: 'click', input: { tab: 'a', ref: 'private' } },
+      { action: 'click', input: { tab: 'a', ref: 'private', timeoutMs: 10 } },
+      'sameTarget',
+    ],
+    ['shell', { command: 'echo private' }, { command: 'echo other' }, 'differentTarget'],
+  ];
+  for (const [name, a, b, relation] of pairs) {
+    const out = sample([call('a', name, a), failed('a'), call('b', name, b), result('b')]);
+    assert.equal(out.counts[relation], 1);
+    assert.equal(out.counts.changedPairNormal, 1);
+    assert.equal(out.counts.sameTargetNormal, relation === 'sameTarget' ? 1 : undefined);
+    assert.doesNotMatch(JSON.stringify(out), /private/);
+  }
+});
+
+test('shell exit facts are distinct from tool responses, and output text cannot certify an outcome', () => {
+  const args = { command: 'private' };
+  const pair = [call('a', 'shell', args), failed('a'), call('b', 'shell', { ...args, timeout_ms: 90 })];
+  for (const [meta, key] of [
+    [{ code: 'shell_exit', exitCode: 1 }, 'shellExitNonzero'],
+    [{ code: 'shell_exit', exitCode: 0 }, 'shellExitZero'],
+    [{ code: 'shell_queued' }, 'shellQueued'],
+    [{ code: 'shell_background' }, 'shellBackground'],
+    [{ code: 'shell_exit' }, 'followupUnknownResult'],
+    [undefined, 'followupUnknownResult'],
+  ]) {
+    const out = sample([...pair, { ...result('b'), toolMeta: meta, content: '[exit code: 0] private' }]);
+    assert.equal(out.counts[key], 1);
+    assert.equal(out.counts.changedPairNormal, 1);
+    assert.equal(out.counts.sameTargetNormal, 1);
+    assert.equal(out.counts.errors, 1);
+    assert.doesNotMatch(JSON.stringify(out), /private/);
+  }
+  const other = sample([pair[0], pair[1], call('b', 'shell', { command: 'changed' }), result('b')]);
+  assert.equal(other.counts.followupUnknownResult, 1);
+  assert.equal(other.counts.sameTargetNormal, undefined);
+  assert.equal(sample(pair).counts.followupUnknownResult, 1);
+  assert.equal(sample([...pair, result('b', 'skipped')]).counts.changedPairCompleted, undefined);
+  assert.equal(sample([...pair, failed('b')]).counts.sameTargetErrors, 1);
 });

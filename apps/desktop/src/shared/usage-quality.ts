@@ -7,6 +7,20 @@ const tools = new Set(
 const searches = new Set(['grep', 'glob', 'find', 'code_graph']);
 const models = new Set(['claude-mythos-5-2', 'claude-opus-5-5', 'claude-haiku-5-5', 'gpt-6.2-sol', 'gpt-6.3-astra']);
 
+// Only the display bucket is normalized. Never aggregate or persist the route key.
+export function modelBucket(id?: string) {
+  const normalized = id?.trim().toLowerCase();
+  if (!normalized) return 'unknown';
+  const leaf = normalized.slice(normalized.lastIndexOf('/') + 1);
+  return models.has(leaf) ? leaf : 'other';
+}
+
+type Transcript = { provider?: string; modelId?: string };
+export function routeKey(transcript?: Transcript) {
+  const { provider, modelId } = transcript ?? {};
+  if (provider?.trim() && modelId?.trim()) return JSON.stringify([provider, modelId]);
+}
+
 export const toolBucket = (name: string) => (tools.has(name) ? name : 'other');
 type Counts = Record<string, number>;
 function group() {
@@ -30,7 +44,8 @@ type Message = {
   toolCalls?: Call[];
   toolCallId?: string;
   toolKind?: string;
-  meta?: { transcript?: { modelId?: string } };
+  meta?: { transcript?: Transcript };
+  toolMeta?: { code?: string; exitCode?: number };
 };
 type Page = { messages: Message[]; messageCount: number };
 type Thread = {
@@ -69,8 +84,8 @@ function add(counts: Counts, key: string, n = 1) {
 }
 
 // JSON object order does not change the arguments. Array order matters.
-function signature(call: Call) {
-  return JSON.stringify([call.name, call.arguments], (_, value) =>
+function signature(valueToCompare: unknown) {
+  return JSON.stringify(valueToCompare, (_, value) =>
     value && typeof value === 'object' && !Array.isArray(value)
       ? Object.fromEntries(
           Object.keys(value)
@@ -90,13 +105,95 @@ type Attempt = {
   group: Group;
   failed?: boolean;
   edited?: string;
-  changedRetry?: boolean;
+  args?: Call['arguments'];
+  followup?: Relation;
 };
 
 function bump({ group, model }: Attempt, key: string) {
   add(group.counts, key);
   group.byModel[model] ??= {};
   add(group.byModel[model], key);
+}
+
+// A different call to the same tool is evidence of a follow-up only. Compare
+// literal targets locally, without guessing what a command or a sequence did.
+type Relation = 'sameTarget' | 'stateCheck' | 'differentAction' | 'differentTarget' | 'unknownTarget';
+function relation(before: Attempt, after: Attempt): Relation {
+  const a = before.args ?? {};
+  const b = after.args ?? {};
+  const name = after.name;
+  const action = typeof b.action === 'string' ? b.action : '';
+  const known = (value: unknown) => typeof value === 'string' && !!value.trim();
+  const compare = (x: unknown, y: unknown): Relation => {
+    if (!known(x) || !known(y)) return 'unknownTarget';
+    return x === y ? 'sameTarget' : 'differentTarget';
+  };
+  if (name === 'browser' || name === 'browser_devtools' || name === 'computer' || name === 'task') {
+    if (!known(a.action) || !known(b.action)) return 'unknownTarget';
+    if (a.action !== b.action) {
+      if (name === 'browser' && ['snapshot', 'status', 'list_tabs', 'locate', 'read', 'wait'].includes(action))
+        return 'stateCheck';
+      if (name === 'computer' && ['list', 'diagnose', 'capture', 'verify'].includes(action)) return 'stateCheck';
+      if (name === 'task' && ['read', 'list', 'wait'].includes(action)) return 'stateCheck';
+      return 'differentAction';
+    }
+    if (name === 'task') return compare(a.task_id, b.task_id);
+    const left = a.input as Record<string, unknown> | undefined;
+    const right = b.input as Record<string, unknown> | undefined;
+    if (name === 'computer' && action === 'capture') {
+      return compare(left?.window_id ?? a.window_id, right?.window_id ?? b.window_id);
+    }
+    if (name === 'browser') {
+      const tab = compare(left?.tab, right?.tab);
+      if (tab !== 'sameTarget') return tab;
+      if (['snapshot', 'status', 'close_tab'].includes(action)) return tab;
+      if (['click', 'fill', 'hover', 'type', 'select', 'upload', 'scroll'].includes(action)) {
+        const target = (input?: Record<string, unknown>) => {
+          if (input?.target == null) return known(input?.ref) ? signature(['ref', input?.ref]) : undefined;
+          const value = input.target as Record<string, unknown>;
+          if (input.ref != null || ![value.role, value.name, value.selector].some(known)) return;
+          return signature(['target', value]);
+        };
+        return compare(target(left), target(right));
+      }
+      if (b.action === 'navigate') return compare(left?.url, right?.url);
+    }
+    return 'unknownTarget';
+  }
+  if (name === 'edit' || name === 'read') {
+    if (a.op !== b.op) return 'differentAction';
+    return compare(a.file_path, b.file_path);
+  }
+  if (name === 'shell') {
+    if (a.cwd !== b.cwd) return 'differentTarget';
+    return compare(a.command, b.command);
+  }
+  return 'unknownTarget';
+}
+
+function followupResult(call: Attempt, message?: Message) {
+  if (!call.followup) return;
+  if (message?.toolKind !== 'normal' && message?.toolKind !== 'error') {
+    bump(call, 'followupUnknownResult');
+    return;
+  }
+  bump(call, 'changedPairCompleted');
+  if (message.toolKind === 'normal') bump(call, 'changedPairNormal');
+  // Report shell facts for every changed pair, even if the command itself
+  // changed. They describe the second call only.
+  if (call.followup === 'sameTarget') {
+    bump(call, message.toolKind === 'error' ? 'sameTargetErrors' : 'sameTargetNormal');
+  }
+  if (call.name === 'shell' && message.toolKind === 'normal') {
+    const meta = message.toolMeta;
+    if (meta?.code === 'shell_background' || meta?.code === 'shell_queued') {
+      bump(call, meta.code === 'shell_queued' ? 'shellQueued' : 'shellBackground');
+    } else if (meta?.code === 'shell_exit' && Number.isInteger(meta.exitCode)) {
+      bump(call, meta.exitCode === 0 ? 'shellExitZero' : 'shellExitNonzero');
+    } else {
+      bump(call, 'followupUnknownResult');
+    }
+  }
 }
 
 // Match adjacent assistant batches, independent of result order. Reserve exact repeats
@@ -131,7 +228,8 @@ function matchRetries(previous: Attempt[], current: Attempt[]) {
       for (const error of errors) bump(error, 'ambiguousRetries');
       continue;
     }
-    retry.changedRetry = true;
+    retry.followup = relation(errors[0], retry);
+    bump(retry, retry.followup);
     bump(retry, 'changedAfterError');
   }
 }
@@ -144,7 +242,10 @@ export function measurePage(sample: QualitySample, page: Page, compactions = 0) 
   const seen = new Set<string>();
   let searchableBatch = false;
   const finishBatch = () => {
-    for (const call of pending.values()) bump(call, 'unmatchedCalls');
+    for (const call of pending.values()) {
+      bump(call, 'unmatchedCalls');
+      followupResult(call);
+    }
     pending.clear();
   };
   for (const message of page.messages) {
@@ -156,12 +257,20 @@ export function measurePage(sample: QualitySample, page: Page, compactions = 0) 
     if (message.role === 'assistant') {
       if (pending.size) previous = [];
       finishBatch();
-      const id = message.meta?.transcript?.modelId?.trim();
-      const model = !id ? 'unknown' : models.has(id) ? id : 'other';
+      const id = routeKey(message.meta?.transcript);
+      const model = modelBucket(message.meta?.transcript?.modelId);
       const current: Attempt[] = (message.toolCalls ?? []).map((call) => {
         const name = toolBucket(call.name);
         const group = name === 'git' || name === 'github' ? sample.legacy : sample;
-        return { id: call.id, name, key: signature(call), path: call.arguments?.file_path, model, group };
+        return {
+          id: call.id,
+          name,
+          key: signature([call.name, call.arguments]),
+          args: call.arguments,
+          path: call.arguments?.file_path,
+          model,
+          group,
+        };
       });
       if (id && id === previousId) matchRetries(previous, current);
       const reads = new Set(current.filter((call) => call.name === 'read').flatMap((call) => [call.path].flat()));
@@ -193,11 +302,11 @@ export function measurePage(sample: QualitySample, page: Page, compactions = 0) 
     pending.delete(id);
     const { name, path } = call;
     call.failed = message.toolKind === 'error';
+    followupResult(call, message);
     const success = message.toolKind === 'normal';
     if (call.failed || success) {
       bump(call, 'completed');
       bump(call, `completed.${name}`);
-      if (call.changedRetry) bump(call, 'changedRetryCompleted');
     }
     if (call.failed) {
       bump(call, `errors.${name}`);
@@ -205,7 +314,6 @@ export function measurePage(sample: QualitySample, page: Page, compactions = 0) 
     }
     if (message.toolKind === 'skipped') bump(call, 'skipped');
     if (success && searches.has(name) && searchableBatch) seen.add(call.key);
-    if (success && call.changedRetry) bump(call, 'changedRetrySuccess');
     if (success && name === 'edit' && typeof path === 'string' && path) {
       call.edited = path;
       bump(call, 'successfulPathEdits');

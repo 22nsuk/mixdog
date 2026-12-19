@@ -919,14 +919,16 @@ fn render_foreground_result(
                     marker.push_str(if has_stdout { "\n[note: stderr non-empty; shown after stdout]" } else { "\n[note: stderr non-empty]" });
                 }
             }
-            Ok(text_output(compose(marker, false, code != 0 && benign.is_none())))
+            let mut output = text_output(compose(marker, false, code != 0 && benign.is_none()));
+            output.meta = Some(serde_json::json!({"code": "shell_exit", "exitCode": code}));
+            Ok(output)
         }
     }
 }
 
 /// The result of a command that outlived the hold (`renderBackgroundedResult`).
 #[allow(clippy::result_large_err, reason = "Preserve the canonical structured ToolError and ToolOutcome contract without per-error boxing.")]
-fn backgrounded(job: &Job, command: &str, guard_note: &str, message: &str) -> ToolOutcome {
+fn backgrounded(job: &Job, command: &str, guard_note: &str, message: &str, code: &str) -> ToolOutcome {
     let block = job.render(true, None);
     let partial = job.read_output(ReadOptions { digest: true, initial: true, ..ReadOptions::default() });
     let mut lines = Vec::new();
@@ -938,7 +940,9 @@ fn backgrounded(job: &Job, command: &str, guard_note: &str, message: &str) -> To
     if !partial.is_empty() {
         lines.push(format!("\n{partial}"));
     }
-    Ok(text_output(prepend_warning(command, lines.join("\n"))))
+    let mut output = text_output(prepend_warning(command, lines.join("\n")));
+    output.meta = Some(serde_json::json!({"code": code}));
+    Ok(output)
 }
 
 #[async_trait]
@@ -997,6 +1001,7 @@ mod tests {
             let mut output = ForegroundOutput { payload: "(no output)".into(), ..ForegroundOutput::default() };
             output.recheck_exit(|| Some(ProcessExit { status: ExitStatus::Code(1), killed: None }), || benign_exit_one(command, 1, false, stderr, false));
             let result = render_foreground_result(output, command, "", 0, &cancel, None).unwrap();
+            assert_eq!(result.meta, Some(serde_json::json!({"code":"shell_exit", "exitCode":1})));
             assert!(matches!(result.parts.as_slice(), [ToolPart::Text(text)] if text == expected), "{stderr:?}");
         }
     }
@@ -1527,7 +1532,7 @@ async fn queue_saturated(
         "shell admission wait exceeded {sat_ms}ms; queued as background task [task_id: {}] that starts when an execution slot frees. The task start time records queue entry. Command execution is unconfirmed. Session shutdown or cancellation may stop it. Completion arrives automatically; call task wait (not task read polling) when the result is due.",
         job.id
     );
-    backgrounded(&job, &command, guard_note, &queued_msg)
+    backgrounded(&job, &command, guard_note, &queued_msg, "shell_queued")
 }
 
 async fn discard(runtime: &ExecRuntime, unused: impl IntoIterator<Item = PathBuf>) {
@@ -2088,7 +2093,7 @@ impl ShellTool {
             message.push_str("\nSession-managed command; shutdown or cancellation may stop it.");
             message.push_str(&limit);
             message.push_str(" Backgrounding does not confirm readiness or persistence.");
-            backgrounded(&job, &command, &guard_note, &message)
+            backgrounded(&job, &command, &guard_note, &message, "shell_background")
         } else {
             drop(lease);
             runtime.release(&job);

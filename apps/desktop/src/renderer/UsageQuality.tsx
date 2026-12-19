@@ -74,13 +74,31 @@ function Results({ sample }: { sample: QualitySample }) {
         <Rate label={t('Rereads after edits')} part={counts.immediateRereads} total={counts.successfulPathEdits} />
         <Rate label={t('Unchanged retries per error')} part={counts.unchangedAfterError} total={counts.errors} />
         <Rate
-          label={t('Success after changing arguments')}
-          part={counts.changedRetrySuccess}
-          total={counts.changedRetryCompleted}
+          label={t('Normal tool responses after argument changes')}
+          part={counts.changedPairNormal}
+          total={counts.changedPairCompleted}
         />
         <Rate label={t('Repeated searches')} part={counts.repeatedSearches} total={counts.searches} />
         <Rate label={t('Todo share')} part={counts['calls.todo']} total={counts.calls} />
       </div>
+      {!!counts.changedAfterError && (
+        <div className="stats-controls">
+          <span>
+            {t('Same action and target')} {statsCount(counts.sameTarget ?? 0)} · {t('State checks')}{' '}
+            {statsCount(counts.stateCheck ?? 0)} · {t('Other actions')} {statsCount(counts.differentAction ?? 0)} ·{' '}
+            {t('Different targets')} {statsCount(counts.differentTarget ?? 0)} · {t('Unknown targets')}{' '}
+            {statsCount(counts.unknownTarget ?? 0)} · {t('Unknown results')}{' '}
+            {statsCount(counts.followupUnknownResult ?? 0)}
+          </span>
+          {!!(counts.shellExitZero || counts.shellExitNonzero || counts.shellQueued || counts.shellBackground) && (
+            <span>
+              {t('Shell exit code')} 0 · {statsCount(counts.shellExitZero ?? 0)} / ≠0 ·{' '}
+              {statsCount(counts.shellExitNonzero ?? 0)} · {t('Queued')} {statsCount(counts.shellQueued ?? 0)} ·{' '}
+              {t('Background')} {statsCount(counts.shellBackground ?? 0)}
+            </span>
+          )}
+        </div>
+      )}
       {tools.length ? (
         <div className="usage-table-shell">
           <table className="usage-table quality-table" aria-label={t('Tools')}>
