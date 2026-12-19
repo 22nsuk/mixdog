@@ -213,7 +213,7 @@ pub(super) async fn finish_batch(
     outcome: R<String>,
     dry: bool,
     notices: &mut Notices,
-    feedback: &mut PatchFeedback,
+    syntax_checks: &mut Vec<SyntaxCheckInput>,
 ) -> R<String> {
     match outcome {
         Ok(text) => {
@@ -223,7 +223,7 @@ pub(super) async fn finish_batch(
                 return Ok(text);
             }
             let paths: Vec<AbsPath> = tx.snapshots.iter().map(|s| s.path.clone()).collect();
-            *feedback = committed_patch(ctx, tx.state.as_deref(), &tx.snapshots, &paths, &tx.renames, true).await;
+            syntax_checks.extend(committed_patch(ctx, tx.state.as_deref(), &tx.snapshots, &paths, &tx.renames, true).await);
             // The batch is published: removing its quarantine copies is cleanup the call's cancel does not stop.
             let leftovers = tx.quarantine.commit(&detached(ctx)).await?;
             Ok(if leftovers.is_empty() { text } else { format!("{text}\n{}", leftovers.join("\n")) })

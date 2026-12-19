@@ -73,7 +73,7 @@ use super::patch_parse::strip_diff_prefix;
 use super::patch_redirect::redirect_sections;
 use super::patch_redirect::relative_inside;
 use super::patch_redirect::relocated_header;
-use super::patch_review::PatchFeedback;
+use super::patch_review::SyntaxCheckInput;
 use super::patch_review::check_patch_syntax;
 use super::patch_review::committed_patch;
 use super::patch_review::unit_committed;
@@ -750,7 +750,7 @@ async fn run_batch(
     sections: Vec<Section>,
     opts: &Options,
     coalesce_sections: bool,
-    feedback: &mut PatchFeedback,
+    syntax_checks: &mut Vec<SyntaxCheckInput>,
 ) -> R<String> {
     let (fuzzy, dry) = (opts.fuzzy, opts.dry);
     let mut notices = Notices::default();
@@ -798,12 +798,12 @@ async fn run_batch(
     let rename_lines: Vec<String> = ops.iter().map(|op| rename_line(op, dry)).collect();
     if rename_only {
         let outcome = apply_ops(ctx, base, &ops, &[], opts, &mut tx).await.map(|_| format!("{}\n", rename_lines.join("\n")));
-        return finish_batch(ctx, &mut tx, outcome, dry, &mut notices, feedback).await;
+        return finish_batch(ctx, &mut tx, outcome, dry, &mut notices, syntax_checks).await;
     }
     let outcome = apply_ops(ctx, base, &ops, &entries, opts, &mut tx)
         .await
         .map(|text| if rename_lines.is_empty() { text } else { format!("{}\n{text}", rename_lines.join("\n")) });
-    finish_batch(ctx, &mut tx, outcome, dry, &mut notices, feedback).await
+    finish_batch(ctx, &mut tx, outcome, dry, &mut notices, syntax_checks).await
 }
 
 #[allow(clippy::result_large_err, reason = "preserve the canonical ToolError/FsError payload and exact filesystem-tool error contract without API boxing")]
@@ -813,7 +813,7 @@ async fn run_sequence(
     sections: Vec<Section>,
     opts: &Options,
     mode: Sequence,
-    feedback: &mut PatchFeedback,
+    syntax_checks: &mut Vec<SyntaxCheckInput>,
 ) -> R<(String, Vec<Section>)> {
     let (fuzzy, dry) = (opts.fuzzy, opts.dry);
     let mut notices = Notices::default();
@@ -894,9 +894,9 @@ async fn run_sequence(
     .await;
     // Units that committed are reviewed whichever way the run ends.
     if !mutated.is_empty() {
-        *feedback = committed_patch(ctx, opts.state.as_deref(), &before, &mutated, &[], false).await;
-        if units.len() != 1 {
-            feedback.preview = None;
+        let checks = committed_patch(ctx, opts.state.as_deref(), &before, &mutated, &[], false).await;
+        if !dry {
+            syntax_checks.extend(checks);
         }
     }
     outcome?;
@@ -1255,7 +1255,7 @@ impl Tool for ApplyPatchTool {
                 touched.push(admit_write(ctx, &base, dest).await?);
             }
         }
-        let mut feedback = PatchFeedback::default();
+        let mut syntax_checks = Vec::new();
         let locked = lock_patch_targets(ctx, &touched).await?;
         let rename_only = sections.len() == 1 && sections[0].kind == Kind::Update && sections[0].move_path.is_some();
         let any_rename = sections.iter().any(|s| s.kind == Kind::Update && s.move_path.is_some());
@@ -1269,27 +1269,24 @@ impl Tool for ApplyPatchTool {
         let sequence = (ordered || file_partial) && !rename_only;
         let text = if sequence {
             let mode = Sequence { continue_after_failure: file_partial && !ordered, coalesce: file_partial && !ordered };
-            match run_sequence(ctx, &base, sections, &opts, mode, &mut feedback).await {
+            match run_sequence(ctx, &base, sections, &opts, mode, &mut syntax_checks).await {
                 Ok((text, units)) if !dry_run && coalesce_sections => self.append_excerpts(ctx, &base, &units, text).await,
                 result => into_text(result.map(|(text, _)| text))?,
             }
         } else {
-            into_text(run_batch(ctx, &base, sections, &opts, coalesce_sections, &mut feedback).await)?
+            into_text(run_batch(ctx, &base, sections, &opts, coalesce_sections, &mut syntax_checks).await)?
         };
         drop(locked);
-        answer(ctx, text, dry_run, feedback).await
+        answer(ctx, text, dry_run, syntax_checks).await
     }
 }
 
 /// The call's answer: an error text fails it; otherwise the post-patch syntax warnings join it.
-async fn answer(ctx: &ToolContext, mut text: String, dry: bool, feedback: PatchFeedback) -> ToolOutcome {
+async fn answer(ctx: &ToolContext, mut text: String, dry: bool, syntax_checks: Vec<SyntaxCheckInput>) -> ToolOutcome {
     if is_error_text(&text) {
         return Err(fail(error_code(&text), text));
     }
-    if !dry && let Some(block) = feedback.preview {
-        text.push_str(&block);
-    }
-    if !dry && let Some(warning) = check_patch_syntax(ctx, feedback.checks).await {
+    if !dry && let Some(warning) = check_patch_syntax(ctx, syntax_checks).await {
         text.push('\n');
         text.push_str(&warning);
     }

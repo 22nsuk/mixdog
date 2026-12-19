@@ -234,19 +234,14 @@ fn review_change(
     )
 }
 
-#[derive(Default)]
-pub(super) struct PatchFeedback {
-    pub checks: Vec<SyntaxCheckInput>,
-    pub preview: Option<String>,
-}
-
 /// A committed `apply_patch`: `before` are the pre-patch snapshots, `paths` only the targets the
 /// apply actually mutated, `renames` the (source, destination) pairs of V4A moves.
 ///
 /// `announce`: the read state's invalidation (which the review follows) happens here, as Node's native apply does it once for
 /// the batch. A sequence announces each unit as it commits ([`unit_committed`]), so its end does not announce again.
 ///
-/// Reuse the same snapshots for the bounded preview and the syntax checks that run after releasing the patch lock.
+/// Returns pre/post byte pairs for syntax-supported mutated files so the caller can parse them on
+/// the durability lane after releasing the patch lock.
 pub(super) async fn committed_patch(
     ctx: &ToolContext,
     state: Option<&ReadState>,
@@ -254,7 +249,7 @@ pub(super) async fn committed_patch(
     paths: &[AbsPath],
     renames: &[(AbsPath, AbsPath)],
     announce: bool,
-) -> PatchFeedback {
+) -> Vec<SyntaxCheckInput> {
     let key = |p: &AbsPath| mixdog_scm::locks::path_key(p.as_path());
     let syntax_paths: Vec<AbsPath> = {
         let mut seen = std::collections::HashSet::new();
@@ -267,19 +262,19 @@ pub(super) async fn committed_patch(
     };
     let need_review_or_state = (ctx.review.is_some() || state.is_some()) && !before.is_empty();
     if !need_review_or_state && syntax_paths.is_empty() {
-        return PatchFeedback::default();
+        return Vec::new();
     }
     let capture_paths: &[AbsPath] = if need_review_or_state { paths } else { &syntax_paths };
     let Ok(Ok(after)) = capture(ctx, capture_paths, &std::collections::HashSet::new()).await else {
-        return PatchFeedback::default();
+        return Vec::new();
     };
-    let mut feedback = PatchFeedback { checks: Vec::new(), preview: super::edit_preview::patch(before, &after) };
+    let mut syntax_inputs = Vec::new();
     let mut syntax_seen = std::collections::HashSet::new();
     for (src, dest) in renames {
         if syntax_seen.insert(key(dest))
             && let Some(input) = syntax_input_for(ctx, dest, find(before, src), find(&after, dest))
         {
-            feedback.checks.push(input);
+            syntax_inputs.push(input);
         }
         syntax_seen.insert(key(src));
     }
@@ -287,17 +282,17 @@ pub(super) async fn committed_patch(
         if syntax_seen.insert(key(path))
             && let Some(input) = syntax_input_for(ctx, path, find(before, path), find(&after, path))
         {
-            feedback.checks.push(input);
+            syntax_inputs.push(input);
         }
     }
     if !need_review_or_state {
-        return feedback;
+        return syntax_inputs;
     }
     if let Some(state) = state {
         note_patch(ctx, state, before, &after, announce);
     }
     if ctx.review.is_none() {
-        return feedback;
+        return syntax_inputs;
     }
     let mut changes = Vec::new();
     let mut renamed = std::collections::HashSet::new();
@@ -311,7 +306,7 @@ pub(super) async fn committed_patch(
         changes.push(review_change(path, None, before_snap, before_snap, find(&after, path)));
     }
     record_with_modes(ctx, changes).await;
-    feedback
+    syntax_inputs
 }
 
 fn state_key(path: &AbsPath) -> String {

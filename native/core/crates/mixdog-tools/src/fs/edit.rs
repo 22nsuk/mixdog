@@ -546,7 +546,7 @@ impl Tool for EditTool {
         let observed = Observed { stat, bytes, pre };
         let note = if replaced.typographic { " (matched after typographic normalization)" } else { "" };
         let mut text = format!("Updated {shown} ({applied} replacement{}){note}", if applied == 1 { "" } else { "s" });
-        if let Some(preview) = super::edit_preview::replacement(&full, &content, &next, &replaced.splices) {
+        if let Some(preview) = super::edit_preview::replacement(&full, &content, &next, &replaced.splices, old, new) {
             text.push_str(&preview);
         }
         let before_arc = std::sync::Arc::new(content);

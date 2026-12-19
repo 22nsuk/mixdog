@@ -1420,7 +1420,7 @@ async fn reviewed_workspace() -> (tempfile::TempDir, AbsPath, Arc<FakeReview>, T
 }
 
 #[tokio::test]
-async fn small_patch_previews_only_written_changes() {
+async fn small_patches_keep_the_summary_without_echoing_content() {
     for patch in ["*** Update File: a.txt\n@@\n-one\n+ONE\n", "--- a/a.txt\n+++ b/a.txt\n@@ -1,2 +1,2 @@\n-one\n+ONE\n two\n"] {
         for sequence in [true, false] {
             let (_dir, _root, _review, ctx) = reviewed_workspace().await;
@@ -1428,10 +1428,26 @@ async fn small_patch_previews_only_written_changes() {
                 let args = serde_json::json!({"patch":patch, "sequence":sequence, "dry_run":dry});
                 let (failed, text) = text_of(ApplyPatchTool::new().call(&ctx, args).await);
                 assert!(!failed, "{text}");
-                assert_eq!(text.contains("@@ 1\n-one\n+ONE"), !dry, "{text}");
+                assert!(text.contains("a.txt") && !text.contains("@@") && !text.contains("ONE"), "{text}");
                 assert!(!text.contains("two"), "{text}");
             }
         }
+    }
+}
+
+#[tokio::test]
+async fn edit_reports_corrected_text_or_bounded_original_positions() {
+    let (_dir, root, _review, ctx) = reviewed_workspace().await;
+    for (before, old, new, summary) in [
+        ("old\n", "old", "first  \nlast", "1 replacement)\n@@ 1\n-old\n+first\n+last"),
+        ("old\r\nnext\r\n", "old\nnext", "a\nb", "1 replacement)"),
+        ("old\n".repeat(10).as_str(), "old", "first\nlast", "10 replacements) at lines 1, 2, 3, 4, 5, 6, 7, 8, …"),
+    ] {
+        std::fs::write(root.as_path().join("a.txt"), before).unwrap();
+        let args = serde_json::json!({"file_path":"a.txt","old_string":old,"new_string":new,"replace_all":true});
+        let (failed, text) = text_of(EditTool::new().call(&ctx, args).await);
+        assert!(!failed, "{text}");
+        assert_eq!(text, format!("Updated a.txt ({summary}"));
     }
 }
 
@@ -1441,16 +1457,16 @@ async fn edit_previews_omit_sensitive_paths_values_and_oversized_fragments() {
     for (file, prefix, new) in
         [(".env.local", "", "sample"), ("settings.ini", "password=", "sample"), ("config.txt", "", "api_key=sample"), ("long.txt", "", &"한".repeat(600)[..])]
     {
-        std::fs::write(root.as_path().join(file), format!("{prefix}old\n")).unwrap();
-        let args = serde_json::json!({"file_path":file,"old_string":"old","new_string":new});
+        std::fs::write(root.as_path().join(file), format!("{prefix}“old”\n")).unwrap();
+        let args = serde_json::json!({"file_path":file,"old_string":"\"old\"","new_string":new});
         let (failed, text) = text_of(EditTool::new().call(&ctx, args).await);
-        assert!(!failed && !text.contains("@@") && !text.contains(new), "{file}: {text}");
+        assert!(!failed && text.contains("typographic normalization") && !text.contains("@@") && !text.contains(new), "{file}: {text}");
         assert_eq!(std::fs::read_to_string(root.as_path().join(file)).unwrap(), format!("{prefix}{new}\n"));
     }
 }
 
 #[tokio::test]
-async fn patch_preview_respects_sensitive_files_disjoint_changes_and_partial_failure() {
+async fn patch_summary_respects_sensitive_files_disjoint_changes_and_partial_failure() {
     let (_dir, root, _review, ctx) = reviewed_workspace().await;
     let tool = ApplyPatchTool::new();
     for (name, patch) in [(".env", "@@\n-one\n+sample"), ("rows.txt", "@@\n-one\n+ONE\n two\n-three\n+THREE")] {
@@ -3050,6 +3066,7 @@ async fn edit_loose_tiers_preserve_unchanged_text_and_report_normalization() {
     let (is_error, text) = text_of(EditTool::new().call(&ctx, nfc_args).await);
     assert!(!is_error, "{text}");
     assert!(text.contains("(matched after typographic normalization)"), "{text}");
+    assert!(text.contains(&format!("-{nfd_hangul} old {nfd_hangul}\n+{nfd_hangul} new {nfd_hangul}")), "{text}");
     assert_eq!(std::fs::read_to_string(&hangul_path).unwrap(), format!("{nfd_hangul} new {nfd_hangul}\n"));
 
     // Curly fallback via replace_all with differing spans preserves each span's unchanged typography.
@@ -3063,7 +3080,7 @@ async fn edit_loose_tiers_preserve_unchanged_text_and_report_normalization() {
     });
     let (is_error, text) = text_of(EditTool::new().call(&ctx, curly_args).await);
     assert!(!is_error, "{text}");
-    assert!(text.contains("-say “hi” old\n+say “hi” new"), "{text}");
+    assert!(text.ends_with(" at lines 1, 2") && !text.contains("@@"), "{text}");
     assert!(text.contains("(2 replacements) (matched after typographic normalization)"), "{text}");
     assert_eq!(std::fs::read_to_string(&quotes_path).unwrap(), "say \u{201C}hi\u{201D} new\nsay \"hi\u{201D} new\n");
 }
@@ -3138,12 +3155,12 @@ async fn edit_syntax_feedback_reports_new_break_and_stays_silent_when_clean_pree
     let py_path = root.as_path().join("app.py");
     std::fs::write(&py_path, "def outer():\n    a = 1\n    b = 2\n    c = 3\n    d = 4\n    return a + b + c + d\n").unwrap();
 
-    // A clean edit includes the replacement but no syntax warning.
+    // Clean edit stays completely silent.
     let (is_error, text) =
         text_of(EditTool::new().call(&ctx, serde_json::json!({ "file_path": "app.py", "old_string": "b = 2", "new_string": "b = 20" })).await);
     assert!(!is_error, "{text}");
     assert!(!text.contains("Syntax error"), "{text}");
-    assert!(text.ends_with("@@ 3 (fragment)\n-b = 2\n+b = 20"), "{text}");
+    assert_eq!(text.lines().count(), 1, "{text}");
 
     // Breaking line 6 appends one warning line at line >= 6 (never an outer error at line 1).
     let (is_error, text) = text_of(
@@ -3153,8 +3170,8 @@ async fn edit_syntax_feedback_reports_new_break_and_stays_silent_when_clean_pree
     );
     assert!(!is_error, "{text}");
     let lines: Vec<&str> = text.lines().collect();
-    assert_eq!(lines.len(), 5, "{text}");
-    let reported: usize = lines[4].strip_prefix("Syntax error in app.py:").expect("single syntax warning line").parse().expect("line number");
+    assert_eq!(lines.len(), 2, "{text}");
+    let reported: usize = lines[1].strip_prefix("Syntax error in app.py:").expect("single syntax warning line").parse().expect("line number");
     assert!(reported >= 6, "reported line {reported} must be >= first changed line 6: {text}");
 
     // Subsequent edit to a file that already had syntax errors stays silent.
@@ -3170,8 +3187,8 @@ async fn edit_syntax_feedback_reports_new_break_and_stays_silent_when_clean_pree
         text_of(EditTool::new().call(&ctx, serde_json::json!({ "file_path": "main.go", "old_string": "func ok() {", "new_string": "func ok( {" })).await);
     assert!(!is_error, "{text}");
     let lines: Vec<&str> = text.lines().collect();
-    assert_eq!(lines.len(), 5, "{text}");
-    assert_eq!(lines[4], "Syntax error in main.go:3", "{text}");
+    assert_eq!(lines.len(), 2, "{text}");
+    assert_eq!(lines[1], "Syntax error in main.go:3", "{text}");
 
     // Excluded languages stay silent (Rust 2024 `unsafe extern`, JSONC with comments/trailing commas).
     std::fs::write(root.as_path().join("lib.rs"), "fn ok() {}\n").unwrap();
