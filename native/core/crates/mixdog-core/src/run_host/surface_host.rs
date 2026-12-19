@@ -405,6 +405,33 @@ pub(super) fn rule_allowlist(header: &Header, extra: &[Value], allowed: Option<V
     Some(super::tool_surface::unique(names))
 }
 
+// Check the route-dependent tools when assembling the cached rules. Include
+// deferred definitions, but keep rule-only omissions out of the execution policy.
+fn missing_rule_tools(header: &Header, extra: &[Value]) -> Vec<String> {
+    let mut missing = vec!["edit", "apply_patch", "browser", "browser_devtools"];
+    for tool in super::tool_surface::ENTRY_KEYS.iter().filter_map(|key| header.get(*key)?.as_array()).flatten().chain(extra) {
+        if let Some(name) = tool.as_str().or_else(|| tool.get("name").and_then(Value::as_str)) {
+            missing.retain(|item| !item.eq_ignore_ascii_case(name));
+        }
+    }
+    missing.into_iter().map(str::to_owned).collect()
+}
+
+fn rule_variant(header: &Header, provider: &str, model: &str) -> Value {
+    let mut omitted = missing_rule_tools(header, &[]);
+    omitted.extend(strings(header.get("disallowedTools")));
+    let allowed = header.get("schemaAllowedTools").and_then(Value::as_array);
+    let visible = |name: &str| !omitted.iter().any(|item| item == name) && allowed.is_none_or(|names| names.iter().any(|item| item == name));
+    let edit = super::tool_surface::model_edit_tool_name(model);
+    json!({"provider": provider, "model": model, "edit": visible(edit).then_some(edit), "browser": visible("browser") || visible("browser_devtools")})
+}
+
+fn current_rules(header: &Header, provider: &str, model: &str) -> bool {
+    let Some(identity) = header.get("promptIdentity").filter(|id| id.is_object()) else { return true };
+    (identity.get("readonlyTools") == Some(&Value::Bool(true))) == readonly_session(header)
+        && identity.get("ruleVariant") == Some(&rule_variant(header, provider, model))
+}
+
 fn omitted_names(denied: &[String], restricted: bool, routing: &[Arc<dyn Tool>], resolved: &[Arc<dyn Tool>]) -> Vec<String> {
     let mut omit = denied.to_vec();
     if restricted {
@@ -588,7 +615,7 @@ impl LeadSurfaceHost {
             let request = RebuildRequest {
                 header: header.clone(),
                 target: target.clone(),
-                denied: denied.clone(),
+                denied: denied.iter().cloned().chain(missing_rule_tools(session.as_object().expect("session object"), &standalone)).collect(),
                 allow: rule_allowlist(session.as_object().expect("session object"), &standalone, allowed),
                 provider: provider.clone(),
                 model: model.clone(),
@@ -608,7 +635,7 @@ impl LeadSurfaceHost {
         };
         // `reconcileSession`: a surface already brought to these gates and these prompt settings stays.
         let key = Applied { gates, settings };
-        if self.applied_to(thread).as_ref() == Some(&key) && !recheck {
+        if self.applied_to(thread).as_ref() == Some(&key) && !recheck && current_rules(header, &provider, &model) {
             return Ok((connectors_only, None));
         }
         if let Some(request) = pending_request {
@@ -617,7 +644,7 @@ impl LeadSurfaceHost {
         if let Some(composed) = &prompt {
             session["messages"] = Value::Array(composed.blocks.node_messages());
         }
-        let options = ApplyOptions { provider: Some(provider), model: None, disallowed: Vec::new() };
+        let options = ApplyOptions { provider: Some(provider.clone()), model: None, disallowed: Vec::new() };
         surface.apply(&mut session, reapplied_mode(header, owner_is_agent), &standalone, &options);
         if let Some(composed) = prompt {
             // `applyInitialDeferredToolManifestToBp2(session, pool, { rebuild: true })`.
@@ -625,7 +652,7 @@ impl LeadSurfaceHost {
             apply_initial_manifest(&mut session, &pool, true, s.clock.as_ref());
             // The first-turn MCP fold may rebuild the prompt in place too (an empty thread reopened from disk was never marked).
             session["deferredInitialRefreshPending"] = json!(true);
-            land_prompt(&mut session, composed, &model)?;
+            land_prompt(&mut session, composed, &provider, &model)?;
         }
         let map = session.as_object_mut().expect("session object");
         map.shift_remove("messages");
@@ -728,7 +755,7 @@ impl LeadSurfaceHost {
         let request = RebuildRequest {
             header: header.clone(),
             target,
-            denied: denied.clone(),
+            denied: denied.iter().cloned().chain(missing_rule_tools(header, &[])).collect(),
             allow: rule_allowlist(header, &[], allowed),
             provider,
             model,
@@ -768,10 +795,8 @@ impl LeadSurfaceHost {
                     .and_then(|settings| settings.pointer("/texts/coreMemory"))
                     .and_then(Value::as_str)
                     .is_some_and(|text| !text.is_empty());
-                // A conversation can retain its original tool definitions across a mode switch.
-                // Recompose once when the rules in its cached prefix no longer match the new permissions.
-                let was_readonly = header.get("promptIdentity").and_then(|identity| identity.get("readonlyTools")) == Some(&Value::Bool(true));
-                if was_readonly == readonly_session(&header)
+                let (provider, model) = self.seated_route(thread, &header);
+                if current_rules(&header, &provider, &model)
                     && !(core_memory_empty && had_core_memory)
                     && !compaction_unsent(&header)
                     && !tail_expired(&header, s.clock.now_ms())
@@ -792,7 +817,18 @@ impl LeadSurfaceHost {
                 return Ok(Some(header));
             }
             let mut expect = expected(&header, &change);
-            for key in ["toolMode", "toolSpec"] {
+            for key in [
+                "toolMode",
+                "toolSpec",
+                "provider",
+                "model",
+                "promptIdentity",
+                "disallowedTools",
+                "schemaAllowedTools",
+                "tools",
+                "deferredToolCatalog",
+                "deferredLateToolCatalog",
+            ] {
                 expect.insert(key.into(), header.get(key).cloned().unwrap_or(Value::Null));
             }
             if s.threads.patch_header_if(thread, expect, change.set, change.unset).await.map_err(|error| port(thread, error))?.is_none() {
@@ -831,7 +867,7 @@ impl LeadSurfaceHost {
         point: FoldPoint,
     ) -> Result<(Header, bool), String> {
         let s = &self.sources;
-        let (_, model) = self.seated_route(thread, header);
+        let (provider, model) = self.seated_route(thread, header);
         let surface = self.surface();
         let mut session = Value::Object(header.clone());
         deny_tools(&mut session, denied);
@@ -840,7 +876,7 @@ impl LeadSurfaceHost {
         let pool = surface.pool_tool_names(&session);
         apply_initial_manifest(&mut session, &pool, true, s.clock.as_ref());
         surface.fold_late_deferred_tools(&mut session);
-        land_prompt(&mut session, composed.clone(), &model)?;
+        land_prompt(&mut session, composed.clone(), &provider, &model)?;
         let mut next = session.as_object().cloned().ok_or_else(|| "the folded session is not an object".to_owned())?;
         next.shift_remove("messages");
         for key in POLICY_OVERLAY_KEYS {
@@ -866,9 +902,8 @@ impl LeadSurfaceHost {
                 FoldPoint::TurnStart { .. } => {
                     next.insert("thinkingRebindPending".into(), Value::Bool(true));
                 }
-                // The running turn takes the moved prefix with the transcript its compaction just rebound and tags its
-                // own send: nothing is left for a later turn to pay.
-                FoldPoint::Compacted => {
+                // Compaction and fallback both rebind the running turn's transcript and tag their own send.
+                FoldPoint::Compacted | FoldPoint::RouteChange => {
                     marked.set.shift_remove("pendingCacheBreakIntent");
                 }
             }
@@ -1047,10 +1082,10 @@ impl TurnSettings for LeadSurfaceHost {
             return Ok(None);
         }
         let s = &self.sources;
-        loop {
+        let (header, migrated) = loop {
             let header = s.threads.header(thread).await.map_err(|error| port(thread, error)).map_err(|error| format!("{error:?}"))?;
             let Some(next) = self.migrate_exposure_of(&header, false)? else {
-                return Ok(None);
+                break (header, false);
             };
             let change = header_diff(&header, &next);
             let expect = expected(&header, &change);
@@ -1061,9 +1096,16 @@ impl TurnSettings for LeadSurfaceHost {
                 .map_err(|error| format!("{error:?}"))?
                 .is_none()
             {
-                return Ok(Some(next));
+                break (next, true);
             }
+        };
+        // Preflight and in-turn fallbacks can land after turn-start reconciliation.
+        // Adopt the returned system blocks and tool snapshot together, after any bridge migration.
+        let (provider, model) = self.seated_route(thread, &header);
+        if !current_rules(&header, &provider, &model) {
+            return self.fold_prompt(thread, FoldPoint::RouteChange).await.map_err(|error| format!("{error:?}"));
         }
+        Ok(migrated.then_some(header))
     }
 }
 
@@ -1520,7 +1562,7 @@ impl LeadSurfaceHost {
         let request = RebuildRequest {
             header: identified,
             target,
-            denied: omit,
+            denied: omit.into_iter().chain(missing_rule_tools(session.as_object().expect("session object"), &extra)).collect(),
             allow: rule_allowlist(session.as_object().expect("session object"), &extra, allowed),
             provider: provider.clone(),
             model: model.clone(),
@@ -1531,7 +1573,7 @@ impl LeadSurfaceHost {
         session["messages"] = Value::Array(composed.blocks.node_messages());
         // `deferredSurfaceModeForLead(mode)` of the mode the spec was made from.
         let mode = if header.get("toolSpec") == Some(&tool_spec_for_mode("readonly")) { "readonly" } else { "lead" };
-        let options = ApplyOptions { provider: Some(provider), model: Some(model.clone()), disallowed: Vec::new() };
+        let options = ApplyOptions { provider: Some(provider.clone()), model: Some(model.clone()), disallowed: Vec::new() };
         self.surface().apply(&mut session, mode, &extra, &options);
         // `seedToolSurface`: a fresh session (never a resumed one) is eligible for the first turn's MCP fold, which
         // re-folds a server that finished its handshake between creation and that turn.
@@ -1543,7 +1585,7 @@ impl LeadSurfaceHost {
         let gates = created_against.map_or_else(|| self.gates(&feature_denied), |revision| self.gates_at(revision, &feature_denied));
         // The seed's key, before the thread exists: no reconcile of it is under way.
         self.applied.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(thread.as_str().to_owned(), Applied { gates, settings });
-        land_prompt(&mut session, composed, &model)?;
+        land_prompt(&mut session, composed, &provider, &model)?;
         let mut seeded = session.as_object().cloned().ok_or_else(|| "the seeded session is not an object".to_owned())?;
         seeded.shift_remove("messages");
         // `buildSessionRecord`'s remaining fields, and the stamps of the profile and bot roster the prompt was composed from.
@@ -1648,6 +1690,8 @@ enum FoldPoint {
     TurnStart { core_memory_empty: bool },
     /// The request that follows a compaction of the running turn.
     Compacted,
+    /// The request following a fallback inside the running turn.
+    RouteChange,
 }
 
 /// A compaction whose fold is still owed: its write marked the header (`compactionFoldPending`), and one made outside a turn
@@ -1675,14 +1719,17 @@ fn roster_revision(target: &WorkflowTarget) -> String {
     hash.finalize().iter().take(12).map(|byte| format!("{byte:02x}")).collect()
 }
 
-fn land_prompt(session: &mut Value, mut composed: SessionPrompt, model: &str) -> Result<(), String> {
+fn land_prompt(session: &mut Value, mut composed: SessionPrompt, provider: &str, model: &str) -> Result<(), String> {
     let messages = session.get("messages").and_then(Value::as_array).cloned().unwrap_or_default();
     composed.blocks = SystemBlocks::from_node_messages(&messages).map_err(|error| format!("{error:?}"))?;
     let header = session.as_object_mut().ok_or_else(|| "the session is not an object".to_owned())?;
-    if readonly_session(header)
-        && let Some(identity) = composed.prompt_identity.as_object_mut()
-    {
-        identity.insert("readonlyTools".into(), Value::Bool(true));
+    if let Some(identity) = composed.prompt_identity.as_object_mut() {
+        identity.insert("ruleVariant".into(), rule_variant(header, provider, model));
+        if readonly_session(header) {
+            identity.insert("readonlyTools".into(), Value::Bool(true));
+        } else {
+            identity.remove("readonlyTools");
+        }
     }
     composed.write(header);
     let mut routed = header.clone();

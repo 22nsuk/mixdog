@@ -963,6 +963,8 @@ mod unloading {
         .as_object()
         .expect("header")
         .clone();
+        let variant = rule_variant(&header, "anthropic-oauth", "claude-opus-5-5");
+        header.get_mut("promptIdentity").unwrap()["ruleVariant"] = variant;
         header.extend(marks.as_object().expect("marks").clone());
         header
     }
@@ -1145,6 +1147,116 @@ mod unloading {
             let resumed = host_with(store.clone(), Arc::new(Composed("unexpected refresh")), Arc::new(PlainWorkflow));
             let unchanged = resumed.reconcile(&thread, true).await.unwrap();
             assert_eq!(prefix(&refreshed), prefix(&unchanged));
+        }
+    }
+
+    struct RoutedRules;
+
+    #[async_trait]
+    impl PromptRebuild for RoutedRules {
+        async fn rebuild(&self, mut request: RebuildRequest) -> Result<SessionPrompt, String> {
+            let mut prompt = Composed("core").rebuild(request.clone()).await?;
+            request.denied.push(crate::run_host::tool_surface::unused_model_edit_tool_name(&request.model).into());
+            prompt.blocks.base = Some(crate::run_host::rules::build_base_rules(
+                &mixdog_core_prompt::prompt::source_files::LiveFiles,
+                &std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../../src"),
+                &request.provider,
+                &request.model,
+                &request.denied,
+                request.allow.as_deref(),
+                false,
+            ));
+            prompt.prompt_identity = request.header["promptIdentity"].clone();
+            Ok(prompt)
+        }
+    }
+
+    #[tokio::test]
+    async fn routed_rules_follow_the_advertised_dialect_and_browser_across_sends() {
+        use crate::run_host::route_surface::{PreparedTools, route_surface_change};
+        let thread = ThreadId::from("t");
+        let store = Arc::new(Store(Mutex::new(compacted(json!({"promptIdentity":{"systemPrompt":"keep this"}})))));
+        let host = host_with(store.clone(), Arc::new(RoutedRules), Arc::new(PlainWorkflow));
+        let astra = "gpt-6.3-astra";
+        let sol = "gpt-6.2-sol";
+        let opus = "claude-opus-5-5";
+        for (provider, model, edit, browser, fallback) in [
+            ("custom", astra, "apply_patch", true, false),
+            ("custom", sol, "apply_patch", true, false),
+            ("custom", opus, "edit", true, false),
+            ("other", sol, "apply_patch", true, true),
+            ("other", astra, "apply_patch", true, true),
+            ("custom", astra, "apply_patch", true, false),
+            ("custom", astra, "apply_patch", false, false),
+        ] {
+            {
+                let mut header = store.0.lock().unwrap();
+                let previous = Route::from_iter([("provider".into(), header["provider"].clone()), ("model".into(), header["model"].clone())]);
+                header.insert("model".into(), json!(model));
+                header.insert("provider".into(), json!(provider));
+                let mut tools = vec![json!({"name":edit}), json!({"name":"read"})];
+                if browser {
+                    tools.push(json!({"name":"browser"}));
+                } else {
+                    // A route rebuild unions deferred tools back in. Gate the retained browser explicitly.
+                    header.insert("schemaAllowedTools".into(), json!([edit, "read"]));
+                }
+                let prepared = PreparedTools { tools: json!(tools), tool_spec: json!("full") };
+                let change = route_surface_change(&host.surface(), &Now, &header, &previous, Some(prepared), false);
+                *header = with_change(header.clone(), change);
+            }
+            let next = if fallback {
+                assert!(host.migrate_exposure_with_pending(&thread, true).await.unwrap().is_none());
+                host.migrate_exposure_with_pending(&thread, false).await.unwrap().expect("fallback adopts new rules")
+            } else {
+                host.reconcile(&thread, true).await.unwrap()
+            };
+            let text = prompt_text(&next);
+            assert!(crate::run_host::tool_surface::holds_edit_tool(&next, model));
+            assert!(text.contains(&format!("Author files with `{edit}`.")), "{model}");
+            assert_eq!(text.matches("Author files with").count(), 1);
+            assert_eq!(text.contains("latest page state"), model == astra && browser, "{model}");
+            assert_eq!(next["promptIdentity"]["systemPrompt"], "keep this");
+            assert_eq!(next["promptIdentity"]["ruleVariant"]["provider"], provider);
+            let resumed = host_with(store.clone(), Arc::new(Composed("unexpected refresh")), Arc::new(PlainWorkflow));
+            assert_eq!(prefix(&next), prefix(&resumed.reconcile(&thread, true).await.unwrap()));
+        }
+        let folded = host.fold_compacted(&thread).await.unwrap().unwrap();
+        assert!(!prompt_text(&folded).contains("latest page state"));
+        {
+            let mut header = store.0.lock().unwrap();
+            header.shift_remove("schemaAllowedTools");
+            assert!(names(&header, "deferredToolCatalog").contains(&"browser".to_owned()));
+        }
+        let enabled = host.reconcile(&thread, true).await.unwrap();
+        assert!(prompt_text(&enabled).contains("latest page state"));
+        assert!(host.migrate_exposure_with_pending(&thread, false).await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn routed_rules_never_offer_missing_agent_edits_or_restricted_lead_edits() {
+        let thread = ThreadId::from("t");
+        for role in ["advisor", "reviewer", "lead"] {
+            let mut header = compacted(json!({
+                "promptIdentity":{"agent":role}, "tools":[{"name":"read"}],
+                "deferredSurfaceMode":"lead", "model":"gpt-6.3-astra"
+            }));
+            if role == "lead" {
+                header.insert("toolMode".into(), json!("readonly"));
+                header.insert("tools".into(), json!([{"name":"read"},{"name":"edit"},{"name":"apply_patch"}]));
+            } else {
+                header.insert("owner".into(), json!("agent"));
+            }
+            let store = Arc::new(Store(Mutex::new(header)));
+            let host = host_with(store.clone(), Arc::new(RoutedRules), Arc::new(PlainWorkflow));
+            for model in ["gpt-6.3-astra", "claude-opus-5-5", "gpt-6.2-sol"] {
+                store.0.lock().unwrap().insert("model".into(), json!(model));
+                let next = host.reconcile(&thread, true).await.unwrap();
+                let text = prompt_text(&next);
+                assert!(text.contains("Reuse visible lines"));
+                assert!(!text.contains("latest page state") && !text.contains("Author files with") && !text.contains("# Editing"), "{role} {model}");
+                assert_eq!(next["deferredSurfaceMode"], "lead");
+            }
         }
     }
 
