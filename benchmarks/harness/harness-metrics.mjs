@@ -9,6 +9,7 @@ import {
   readQualityPage,
   toolBucket,
 } from '../../apps/desktop/src/shared/usage-quality.ts';
+import { measureRecovery, recoverySample } from './recovery.mjs';
 import { attachCore } from '../../scripts/rust-core/lib/core-session.mjs';
 
 const { values } = parseArgs({
@@ -40,6 +41,7 @@ if (
 }
 
 const metrics = qualitySample();
+const recovery = recoverySample();
 const tokens = {};
 function add(table, key, amount = 1) {
   table[key] = (table[key] ?? 0) + amount;
@@ -60,6 +62,7 @@ try {
     const threadId = t.id;
     const page = await readQualityPage(call, t, position);
     measurePage(metrics, page, t.compactCount);
+    measureRecovery(recovery, page.messages);
     const { inspection, usage } = await call('thread/contextStatus', { threadId, options: { inspect: true } });
     for (const item of inspection.entries) {
       if (item.category === 'system') add(tokens, 'system', item.tokens);
@@ -79,6 +82,7 @@ try {
         position,
         ...metrics,
         scope: `Up to 100 ${position} available model messages per idle thread after compaction. Standalone git/github are in legacy only. Context estimates and reported usage cover the thread snapshot.`,
+        recovery,
         tokens,
       },
       null,

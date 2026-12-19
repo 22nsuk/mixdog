@@ -43,6 +43,27 @@ available context. Session compactions and CLI token totals cover the thread sna
 - A repeat search matches a successful grep, glob, find or code_graph in the user turn.
   Only read, list, todo and search batches preserve matches.
 
+## Check context notices and browser recovery
+
+```sh
+node --import tsx benchmarks/harness/measure-notices.mjs <mixdogd>
+node --import tsx --test benchmarks/harness/recovery.test.mjs apps/desktop/src/shared/usage-quality.test.mjs
+```
+
+The notice fixture uses isolated profiles and a loopback provider reporting 69%, 72% and 86%
+of a 200,000-token window. Each case has three user turns with a tool call and follow-up.
+Compare the wire count with the assistant's stored `turnReminder` metadata. The estimate for
+these ASCII lines uses four characters per token and excludes framing, caching and billing.
+
+The metrics CLI also reports `recovery.context` for recorded notices, counting identical
+consecutive measurements separated by a user message and resetting at compaction notices.
+`recovery.astraBrowser` tracks Astra browser errors mentioning stale or detached references,
+a missing ref or a fresh snapshot. It separates single-browser-call cases from parallel
+ones and follows the next browser action within the same turn and model. For same-tool,
+same-action retries, compare successful results over completed attempts directly and after
+one successful snapshot. A missing follow-up contributes to neither denominator. These
+signals cannot establish the intended target, task completion or the effect of a rule.
+
 ## Compare shipped and experimental retry instructions
 
 ```sh
