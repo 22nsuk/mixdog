@@ -479,23 +479,33 @@ mod tests {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../../src");
         let astra = "gpt-6.3-astra";
         let sol = "gpt-6.2-sol";
-        let check = |model: &str, deny: &[String], allow: Option<&[String]>, browser: usize, git: usize| {
+        let check = |model: &str, deny: &[String], allow: Option<&[String]>, browser: usize| {
             for agent in [false, true] {
                 let rules = build_base_rules(&LiveFiles, &root, "fixture", model, deny, allow, agent);
                 assert_eq!(rules.matches("latest page state").count(), browser, "{model} browser, agent={agent}");
-                assert_eq!(rules.matches("intended checkout").count(), git, "{model} git, agent={agent}");
+                assert!(!rules.contains("intended checkout"), "{model} Git guidance is experimental");
             }
         };
-        check(astra, &[], None, 1, 1);
-        check("vendor/GPT-6.3-Astra", &[], Some(&["browser_devtools".into()]), 1, 0);
-        check(astra, &[], Some(&["browser".into()]), 1, 0);
-        check(astra, &["browser".into(), "browser_devtools".into()], None, 0, 1);
-        check(astra, &[], Some(&["read".into()]), 0, 0);
-        check(sol, &[], None, 0, 1);
-        check(sol, &["git".into()], None, 0, 0);
+        check(astra, &[], None, 1);
+        check("vendor/GPT-6.3-Astra", &[], Some(&["browser_devtools".into()]), 1);
+        check(astra, &[], Some(&["browser".into()]), 1);
+        check(astra, &["browser".into(), "browser_devtools".into()], None, 0);
+        check(astra, &[], Some(&["read".into()]), 0);
+        check(sol, &[], None, 0);
+        check(sol, &[], Some(&["shell".into()]), 0);
         for model in ["claude-opus-5-5", "claude-mythos-5-2", "gpt-6.3-astra-preview"] {
-            check(model, &[], None, 0, 0);
+            check(model, &[], None, 0);
         }
+    }
+
+    #[test]
+    fn experimental_git_guidance_requires_shell() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../../benchmarks/harness/git.md");
+        let raw = read_optional(&LiveFiles, &path);
+        let body = strip_frontmatter(&raw);
+        assert!(omit_tool_routes(&body, &[], Some(&["shell".into()]), false).contains("intended checkout"));
+        assert!(omit_tool_routes(&body, &[], Some(&["git".into(), "read".into()]), false).is_empty());
+        assert!(omit_tool_routes(&body, &["shell".into()], None, false).is_empty());
     }
 
     #[test]

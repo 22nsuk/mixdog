@@ -50,32 +50,44 @@ async function measure(staged, model, orchestrationMode, browser) {
 // Keep the control and treatment on the same binary and source tree.
 async function compareRoutes() {
   const source = join(scratch, 'package');
-  const routes = resolve(root, 'src/rules/routes');
-  const files = ['astra.md', 'git.md'];
-  const excluded = new Set(files.map(file => join(routes, file)));
+  const browserRoute = resolve(root, 'src/rules/routes/astra.md');
+  const gitRoute = new URL('./git.md', import.meta.url);
+  const routes = join(source, 'src/rules/routes');
   cpSync(resolve(root, 'src'), join(source, 'src'), {
     recursive: true,
-    filter: path => !excluded.has(path),
+    filter: path => path !== browserRoute,
   });
   const staged = stageExecutable(join(scratch, 'bin'), resolve(binary), source);
   const cases = [['gpt-6.3-astra', true], ['gpt-6.3-astra', false], ['gpt-6.2-sol', true], ['claude-opus-5-5', true], ['claude-mythos-5-2', true]];
-  const control = [];
-  for (const [model, browser] of cases) control.push(await measure(staged, model, 'balanced', browser));
-  for (const file of files) cpSync(join(routes, file), join(source, 'src/rules/routes', file));
-  const line = file => readFileSync(join(routes, file), 'utf8').trim().split('\n').at(-1);
-  for (const [index, [model, browser]] of cases.entries()) {
-    const before = control[index];
-    const after = await measure(staged, model, 'balanced', browser);
-    const expected = [['astra.md', model === 'gpt-6.3-astra' && browser], ['git.md', model.startsWith('gpt-')]];
-    for (const [file, active] of expected) {
-      const hint = line(file);
-      if (before.prompt.includes(hint) || after.prompt.split(hint).length !== (active ? 2 : 1)) {
-        throw Error(`Unexpected ${file} coverage on ${model}, browser=${browser}`);
+  const line = file => readFileSync(file, 'utf8').trim().split('\n').at(-1);
+  const browserHint = line(browserRoute);
+  const gitHint = line(gitRoute);
+  async function sample(variant) {
+    const runs = [];
+    for (const [model, browser] of cases) {
+      const run = await measure(staged, model, 'balanced', browser);
+      const withBrowser = variant !== 'control' && model === 'gpt-6.3-astra' && browser;
+      const withGit = variant === 'candidate' && model.startsWith('gpt-');
+      for (const [hint, active] of [[browserHint, withBrowser], [gitHint, withGit]]) {
+        if (run.prompt.split(hint).length !== (active ? 2 : 1)) {
+          throw Error(`Unexpected ${variant} coverage on ${model}, browser=${browser}`);
+        }
       }
+      runs.push(run);
     }
-    if (JSON.stringify(before.definitions) !== JSON.stringify(after.definitions)) throw Error('Tool schemas changed');
-    console.log(JSON.stringify({ model, browser, control: before.summary.system, candidate: after.summary.system,
-      delta: after.summary.system - before.summary.system, schema: after.summary.schema }));
+    return runs;
+  }
+  const control = await sample('control');
+  cpSync(browserRoute, join(routes, 'astra.md'));
+  const shipped = await sample('shipped');
+  cpSync(gitRoute, join(routes, 'git.md'));
+  const candidate = await sample('candidate');
+  for (const [index, [model, browser]] of cases.entries()) {
+    const runs = [control[index], shipped[index], candidate[index]];
+    if (new Set(runs.map(run => JSON.stringify(run.definitions))).size !== 1) throw Error('Tool schemas changed');
+    const [baseline, current, proposed] = runs.map(run => run.summary.system);
+    console.log(JSON.stringify({ model, browser, control: baseline, shipped: current, candidate: proposed,
+      browserDelta: current - baseline, gitDelta: proposed - current, delta: proposed - baseline, schema: candidate[index].summary.schema }));
   }
 }
 

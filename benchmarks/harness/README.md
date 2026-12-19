@@ -31,17 +31,19 @@ The tab keeps the aggregate in memory while open. Neither writes messages to a n
   Only reads, listings, todo and searches preserve the match. These are signals for inspection.
   They cannot establish a defect or task completion.
 
-## Compare the shipped retry instructions
+## Compare shipped and experimental retry instructions
 
 ```sh
 node --import tsx benchmarks/harness/measure-prompt.mjs <mixdogd> . --experiment
 ```
 
 The default E2 run uses the shipped rules. The experiment starts isolated profiles on a scripted
-loopback provider. It omits only `src/rules/routes/astra.md` and `src/rules/routes/git.md` from a
-temporary control package, then restores both files for the measured default (`candidate` in the
-JSON output). Each pair holds the executable, model ID, browser flag and
-Balanced mode constant. The check asserts which instructions actually reach the provider and
+loopback provider. It measures a temporary package without the Astra browser rule (`control`),
+the shipped rules (`shipped`), then the same rules with `benchmarks/harness/git.md` added to
+the temporary routes (`candidate`). The Git instruction requires `shell` and stays outside the
+product. `browserDelta` and `gitDelta` isolate the successive changes. `delta` spans both.
+Each comparison holds the executable, model ID, browser flag and Balanced mode constant.
+The check asserts which instructions actually reach the provider and
 rejects changed tool definitions. System token estimates depend on the binary and package.
 
 The Git hypothesis is that Astra and Sol will locate an existing checkout after a wrong-directory
