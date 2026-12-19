@@ -1875,15 +1875,6 @@ impl ShellTool {
             time_limit: (time_limit > 0).then(|| Duration::from_millis(time_limit)),
             no_child_processes: false,
         };
-        // A PowerShell script runs in the parked warm standby when it matches (`takeStandby`, `shell-run-spawn.mjs`),
-        // fed what the hand-off sets first; any miss spawns.
-        let fresh = request.handle.clone();
-        let standby = match (&fed_script, &request.command) {
-            (Some(_), CommandSpec::Shell { shell: Some(program), .. }) if runtime.config.warm_standby => {
-                runtime.standby.take(&ctx.processes, program, &request.env)
-            }
-            _ => None,
-        };
         let hand_off = super::standby::hand_off_prelude(&request.env, &request.cwd.as_path().to_string_lossy());
         let start_limit = Some(spawn_limit(time_limit, background_limit, ctx.options.answer_by));
         let prov_store = runtime.provenance();
@@ -1906,6 +1897,16 @@ impl ShellTool {
                 discard(runtime, hoist_path.into_iter().chain(tee_path)).await;
                 return Err(admit_error_outcome(error));
             }
+        };
+        // Admission can fail or be cancelled. Leave the idle timer armed until we can claim synchronously.
+        // A PowerShell script runs in the parked warm standby when it matches (`takeStandby`, `shell-run-spawn.mjs`),
+        // fed what the hand-off sets first; any miss spawns.
+        let fresh = request.handle.clone();
+        let standby = match (&fed_script, &request.command) {
+            (Some(_), CommandSpec::Shell { shell: Some(program), .. }) if runtime.config.warm_standby => {
+                runtime.standby.take(&ctx.processes, program, &request.env)
+            }
+            _ => None,
         };
         let started = runtime
             .start(

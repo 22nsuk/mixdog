@@ -27,6 +27,7 @@ type Chan = mpsc::UnboundedSender<ProcessEvent>;
 /// Scripted by command text: `echo X`, `fail`, `timeout`; anything else keeps running.
 #[derive(Default)]
 struct FakeProcesses {
+    fail_subscription: std::sync::atomic::AtomicBool,
     senders: Mutex<HashMap<ProcessHandle, (Chan, u64)>>,
     receivers: Mutex<HashMap<ProcessHandle, mpsc::UnboundedReceiver<ProcessEvent>>>,
     /// Handles whose kill is reported as the run limit expiring.
@@ -122,6 +123,9 @@ impl ProcessManager for FakeProcesses {
     }
 
     fn subscribe_holding(&self, handle: &ProcessHandle, from_seq: Option<u64>) -> Result<Box<dyn EventSource<ProcessEvent>>, ProcessError> {
+        if self.fail_subscription.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(ProcessError::UnknownHandle);
+        }
         self.subscribe(handle, from_seq)
     }
     fn subscribe(&self, handle: &ProcessHandle, _from_seq: Option<u64>) -> Result<Box<dyn EventSource<ProcessEvent>>, ProcessError> {
@@ -160,8 +164,16 @@ impl ProcessManager for FakeProcesses {
         send(tx, seq, |seq| ProcessEvent::Exited { seq, exit: ProcessExit { status: ExitStatus::Signal(9), killed: Some(reason) } });
         Ok(())
     }
+    fn claim(&self, handle: &ProcessHandle, _: ProcessOwner, _: Option<std::time::Duration>) -> Result<(), ProcessError> {
+        self.receivers.lock().unwrap().contains_key(handle).then_some(()).ok_or(ProcessError::UnknownHandle)
+    }
     fn list(&self) -> Vec<ProcessInfo> {
-        Vec::new()
+        self.receivers
+            .lock()
+            .unwrap()
+            .keys()
+            .map(|handle| ProcessInfo { handle: handle.clone(), pid: 1, owner: ProcessOwner::Internal, pty: None, exit: None })
+            .collect()
     }
 
     fn arm_time_limit(&self, handle: &ProcessHandle, limit: std::time::Duration) -> Result<(), ProcessError> {
@@ -603,6 +615,15 @@ fn rig_on(tokens: mixdog_rt::LaneTokens, elevation: Arc<dyn ElevationGate>, noti
 }
 /// The rig of a session whose shell is PowerShell (`powershell`) or a POSIX one.
 fn rig_shell(tokens: mixdog_rt::LaneTokens, elevation: Arc<dyn ElevationGate>, notifier: Option<Arc<dyn TaskNotifier>>, powershell: bool) -> Rig {
+    rig_configured(tokens, elevation, notifier, powershell, false)
+}
+fn rig_configured(
+    tokens: mixdog_rt::LaneTokens,
+    elevation: Arc<dyn ElevationGate>,
+    notifier: Option<Arc<dyn TaskNotifier>>,
+    powershell: bool,
+    warm_standby: bool,
+) -> Rig {
     let review = Arc::new(super::settle::RecordingReview::default());
     let dir = tempfile::tempdir().unwrap();
     let (published, strips) = tokio::sync::watch::channel(0u64);
@@ -625,11 +646,11 @@ fn rig_shell(tokens: mixdog_rt::LaneTokens, elevation: Arc<dyn ElevationGate>, n
         elevation,
         oem: None,
         skill_runtime: None,
-        shell: Arc::new(FixedShell("/bin/sh".into())),
+        shell: Arc::new(FixedShell(if warm_standby { "pwsh.exe" } else { "/bin/sh" }.into())),
         script_syntax: Arc::new(AwaitIsTopLevel),
-        windows: false,
+        windows: warm_standby,
         powershell,
-        warm_standby: false,
+        warm_standby,
         now_ms: Arc::new(golden_ms),
     });
     let processes = Arc::new(FakeProcesses::default());
@@ -4628,6 +4649,64 @@ mod undo_provenance_tests {
 
     use super::*;
 
+    async fn warm_rig() -> (Rig, ProcessHandle) {
+        let tokens = mixdog_rt::testing::tokens();
+        let r = rig_configured(tokens, Arc::new(OsPromptElevation), None, true, true);
+        r.processes.exit_at_once.store(true, Ordering::SeqCst);
+        let limit = std::time::Duration::from_secs(10);
+        let cold_ctx = ctx(&r, "cold");
+        let cold = r.shell.call(&cold_ctx, serde_json::json!({"command":"echo ready"}));
+        assert!(body(tokio::time::timeout(limit, cold).await.unwrap()).contains("[exit code: 0]"));
+        let parked = tokio::time::timeout(limit, r.runtime.standby.wait_parked()).await.unwrap();
+        (r, parked)
+    }
+
+    async fn interrupt_admission(r: &Rig, reject: bool) {
+        let prov = TestProvenance::new("rt");
+        prov.pause.store(true, Ordering::SeqCst);
+        r.runtime.set_provenance(prov.clone());
+        let c = ctx(r, "second");
+        let mut call = r.shell.call(&c, serde_json::json!({"command":"echo second","background":true}));
+        tokio::select! {
+            () = prov.entered.notified() => {}
+            _ = &mut call => panic!("expected background admission"),
+            () = tokio::time::sleep(std::time::Duration::from_secs(5)) => panic!("admission timeout"),
+        }
+        if reject {
+            let _fence = prov.acquire_fence("t", &["r".into()]);
+            prov.resume.notify_one();
+            assert!(matches!(call.await.unwrap_err().code, ToolErrorCode::Cancelled));
+        }
+        // Otherwise drop the pending call while admission is suspended.
+    }
+
+    #[tokio::test]
+    async fn warm_shell_survives_rejected_admission_in_pool() {
+        let (r, parked) = warm_rig().await;
+        interrupt_admission(&r, true).await;
+        assert_eq!(r.runtime.standby.parked(), Some(parked.clone()));
+        r.runtime.standby.end();
+        assert!(r.processes.killed.lock().unwrap().contains(&parked));
+    }
+
+    #[tokio::test]
+    async fn warm_shell_survives_dropped_admission_in_pool() {
+        let (r, parked) = warm_rig().await;
+        interrupt_admission(&r, false).await;
+        assert_eq!(r.runtime.standby.parked(), Some(parked.clone()));
+        r.runtime.standby.end();
+        assert!(r.processes.killed.lock().unwrap().contains(&parked));
+    }
+
+    #[tokio::test]
+    async fn warm_shell_is_killed_when_subscription_fails() {
+        let (r, parked) = warm_rig().await;
+        r.processes.fail_subscription.store(true, Ordering::SeqCst);
+        assert!(r.shell.call(&ctx(&r, "second"), serde_json::json!({"command":"echo second"})).await.is_err());
+        assert!(r.processes.killed.lock().unwrap().contains(&parked));
+        r.runtime.standby.end();
+    }
+
     struct TestFence;
     impl AdmissionFenceGuard for TestFence {
         fn extend_tasks(&self, _task_ids: &[String]) {}
@@ -4644,11 +4723,21 @@ mod undo_provenance_tests {
         runtime_id: String,
         state: Mutex<TestProvenanceState>,
         admitted: Notify,
+        pause: AtomicBool,
+        entered: Notify,
+        resume: Notify,
     }
 
     impl TestProvenance {
         fn new(runtime_id: &str) -> Arc<Self> {
-            Arc::new(Self { runtime_id: runtime_id.to_owned(), state: Mutex::default(), admitted: Notify::new() })
+            Arc::new(Self {
+                runtime_id: runtime_id.to_owned(),
+                state: Mutex::default(),
+                admitted: Notify::new(),
+                pause: AtomicBool::new(false),
+                entered: Notify::new(),
+                resume: Notify::new(),
+            })
         }
     }
 
@@ -4669,6 +4758,10 @@ mod undo_provenance_tests {
         }
 
         async fn admit(&self, mut record: LaunchProvenance) -> Result<WorkLease, AdmitError> {
+            if self.pause.load(Ordering::SeqCst) {
+                self.entered.notify_one();
+                self.resume.notified().await;
+            }
             let task_id = record.task_id.clone();
             {
                 let mut st = self.state.lock().unwrap();
