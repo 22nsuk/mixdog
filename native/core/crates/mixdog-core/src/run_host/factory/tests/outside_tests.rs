@@ -2273,6 +2273,26 @@ async fn outside_turn_preloads_explicit_skills_records_applied_and_places_body()
 /// The completion reminder `TodoGuards` builds for the first time a turn ends with the one open item "finish migration".
 const FINISH_MIGRATION_REMINDER: &str = "<system-reminder>\nYou ended the turn with 1 open todo item(s):\n- finish migration\nContinue them. Mark finished steps done; drop a step only if its requirement was withdrawn or is covered elsewhere; leave blocked steps open.\n(Reminder 1/3)\n</system-reminder>";
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn outside_turn_without_todo_leaves_open_work_intact_without_a_continuation() {
+    use mixdog_tools::state::todo::{TodoList, TodoPhase, TodoStatus, TodoTask};
+
+    let agent = Arc::new(Agent::default());
+    let header = json!({ "provider": "outside", "model": "default", "tools": [{"name":"list"}] });
+    let (world, id, handle) = on_agents_route(&agent, &[], header).await;
+    *lock(&world.rig.todos.0) = TodoList {
+        phases: vec![TodoPhase {
+            name: "Work".to_owned(),
+            tasks: vec![TodoTask { content: "finish migration".to_owned(), status: TodoStatus::Pending, note: None }],
+        }],
+        updated_at_ms: 1,
+    };
+    start_turn(&id, &handle, "inspect the work").await;
+    until(&world, &handle, "the agent's turn", || !lock(&agent.turns).is_empty()).await;
+    assert_eq!(lock(&agent.turns).len(), 1);
+    assert_eq!(lock(&world.rig.todos.0).phases[0].tasks[0].content, "finish migration");
+}
+
 /// Outside-agent turns run the Todo completion audit (`guards.completion_reminder`) when unfinished todos remain at
 /// turn completion, injecting a continuation round until the agent finishes or the guard stops reminding.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -2281,7 +2301,7 @@ async fn outside_turn_runs_completion_reminder_on_incomplete_todos() {
 
     let call = ToolCall { id: "c1".into(), name: "list".into(), arguments: json!({ "path": "." }), native_type: None };
     let agent = Arc::new(Agent { call: Some(call), ..Agent::default() });
-    let header = json!({ "provider": "outside", "model": "default", "tools": [{ "name": "list" }], "todoCheck": { "userWait": true } });
+    let header = json!({ "provider": "outside", "model": "default", "tools": [{ "name": "list" }, { "name": "todo" }], "todoCheck": { "userWait": true } });
     let (world, id, handle) = on_agents_route(&agent, &[], header).await;
     let pending = TodoList {
         phases: vec![TodoPhase {
@@ -2458,7 +2478,7 @@ async fn outside_turn_continuation_round_computes_compaction_due_from_refreshed_
         None,
     )
     .await;
-    let (id, handle) = started_thread(&world, json!({ "provider": "outside", "model": "default" })).await;
+    let (id, handle) = started_thread(&world, json!({ "provider": "outside", "tools": [{ "name": "todo" }], "model": "default" })).await;
     *lock(&world.rig.todos.0) = TodoList {
         phases: vec![TodoPhase {
             name: "Work".to_owned(),
@@ -2574,7 +2594,7 @@ async fn outside_turn_marks_turn_final_only_when_outer_loop_ends() {
         }],
         updated_at_ms: 1,
     };
-    let (id, handle) = started_thread(&world, json!({ "provider": "outside", "model": "default" })).await;
+    let (id, handle) = started_thread(&world, json!({ "provider": "outside", "tools": [{ "name": "todo" }], "model": "default" })).await;
     let covered_before = handle.header_snapshot().get("turnCoverage").cloned();
     start_turn(&id, &handle, "do the work").await;
     settled_turns(&world, &id, &handle, 1, covered_before).await;
@@ -2985,7 +3005,7 @@ async fn outside_turn_failed_compaction_keeps_agent_session_and_suppresses_same_
     });
     let header = json!({
         "provider": "outside",
-        "model": "default",
+        "tools": [{ "name": "todo" }], "model": "default",
         "contextWindow": 256_000,
         "compactBoundaryTokens": 256_000,
         "lastContextTokens": 256_000,
@@ -3168,7 +3188,7 @@ async fn outside_turn_compaction_ok_none_suppresses_same_turn_retries() {
         Arc::new(Agent { defer_replies: Mutex::new(VecDeque::from(["round 1 reply".to_owned(), "round 2 final reply".to_owned()])), ..Agent::default() });
     let header = json!({
         "provider": "outside",
-        "model": "default",
+        "tools": [{ "name": "todo" }], "model": "default",
         "contextWindow": 256_000,
         "compactBoundaryTokens": 256_000,
         "lastContextTokens": 256_000,
@@ -4732,7 +4752,7 @@ async fn outside_compaction_guard_trips_on_no_progress_without_suppressing_remin
         *slot.borrow_mut() = Some(Arc::new(ScriptedHookProcesses::new([r#"{"decision":"block","reason":"keep going"}"#.to_owned(), "{}".to_owned()], None)));
     });
     let world = turn_world_full(scripted(&[]), Arc::new(NoMcp), Vec::new(), false, None, None, Arc::new(MockFileService::default()), false).await;
-    let (id, handle) = started_thread(&world, json!({ "provider": "outside", "model": "default" })).await;
+    let (id, handle) = started_thread(&world, json!({ "provider": "outside", "tools": [{ "name": "todo" }], "model": "default" })).await;
     write_stop_hook_config(world.workspace.path());
     *lock(&world.rig.todos.0) = TodoList {
         phases: vec![TodoPhase {

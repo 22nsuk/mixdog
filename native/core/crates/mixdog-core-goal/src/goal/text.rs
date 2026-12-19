@@ -39,11 +39,13 @@ fn time_lines(goal: &Goal) -> Vec<String> {
     lines
 }
 
+const TODO_RULE: &str = "- Keep the steps in todo: advance as each finishes, set the list again when the plan changes.";
+
 const RULES: [&str; 8] = [
     "Rules:",
     "- The objective is the user's; never redefine success around a smaller, easier or already-finished subset of it. Work from current files and external state, not prior narration.",
     "- A turn may end while the Goal stays active; report it as progress, not completion. Decide choices within the objective yourself instead of asking; routine errors and retries are not reasons to stop.",
-    "- Keep the steps in todo: advance as each finishes, set the list again when the plan changes.",
+    TODO_RULE,
     "- Before calling goal with action complete, audit each user condition on its own: name the evidence that proves it, inspect current state for it, match the check to the claim. Missing or weak evidence means incomplete: keep working.",
     "- The time cap is an upper bound: complete as soon as the objective is verified, and a reached cap is not completion.",
     "- Call goal with action block only for an impasse only the user or external state can clear, after re-checking it against current state; never for difficulty, uncertainty or a choice you can make.",
@@ -53,7 +55,7 @@ const RULES: [&str; 8] = [
 const SHORT_RULES: &str = "The continuation rules delivered earlier in this Goal still apply: complete only after an evidence audit of every user condition; a reached cap is not completion.";
 
 /// `continuationPrompt(goal, { includeRules, todo })`.
-pub fn continuation_prompt(goal: &Goal, include_rules: bool, todo: &str) -> String {
+pub fn continuation_prompt(goal: &Goal, include_rules: bool, todo: &str, todo_available: bool) -> String {
     let mut lines: Vec<String> = vec![
         "<system-reminder>".into(),
         "# Active Goal".into(),
@@ -66,10 +68,15 @@ pub fn continuation_prompt(goal: &Goal, include_rules: bool, todo: &str) -> Stri
     ];
     lines.extend(time_lines(goal));
     lines.push(String::new());
-    lines.push(if todo.is_empty() { "Todo list: empty. Record the steps with the todo tool.".to_owned() } else { todo.to_owned() });
-    lines.push(String::new());
+    if !todo.is_empty() {
+        lines.push(todo.to_owned());
+        lines.push(String::new());
+    } else if todo_available {
+        lines.push("Todo list: empty. Record the steps with the todo tool.".to_owned());
+        lines.push(String::new());
+    }
     if include_rules {
-        lines.extend(RULES.iter().map(|s| (*s).to_owned()));
+        lines.extend(RULES.into_iter().filter(|rule| todo_available || *rule != TODO_RULE).map(str::to_owned));
     } else {
         lines.push(SHORT_RULES.to_owned());
     }
@@ -136,7 +143,7 @@ pub fn goal_deadline_reached(goal: &Goal) -> String {
 }
 
 /// `goalStateReminder(goal, { reason })`.
-pub fn goal_state_reminder(goal: Option<&Goal>, reason: &str) -> String {
+pub fn goal_state_reminder(goal: Option<&Goal>, reason: &str, todo_available: bool) -> String {
     let Some(goal) = goal else { return String::new() };
     let status = string(goal, "status");
     if reason == "deadline-soon" && status == "active" {
@@ -150,6 +157,7 @@ pub fn goal_state_reminder(goal: Option<&Goal>, reason: &str) -> String {
     }
     let lead = match reason {
         "compaction" => "Context was compacted, so this Goal's earlier tool results are no longer in context. Current durable Goal:",
+        "objective-updated" if !todo_available => "The user changed this Goal's objective. Follow the updated objective below.",
         "objective-updated" => "The user changed this Goal's objective. Re-align the todo list to the objective below before continuing.",
         _ => "Current durable Goal:",
     };

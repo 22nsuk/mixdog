@@ -138,6 +138,7 @@ pub struct TodoGuards {
     hidden_agent: bool,
     /// A delegated agent: its owner receives its last answer as the report.
     delegated: bool,
+    todo_available: bool,
     check: Mutex<Check>,
 }
 
@@ -147,7 +148,13 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 
 impl TodoGuards {
     pub fn new(view: Arc<dyn TodoView>, hidden_agent: bool) -> Self {
-        Self { view, hidden_agent, delegated: false, check: Mutex::new(Check::default()) }
+        Self { view, hidden_agent, delegated: false, todo_available: true, check: Mutex::new(Check::default()) }
+    }
+
+    /// Keep session state across tool-mode changes without asking for unavailable actions.
+    pub fn todo_available(mut self, available: bool) -> Self {
+        self.todo_available = available;
+        self
     }
 
     pub fn delegated(mut self, delegated: bool) -> Self {
@@ -257,7 +264,7 @@ impl TurnGuards for TodoGuards {
             check.prompts_since_todo = 0;
             return None;
         }
-        if check.user_wait || (phases.is_empty() && check.create_nudged) {
+        if !self.todo_available || check.user_wait || (phases.is_empty() && check.create_nudged) {
             return None;
         }
         if check.stale_mutations.unwrap_or(0) < STALE_MUTATIONS {
@@ -297,7 +304,7 @@ impl TurnGuards for TodoGuards {
         }
         let open: Vec<&TodoTask> = phases.iter().flat_map(|p| &p.tasks).filter(|t| t.status.open()).collect();
         if !open.is_empty() {
-            if check.reminders >= MAX_REMINDERS || background {
+            if !self.todo_available || check.reminders >= MAX_REMINDERS || background {
                 return None;
             }
             check.reminders += 1;
@@ -321,9 +328,10 @@ impl TurnGuards for TodoGuards {
         check.audit_asked = true;
         check.awaiting_progress = true;
         check.reminded_list = phases;
-        Some(reminder([
-            "Every todo item is closed but the Goal is still active. Audit each user condition of the Goal objective against current evidence: when all are proven met, call goal with action complete; otherwise set the remaining work in todo and continue.".to_owned(),
-        ]))
+        let remaining = if self.todo_available { "set the remaining work in todo and continue" } else { "continue the remaining work" };
+        Some(reminder([format!(
+            "Every todo item is closed but the Goal is still active. Audit each user condition of the Goal objective against current evidence: when all are proven met, call goal with action complete; otherwise {remaining}."
+        )]))
     }
 }
 
@@ -383,6 +391,32 @@ mod tests {
             .collect();
         let results = calls.iter().map(|call| AgentMessage::tool_text(call.id.clone(), "ok", ToolKind::Normal)).collect();
         (calls, results)
+    }
+
+    #[tokio::test]
+    async fn unavailable_todo_keeps_the_goal_audit_without_requesting_an_update() {
+        let phases = vec![TodoPhase { tasks: vec![TodoTask { content: "done".into(), status: TodoStatus::Completed }] }];
+        let guard = TodoGuards::new(Arc::new(View { phases, goal: true }), false).todo_available(false);
+        let audit = guard.completion_reminder(false).await.unwrap();
+        assert!(audit.contains("Audit each user condition") && !audit.contains("set the remaining work in todo"));
+        assert!(guard.completion_reminder(false).await.is_none());
+    }
+
+    #[tokio::test]
+    async fn unavailable_todo_preserves_progress_without_sending_or_spending_reminders() {
+        let (calls, results) = batch(&["edit"; 10]);
+        for phases in [Vec::new(), open_list()] {
+            let view = Arc::new(View { phases, goal: false });
+            let guards = TodoGuards::new(view.clone(), false).todo_available(false);
+            assert!(guards.stale_reminder(&calls, &results).await.is_none());
+            assert!(guards.completion_reminder(false).await.is_none());
+            let saved = guards.saved().unwrap();
+            assert_eq!(saved["staleMutations"], 10);
+            assert_eq!(saved["reminders"], 0);
+            assert!(saved.get("createNudged").is_none());
+            let restored = TodoGuards::new(view, false).with_saved(Some(&saved));
+            assert!(restored.stale_reminder(&[], &[]).await.is_some());
+        }
     }
 
     /// `todo-check.mjs` `staleTodoReminder`: `todoCheck.staleMutations` is absent until something sets it,

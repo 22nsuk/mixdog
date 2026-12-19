@@ -4,11 +4,11 @@ use super::*;
 
 /// `shouldRunGoalContinuation`'s read for a Goal entry: a closeout reads the runtime's Goal, a continuation the runtime's
 /// decision (`None`: the call failed).
-async fn read_goal_check(deps: &SessionDeps, thread: &ThreadId, closeout: bool) -> Option<GoalCheck> {
+async fn read_goal_check(deps: &SessionDeps, thread: &ThreadId, closeout: bool, todo_available: bool) -> Option<GoalCheck> {
     if closeout {
         deps.goals.goal_status(thread).await.ok().map(GoalCheck::Status)
     } else {
-        let input = super::super::goal_lane::continuation_input(&*deps.todos, &*deps.work, thread).await;
+        let input = super::super::goal_lane::continuation_input(&*deps.todos, &*deps.work, thread, todo_available).await;
         deps.goals.continuation(thread, input).await.ok().map(GoalCheck::Decision)
     }
 }
@@ -174,6 +174,7 @@ impl SessionActor {
         }
         self.goal_scheduled = true;
         self.goal_decision_cut_epoch = self.undo_cut_epoch;
+        let todo_available = super::super::session_options::has_todo_tool(&self.projected.header);
         let (deps, thread) = (self.deps.clone(), self.id.clone());
         let end = DecisionEnd(Some(self.jobs_tx.clone()));
         self.goal_call(Box::pin(async move {
@@ -187,7 +188,7 @@ impl SessionActor {
                     }
                 }
             }
-            let input = super::super::goal_lane::continuation_input(&*deps.todos, &*deps.work, &thread).await;
+            let input = super::super::goal_lane::continuation_input(&*deps.todos, &*deps.work, &thread, todo_available).await;
             let decision = deps.goals.continuation(&thread, input).await.ok();
             end.0 = None;
             JobDone::GoalDecision(decision)
@@ -253,6 +254,7 @@ impl SessionActor {
             return;
         }
         self.goal_checking = true;
+        let todo_available = super::super::session_options::has_todo_tool(&self.projected.header);
         let (deps, thread) = (self.deps.clone(), self.id.clone());
         let closeout = super::super::goal_lane::is_closeout(&entry);
         // The check is the busy session's running work, which a confirmed stop's abort cancels (Node's forced `shutdown` aborts every
@@ -263,7 +265,7 @@ impl SessionActor {
             let _core_abort = core_abort;
             let seen = tokio::select! {
                 () = token.cancelled() => None,
-                seen = read_goal_check(&deps, &thread, closeout) => seen,
+                seen = read_goal_check(&deps, &thread, closeout, todo_available) => seen,
             };
             JobDone::GoalEntryChecked { entry, seen }
         }));
@@ -310,11 +312,12 @@ impl SessionActor {
         checked: std::collections::HashMap<String, bool>,
         entries: Vec<(String, Value)>,
     ) {
+        let todo_available = super::super::session_options::has_todo_tool(&self.projected.header);
         let (deps, thread) = (self.deps.clone(), self.id.clone());
         self.goal_call(Box::pin(async move {
             let mut seen = Vec::new();
             for (qid, entry) in entries {
-                let read = read_goal_check(&deps, &thread, super::super::goal_lane::is_closeout(&entry)).await;
+                let read = read_goal_check(&deps, &thread, super::super::goal_lane::is_closeout(&entry), todo_available).await;
                 seen.push((qid, entry, read));
             }
             JobDone::SteerGoalsChecked { turn, request, reply, checked, seen }
