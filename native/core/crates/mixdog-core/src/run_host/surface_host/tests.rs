@@ -371,15 +371,18 @@ mod unloading {
         Arc::new(LeadSurfaceHost::new(sources).expect("an empty pool is accepted"))
     }
 
-    /// A readonly conversation cannot load `worktree` (`load_tool` refuses a destructive tool in that mode), so the prompt
-    /// it is composed with carries no worktree rule; the same conversation in full or Lead mode, which can load it, does.
-    /// Every other rule stays as it was: a readonly prompt still has the Plan section and the memory line.
     #[tokio::test]
-    async fn a_readonly_conversations_rules_leave_out_the_worktree_tool_it_cannot_load() {
+    async fn readonly_rules_keep_readable_deferred_tools_and_drop_unavailable_instructions() {
         let plugin_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../../src");
-        let rule = "Separate-branch work goes into a managed worktree";
         for (mode, kept) in [("readonly", false), ("full", true), ("lead", true)] {
-            let header = json!({ "toolMode": mode, "provider": "anthropic", "model": "m" }).as_object().expect("header").clone();
+            let header = json!({
+                "id": "t", "promptIdentity": {}, "toolMode": mode, "provider": "anthropic", "model": "m",
+                "tools": [{"name":"read"}, {"name":"todo"}, {"name":"edit"}],
+                "deferredToolCatalog": [{"name":"recall"}, {"name":"agent"}, {"name":"worktree", "annotations":{"destructiveHint":true}}]
+            })
+            .as_object()
+            .unwrap()
+            .clone();
             let host = host_with(Arc::new(Store(Mutex::new(header.clone()))), Arc::new(NoPrompt), Arc::new(PlainWorkflow));
             let (request, _) = host.rebuild_request(&ThreadId::from("t"), &header).await.expect("the rebuild request");
             let rules = crate::run_host::rules::build_shared_tool_content(
@@ -389,11 +392,71 @@ mod unloading {
                 request.allow.as_deref(),
                 false,
             );
-            assert_eq!(rules.contains(rule), kept, "{mode}: {:?}", request.denied);
-            for other in ["# Plan", "Use `todo` to track distinct deliverables", "`memory` holds durable user preferences"] {
-                assert!(rules.contains(other), "{mode}: {other}");
+            for line in [
+                "Separate-branch work goes into a managed worktree",
+                "# Plan",
+                "# Editing",
+                "Use `todo` to track distinct deliverables",
+                "`memory` holds durable user preferences",
+            ] {
+                assert_eq!(rules.contains(line), kept, "{mode}: {line}");
+            }
+            assert!(rules.contains("Reuse visible lines") && rules.contains("`recall` only on request"));
+            assert_eq!(host.current_agents(&ThreadId::from("t"), &header).await.unwrap().is_some(), kept);
+            if !kept {
+                assert_eq!(request.allow.unwrap(), ["read", "recall"]);
             }
         }
+    }
+
+    #[tokio::test]
+    async fn a_new_readonly_lead_gets_rules_for_the_tools_that_survive_selection() {
+        use mixdog_core_session::session::testing::TestTodos;
+        use mixdog_tools::fs::{EditTool, ReadTool};
+        use mixdog_tools::state::todo::TodoTool;
+
+        struct Rules;
+        #[async_trait]
+        impl PromptRebuild for Rules {
+            async fn rebuild(&self, request: RebuildRequest) -> Result<SessionPrompt, String> {
+                let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../../src");
+                let rules = crate::run_host::rules::build_shared_tool_content(
+                    &mixdog_core_prompt::prompt::source_files::LiveFiles,
+                    &root,
+                    &request.denied,
+                    request.allow.as_deref(),
+                    false,
+                );
+                let mut prompt = FromTarget.rebuild(request).await?;
+                prompt.blocks.base = Some(rules);
+                Ok(prompt)
+            }
+        }
+
+        let header = json!({"toolMode":"readonly", "toolSpec":["tools:readonly"]}).as_object().unwrap().clone();
+        let host = host_with(Arc::new(Store(Mutex::new(header.clone()))), Arc::new(Rules), Arc::new(PlainWorkflow));
+        let mut sources = Arc::into_inner(host).unwrap().sources;
+        sources.pool = vec![Arc::new(ReadTool::new(None, None)), Arc::new(EditTool::new()), Arc::new(TodoTool::new(Arc::new(TestTodos::default())))];
+        let host = LeadSurfaceHost::new(sources).unwrap();
+        let seeded = host.seed(&ThreadId::from("t"), &header).await.unwrap();
+        assert_eq!(names(&seeded, "tools"), ["read"]);
+        assert!(names(&seeded, "deferredToolCatalog").contains(&"todo".to_owned()));
+        assert!(!mixdog_core_session::session::session_options::has_todo_tool(&seeded));
+        let rules = prompt_text(&seeded);
+        assert!(rules.contains("Reuse visible lines"));
+        assert!(!rules.contains("# Editing") && !rules.contains("# Plan") && !rules.contains("Separate-branch work"));
+    }
+
+    #[test]
+    fn readonly_selection_at_creation_and_after_loading_respects_the_callers_allowlist() {
+        let mut header = json!({"toolSpec":["tools:readonly"], "tools":[{"name":"read"},{"name":"todo"}]}).as_object().unwrap().clone();
+        let extra = vec![json!({"name":"recall"}), json!({"name":"browser","annotations":{"readOnlyHint":true}}), json!({"name":"agent"})];
+        let allowed = Some(vec!["read".into(), "browser".into(), "todo".into(), "agent".into()]);
+        let seeded = rule_allowlist(&header, &extra, allowed.clone());
+        assert_eq!(seeded.as_deref().unwrap(), ["read", "browser"]);
+        header.insert("deferredLateToolCatalog".into(), json!(extra));
+        assert_eq!(rule_allowlist(&header, &[], allowed), seeded);
+        assert_eq!(rule_allowlist(&header, &[], Some(vec![])), Some(vec![]));
     }
 
     /// This build's registry: `git` retired in 1.5.6, `worktree` took its managed worktrees (an agent's session holds the
@@ -1066,6 +1129,23 @@ mod unloading {
         let stored = store.0.lock().expect("store").clone();
         assert!(mixdog_core_session::session::reminders::workflow_notice(&stored).is_some(), "the switch's reminder is carried");
         assert_eq!(carried(), None, "and no settings notice tells the switch again");
+    }
+
+    #[tokio::test]
+    async fn a_warm_conversation_refreshes_its_rules_once_per_readonly_transition() {
+        let thread = ThreadId::from("t");
+        let store = Arc::new(Store(Mutex::new(compacted(json!({"toolSpec":"full", "toolMode":"readonly"})))));
+        for (mode, content) in [("readonly", "restricted core"), ("full", "unrestricted core")] {
+            store.0.lock().unwrap().insert("toolMode".into(), json!(mode));
+            let host = host_with(store.clone(), Arc::new(Composed(content)), Arc::new(PlainWorkflow));
+            let refreshed = host.reconcile(&thread, true).await.unwrap();
+            assert_eq!(refreshed["bp3CoreContext"], content);
+            assert_eq!(refreshed["toolSpec"], "full");
+            assert_eq!(refreshed["promptIdentity"].get("readonlyTools").is_some(), mode == "readonly");
+            let resumed = host_with(store.clone(), Arc::new(Composed("unexpected refresh")), Arc::new(PlainWorkflow));
+            let unchanged = resumed.reconcile(&thread, true).await.unwrap();
+            assert_eq!(prefix(&refreshed), prefix(&unchanged));
+        }
     }
 
     /// Without a compaction's mark the same conversation keeps its prompt at a warm turn start, whatever moved.

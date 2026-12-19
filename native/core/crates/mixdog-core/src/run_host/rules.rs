@@ -402,6 +402,7 @@ pub fn refresh_rule_variants(session: &mut Value, plugin_root: &Path, previous_m
         .and_then(Value::as_array)
         .filter(|_| !(owner_is_agent && !policy.hidden_agent(agent.as_deref())))
         .map(|a| a.iter().map(lowered).collect());
+    let allow = session.as_object().and_then(|header| super::surface_host::rule_allowlist(header, &[], allow));
     let text = |key: &str| session.get(key).filter(|v| truthy_text(Some(v))).map(mixdog_js::value_to_string).unwrap_or_default();
     let (provider, model) = (text("provider"), text("model"));
     let previous_provider = previous_provider.map_or_else(|| provider.clone(), str::to_owned);
@@ -506,6 +507,20 @@ mod tests {
         assert!(omit_tool_routes(&body, &[], Some(&["shell".into()]), false).contains("intended checkout"));
         assert!(omit_tool_routes(&body, &[], Some(&["git".into(), "read".into()]), false).is_empty());
         assert!(omit_tool_routes(&body, &["shell".into()], None, false).is_empty());
+    }
+
+    #[test]
+    fn switching_models_matches_the_readonly_base_block_and_keeps_it_readonly() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../../src");
+        let initial = build_base_rules(&LiveFiles, &root, "fixture", "gpt-6.2-sol", &[], Some(&["read".into(), "browser".into()]), false);
+        let mut session = json!({
+            "provider":"fixture", "model":"gpt-6.3-astra", "toolMode":"readonly",
+            "tools":[{"name":"read"}], "deferredToolCatalog":[{"name":"browser","annotations":{"readOnlyHint":true}}, {"name":"agent"}],
+            "messages":[{"role":"system","content":initial}]
+        });
+        assert!(refresh_rule_variants(&mut session, &root, "gpt-6.2-sol", None, &ConfigRulesPolicy));
+        let next = session["messages"][0]["content"].as_str().unwrap();
+        assert!(next.contains("latest page state") && !next.contains("# Editing") && !next.contains("# Plan"));
     }
 
     #[test]

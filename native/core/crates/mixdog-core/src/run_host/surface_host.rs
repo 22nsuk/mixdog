@@ -23,6 +23,7 @@ use mixdog_core_session::session::EmptyToolSurface;
 use mixdog_core_session::session::NewThreadTools;
 use mixdog_core_session::session::agent_registry::LiveSessions;
 use mixdog_core_session::session::session_options::LEAD_DISALLOWED_TOOLS;
+use mixdog_core_session::session::session_options::readonly_session;
 use mixdog_core_session::session::session_options::write_lead_record;
 use mixdog_core_session::session::thread_settings::has_conversation_messages;
 use mixdog_core_session::session::thread_settings::normalize_tool_mode;
@@ -389,14 +390,19 @@ fn lead_denials(header: &Header, identified: &Header, summary: &Value, agent_mod
     denied
 }
 
-/// What a thread's rules (BP1) leave out: the tools it is denied and, in a readonly thread, `worktree`, which `load_tool`
-/// refuses there (a destructive tool), so its rule never names an operation the thread cannot reach.
-fn rule_omissions(header: &Header, denied: &[String]) -> Vec<String> {
-    let mut omit = denied.to_vec();
-    if thread_mode(header) == "readonly" {
-        push_unique(&mut omit, [mixdog_tools::git::WORKTREE_TOOL.to_owned()]);
+/// Intersect the caller's policy with the same read-only selection used by the tool surface.
+/// At creation the deferred definitions are still separate, before the manifest is installed.
+pub(super) fn rule_allowlist(header: &Header, extra: &[Value], allowed: Option<Vec<String>>) -> Option<Vec<String>> {
+    if !readonly_session(header) {
+        return allowed;
     }
-    omit
+    let definitions = super::tool_surface::ENTRY_KEYS.iter().filter_map(|key| header.get(*key).and_then(Value::as_array)).flatten();
+    let names = definitions
+        .chain(extra)
+        .filter(|tool| super::tool_surface::readonly_selectable(tool))
+        .map(tool_name)
+        .filter(|name| allowed.as_ref().is_none_or(|list| list.iter().any(|entry| entry.eq_ignore_ascii_case(name))));
+    Some(super::tool_surface::unique(names))
 }
 
 fn omitted_names(denied: &[String], restricted: bool, routing: &[Arc<dyn Tool>], resolved: &[Arc<dyn Tool>]) -> Vec<String> {
@@ -582,8 +588,8 @@ impl LeadSurfaceHost {
             let request = RebuildRequest {
                 header: header.clone(),
                 target: target.clone(),
-                denied: rule_omissions(header, &denied),
-                allow: allowed.clone(),
+                denied: denied.clone(),
+                allow: rule_allowlist(session.as_object().expect("session object"), &standalone, allowed),
                 provider: provider.clone(),
                 model: model.clone(),
                 git_context,
@@ -719,7 +725,15 @@ impl LeadSurfaceHost {
         let denied = self.live_denied(header, &target.summary).await?;
         let allowed = self.honored_allowlist(header);
         let git_context = git_feature_on(&s.feature_denied.denied(Some(header)).await?);
-        let request = RebuildRequest { header: header.clone(), target, denied: rule_omissions(header, &denied), allow: allowed, provider, model, git_context };
+        let request = RebuildRequest {
+            header: header.clone(),
+            target,
+            denied: denied.clone(),
+            allow: rule_allowlist(header, &[], allowed),
+            provider,
+            model,
+            git_context,
+        };
         Ok((request, denied))
     }
 
@@ -754,7 +768,11 @@ impl LeadSurfaceHost {
                     .and_then(|settings| settings.pointer("/texts/coreMemory"))
                     .and_then(Value::as_str)
                     .is_some_and(|text| !text.is_empty());
-                if !(core_memory_empty && had_core_memory)
+                // A conversation can retain its original tool definitions across a mode switch.
+                // Recompose once when the rules in its cached prefix no longer match the new permissions.
+                let was_readonly = header.get("promptIdentity").and_then(|identity| identity.get("readonlyTools")) == Some(&Value::Bool(true));
+                if was_readonly == readonly_session(&header)
+                    && !(core_memory_empty && had_core_memory)
                     && !compaction_unsent(&header)
                     && !tail_expired(&header, s.clock.now_ms())
                     && !self.reminder_dropped(thread, &header).await?
@@ -773,7 +791,10 @@ impl LeadSurfaceHost {
             if change.set.is_empty() && change.unset.is_empty() {
                 return Ok(Some(header));
             }
-            let expect = expected(&header, &change);
+            let mut expect = expected(&header, &change);
+            for key in ["toolMode", "toolSpec"] {
+                expect.insert(key.into(), header.get(key).cloned().unwrap_or(Value::Null));
+            }
             if s.threads.patch_header_if(thread, expect, change.set, change.unset).await.map_err(|error| port(thread, error))?.is_none() {
                 return Ok(Some(next));
             }
@@ -990,7 +1011,7 @@ impl TurnSettings for LeadSurfaceHost {
     /// `currentAgents()`: a coding Lead's agent catalog for its workflow and mode, as the prompt would list it
     /// (`agentListEntries(leadPartsFor(session, leadPromptParts).agentCatalogContext) || []`).
     async fn current_agents(&self, _thread: &ThreadId, header: &Header) -> Result<Option<Vec<AgentEntry>>, String> {
-        if !coding_lead(header) {
+        if !coding_lead(header) || readonly_session(header) {
             return Ok(None);
         }
         let workflow_id = header.get("workflow").and_then(|workflow| workflow.get("id")).and_then(Value::as_str).unwrap_or_default();
@@ -1468,7 +1489,7 @@ impl LeadSurfaceHost {
                 disallowed: &denied,
             },
         );
-        let omit = rule_omissions(&identified, &omitted_names(&denied, allowed.is_some(), &routing, &resolved));
+        let omit = omitted_names(&denied, allowed.is_some(), &routing, &resolved);
         let mut session = Value::Object(identified.clone());
         session["tools"] = Value::Array(resolved.iter().map(|tool| session_doc(&s.pool, tool)).collect());
         session["disallowedTools"] = json!(denied);
@@ -1500,7 +1521,7 @@ impl LeadSurfaceHost {
             header: identified,
             target,
             denied: omit,
-            allow: allowed,
+            allow: rule_allowlist(session.as_object().expect("session object"), &extra, allowed),
             provider: provider.clone(),
             model: model.clone(),
             git_context: git_feature_on(&feature_denied),
@@ -1658,6 +1679,11 @@ fn land_prompt(session: &mut Value, mut composed: SessionPrompt, model: &str) ->
     let messages = session.get("messages").and_then(Value::as_array).cloned().unwrap_or_default();
     composed.blocks = SystemBlocks::from_node_messages(&messages).map_err(|error| format!("{error:?}"))?;
     let header = session.as_object_mut().ok_or_else(|| "the session is not an object".to_owned())?;
+    if readonly_session(header)
+        && let Some(identity) = composed.prompt_identity.as_object_mut()
+    {
+        identity.insert("readonlyTools".into(), Value::Bool(true));
+    }
     composed.write(header);
     let mut routed = header.clone();
     routed.insert("model".to_owned(), json!(model));
