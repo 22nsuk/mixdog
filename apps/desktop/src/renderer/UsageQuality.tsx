@@ -14,7 +14,9 @@ function Rate({ label, part = 0, total = 0 }: { label: string; part?: number; to
 
 function Results({ sample }: { sample: QualitySample }) {
   const [model, select] = useState('');
-  const counts = sample.byModel[model] ?? sample.counts;
+  const [legacy, showLegacy] = useState(!sample.counts.calls && !!sample.legacy.counts.calls);
+  const group = legacy ? sample.legacy : sample;
+  const counts = group.byModel[model] ?? group.counts;
   const tools = Object.keys(counts)
     .filter((k) => k.startsWith('calls.'))
     .map((k) => k.slice(6))
@@ -29,8 +31,27 @@ function Results({ sample }: { sample: QualitySample }) {
           {statsCount(all.compactions)}
         </span>
       </div>
+      {!!sample.legacy.counts.calls && (
+        <fieldset className="stats-ranges" aria-label={t('Tools')}>
+          {[false, true].map((old) => (
+            <button
+              type="button"
+              key={String(old)}
+              className={legacy === old ? 'stats-range is-active' : 'stats-range'}
+              aria-pressed={legacy === old}
+              onClick={() => {
+                showLegacy(old);
+                select('');
+              }}
+            >
+              {old ? t('Legacy git / github') : t('Current')} ·{' '}
+              {statsCount((old ? sample.legacy : sample).counts.calls ?? 0)}
+            </button>
+          ))}
+        </fieldset>
+      )}
       <fieldset className="stats-ranges" aria-label={t('Model')}>
-        {['', ...Object.keys(sample.byModel).sort()].map((id) => (
+        {['', ...Object.keys(group.byModel).sort()].map((id) => (
           <button
             key={id}
             type="button"
@@ -38,10 +59,16 @@ function Results({ sample }: { sample: QualitySample }) {
             aria-pressed={model === id}
             onClick={() => select(id)}
           >
-            {id === 'other' ? `${t('Other')} / ${t('Unknown')}` : id || t('All')}
+            {id === 'other' ? t('Other') : id === 'unknown' ? t('Unknown') : id || t('All')}
           </button>
         ))}
       </fieldset>
+      <div className="stats-controls">
+        <span>
+          {t('Requests')} {statsCount(counts.calls ?? 0)} · {t('Results')} {statsCount(counts.completed ?? 0)} ·{' '}
+          {t('Ambiguous retries')} {statsCount(counts.ambiguousRetries ?? 0)}
+        </span>
+      </div>
       <div className="stats-cards">
         <Rate label={t('Tool error rate')} part={counts.errors} total={counts.completed} />
         <Rate label={t('Rereads after edits')} part={counts.immediateRereads} total={counts.successfulPathEdits} />
@@ -91,39 +118,71 @@ function Results({ sample }: { sample: QualitySample }) {
 }
 
 export function UsageQuality({ read, ssh }: { read: Read; ssh: boolean }) {
-  const [revision, refresh] = useState(0);
-  const [result, setResult] = useState<{ source: Read; revision: number; sample?: QualitySample }>();
+  const [filters, setFilters] = useState({ date: '', latest: false });
+  const [query, apply] = useState(filters);
+  const dirty = filters.date !== query.date || filters.latest !== query.latest;
+  const [result, setResult] = useState<{ source: Read; query: typeof query; sample?: QualitySample }>();
   useEffect(() => {
     const controller = new AbortController();
     const { signal } = controller;
-    void read(signal).then(
+    const since = query.date ? new Date(`${query.date}T00:00:00`).getTime() : undefined;
+    void read(signal, { since, position: query.latest ? 'latest' : 'first' }).then(
       (sample) => {
-        if (!signal.aborted) setResult({ source: read, revision, sample });
+        if (!signal.aborted) setResult({ source: read, query, sample });
       },
       () => {
-        if (!signal.aborted) setResult({ source: read, revision });
+        if (!signal.aborted) setResult({ source: read, query });
       }
     );
     return () => controller.abort();
-  }, [read, revision]);
-  const ready = result?.source === read && result.revision === revision;
+  }, [read, query]);
+  const ready = result?.source === read && result.query === query;
   const sample = ready ? result.sample : undefined;
   return (
     <div className="stats-surface usage-quality" aria-busy={!ready}>
       <div className="stats-controls">
         <span>
-          {ssh ? t('Remote') : t('Local')} · {t('First 100 messages per session, up to 10 recent idle sessions.')}
+          {ssh ? t('Remote') : t('Local')} ·{' '}
+          {t(
+            'Up to 10 idle sessions from the first 100 listed. Sampling uses the available model context after compaction.'
+          )}
         </span>
-        <button type="button" className="stats-range" disabled={!ready} onClick={() => refresh((n) => n + 1)}>
-          {t('Refresh')}
-        </button>
       </div>
-      {!ready && <span role="status">{t('Loading…')}</span>}
-      {ready && !sample && <span role="alert">{t("Couldn't load usage.")}</span>}
-      {!!sample?.unavailable && (
+      <form
+        className="stats-controls"
+        onSubmit={(event) => {
+          event.preventDefault();
+          apply({ ...filters });
+        }}
+      >
+        <label>
+          {t('Created on or after')}{' '}
+          <input
+            type="date"
+            value={filters.date}
+            onInput={(e) => setFilters({ ...filters, date: e.currentTarget.value })}
+          />
+        </label>
+        <select
+          aria-label={t('Messages')}
+          value={filters.latest ? 'latest' : 'first'}
+          onChange={(e) => setFilters({ ...filters, latest: e.target.value === 'latest' })}
+        >
+          <option value="first">{t('First 100 messages')}</option>
+          <option value="latest">{t('Latest 100 messages')}</option>
+        </select>
+        <button type="submit" className="stats-range" disabled={!ready && !dirty}>
+          {dirty ? t('Apply') : t('Refresh')}
+        </button>
+      </form>
+      {!dirty && !ready && <span role="status">{t('Loading…')}</span>}
+      {!dirty && ready && !sample && <span role="alert">{t("Couldn't load usage.")}</span>}
+      {!dirty && !!sample?.unavailable && (
         <span role="status">{`${t('Sessions unavailable')} · ${statsCount(sample.unavailable)}`}</span>
       )}
-      {sample && (sample.sessions ? <Results sample={sample} /> : !sample.unavailable && <p>{t('No results')}</p>)}
+      {!dirty &&
+        sample &&
+        (sample.sessions ? <Results sample={sample} /> : !sample.unavailable && <p>{t('No results')}</p>)}
     </div>
   );
 }

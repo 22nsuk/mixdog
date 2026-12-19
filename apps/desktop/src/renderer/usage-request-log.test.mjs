@@ -137,7 +137,8 @@ function sessionKindsApi(_context, kinds) {
 }
 const tab = (label) => [...document.querySelectorAll('[role="tab"]')].find((node) => node.textContent === t(label));
 const bodyRows = () => [...document.querySelectorAll('.request-log-table tbody tr:not(.request-log-more)')];
-const retry = () => [...document.querySelectorAll('.stats-error button')].find((node) => node.textContent === t('Retry'));
+const retry = () =>
+  [...document.querySelectorAll('.stats-error button')].find((node) => node.textContent === t('Retry'));
 // Under `table-layout: fixed` a row that spans more or fewer columns than the
 // header adds a phantom column, or leaves one short: a blank band on the right.
 function assertRowsSpanTheHeader() {
@@ -415,24 +416,33 @@ test('quality is opt-in, connection scoped and never restored on opening', async
   await render(props);
   assert.equal(tab('Quality'), undefined);
   const signals = [];
+  const queries = [];
   const direct = {
     ...api,
-    readUsageQuality: async (signal) => {
+    readUsageQuality: async (signal, options) => {
       signals.push(signal);
+      queries.push(options);
       return {
         sessions: 1,
         unavailable: 1,
+        legacy: {
+          counts: { calls: 1, 'calls.git': 1, completed: 1, 'completed.git': 1, errors: 1, 'errors.git': 1 },
+          byModel: {},
+        },
         counts: {
-          'calls.git': 4,
-          'completed.git': 4,
+          calls: 4,
+          'calls.shell': 4,
+          'completed.shell': 4,
           errors: 1,
-          'errors.git': 1,
+          'errors.shell': 1,
           completed: 4,
           messagesSampled: 7,
           messagesOutsideSample: 3,
           compactions: 0,
         },
-        byModel: { 'gpt-6.3-astra': { 'calls.git': 2, 'completed.git': 2, errors: 1, 'errors.git': 1, completed: 2 } },
+        byModel: {
+          'gpt-6.3-astra': { 'calls.shell': 2, 'completed.shell': 2, errors: 1, 'errors.shell': 1, completed: 2 },
+        },
       };
     },
   };
@@ -446,9 +456,25 @@ test('quality is opt-in, connection scoped and never restored on opening', async
   assert.match(quality().textContent, /7 \/ 10/);
   assert.ok(quality().textContent.includes(t('Sessions unavailable')));
   assert.ok(quality().textContent.includes('—'));
-  await act(async () => quality().querySelector('.stats-ranges button:last-child').click());
+  await act(async () => quality().querySelector('fieldset:last-of-type button:last-child').click());
   assert.match(quality().textContent, /50\.0%/);
-  await act(async () => quality().querySelector('.stats-controls button').click());
+  await act(async () => quality().querySelector('fieldset:first-of-type button:last-child').click());
+  assert.match(quality().textContent, /100\.0%/);
+  assert.doesNotMatch(quality().textContent, /shell/);
+  const date = quality().querySelector('input[type=date]');
+  const position = quality().querySelector('select');
+  await act(async () => {
+    Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value').set.call(date, '2026-12-18');
+    date.dispatchEvent(new window.Event('input', { bubbles: true }));
+  });
+  await act(async () => {
+    position.value = 'latest';
+    position.dispatchEvent(new window.Event('change', { bubbles: true }));
+  });
+  assert.equal(quality().querySelector('table'), null);
+  assert.equal(signals.length, 1);
+  await act(async () => quality().querySelector('button[type=submit]').click());
+  assert.deepEqual(queries[1], { since: new Date(2026, 11, 18).getTime(), position: 'latest' });
   assert.equal(signals.length, 2);
   await render({ ...props, api: direct, open: false });
   assert.ok(signals.every((s) => s.aborted));

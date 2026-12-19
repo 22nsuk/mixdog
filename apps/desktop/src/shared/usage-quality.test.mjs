@@ -17,7 +17,10 @@ function sample(messages) {
 }
 
 test('a changed retry needs a known result, and a route change cannot claim a recovery', () => {
-  const { counts, byModel } = sample([
+  const {
+    legacy: { counts, byModel },
+    counts: scope,
+  } = sample([
     call('a', 'git', { a: 1, b: 2 }),
     result('a', 'error'),
     call('b', 'git', { b: 2, a: 1 }),
@@ -43,8 +46,9 @@ test('a changed retry needs a known result, and a route change cannot claim a re
   assert.equal(byModel[astra]['errors.git'], 4);
   assert.equal(byModel[sol].skipped, 1);
   assert.equal(counts.unmatchedCalls, 1);
-  assert.equal(counts.messagesOutsideSample, 3);
-  assert.equal(counts.compactions, 2);
+  assert.equal(scope.calls, undefined);
+  assert.equal(scope.messagesOutsideSample, 3);
+  assert.equal(scope.compactions, 2);
 });
 
 test('same path after a successful edit, exact repeat after a successful search, no carry across mutations', () => {
@@ -118,4 +122,217 @@ test('sample skips active and older threads, handles missing pages and honors ca
     { name: 'AbortError' }
   );
   assert.equal(reads.length, 11);
+});
+
+function batch(...calls) {
+  return { ...calls[0], toolCalls: calls.flatMap((m) => m.toolCalls) };
+}
+const grep = (id, pattern) => call(id, 'grep', { pattern });
+const failed = (id) => result(id, 'error');
+
+test('the failed sibling can be anywhere in the batch and results can arrive out of order', () => {
+  for (const reverse of [false, true]) {
+    const results = [failed('a'), result('b'), result('c'), result('e')];
+    const counts = sample([
+      batch(grep('a', 'a'), grep('b', 'b'), grep('c', 'c'), call('e', 'edit', { file_path: 'p' })),
+      ...(reverse ? results.reverse() : results),
+      batch(
+        call('x', 'list', {}),
+        grep('r', 'fixed'),
+        call('y', 'read', { file_path: ['p', 'q'] }),
+        call('z', 'read', { file_path: 'p' })
+      ),
+      result('z'),
+      result('r'),
+      result('y'),
+      result('x'),
+    ]).counts;
+    assert.equal(counts.changedRetrySuccess, 1);
+    assert.equal(counts.changedRetryCompleted, 1);
+    assert.equal(counts.immediateRereads, 1);
+    assert.equal(counts.calls, 8);
+  }
+});
+
+test('reserve exact retries before assigning a unique correction, with no double counting', () => {
+  const counts = sample([
+    batch(grep('a', 'a'), grep('b', 'b')),
+    failed('a'),
+    failed('b'),
+    batch(grep('c', 'fixed'), grep('d', 'a')),
+    failed('d'),
+    result('c'),
+    batch(grep('e', 'a'), grep('f', 'a')),
+    result('e'),
+    result('f'),
+  ]).counts;
+  assert.equal(counts.unchangedAfterError, 2);
+  assert.equal(counts.changedAfterError, 1);
+  assert.equal(counts.changedRetrySuccess, 1);
+});
+
+test('many-to-one, one-to-many and replay of a successful sibling are not evidence of a corrected retry', () => {
+  const counts = sample([
+    batch(grep('a', 'a'), grep('b', 'b')),
+    failed('a'),
+    failed('b'),
+    grep('c', 'c'),
+    failed('c'),
+    batch(grep('d', 'd'), grep('e', 'e')),
+    failed('d'),
+    result('e'),
+    grep('f', 'e'),
+    result('f'),
+  ]).counts;
+  assert.equal(counts.ambiguousRetries, 4);
+  assert.equal(counts.changedAfterError, undefined);
+  assert.equal(counts.unchangedAfterError, undefined);
+});
+
+test('current tools, retired tools, missing and unlisted models have separate denominators', () => {
+  const out = sample([
+    call('a', 'shell', { command: 'git status' }, ''),
+    failed('a'),
+    call('b', 'shell', {}, ''),
+    failed('b'),
+    call('c', 'shell', {}, 'private-a'),
+    failed('c'),
+    call('d', 'shell', {}, 'private-b'),
+    result('d'),
+    call('e', 'github', {}, 'private-b'),
+    failed('e'),
+    call('f', 'git', {}, sol),
+    result('f'),
+  ]);
+  assert.equal(out.counts.calls, 4);
+  assert.equal(out.counts.completed, 4);
+  assert.equal(out.counts.errors, 3);
+  assert.equal(out.byModel.unknown.calls, 2);
+  assert.equal(out.byModel.other.calls, 2);
+  assert.equal(out.legacy.counts.calls, 2);
+  assert.equal(out.legacy.byModel.other.errors, 1);
+  assert.equal(out.legacy.byModel[sol]['calls.git'], 1);
+  assert.equal(out.counts.changedAfterError, undefined);
+  assert.equal(out.counts.unchangedAfterError, undefined);
+  assert.doesNotMatch(JSON.stringify(out), /private|git status/);
+});
+
+test('a user, intervening batch, page boundary or unmatched result prevents inferred retries', () => {
+  for (const gap of [
+    [{ role: 'user' }],
+    [call('x', 'read', {}), result('x')],
+    [result('missing')],
+    [{ role: 'assistant' }],
+  ]) {
+    const counts = sample([grep('a', 'a'), failed('a'), ...gap, grep('b', 'b'), result('b')]).counts;
+    assert.equal(counts.changedAfterError, undefined);
+  }
+  const out = sample([grep('a', 'a'), failed('a')]);
+  measurePage(out, { messages: [grep('b', 'b'), result('b')], messageCount: 2 });
+  assert.equal(out.counts.changedAfterError, undefined);
+});
+
+test('latest samples use a count-only probe, exclude older and undated threads and bound transfers', async () => {
+  const since = Date.parse('2026-12-18T00:00:00+09:00');
+  const data = [
+    { id: 'old', createdAt: since - 1 },
+    { id: 'undated' },
+    { id: 'first', createdAt: '2026-12-17T15:00:00Z' },
+    { id: 'last', createdAt: since + 1 },
+  ];
+  assert.deepEqual(
+    idleThreads({ data }, 10, since, since + 1).map((t) => t.id),
+    ['first']
+  );
+  const reads = [];
+  const out = await readUsageQuality(
+    async (method, p) => {
+      if (method === 'thread/list') return { data };
+      reads.push([p.threadId, p.start, p.limit]);
+      const history =
+        p.threadId === 'first'
+          ? [...Array(101).fill({ role: 'user' }), call('e', 'git', {}), failed('e')]
+          : [call('t', 'todo', {}), result('t')];
+      return { messages: history.slice(p.start, p.start + p.limit), messageCount: history.length };
+    },
+    new AbortController().signal,
+    { since, position: 'latest' }
+  );
+  assert.deepEqual(reads, [
+    ['first', 0, 0],
+    ['first', 3, 100],
+    ['last', 0, 0],
+    ['last', 0, 100],
+  ]);
+  assert.equal(out.sessions, 2);
+  assert.equal(out.counts.messagesSampled, 102);
+  assert.equal(out.counts.messagesOutsideSample, 3);
+  assert.equal(out.counts.calls, 1);
+  assert.equal(out.legacy.counts.errors, 1);
+  assert.equal(out.legacy.byModel[astra].calls, 1);
+});
+
+test('changed or truncated contexts fail closed and cancellation stops the second request', async () => {
+  const controller = new AbortController();
+  for (const messageCount of [1, 2]) {
+    const out = await readUsageQuality(
+      async (method, p) =>
+        method === 'thread/list'
+          ? { data: [{ id: 'a' }] }
+          : {
+              messageCount: p.limit ? messageCount : 1,
+              messages: p.limit && messageCount === 2 ? [grep('x', 'q'), result('x')] : [],
+            },
+      controller.signal,
+      { position: 'latest' }
+    );
+    assert.equal(out.unavailable, 1);
+    assert.equal(out.sessions, 0);
+    assert.equal(out.counts.calls, undefined);
+  }
+  const reads = [];
+  await assert.rejects(
+    readUsageQuality(
+      async (method, p) => {
+        if (method === 'thread/list') return { data: [{ id: 'a' }] };
+        reads.push(p.limit);
+        controller.abort();
+        return { messages: [], messageCount: 100 };
+      },
+      controller.signal,
+      { position: 'latest' }
+    ),
+    { name: 'AbortError' }
+  );
+  assert.deepEqual(reads, [0]);
+});
+
+test('an incomplete batch cannot imply a retry or a reread and mixed edits invalidate search history', () => {
+  const { counts } = sample([
+    batch(grep('a', 'x'), call('b', 'edit', { file_path: 'p' }), grep('missing', 'z')),
+    result('b'),
+    failed('a'),
+    batch(call('c', 'read', { file_path: 'p' }), grep('d', 'x'), call('e', 'edit', { file_path: 'q' })),
+    result('c'),
+    result('d'),
+    result('e'),
+    grep('f', 'x'),
+    result('f'),
+  ]);
+  assert.equal(counts.unmatchedCalls, 1);
+  assert.equal(counts.unchangedAfterError, undefined);
+  assert.equal(counts.immediateRereads, undefined);
+  assert.equal(counts.repeatedSearches, undefined);
+});
+
+test('distinct path edits in one response can both be reread in a single read', () => {
+  const { counts } = sample([
+    batch(call('a', 'edit', { file_path: 'p' }), call('b', 'edit', { file_path: 'q' })),
+    result('b'),
+    result('a'),
+    call('c', 'read', { file_path: ['p', 'p', 'q'] }),
+    result('c'),
+  ]);
+  assert.equal(counts.successfulPathEdits, 2);
+  assert.equal(counts.immediateRereads, 2);
 });

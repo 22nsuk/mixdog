@@ -9,12 +9,17 @@ const models = new Set(['claude-mythos-5-2', 'claude-opus-5-5', 'claude-haiku-5-
 
 export const toolBucket = (name: string) => (tools.has(name) ? name : 'other');
 type Counts = Record<string, number>;
+function group() {
+  return { counts: {} as Counts, byModel: {} as Record<string, Counts> };
+}
+type Group = ReturnType<typeof group>;
+export type QualityOptions = { since?: number; position?: 'first' | 'latest' };
 export function qualitySample() {
   return {
     sessions: 0,
     unavailable: 0,
-    counts: { immediateRereads: 0, unchangedAfterError: 0 } as Counts,
-    byModel: {} as Record<string, Counts>,
+    ...group(),
+    legacy: group(),
   };
 }
 export type QualitySample = ReturnType<typeof qualitySample>;
@@ -30,7 +35,7 @@ type Message = {
 type Page = { messages: Message[]; messageCount: number };
 type Thread = {
   id: string;
-  createdAt: string | number;
+  createdAt?: string | number;
   compactCount?: number;
   working?: boolean;
   agentWorking?: boolean;
@@ -39,12 +44,13 @@ type Thread = {
 };
 type Reader = (method: string, params: object) => Promise<unknown>;
 
-function createdAt(value: string | number) {
+function createdAt(value: string | number | undefined) {
+  if (value == null || String(value).trim() === '') return Number.NaN;
   const ms = Number(value);
   return Number.isFinite(ms) ? ms : Date.parse(String(value));
 }
 
-export function idleThreads(list: unknown, limit: number, since = 0) {
+export function idleThreads(list: unknown, limit: number, since = 0, before = Infinity) {
   return (list as { data: Thread[] }).data
     .filter(
       (t) =>
@@ -52,7 +58,8 @@ export function idleThreads(list: unknown, limit: number, since = 0) {
         !t.agentWorking &&
         !t.leadWorking &&
         t.status?.type !== 'active' &&
-        (!since || createdAt(t.createdAt) >= since)
+        (!since || createdAt(t.createdAt) >= since) &&
+        (before === Infinity || createdAt(t.createdAt) < before)
     )
     .slice(0, limit);
 }
@@ -74,120 +81,201 @@ function signature(call: Call) {
   );
 }
 
-export function measurePage(sample: QualitySample, page: Page, compactions = 0) {
-  const { counts, byModel } = sample;
-  const pending = new Map<
-    string,
-    {
-      name: string;
-      signature: string;
-      path: unknown;
-      model: string;
-      changedRetry: boolean;
+type Attempt = {
+  id: string;
+  name: string;
+  key: string;
+  path: unknown;
+  model: string;
+  group: Group;
+  failed?: boolean;
+  edited?: string;
+  changedRetry?: boolean;
+};
+
+function bump({ group, model }: Attempt, key: string) {
+  add(group.counts, key);
+  group.byModel[model] ??= {};
+  add(group.byModel[model], key);
+}
+
+// Match adjacent assistant batches, independent of result order. Reserve exact repeats
+// first. Only a single remaining failure and a single candidate can imply a correction.
+function matchRetries(previous: Attempt[], current: Attempt[]) {
+  const remaining = new Map<string, Attempt[]>();
+  const exact = new Map<string, Attempt[]>();
+  for (const call of current) {
+    if (call.name === 'other') continue;
+    const matches = exact.get(call.key) ?? [];
+    matches.push(call);
+    exact.set(call.key, matches);
+  }
+  for (const failed of previous) {
+    if (!failed.failed || failed.name === 'other') continue;
+    const same = exact.get(failed.key)?.pop();
+    if (same) {
+      bump(same, 'unchangedAfterError');
+      continue;
     }
-  >();
-  let previous: { name: string; signature: string; failed: boolean; model: string; edited?: string } | undefined;
+    const errors = remaining.get(failed.name) ?? [];
+    errors.push(failed);
+    remaining.set(failed.name, errors);
+  }
+  if (!remaining.size) return;
+  const unmatched = [...exact.values()].flat();
+  for (const [name, errors] of remaining) {
+    const candidates = unmatched.filter((call) => call.name === name);
+    if (!candidates.length) continue;
+    const [retry] = candidates;
+    if (errors.length !== 1 || candidates.length !== 1 || previous.some((call) => call.key === retry.key)) {
+      for (const error of errors) bump(error, 'ambiguousRetries');
+      continue;
+    }
+    retry.changedRetry = true;
+    bump(retry, 'changedAfterError');
+  }
+}
+
+export function measurePage(sample: QualitySample, page: Page, compactions = 0) {
+  const { counts } = sample;
+  const pending = new Map<string, Attempt>();
+  let previous: Attempt[] = [];
+  let previousId: string | undefined;
   const seen = new Set<string>();
-  const bump = (model: string, key: string) => {
-    add(counts, key);
-    byModel[model] ??= {};
-    add(byModel[model], key);
+  let searchableBatch = false;
+  const finishBatch = () => {
+    for (const call of pending.values()) bump(call, 'unmatchedCalls');
+    pending.clear();
   };
   for (const message of page.messages) {
     if (message.role === 'user') {
-      previous = undefined;
-      add(counts, 'unmatchedCalls', pending.size);
-      pending.clear();
+      finishBatch();
+      previous = [];
       seen.clear();
     }
     if (message.role === 'assistant') {
-      const id = message.meta?.transcript?.modelId;
-      // A thread's current route need not have served any particular call.
-      const model = id && models.has(id) ? id : 'other';
-      for (const call of message.toolCalls ?? []) {
+      if (pending.size) previous = [];
+      finishBatch();
+      const id = message.meta?.transcript?.modelId?.trim();
+      const model = !id ? 'unknown' : models.has(id) ? id : 'other';
+      const current: Attempt[] = (message.toolCalls ?? []).map((call) => {
         const name = toolBucket(call.name);
-        bump(model, `calls.${name}`);
-        bump(model, 'calls');
-        const key = signature(call);
-        const path = call.arguments?.file_path;
-        if (name === 'read' && previous?.edited && [path].flat().includes(previous.edited))
-          bump(previous.model, 'immediateRereads');
-        if (searches.has(name)) {
-          bump(model, 'searches');
-          if (seen.has(key)) bump(model, 'repeatedSearches');
-        } else if (!['read', 'list', 'todo'].includes(name)) seen.clear();
-        const retry = !!previous?.failed && previous.model === model && previous.name === name && name !== 'other';
-        const changedRetry = retry && previous?.signature !== key;
-        if (retry) bump(model, changedRetry ? 'changedAfterError' : 'unchangedAfterError');
-        previous = undefined;
-        pending.set(call.id, { name, signature: key, path, model, changedRetry });
+        const group = name === 'git' || name === 'github' ? sample.legacy : sample;
+        return { id: call.id, name, key: signature(call), path: call.arguments?.file_path, model, group };
+      });
+      if (id && id === previousId) matchRetries(previous, current);
+      const reads = new Set(current.filter((call) => call.name === 'read').flatMap((call) => [call.path].flat()));
+      for (const call of previous) {
+        if (call.edited && reads.has(call.edited)) bump(call, 'immediateRereads');
       }
+      for (const call of current) {
+        bump(call, `calls.${call.name}`);
+        bump(call, 'calls');
+        if (searches.has(call.name)) {
+          bump(call, 'searches');
+          if (seen.has(call.key)) bump(call, 'repeatedSearches');
+        }
+        pending.set(call.id, call);
+      }
+      searchableBatch = current.every(({ name }) => searches.has(name) || ['read', 'list', 'todo'].includes(name));
+      if (!searchableBatch) seen.clear();
+      previous = current;
+      previousId = id;
     }
     if (message.role !== 'tool') continue;
     const id = message.toolCallId;
     const call = id && pending.get(id);
     if (!id || !call) {
       add(counts, 'unmatchedResults');
-      previous = undefined;
+      previous = [];
       continue;
     }
     pending.delete(id);
-    const { model, name, path } = call;
-    const failed = message.toolKind === 'error';
+    const { name, path } = call;
+    call.failed = message.toolKind === 'error';
     const success = message.toolKind === 'normal';
-    if (failed || success) {
-      bump(model, 'completed');
-      bump(model, `completed.${name}`);
+    if (call.failed || success) {
+      bump(call, 'completed');
+      bump(call, `completed.${name}`);
+      if (call.changedRetry) bump(call, 'changedRetryCompleted');
     }
-    if (failed) {
-      bump(model, `errors.${name}`);
-      bump(model, 'errors');
+    if (call.failed) {
+      bump(call, `errors.${name}`);
+      bump(call, 'errors');
     }
-    if (message.toolKind === 'skipped') bump(model, 'skipped');
-    if (success && searches.has(name)) seen.add(call.signature);
-    if ((failed || success) && call.changedRetry) bump(model, 'changedRetryCompleted');
-    if (success && call.changedRetry) bump(model, 'changedRetrySuccess');
-    const edited = success && name === 'edit' && typeof path === 'string' ? path : undefined;
-    if (edited) bump(model, 'successfulPathEdits');
-    previous = { name, signature: call.signature, failed, model, edited };
+    if (message.toolKind === 'skipped') bump(call, 'skipped');
+    if (success && searches.has(name) && searchableBatch) seen.add(call.key);
+    if (success && call.changedRetry) bump(call, 'changedRetrySuccess');
+    if (success && name === 'edit' && typeof path === 'string' && path) {
+      call.edited = path;
+      bump(call, 'successfulPathEdits');
+    }
   }
-  add(counts, 'unmatchedCalls', pending.size);
+  finishBatch();
   add(counts, 'messagesSampled', page.messages.length);
   add(counts, 'messagesOutsideSample', page.messageCount - page.messages.length);
   add(counts, 'compactions', compactions);
   sample.sessions++;
 }
 
-export async function readQualityPage(call: Reader, thread: Thread, sample: QualitySample) {
-  const page = await call('thread/modelMessages/list', { threadId: thread.id, start: 0, limit: 100 });
-  const { messages, messageCount } = page as Page;
-  if (!Array.isArray(messages) || !Number.isSafeInteger(messageCount) || messageCount < messages.length) {
-    throw Error('Invalid model message page');
-  }
-  measurePage(sample, { messages, messageCount }, thread.compactCount);
+export async function readQualityPage(
+  call: Reader,
+  thread: Thread,
+  position: QualityOptions['position'] = 'first',
+  signal?: AbortSignal
+) {
+  const read = async (start: number, limit: number) => {
+    signal?.throwIfAborted();
+    const page = (await call('thread/modelMessages/list', { threadId: thread.id, start, limit })) as Page;
+    const { messages, messageCount } = page;
+    if (
+      !Array.isArray(messages) ||
+      !Number.isSafeInteger(messageCount) ||
+      messageCount < start ||
+      messages.length !== Math.min(limit, messageCount - start)
+    )
+      throw Error('Invalid model message page');
+    return page;
+  };
+  if (position === 'first') return read(0, 100);
+  // thread/list includes display items. Only the model-message endpoint has the right count.
+  const size = await read(0, 0);
+  if (!size.messageCount) return size;
+  const page = await read(Math.max(0, size.messageCount - 100), 100);
+  if (page.messageCount !== size.messageCount) throw Error('Model context changed during sampling');
+  return page;
 }
 
-/** Direct desktop only. Read one page at a time, never ask for tool output separately. */
-export async function readUsageQuality(call: Reader, signal: AbortSignal): Promise<QualitySample> {
+function merge(target: Group, source: Group) {
+  for (const [key, n] of Object.entries(source.counts)) add(target.counts, key, n);
+  for (const [model, counts] of Object.entries(source.byModel)) {
+    target.byModel[model] ??= {};
+    for (const [key, n] of Object.entries(counts)) add(target.byModel[model], key, n);
+  }
+}
+
+/** Direct desktop only. Read one bounded sample at a time, never request tool output separately. */
+export async function readUsageQuality(
+  call: Reader,
+  signal: AbortSignal,
+  options: QualityOptions = {}
+): Promise<QualitySample> {
   const sample = qualitySample();
   signal.throwIfAborted();
-  const threads = idleThreads(await call('thread/list', { limit: 100 }), 10);
+  const threads = idleThreads(await call('thread/list', { limit: 100 }), 10, options.since);
   for (const thread of threads) {
     signal.throwIfAborted();
-    // Merge only complete pages. A thread can disappear or return incompatible data.
     const page = qualitySample();
     try {
-      await readQualityPage(call, thread, page);
+      measurePage(page, await readQualityPage(call, thread, options.position, signal), thread.compactCount);
     } catch {
+      signal.throwIfAborted();
       sample.unavailable++;
       continue;
     }
     sample.sessions++;
-    for (const [key, n] of Object.entries(page.counts)) add(sample.counts, key, n);
-    for (const [model, counts] of Object.entries(page.byModel)) {
-      sample.byModel[model] ??= {};
-      for (const [key, n] of Object.entries(counts)) add(sample.byModel[model], key, n);
-    }
+    merge(sample, page);
+    merge(sample.legacy, page.legacy);
   }
   signal.throwIfAborted();
   return sample;

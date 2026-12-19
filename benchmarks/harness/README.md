@@ -6,30 +6,42 @@ Run from the repository root with Node 22.23 or newer and the existing test depe
 
 ```sh
 node --import tsx benchmarks/harness/harness-metrics.mjs --limit 10
+node --import tsx benchmarks/harness/harness-metrics.mjs --since 2026-12-18T12:20:00+09:00 --position latest
 ```
 
-The CLI attaches to the running core. Use `--runtime <directory>` for another local runtime or
-`--since <ISO date>` to select threads created since a date. It samples up to 100 idle threads from
-the first 100 listed. Run separately on each host. The usage dialog's Quality tab uses the same
-counters on the current desktop connection with a ten-thread limit. Opening the tab in an SSH
-window reads model messages over that connection. The web client has no reader.
+The CLI attaches to a running core. Use `--runtime <directory>` for another local runtime.
+Run separately on each host. Among the first 100 listed threads, select up to `--limit`
+(1–100, default 10) idle threads. Filter **creation time** with inclusive `--since` and exclusive
+`--before`. Date-only values use local midnight. Use timestamps with an explicit offset for
+deployment comparisons. The cutoff selects threads. It cannot verify the build used for each call.
 
-Each sample covers the first 100 available model messages per thread. The sample can start after
-compaction or end mid-batch. Session compactions and CLI token estimates cover the thread snapshot.
-Model groups use the recorded call's model ID. Missing IDs and models outside the allowlist stay in
-Other. There is no inference from the thread's current model. The CLI prints counts and estimates.
-The tab keeps the aggregate in memory while open. Neither writes messages to a new store.
+The desktop Quality tab uses the current connection, a 10-thread limit and an optional local
+start date. Apply filters to load a fresh sample. SSH windows transfer model messages over that
+connection. The web client has no reader. The CLI prints aggregate values. The tab keeps the
+aggregate in memory while open. Neither writes messages to a new store.
 
-- Tool errors divide error results by matched normal and error results. Calls also include skipped
-  and pending calls. Todo share divides todo calls by all calls.
-- An immediate reread is the next tool call reading the same literal path after a successful
-  single-path edit. A patch or an intervening result breaks that link.
-- A retry is the next call to the same recognized tool in the same model group after an error.
-  Compare sorted JSON object keys and preserve array order. Changed-argument success counts only
-  retries with normal or error results. Adjacent calls can have different goals.
-- A repeat search matches a previous successful grep, glob, find or code_graph call in the user turn.
-  Only reads, listings, todo and searches preserve the match. These are signals for inspection.
-  They cannot establish a defect or task completion.
+Each thread contributes **one** contiguous page of up to 100 available model messages.
+`--position first` is the default. `--position latest` reads the count with limit zero before
+fetching the final page. Each request can read the entire context inside the core. A count
+change between reads invalidates that sample. Do not add both positions together as they may
+overlap. A page can start after compaction or split a tool batch. Message coverage uses the
+available context. Session compactions and CLI token totals cover the thread snapshot.
+
+- Top-level tool counters and model groups exclude retired standalone `git` and `github`.
+  Their counters live under `legacy`. Git commands run with `shell` stay in the main group.
+  The recorded model ID determines the group. Missing IDs are `unknown`, unlisted IDs are
+  `other`. Neither the current route nor the model selected in the UI fills missing IDs.
+- Tool errors divide errors by matched normal and error results. Calls include skipped and
+  pending calls. Todo share divides todo calls by all calls in the selected group.
+- A successful single-path edit counts as reread once if the next assistant batch reads
+  the same literal path, including multi-path reads. Patches are outside this metric.
+- Compare adjacent assistant batches within one user turn for the same recorded model ID
+  and recognized tool. Match each failure once, reserving identical arguments first (sorted
+  JSON object keys, original array order). One remaining failure and one new candidate suggest
+  a changed retry. Count ambiguous failures separately. A changed retry contributes to the
+  success denominator only with a normal or error result. Different actions can share a tool.
+- A repeat search matches a successful grep, glob, find or code_graph in the user turn.
+  Only read, list, todo and search batches preserve matches.
 
 ## Compare shipped and experimental retry instructions
 

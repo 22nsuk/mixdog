@@ -850,3 +850,24 @@ test('quality uses only the current connection and a single bounded read per idl
     ['thread/modelMessages/list', { threadId: S1, start: 0, limit: 100 }],
   ]);
 });
+
+test('quality forwards the creation cutoff and the latest-context selection to the current connection', async () => {
+  const { api, client } = await opened((method, params) => {
+    if (method === 'thread/list')
+      return {
+        data: [
+          { id: S1, createdAt: 2 },
+          { id: S2, createdAt: 1 },
+        ],
+      };
+    return { messages: params.limit ? Array(100).fill({ role: 'user' }) : [], messageCount: 112 };
+  });
+  const sample = await api.readUsageQuality(new AbortController().signal, { since: 2, position: 'latest' });
+  assert.equal(sample.sessions, 1);
+  assert.equal(sample.counts.messagesOutsideSample, 12);
+  assert.deepEqual(sent(client).slice(-3), [
+    ['thread/list', { limit: 100 }],
+    ['thread/modelMessages/list', { threadId: S1, start: 0, limit: 0 }],
+    ['thread/modelMessages/list', { threadId: S1, start: 12, limit: 100 }],
+  ]);
+});

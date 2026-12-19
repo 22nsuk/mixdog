@@ -2183,6 +2183,15 @@ button.quota-chart-slot[aria-expanded="true"] {
   color: var(--mx-text-muted);
   font-size: var(--mx-font-meta);
 }
+.usage-quality form :is(input, select) {
+  height: 28px;
+  padding: 0 8px;
+  color: var(--mx-text);
+  background: var(--mx-bg-layer-2);
+  border: var(--mx-hairline) solid var(--mx-border);
+  border-radius: var(--mx-radius-md);
+  font: inherit;
+}
 .quality-table {
   table-layout: auto;
   min-width: 440px;

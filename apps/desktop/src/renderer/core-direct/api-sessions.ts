@@ -98,7 +98,7 @@ export function createSessionsApi(ctx: DirectContext): SessionsApi {
   return {
     // ── the lists ──
     listSessions: () => withDirectErrors(session.listSessions()),
-    readUsageQuality: (signal) => readUsageQuality(ctx.call, signal),
+    readUsageQuality: (signal, options) => readUsageQuality(ctx.call, signal, options),
     subscribeSessions: (listener) => session.subscribeSessions(listener),
     subscribeSessionDeleted: (listener) => session.subscribeSessionDeleted(listener),
     listAgentPool: () => svc('listAgentPool'),

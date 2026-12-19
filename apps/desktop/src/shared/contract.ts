@@ -527,7 +527,10 @@ export interface DesktopApi {
   subscribeDesktopNotices?(listener: (notice: DesktopNotice) => void): () => void;
   listSessions(): Promise<DesktopSessionSummary[]>;
   /** Direct windows only. A fresh aggregate, scoped to the current connection. */
-  readUsageQuality?(signal: AbortSignal): Promise<import('./usage-quality').QualitySample>;
+  readUsageQuality?(
+    signal: AbortSignal,
+    options?: import('./usage-quality').QualityOptions
+  ): Promise<import('./usage-quality').QualitySample>;
   /** Persist and fan out a read cursor. `consumedUnread` covers a completion
    *  marker whose message count did not advance. */
   markSessionRead?(sessionId: string, messageCount: number, consumedUnread?: boolean): Promise<boolean>;
