@@ -46,3 +46,34 @@ test('a reused agent (no released mark) and a reused descendant of a closed agen
   const { released: _released, ...reused } = closedParent;
   assert.deepEqual(ids([lead, reused]), ['p']);
 });
+
+test('personal workers share display names with tool cards but have distinct island folds', async (t) => {
+  const { installTestDom } = await import('./test-support/test-dom.mjs');
+  const { root, document } = installTestDom(t, { rootId: 'root' });
+  const React = (await import('react')).default;
+  const { AgentGroupList } = await import('./island-agent-list.tsx');
+  const agents = [
+    ['advanced-worker-2', 'Advanced Worker'],
+    ['advanced-worker', 'Advanced Worker'],
+    ['senior-worker-2', 'Senior Worker'],
+    ['custom-worker-2', 'Custom Worker 2'],
+  ];
+  const rows = islandAgentRows([lead, ...agents.map(([agent], i) => child(`fold-${i}`, { agent }))], LEAD);
+  await React.act(async () => {
+    root.render(
+      React.createElement(AgentGroupList, {
+        sessionId: LEAD,
+        agents: rows,
+        kindsOpen: false,
+        usage: { agentRowTokens: new Map(), agentRowFloors: new Set() },
+        clock: 0,
+      })
+    );
+  });
+  const folds = [...document.querySelectorAll('.composer-island-agent-fold')];
+  assert.deepEqual(
+    folds.map((fold) => fold.querySelector('.composer-island-agent-fold-name').textContent),
+    agents.map(([, label]) => label)
+  );
+  assert.equal(new Set(folds.map((fold) => fold.dataset.fold)).size, agents.length);
+});

@@ -1,0 +1,13 @@
+{
+  "id": "advanced-worker-2",
+  "name": "Advanced Worker",
+  "description": "Use for coordinated changes across components when the intended behavior and implementation approach are already clear.",
+  "entry": "AGENT.md",
+  "avatar": {
+    "kind": "mascot",
+    "species": "labrador",
+    "accessory": "none",
+    "expression": "calm",
+    "color": "#e6e6e6"
+  }
+}

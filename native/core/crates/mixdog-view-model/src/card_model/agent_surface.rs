@@ -13,6 +13,7 @@ use serde_json::Value;
 use crate::errors::err_text::background_task_failure_status_label;
 use crate::tool_primitives::display_model;
 use crate::tool_primitives::field;
+use crate::tool_primitives::known_agent_name;
 use crate::tool_primitives::picked_text;
 use crate::tool_primitives::text_or_empty;
 use crate::tool_primitives::title_word;
@@ -20,7 +21,6 @@ use crate::tool_primitives::truthy;
 use crate::tool_status::leading_result_block;
 use mixdog_protocol::text_class::parse_task_notification;
 
-static SEPARATORS: LazyLock<JsRegex> = LazyLock::new(|| JsRegex::new_static(r"[\s_]+", ""));
 static NAME_DELIMITERS: LazyLock<JsRegex> = LazyLock::new(|| JsRegex::new_static(r"[_-]+", ""));
 static AGENT_LINE: LazyLock<JsRegex> = LazyLock::new(|| JsRegex::new_static(r"^agent:\s*(\S.*)$", "im"));
 static ENVELOPE_TAG: LazyLock<JsRegex> = LazyLock::new(|| {
@@ -62,13 +62,8 @@ pub fn titleize_agent_name(value: &str) -> String {
     if text.is_empty() {
         return String::new();
     }
-    let key = SEPARATORS.replace_all_with(&js_to_lowercase(text), |_| "-".to_owned());
-    match key.as_str() {
-        "maintainer" => return "Maintainer".to_owned(),
-        "worker" => return "Worker".to_owned(),
-        "heavy-worker" => return "Heavy Worker".to_owned(),
-        "reviewer" => return "Reviewer".to_owned(),
-        _ => {}
+    if let Some(name) = known_agent_name(text) {
+        return name.to_owned();
     }
     let spaced = NAME_DELIMITERS.replace_all_with(text, |_| " ".to_owned());
     js_words(&spaced).map(title_word).collect::<Vec<_>>().join(" ")
@@ -271,6 +266,11 @@ mod tests {
     #[test]
     fn agent_names_are_titleized() {
         assert_eq!(titleize_agent_name("heavy_worker"), "Heavy Worker");
+        for (id, label) in [("advanced-worker-2", "Advanced Worker"), ("senior-worker-2", "Senior Worker"), ("my-worker-2", "My Worker 2")] {
+            assert_eq!(agent_action_title(&json!({ "agent": id }), ""), format!("Spawn {label}"));
+            assert_eq!(agent_response_title(&json!({}), 1.0, &format!("agent: {id}")), format!("Response {label}"));
+            assert_eq!(crate::tool_primitives::display_agent_name(id), label);
+        }
         assert_eq!(titleize_agent_name(" my-custom_agent "), "My Custom Agent");
         assert_eq!(titleize_agent_name(""), "");
     }

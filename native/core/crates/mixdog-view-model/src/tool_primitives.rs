@@ -424,19 +424,22 @@ fn titleize_display_name(value: &str) -> String {
     js_words(&spaced).map(title_token).collect::<Vec<_>>().join(" ")
 }
 
+pub(crate) fn known_agent_name(text: &str) -> Option<&'static str> {
+    match collapse_underscore_space(&js_to_lowercase(text)).as_str() {
+        "maintainer" => Some("Maintainer"),
+        "worker" => Some("Worker"),
+        "advanced-worker-2" => Some("Advanced Worker"),
+        "senior-worker-2" => Some("Senior Worker"),
+        "heavy-worker" => Some("Heavy Worker"),
+        "reviewer" => Some("Reviewer"),
+        _ => None,
+    }
+}
+
 /// An agent's name as shown (`heavy-worker` is `Heavy Worker`).
 pub fn display_agent_name(value: &str) -> String {
     let text = js_trim(value);
-    if text.is_empty() {
-        return String::new();
-    }
-    match collapse_underscore_space(&js_to_lowercase(text)).as_str() {
-        "maintainer" => "Maintainer".to_owned(),
-        "worker" => "Worker".to_owned(),
-        "heavy-worker" => "Heavy Worker".to_owned(),
-        "reviewer" => "Reviewer".to_owned(),
-        _ => titleize_display_name(text),
-    }
+    known_agent_name(text).map_or_else(|| titleize_display_name(text), str::to_owned)
 }
 
 /// A model's name as shown: the id after any `vendor/`, through the shared model display.

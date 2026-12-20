@@ -46,6 +46,65 @@ const MIXY_BOT_ID: &str = "mixy";
 /// `DEFAULT_MIXY_NAME` (mixy-name.mjs).
 pub const DEFAULT_MIXY_NAME: &str = "Mixy";
 
+pub(super) const WORKER_ROSTER_ADOPTED: &str = "personalWorkerRosterAdopted";
+pub(crate) const PERSONAL_WORKERS: [&str; 2] = ["advanced-worker-2", "senior-worker-2"];
+
+// Official builds can rewrite enabledAgents without the personal roles.
+const WORKER_OPT_INS: &str = "personalWorkerOptIns";
+
+pub(super) fn opted_in(root: &super::Doc) -> Vec<String> {
+    let mut ids = id_list(root.get("agent").and_then(|agent| agent.get("enabledAgents")));
+    ids.retain(|id| PERSONAL_WORKERS.contains(&id.as_str()));
+    ids
+}
+
+pub(super) fn remember_worker_choices(root: &mut super::Doc) {
+    if root.get(WORKER_ROSTER_ADOPTED) == Some(&Value::Bool(true)) {
+        let ids = opted_in(root);
+        if ids.is_empty() {
+            root.shift_remove(WORKER_OPT_INS);
+        } else {
+            root.insert(WORKER_OPT_INS.into(), ids.into());
+        }
+    }
+}
+
+/// Use the original roster: pre-v1 separation consumes explicit opt-outs while converting it to a delta.
+pub(super) fn adopt_worker_choices(lane: &InLane<DurabilityIo>, base: &super::Doc, next: &mut super::Doc, data_dir: &Path) -> Result<(), ConfigError> {
+    let adopted = base.get(WORKER_ROSTER_ADOPTED) == Some(&Value::Bool(true));
+    let saved = id_list(base.get(WORKER_OPT_INS));
+    let enabled = opted_in(base);
+    if adopted && saved == enabled {
+        return Ok(());
+    }
+    let agent = base.get("agent").and_then(Value::as_object);
+    let off = agent.map(disabled_ids).unwrap_or_default();
+    for id in PERSONAL_WORKERS {
+        let dir = data_dir.join("agents").join(id);
+        let metadata = |name| match mixdog_statefile::metadata(lane, &dir.join(name)) {
+            Ok(metadata) => Ok(Some(metadata)),
+            Err(error) if matches!(error.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory) => Ok(None),
+            Err(error) => Err(error),
+        };
+        if off.iter().any(|entry| entry == id) || metadata(".deleted")?.is_some() {
+            continue;
+        }
+        let retain = if adopted {
+            enabled.is_empty() && saved.iter().any(|entry| entry == id)
+        } else {
+            metadata("AGENT.md")?.is_some_and(|entry| entry.is_file())
+                || agent.and_then(|a| a.get("agents")).and_then(|routes| routes.get(id)).is_some_and(is_complete)
+        };
+        if retain {
+            super::ensure_section(next, "agent");
+            with_disabled(next["agent"].as_object_mut().expect("ensured agent"), id, false);
+        }
+    }
+    next.insert(WORKER_ROSTER_ADOPTED.into(), Value::Bool(true));
+    remember_worker_choices(next);
+    Ok(())
+}
+
 /// Where an agent's route lives.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RouteHome {

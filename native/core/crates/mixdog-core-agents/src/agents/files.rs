@@ -37,7 +37,7 @@ pub(super) const MIXY_BOT_ID: &str = "mixy";
 pub const FIXED_SLOTS: [(&str, &str, &str, &str); 2] =
     [("maintainer", "Maintainer", "Memory and upkeep", "memory"), ("explore", "Explore", "Codebase exploration", "explore")];
 /// `DEFAULT_DISABLED_AGENT_IDS`: the shipped starter roles, in their listing order.
-pub const STARTERS: [&str; 7] = ["worker", "heavy-worker", "reviewer", "advisor", "security", "front-worker", "writer"];
+pub const STARTERS: [&str; 9] = ["worker", "advanced-worker-2", "senior-worker-2", "heavy-worker", "reviewer", "advisor", "security", "front-worker", "writer"];
 
 fn is_role(id: &str) -> bool {
     FIXED_SLOTS.iter().any(|slot| slot.0 == id)
@@ -450,4 +450,30 @@ impl Folders {
 pub struct ArchivedIdentity {
     pub name: String,
     pub avatar: Value,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn shipped_worker_tiers_list_in_order_and_start_off() {
+        let data = tempfile::tempdir().unwrap();
+        let folders = Folders { shipped: Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../../src"), data: data.path().to_owned(), hidden: Arc::default() };
+        mixdog_core_base::support::on_lane(mixdog_rt::testing::tokens().interactive_io, &mixdog_rt::CancellationToken::new(), move |lane| {
+            let ids = folders.custom_ids(lane);
+            let expected = ["worker", "advanced-worker-2", "senior-worker-2", "heavy-worker", "reviewer", "advisor", "security", "front-worker", "writer"];
+            assert_eq!(ids.iter().take(expected.len()).map(String::as_str).collect::<Vec<_>>(), expected);
+            for id in expected.into_iter().chain(["maintainer", "explore"]) {
+                assert!(mixdog_core_config::config::agent_disabled(&Map::new(), id));
+            }
+            for (id, label) in expected.into_iter().zip(["Worker", "Advanced Worker", "Senior Worker", "Heavy Worker"]) {
+                let loaded = folders.load(lane, id).expect("shipped definition").definition;
+                assert_eq!(loaded.name, label);
+                assert!(!loaded.description.is_empty());
+            }
+        })
+        .await
+        .unwrap();
+    }
 }

@@ -1746,6 +1746,17 @@ impl mixdog_core_session::session::runtime_hooks::RuntimeHooks for SavedLoginRun
     }
 }
 
+async fn retire_copies(b: &Built, defer_workers: bool) -> Result<bool, ComposeError> {
+    let paths = retirement_paths(&b.package_root, &b.data_dir, &|name| (b.env)(name).map(std::ffi::OsString::from));
+    mixdog_core_base::support::on_lane(b.tokens.maintenance_io, &mixdog_rt::CancellationToken::new(), move |lane| {
+        let now = || mixdog_rt::utc_now!().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+        mixdog_core_config::workflow::retire::retire_seeded_copies(lane, &paths, &now, defer_workers)
+    })
+    .await
+    .map_err(|e| ComposeError::Config(format!("{e:?}")))?
+    .map_err(ComposeError::Config)
+}
+
 /// Section 1 of `real_core`: the one section state, the first-start retirement of shipped copies, the config and its separations.
 async fn open_state_and_config(b: &Built) -> Result<(Arc<StateRuntime>, Config, mixdog_app_protocol::v1::DefaultsSeparation), ComposeError> {
     // The app feed has ONE section state: the composed one (`ComposedCore::sections()`, which `serving::start` takes too); a second would split the sections.
@@ -1755,19 +1766,8 @@ async fn open_state_and_config(b: &Built) -> Result<(Arc<StateRuntime>, Config, 
         routes,
         app: b.sections.clone(),
     });
-    // Node's `prepareStandaloneEnvironment` (once per process and data dir, at the first runtime start, before any config load) retires the user's untouched copies of
-    // shipped skills, workflows, agents, output styles and orchestration modes into `backups/`, so the shipped versions apply again.
-    {
-        let paths = retirement_paths(&b.package_root, &b.data_dir, &|name| (b.env)(name).map(std::ffi::OsString::from));
-        mixdog_core_base::support::on_lane(b.tokens.maintenance_io, &mixdog_rt::CancellationToken::new(), move |lane| {
-            mixdog_core_config::workflow::retire::retire_seeded_copies(lane, &paths, &|| {
-                mixdog_rt::utc_now!().to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
-            })
-        })
-        .await
-        .map_err(|e| ComposeError::Config(format!("{e:?}")))?
-        .map_err(ComposeError::Config)?;
-    }
+    // Personal worker copies still serve as opt-in evidence until the config commits.
+    let deferred = retire_copies(b, true).await?;
     let (config, _config_changes) =
         Config::open(config_file(&b.data_dir), state.publisher.clone(), ConfigLanes { read: b.tokens.interactive_io, write: b.tokens.durability_io })
             .await
@@ -1783,6 +1783,9 @@ async fn open_state_and_config(b: &Built) -> Result<(Arc<StateRuntime>, Config, 
     // `defaults-separation-failed` to its diagnostics log and went on) the failure is on record, the marker unset for the next start's retry.
     let desktop_ms = mixdog_core_session::session::Clock::now_ms(&mixdog_core_session::session::SystemClock);
     let defaults_separation = crate::desktop_defaults::separate(&config, desktop_ms, boot_ms).await;
+    if deferred && defaults_separation.ok {
+        retire_copies(b, false).await?;
+    }
     config.adopt_legacy_markdown_view(b.user_data_dir.clone()).await.map_err(|e| ComposeError::Config(format!("{e:?}")))?;
     // Node's notification store stamps `migratedAt: now` when it first loads with no document; so does the boot (notify owner: `audience.rs`
     // reads `migrated_at()` and no longer sees 0 for a store nobody wrote). The desktop pass above carried it when it wrote.
