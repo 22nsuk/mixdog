@@ -692,6 +692,8 @@
         "apps/mixdogd-npm/**/*-test.mjs",
         "packages/**/*.test.mjs",
         "packages/**/*-test.mjs",
+        "benchmarks/harness/**/*.test.mjs",
+        "benchmarks/harness/**/*-test.mjs",
         "benchmarks/terminal-bench-2.1/analysis/**/*.test.mjs",
         "benchmarks/terminal-bench-2.1/analysis/**/*-test.mjs",
         "benchmarks/terminal-bench-2.1/harness/**/*.test.mjs",
@@ -720,6 +722,9 @@
         "packages/**/*.slow.test.mjs",
         "packages/**/*.live.test.mjs",
         "packages/**/*.electron.test.mjs",
+        "benchmarks/harness/**/*.slow.test.mjs",
+        "benchmarks/harness/**/*.live.test.mjs",
+        "benchmarks/harness/**/*.electron.test.mjs",
         "benchmarks/terminal-bench-2.1/analysis/**/*.slow.test.mjs",
         "benchmarks/terminal-bench-2.1/analysis/**/*.live.test.mjs",
         "benchmarks/terminal-bench-2.1/analysis/**/*.electron.test.mjs",
@@ -745,10 +750,7 @@
       "name": "ci-scripts",
       "family": "node",
       "owner": "release-engineering",
-      "include": [
-        "scripts/ci/**/*.test.mjs",
-        "scripts/ci/**/*-test.mjs"
-      ],
+      "include": ["scripts/ci/**/*.test.mjs", "scripts/ci/**/*-test.mjs"],
       "exclude": [
         "scripts/ci/**/*.slow.test.mjs",
         "scripts/ci/**/*.live.test.mjs",
@@ -783,6 +785,7 @@
         "deploy/**/*.slow.test.mjs",
         "apps/mixdogd-npm/**/*.slow.test.mjs",
         "packages/**/*.slow.test.mjs",
+        "benchmarks/harness/**/*.slow.test.mjs",
         "benchmarks/terminal-bench-2.1/analysis/**/*.slow.test.mjs",
         "benchmarks/terminal-bench-2.1/harness/**/*.slow.test.mjs"
       ],
