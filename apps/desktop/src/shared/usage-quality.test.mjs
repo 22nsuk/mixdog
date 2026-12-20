@@ -449,3 +449,64 @@ test('shell exit facts are distinct from tool responses, and output text cannot 
   assert.equal(sample([...pair, result('b', 'skipped')]).counts.changedPairCompleted, undefined);
   assert.equal(sample([...pair, failed('b')]).counts.sameTargetErrors, 1);
 });
+
+test('rereads and repeated searches require a continuous known raw route', () => {
+  for (const [transcript, expected] of [
+    [{ modelId: astra, provider: 'private' }, 1],
+    [{ modelId: sol, provider: 'private' }, 0],
+    [{ modelId: astra, provider: 'another' }, 0],
+    [{ modelId: `alias/${astra}`, provider: 'private' }, 0],
+    [{ modelId: astra }, 0],
+    [undefined, 0],
+  ]) {
+    const atRoute = (message) => ({ ...message, meta: { transcript } });
+    const grep = (id) => call(id, 'grep', { pattern: 'x' });
+    const { counts } = sample([
+      call('a', 'edit', { file_path: 'p' }),
+      result('a'),
+      atRoute(call('b', 'read', { file_path: 'p' })),
+      result('b'),
+      grep('c'),
+      result('c'),
+      atRoute(call('d', 'list', {})),
+      result('d'),
+      grep('e'),
+      result('e'),
+    ]);
+    assert.equal(counts.immediateRereads ?? 0, expected);
+    assert.equal(counts.repeatedSearches ?? 0, expected);
+    assert.equal(counts.successfulPathEdits, 1);
+    assert.equal(counts.searches, 2);
+  }
+  const unknown = (id, name) => ({ ...call(id, name, { file_path: 'p' }), meta: {} });
+  const { counts } = sample(
+    ['edit', 'read', 'grep', 'grep'].flatMap((name, i) => [unknown(String(i), name), result(String(i))])
+  );
+  assert.equal(counts.immediateRereads, undefined);
+  assert.equal(counts.repeatedSearches, undefined);
+});
+
+test('browser target comparison accepts flat, nested and JSON object inputs and rejects ambiguous shapes', () => {
+  const click = { action: 'click', tab: 'a', ref: 'e1' };
+  const input = { tab: 'a', ref: 'e1', settleMs: 100 };
+  for (const [args, relation] of [
+    [{ action: 'click', ...input }, 'sameTarget'],
+    [{ action: 'click', input }, 'sameTarget'],
+    [{ action: 'click', input: JSON.stringify(input) }, 'sameTarget'],
+    [{ action: 'click', input: { ...input, ref: 'e2' } }, 'differentTarget'],
+    [{ ...click, input }, 'unknownTarget'],
+    [{ action: 'click', input: '{bad' }, 'unknownTarget'],
+    [{ action: 'click', input: '[]' }, 'unknownTarget'],
+    [{ action: 'click', input: null }, 'unknownTarget'],
+  ]) {
+    const { counts } = sample([
+      call('a', 'browser', click),
+      result('a', 'error'),
+      call('b', 'browser', args),
+      result('b'),
+    ]);
+    assert.equal(counts[relation], 1);
+    assert.equal(counts.changedAfterError, 1);
+    assert.equal(counts.sameTargetNormal ?? 0, Number(relation === 'sameTarget'));
+  }
+});

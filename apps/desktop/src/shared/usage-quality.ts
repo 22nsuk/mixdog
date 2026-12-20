@@ -115,6 +115,24 @@ function bump({ group, model }: Attempt, key: string) {
   add(group.byModel[model], key);
 }
 
+// Match the browser tool's resolve_input envelopes for comparison only.
+// Exact retries still compare the original arguments.
+function browserInput(args: Record<string, unknown>): Record<string, unknown> | undefined {
+  if (!('input' in args)) return args;
+  if (Object.keys(args).some((key) => key !== 'action' && key !== 'input')) return;
+  let input = args.input;
+  if (typeof input === 'string') {
+    if (!input.trimStart().startsWith('{')) return;
+    try {
+      input = JSON.parse(input.trim());
+    } catch {
+      return;
+    }
+  }
+  if (input === null) return {};
+  if (typeof input === 'object' && !Array.isArray(input)) return input as Record<string, unknown>;
+}
+
 // A different call to the same tool is evidence of a follow-up only. Compare
 // literal targets locally, without guessing what a command or a sequence did.
 type Relation = 'sameTarget' | 'stateCheck' | 'differentAction' | 'differentTarget' | 'unknownTarget';
@@ -130,6 +148,9 @@ function relation(before: Attempt, after: Attempt): Relation {
   };
   if (name === 'browser' || name === 'browser_devtools' || name === 'computer' || name === 'task') {
     if (!known(a.action) || !known(b.action)) return 'unknownTarget';
+    const left = name === 'browser' ? browserInput(a) : (a.input as Record<string, unknown> | undefined);
+    const right = name === 'browser' ? browserInput(b) : (b.input as Record<string, unknown> | undefined);
+    if (name === 'browser' && (!left || !right)) return 'unknownTarget';
     if (a.action !== b.action) {
       if (name === 'browser' && ['snapshot', 'status', 'list_tabs', 'locate', 'read', 'wait'].includes(action))
         return 'stateCheck';
@@ -138,8 +159,6 @@ function relation(before: Attempt, after: Attempt): Relation {
       return 'differentAction';
     }
     if (name === 'task') return compare(a.task_id, b.task_id);
-    const left = a.input as Record<string, unknown> | undefined;
-    const right = b.input as Record<string, unknown> | undefined;
     if (name === 'computer' && action === 'capture') {
       return compare(left?.window_id ?? a.window_id, right?.window_id ?? b.window_id);
     }
@@ -287,10 +306,14 @@ export function measurePage(sample: QualitySample, page: Page, compactions = 0) 
           group,
         };
       });
-      if (id && id === previousId) matchRetries(previous, current);
-      const reads = new Set(current.flatMap(readPaths));
-      for (const call of previous) {
-        if (call.edited && reads.has(call.edited)) bump(call, 'immediateRereads');
+      if (id && id === previousId) {
+        matchRetries(previous, current);
+        const reads = new Set(current.flatMap(readPaths));
+        for (const call of previous) {
+          if (call.edited && reads.has(call.edited)) bump(call, 'immediateRereads');
+        }
+      } else {
+        seen.clear();
       }
       for (const call of current) {
         bump(call, `calls.${call.name}`);
