@@ -404,12 +404,23 @@ export async function readQualityPage(
   return page;
 }
 
+export function mergeCounts(target: Counts, source: Counts) {
+  for (const [key, n] of Object.entries(source)) add(target, key, n);
+}
+
 function merge(target: Group, source: Group) {
-  for (const [key, n] of Object.entries(source.counts)) add(target.counts, key, n);
+  mergeCounts(target.counts, source.counts);
   for (const [model, counts] of Object.entries(source.byModel)) {
     target.byModel[model] ??= {};
-    for (const [key, n] of Object.entries(counts)) add(target.byModel[model], key, n);
+    mergeCounts(target.byModel[model], counts);
   }
+}
+
+export function mergeQualitySample(target: QualitySample, source: QualitySample) {
+  target.sessions += source.sessions;
+  target.unavailable += source.unavailable;
+  merge(target, source);
+  merge(target.legacy, source.legacy);
 }
 
 /** Direct desktop only. Read one bounded sample at a time, never request tool output separately. */
@@ -431,9 +442,7 @@ export async function readUsageQuality(
       sample.unavailable++;
       continue;
     }
-    sample.sessions++;
-    merge(sample, page);
-    merge(sample.legacy, page.legacy);
+    mergeQualitySample(sample, page);
   }
   signal.throwIfAborted();
   return sample;

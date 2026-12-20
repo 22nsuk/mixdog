@@ -27,6 +27,12 @@ change between reads invalidates that sample. Do not add both positions together
 overlap. A page can start after compaction or split a tool batch. Message coverage uses the
 available context. Session compactions and CLI token totals cover the thread snapshot.
 
+The CLI reports `selected` threads, successful `sessions`, and `unavailable` threads.
+Only threads with both a valid page and a context token snapshot contribute to the aggregates.
+`tokenCoverage` reports attempted, succeeded, and unavailable snapshots separately; a failed
+page never attempts token collection. Use `--strict` to exit nonzero at the first unavailable
+thread without printing a report.
+
 - Top-level tool counters and model groups exclude retired standalone `git` and `github`.
   Their counters live under `legacy`. Git commands run with `shell` stay in the main group.
   The lowercase final segment of the recorded model ID determines the group, including

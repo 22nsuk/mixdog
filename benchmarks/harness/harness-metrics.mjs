@@ -5,6 +5,8 @@ import { parseArgs } from 'node:util';
 import {
   idleThreads,
   measurePage,
+  mergeCounts,
+  mergeQualitySample,
   qualitySample,
   readQualityPage,
   toolBucket,
@@ -19,6 +21,7 @@ const { values } = parseArgs({
     since: { type: 'string' },
     before: { type: 'string' },
     position: { type: 'string', default: 'first' },
+    strict: { type: 'boolean' },
   },
 });
 const limit = Number(values.limit);
@@ -43,6 +46,7 @@ if (
 const metrics = qualitySample();
 const recovery = recoverySample();
 const tokens = {};
+let tokenUnavailable = 0;
 function add(table, key, amount = 1) {
   table[key] = (table[key] ?? 0) + amount;
 }
@@ -59,19 +63,33 @@ async function call(method, params) {
 try {
   const sample = idleThreads(await call('thread/list', { limit: 100 }), limit, since, before);
   for (const t of sample) {
-    const threadId = t.id;
-    const page = await readQualityPage(call, t, position);
-    measurePage(metrics, page, t.compactCount);
-    measureRecovery(recovery, page.messages);
-    const { inspection, usage } = await call('thread/contextStatus', { threadId, options: { inspect: true } });
-    for (const item of inspection.entries) {
-      if (item.category === 'system') add(tokens, 'system', item.tokens);
-      if (item.kind === 'tool') add(tokens, 'schema.' + toolBucket(item.label), item.tokens);
-      if (item.kind === 'overhead') add(tokens, 'framing', item.tokens);
+    const sessionMetrics = qualitySample();
+    const sessionRecovery = recoverySample();
+    const sessionTokens = {};
+    let collectingTokens = false;
+    try {
+      const page = await readQualityPage(call, t, position);
+      measurePage(sessionMetrics, page, t.compactCount);
+      measureRecovery(sessionRecovery, page.messages);
+      collectingTokens = true;
+      const { inspection, usage } = await call('thread/contextStatus', { threadId: t.id, options: { inspect: true } });
+      for (const item of inspection.entries) {
+        if (item.category === 'system') add(sessionTokens, 'system', item.tokens);
+        if (item.kind === 'tool') add(sessionTokens, 'schema.' + toolBucket(item.label), item.tokens);
+        if (item.kind === 'overhead') add(sessionTokens, 'framing', item.tokens);
+      }
+      for (const key of ['totalInputTokens', 'totalCachedReadTokens', 'totalCacheWriteTokens', 'totalOutputTokens']) {
+        if (Number.isFinite(usage?.[key])) add(sessionTokens, key, usage[key]);
+      }
+    } catch {
+      if (values.strict) throw Error(collectingTokens ? 'Context token collection failed' : 'Model message sampling failed');
+      metrics.unavailable++;
+      if (collectingTokens) tokenUnavailable++;
+      continue;
     }
-    for (const key of ['totalInputTokens', 'totalCachedReadTokens', 'totalCacheWriteTokens', 'totalOutputTokens']) {
-      if (Number.isFinite(usage?.[key])) add(tokens, key, usage[key]);
-    }
+    mergeQualitySample(metrics, sessionMetrics);
+    for (const group of Object.keys(recovery)) mergeCounts(recovery[group], sessionRecovery[group]);
+    mergeCounts(tokens, sessionTokens);
   }
   console.log(
     JSON.stringify(
@@ -80,9 +98,15 @@ try {
         since: values.since && new Date(since).toISOString(),
         before: values.before && new Date(before).toISOString(),
         position,
+        selected: sample.length,
         ...metrics,
         scope: `Up to 100 ${position} available model messages per idle thread after compaction. Standalone git/github are in legacy only. Recorded notices count newly saved text. Wire replays and per-notice charges are unknown. Context estimates and reported cache and usage totals cover the thread snapshot.`,
         recovery,
+        tokenCoverage: {
+          attempted: metrics.sessions + tokenUnavailable,
+          succeeded: metrics.sessions,
+          unavailable: tokenUnavailable,
+        },
         tokens,
       },
       null,
