@@ -9,7 +9,16 @@ import { afterStartupReads } from './startup-reads';
 
 export type SurfaceApi = Pick<DesktopApi, 'invokeCapability'> &
   Partial<
-    Pick<DesktopApi, 'getSnapshot' | 'subscribeState' | 'subscribeSessionState' | 'readCapabilities' | 'sections'>
+    Pick<
+      DesktopApi,
+      | 'getSnapshot'
+      | 'subscribeState'
+      | 'subscribeSessionState'
+      | 'readCapabilities'
+      | 'sections'
+      | 'readUsageQuality'
+      | 'connection'
+    >
   >;
 
 export const LOADERS: Record<CommandSurfaceName, DesktopCapability[]> = {

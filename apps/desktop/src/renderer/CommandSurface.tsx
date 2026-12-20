@@ -114,9 +114,11 @@ export function CommandSurface({
   const onCloseRef = useRef(onClose);
   onCloseRef.current = onClose;
 
-  // The usage dialog's two questions are its tabs; the dialog keeps its name.
+  // Each tab that reads its own data can open without waiting for the ledger.
   const requestsSupported = usageRequestsSupported(api);
-  const [usageMode, setUsageMode] = useUsageSurfaceMode(surface === 'stats' && open, requestsSupported);
+  const [choice, setUsageMode] = useUsageSurfaceMode(surface === 'stats' && open, requestsSupported);
+  const usageMode = choice === 'quality' && !api.readUsageQuality ? 'tokens' : choice;
+  const quality = surface === 'stats' && usageMode === 'quality';
   const { data, loading, refreshing, pending, error, sessionId, run, requestCapability } = useCommandSurfaceLifecycle({
     surface,
     open,
@@ -125,7 +127,7 @@ export function CommandSurface({
     sessionId: explicitSessionId,
     // Subscription usage reads its own history; token statistics wait for
     // their tab instead of queueing ahead of it on the ledger worker.
-    deferLoad: surface === 'stats' && usageMode === 'quota',
+    deferLoad: quality || (surface === 'stats' && usageMode === 'quota'),
   });
 
   useErrorToast(open && surface !== 'stats' ? error : '', `command:${surface}`);
@@ -138,7 +140,7 @@ export function CommandSurface({
   // These surfaces read their headline from the snapshot they already hold, so
   // they paint complete at once and fill in the measured detail when it lands.
   const paintsFromSnapshot = surface === 'context' || surface === 'inherit' || surface === 'stats';
-  const showStatsErrorOnly = surface === 'stats' && Boolean(error) && !data.getUsageStats;
+  const showStatsErrorOnly = surface === 'stats' && !quality && Boolean(error) && !data.getUsageStats;
   const showLoadingPlaceholder = loading && !paintsFromSnapshot;
 
   return createPortal(
@@ -159,7 +161,7 @@ export function CommandSurface({
         aria-labelledby="command-surface-title"
         aria-describedby="command-surface-description"
         tabIndex={-1}
-        aria-busy={loading || refreshing || Boolean(pending)}
+        aria-busy={!quality && (loading || refreshing || Boolean(pending))}
       >
         <div className="mixdog-settings__panel">
           <header className="mixdog-settings__header">
@@ -167,7 +169,12 @@ export function CommandSurface({
               {title}
             </h1>
             {surface === 'stats' && (
-              <UsageModeTabs mode={usageMode} onChange={setUsageMode} requests={requestsSupported} />
+              <UsageModeTabs
+                mode={usageMode}
+                onChange={setUsageMode}
+                requests={requestsSupported}
+                quality={!!api.readUsageQuality}
+              />
             )}
             <div className="command-surface-header-actions">
               {surface === 'context' && (
@@ -194,7 +201,7 @@ export function CommandSurface({
                 <p id="command-surface-description" className="sr-only">
                   {t('{{title}} for the active session.', { title })}
                 </p>
-                {surface === 'stats' && error && (
+                {surface === 'stats' && !quality && error && (
                   <ErrorNotice error={error} failed={t("Couldn't load usage.")} className="stats-error" />
                 )}
                 {!showStatsErrorOnly && showLoadingPlaceholder && (

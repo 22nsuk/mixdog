@@ -1,7 +1,8 @@
 import { useLayoutEffect, useRef } from 'react';
 import { t } from './i18n';
 import { QuotaUsageBody } from './QuotaUsageBody';
-import type { QuotaApi } from './quota-usage-cache';
+import type { SurfaceApi } from './command-surface-cache';
+import { UsageQuality } from './UsageQuality';
 import { Tabs } from './ui/primitives';
 import { UsageRequestLog } from './UsageRequestLog';
 import { UsageStatsBody } from './UsageStatsSurface';
@@ -12,11 +13,13 @@ export function UsageModeTabs({
   mode,
   onChange,
   requests = true,
+  quality = false,
 }: {
   mode: UsageSurfaceMode;
   onChange(mode: UsageSurfaceMode): void;
   /** The host serves the request log (usageRequestsSupported). */
   requests?: boolean;
+  quality?: boolean;
 }) {
   // A row too narrow for every tab scrolls (a phone): the chosen one, restored
   // on opening or just picked, is brought into view.
@@ -36,6 +39,7 @@ export function UsageModeTabs({
         { id: 'tokens', label: t('Token usage') },
         { id: 'quota', label: t('OAuth usage') },
         ...(requests ? [{ id: 'requests' as const, label: t('Request log') }] : []),
+        ...(quality ? [{ id: 'quality' as const, label: t('Quality') }] : []),
       ]}
     />
   );
@@ -51,10 +55,13 @@ export function UsageSurfaceBody({
   data: Record<string, unknown>;
   request: StatsRequest;
   /** The host subscription usage reads through; its answers are kept per host. */
-  api: QuotaApi;
+  api: SurfaceApi;
   loading?: boolean;
   mode: UsageSurfaceMode;
 }) {
+  if (mode === 'quality' && api.readUsageQuality) {
+    return <UsageQuality read={api.readUsageQuality} ssh={api.connection?.kind === 'ssh'} />;
+  }
   if (mode === 'requests') return <UsageRequestLog api={api} />;
   return mode === 'quota' ? (
     <QuotaUsageBody api={api} />

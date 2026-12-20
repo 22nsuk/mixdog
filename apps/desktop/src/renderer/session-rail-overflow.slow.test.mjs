@@ -340,9 +340,10 @@ const HARNESS = `
     });
     const row = (node, state) => ({
       node: { agent: node, sessionId: node.sessionId, depth: 0, parentSessionId: SESSION, children: [] },
-      state, waitingForTasks: false, finished: ['idle', 'done', 'cancelled'].includes(state),
+      state, waitingForTasks: false, finished: ['idle', 'done', 'failed', 'cancelled'].includes(state),
     });
     const first = worker(0, agent.clock ? WIDEST_CLOCK : 0);
+    if (['idle', 'failed'].includes(agent.state)) first.settledAt = at - 1_000;
     const second = worker(1, 5_000);
     const agents = [row(first, agent.state), row(second, 'running')];
     const shells = [
@@ -1450,7 +1451,7 @@ test("an agent row is one line at the panel's narrowest in every language, its t
   const found = [];
   for (const language of ['en', 'ko', 'de', 'ru', 'es', 'fr', 'it', 'ja', 'pt-BR', 'vi', 'zh-CN', 'zh-TW']) {
     await page.evaluate((next) => window.setLanguage(next), language);
-    for (const state of ['running', 'idle']) {
+    for (const state of ['running', 'idle', 'failed']) {
       await page.evaluate((props) => window.mountJobs(props), {
         width: SESSION_RAIL_MIN_WIDTH,
         agent: { state, clock: state === 'running' },
@@ -1474,7 +1475,10 @@ test("an agent row is one line at the panel's narrowest in every language, its t
         const rows = [...list.querySelectorAll('.agent-pool-row')].map((row) => {
           const name = row.querySelector('.agent-pool-name');
           const state = row.querySelector(':scope > .agent-activity-status');
+          const time = row.querySelector('.agent-settled-meta time');
           return {
+            timeVisible:
+              !!time && box(time).width > 0 && box(time).right <= box(state).left && box(time).left >= box(name).right,
             title: row.title,
             height: box(row).height,
             nameCut: name.scrollWidth > name.clientWidth + 0.5,
@@ -1493,6 +1497,8 @@ test("an agent row is one line at the panel's narrowest in every language, its t
         const what = `${language} (${state}), row ${index}`;
         if (row.height > 37) found.push(`${what}: ${row.height}px, more than a line`);
         if (row.nameCut) found.push(`${what}: its short name cut`);
+        if (row.timeVisible !== (index === 0 && state !== 'running'))
+          found.push(`${what}: wrong completion time visibility`);
         if (!row.stateWhole) found.push(`${what}: its state not whole`);
         if (!row.title.includes('999.9M')) found.push(`${what}: no total in its tooltip: ${JSON.stringify(row.title)}`);
       }

@@ -3,6 +3,7 @@ import type { DirectKey } from '../../shared/desktop-api-split';
 import { createCapabilityLane, type CapabilityLane } from '../../shared/core-lanes/capability-route.ts';
 import { createServiceLane, type ServiceLane } from '../../shared/core-lanes/service-route.ts';
 import { createSessionLane, type SessionLane } from '../../shared/core-lanes/session-lane.ts';
+import { readUsageQuality } from '../../shared/usage-quality.ts';
 import { modelRouteWrite } from '../../shared/model-route-write';
 import { reissuedOnceIfNotApplied } from '../../shared/outcome-unknown';
 import { createSnapshotDeltaEncoder, isNoDelta } from '../../main/state-delta';
@@ -97,6 +98,7 @@ export function createSessionsApi(ctx: DirectContext): SessionsApi {
   return {
     // ── the lists ──
     listSessions: () => withDirectErrors(session.listSessions()),
+    readUsageQuality: (signal, options) => readUsageQuality(ctx.call, signal, options),
     subscribeSessions: (listener) => session.subscribeSessions(listener),
     subscribeSessionDeleted: (listener) => session.subscribeSessionDeleted(listener),
     listAgentPool: () => svc('listAgentPool'),

@@ -294,6 +294,7 @@ const DESKTOP_ONLY_SESSION_CALLS = [
   'previewSession',
   'readSessionAttachment',
   'readSessionRecord',
+  'readUsageQuality',
   'subscribeRelayPayloadRefused',
 ];
 const SESSION_CALLS_ELSEWHERE = [...SESSION_CALLS_ON_PAGE, ...DESKTOP_ONLY_SESSION_CALLS];

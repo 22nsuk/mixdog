@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict';
 import test, { after } from 'node:test';
 import React, { act } from 'react';
+import { measurePage, qualitySample } from '../shared/usage-quality.ts';
+import { UsageQuality } from './UsageQuality.tsx';
 import {
   CommandSurface,
   assertLoadFailure,
@@ -15,6 +17,89 @@ import {
 } from './usage-stats-surface-fixtures.mjs';
 
 after(restore);
+
+test('quality shows normal responses and separates state checks and queued shell work', async (context) => {
+  const sample = qualitySample();
+  const messages = [];
+  for (const [name, args, kind, toolMeta] of [
+    ['browser', { action: 'click' }, 'error'],
+    ['browser', { action: 'snapshot' }, 'normal'],
+    ['shell', { command: 'private' }, 'error'],
+    ['shell', { command: 'private', background: true }, 'normal', { code: 'shell_queued' }],
+  ]) {
+    const id = String(messages.length);
+    messages.push(
+      {
+        role: 'assistant',
+        toolCalls: [{ id, name, arguments: args }],
+        meta: { transcript: { modelId: 'vendor/GPT-6.3-Astra', provider: 'private' } },
+      },
+      { role: 'tool', toolCallId: id, toolKind: kind, toolMeta }
+    );
+  }
+  measurePage(sample, { messages, messageCount: messages.length });
+  await harness(context, UsageQuality)({ read: async () => sample });
+  const text = document.querySelector('main').textContent;
+  for (const label of ['Same action and target', 'State checks', 'Queued'])
+    assert.ok(text.includes(`${t(label)} 1`), label);
+  const card = [...document.querySelectorAll('.stats-card')].find((node) =>
+    node.textContent.includes(t('Normal tool responses after argument changes'))
+  );
+  assert.match(card.textContent, /2 \/ 2/);
+  assert.match(text, /gpt-6.3-astra/);
+  assert.doesNotMatch(text, /private|vendor/);
+});
+
+const qualityRoute = { modelId: 'vendor/GPT-6.3-Astra', provider: 'private' };
+const qualityCall = (id, name, path) => ({
+  role: 'assistant',
+  toolCalls: [{ id, name, arguments: { file_path: path } }],
+  meta: { transcript: qualityRoute },
+});
+const rereadCard = () =>
+  [...document.querySelectorAll('.stats-card')].find((node) => node.textContent.includes(t('Rereads after edits')));
+
+for (const [recorded, settled, unknown, range] of [
+  [['a'], 1, 2, '33.3%–100.0%'],
+  [[], 0, 3, '0.0%–100.0%'],
+]) {
+  test(`quality bounds the reread rate when ${unknown} of 3 rereads are unknown and ${settled} settled`, async (context) => {
+    const sample = qualitySample();
+    const messages = [];
+    for (const [name, path] of ['a', 'b', 'c'].flatMap((path) => [
+      ['edit', path],
+      ['read', path],
+    ])) {
+      const id = String(messages.length);
+      const toolMeta =
+        name === 'read' && recorded.includes(path) ? { code: 'read_targets', delivered: [path] } : undefined;
+      messages.push(qualityCall(id, name, path), { role: 'tool', toolCallId: id, toolKind: 'normal', toolMeta });
+    }
+    measurePage(sample, { messages, messageCount: messages.length });
+    await harness(context, UsageQuality)({ read: async () => sample });
+    const cards = [...document.querySelectorAll('.stats-card')].filter((node) =>
+      node.textContent.includes(t('Unknown results'))
+    );
+    assert.deepEqual(cards, [rereadCard()]);
+    assert.ok(cards[0].textContent.includes(range), cards[0].textContent);
+    assert.ok(cards[0].textContent.includes(`${settled} / 3 · ${t('Unknown results')} ${unknown}`));
+  });
+}
+
+test('quality shows no reread rate when the sample stopped before the only reread answered', async (context) => {
+  const sample = qualitySample();
+  const messages = [
+    qualityCall('a', 'edit', 'p'),
+    { role: 'tool', toolCallId: 'a', toolKind: 'normal' },
+    qualityCall('b', 'read', 'p'),
+  ];
+  measurePage(sample, { messages, messageCount: messages.length + 1 });
+  assert.deepEqual([sample.counts.successfulPathEdits, sample.counts.rereadUnobserved], [1, 1]);
+  await harness(context, UsageQuality)({ read: async () => sample });
+  const text = rereadCard().textContent;
+  assert.ok(text.includes('—') && text.includes('0 / 0'), text);
+  assert.doesNotMatch(text, /%/);
+});
 
 test('statistics open before the response and repaint cached figures immediately on reopen', async (context) => {
   const render = harness(context, CommandSurface);
