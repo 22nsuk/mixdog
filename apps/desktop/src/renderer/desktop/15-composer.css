@@ -1418,6 +1418,9 @@ ul.composer-island-jobs > .composer-island-row {
 .composer-island-agents .agent-row-ring > [data-state="complete"] {
   color: var(--mx-success);
 }
+.composer-island-agents .agent-row-ring > [data-state="failed"] {
+  color: var(--mx-danger);
+}
 .composer-island-agents .agent-row-ring > [data-state="dropped"] {
   color: var(--mx-text-faint);
 }
@@ -1506,6 +1509,24 @@ ul.composer-island-jobs > .composer-island-row {
   white-space: nowrap;
   color: inherit;
   font-weight: inherit;
+}
+.composer-island-agents .agent-settled-meta {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  min-width: 0;
+  max-width: 65%;
+  margin-inline-start: auto;
+  padding-inline-start: 6px;
+  color: var(--mx-text-muted);
+  font-size: var(--mx-font-supporting);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  overflow: hidden;
+}
+.composer-island-agents .agent-settled-meta > span {
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 .composer-island-agents .agent-activity-status {
   flex: none;

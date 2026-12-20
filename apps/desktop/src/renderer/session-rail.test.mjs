@@ -648,7 +648,11 @@ test("the Agents section is the island's list: a fold a kind, a line an agent wi
     ['composer-island-agent-fold-name', 'Reviewer'],
     ['svg', 'lucide-chevron-down'],
   ]);
-  assert.equal(fold('Reviewer').title, review.title.split('\n')[0], "the route is the kind line's tooltip");
+  assert.equal(
+    review.title.split('\n')[0],
+    `Session · ${fold('Reviewer').title}`,
+    'the settled row labels its saved route'
+  );
   assert.deepEqual(
     folds().map((node) => [
       node.getAttribute('role'),
@@ -711,6 +715,16 @@ test("the Agents section is the island's list: a fold a kind, a line an agent wi
   assert.match(model, /\S/);
   assert.equal(step, 'To-do 2 of 8 done: Rewrite the fold rules');
   assert.deepEqual(described(rows[0]), ['2/8·11:52', rows[0].title]);
+  assert.equal(rows[0].querySelector('.agent-settled-meta'), null);
+  const auditTime = rows[6].querySelector('.agent-settled-meta time');
+  const end = new Date(now - 287_000);
+  assert.equal(auditTime.dateTime, end.toISOString());
+  assert.equal(
+    auditTime.textContent,
+    [end.getHours(), end.getMinutes()].map((n) => String(n).padStart(2, '0')).join(':')
+  );
+  assert.match(rows[6].querySelector('.agent-settled-meta span').textContent, /fable/i);
+  assert.deepEqual(described(rows[6]), ['Idle', auditTime.textContent, rows[6].title]);
   const [auditModel, worked] = rows[6].title.split('\n');
   assert.notEqual(auditModel, model, 'each its own model');
   assert.equal(worked, 'Worked 11m 53s');
@@ -1140,7 +1154,9 @@ test("an agent's ledger total is its row's tooltip and description, a lower boun
       .getAttribute('aria-describedby')
       .split(' ')
       .slice(1)
-      .map((id) => document.getElementById(id).textContent)
+      .map((id) => document.getElementById(id))
+      .filter((part) => part.tagName !== 'TIME')
+      .map((part) => part.textContent)
       .join('');
   // Not on the line: the words of the ledger's total are the row's tooltip and description.
   const worded = (tokens) => t('Total {{tokens}} tokens', { tokens, defaultValue: '{{tokens}} tokens' });
@@ -1189,7 +1205,7 @@ test("a catalog that arrives after the section is drawn reaches its rows' model 
   const { writeCachedModelCatalog } = await import('./model-catalog-cache.ts');
   const { publishAutoEffort } = await import('./auto-effort-store.ts');
   publishAutoEffort({ autoEffort: { installed: true, enabled: true } });
-  t.after(() => publishAutoEffort({ autoEffort: { installed: true, enabled: false } }));
+  t.after(() => act(async () => publishAutoEffort({ autoEffort: { installed: true, enabled: false } })));
   const pool = [
     {
       ...agent('audit', 'completed'),

@@ -43,7 +43,7 @@ const [
 // that session), so the owner session of these pool rows is published as one.
 function publishAgentModeOwner(t, id) {
   publishAgentModeSessions([{ id, sessionMode: 'agent' }]);
-  t.after(() => publishAgentModeSessions([]));
+  t.after(() => act(async () => publishAgentModeSessions([])));
 }
 
 const NOW = Date.now();
@@ -53,7 +53,7 @@ function mount(t, host) {
   // The Agents section is hidden by default; these tests opt in like a user.
   resetBotOrder();
   setGroupHidden('agents', false);
-  t.after(resetBotOrder);
+  t.after(() => act(async () => resetBotOrder()));
   const { dom, root } = installTestDom(t, {
     jsdom: { url: 'http://localhost/' },
     expose: [
@@ -66,12 +66,6 @@ function mount(t, host) {
       'navigator',
       'getComputedStyle',
     ],
-    globals: {
-      ResizeObserver: class {
-        observe() {}
-        disconnect() {}
-      },
-    },
     rootId: 'root',
   });
   dom.window.matchMedia = () => ({ matches: false, addEventListener() {}, removeEventListener() {} });
@@ -190,7 +184,14 @@ test("the composer island's head reads as its segment, a failure is its row's st
   );
   await publishPool([
     lead,
-    worker('stalled', { status: 'failed', stage: 'failed', failureReason: 'stalled' }),
+    worker('stalled', {
+      status: 'failed',
+      stage: 'failed',
+      failureReason: 'stalled',
+      provider: 'openai',
+      model: 'gpt-6.3-astra',
+    }),
+    worker('stopped', { status: 'cancelled', stage: 'cancelled', settledAt: null }),
     worker('rested'),
     worker('busy', { status: 'running', stage: 'running', idleSince: null }),
   ]);
@@ -199,6 +200,17 @@ test("the composer island's head reads as its segment, a failure is its row's st
   await act(async () => segment().click());
   const row = (tag) => document.querySelector(`.agent-pool-row[data-agent-tag="${tag}"] .agent-activity-elapsed`);
   assert.equal(row('stalled').textContent, 'Failed');
+  const glyph = (tag) =>
+    row(tag).closest('.agent-pool-row').querySelector('.agent-row-ring [data-glyph]').dataset.glyph;
+  assert.equal(glyph('stalled'), 'failed');
+  assert.equal(glyph('stopped'), 'dropped');
+  assert.equal(glyph('rested'), 'complete');
+  assert.equal(glyph('busy'), 'active');
+  const meta = (tag) => row(tag).closest('.agent-pool-row').querySelector('.agent-settled-meta');
+  assert.match(meta('stalled').querySelector('span').textContent, /astra/i);
+  assert.equal(meta('stalled').querySelector('time').dateTime, iso(NOW - 10_000));
+  assert.equal(meta('stopped'), null, 'idleSince alone does not prove the finish time');
+  assert.equal(meta('busy'), null, 'a running worker must not show an old settle time');
   // "Agents 1 ●": the name, how many are in progress (the failed and the rested one are not), the mark; no state
   // counts beside it.
   assert.equal(document.querySelector('.composer-island-phead').textContent, 'Agents1');
