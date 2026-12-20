@@ -34,8 +34,13 @@ available context. Session compactions and CLI token totals cover the thread sna
   batches requires the same nonempty original provider and model ID, even within a group.
 - Tool errors divide errors by matched normal and error results. Calls include skipped and
   pending calls. Todo share divides todo calls by all calls in the selected group.
-- A successful single-path edit counts as reread once if the next assistant batch reads
-  the same literal path, including multi-path reads. Patches are outside this metric.
+- The reread metric counts edits, not distinct paths. `successfulPathEdits` counts each
+  successful single-path content edit or overwrite. `immediateRereads` counts each such
+  edit once if a read in the next assistant batch returns a normal result for the same
+  literal path, including multi-path reads. One successful read can count for multiple
+  edits to that path in the preceding batch. Successful moves and deletes are counted
+  separately as `successfulPathMoves` and `successfulPathDeletes`. Patches are outside
+  this metric.
 - Compare adjacent assistant batches within one user turn on the same route and recognized
   tool. Reserve identical arguments first (sorted object keys, original array order). One
   remaining failure and one new candidate form a changed pair. Count ambiguous failures

@@ -272,6 +272,7 @@ export function measurePage(sample: QualitySample, page: Page, compactions = 0) 
   const { counts } = sample;
   const pending = new Map<string, Attempt>();
   let previous: Attempt[] = [];
+  let editsToReread: Attempt[] = [];
   let previousId: string | undefined;
   const seen = new Set<string>();
   let searchableBatch = false;
@@ -281,6 +282,7 @@ export function measurePage(sample: QualitySample, page: Page, compactions = 0) 
       followupResult(call);
     }
     pending.clear();
+    editsToReread = [];
   };
   for (const message of page.messages) {
     if (message.role === 'user') {
@@ -308,10 +310,7 @@ export function measurePage(sample: QualitySample, page: Page, compactions = 0) 
       });
       if (id && id === previousId) {
         matchRetries(previous, current);
-        const reads = new Set(current.flatMap(readPaths));
-        for (const call of previous) {
-          if (call.edited && reads.has(call.edited)) bump(call, 'immediateRereads');
-        }
+        editsToReread = previous.filter((call) => call.edited);
       } else {
         seen.clear();
       }
@@ -352,9 +351,22 @@ export function measurePage(sample: QualitySample, page: Page, compactions = 0) 
     }
     if (message.toolKind === 'skipped') bump(call, 'skipped');
     if (success && searches.has(name) && searchableBatch) seen.add(call.key);
+    if (success && name === 'read' && editsToReread.length) {
+      const paths = readPaths(call);
+      editsToReread = editsToReread.filter((edit) => {
+        if (!edit.edited || !paths.includes(edit.edited)) return true;
+        bump(edit, 'immediateRereads');
+        return false;
+      });
+    }
     if (success && name === 'edit' && typeof path === 'string' && path) {
-      call.edited = path;
-      bump(call, 'successfulPathEdits');
+      const op = call.args?.op;
+      if (op === 'move') bump(call, 'successfulPathMoves');
+      else if (op === 'delete') bump(call, 'successfulPathDeletes');
+      else if (op == null || op === 'overwrite') {
+        call.edited = path;
+        bump(call, 'successfulPathEdits');
+      }
     }
   }
   finishBatch();

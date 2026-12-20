@@ -53,7 +53,7 @@ test('a changed retry needs a known result, and a route change cannot claim a re
 
 test('same path after a successful edit, exact repeat after a successful search, no carry across mutations', () => {
   const { counts } = sample([
-    call('a', 'edit', { file_path: 'p' }),
+    call('a', 'edit', { file_path: 'p', old_string: 'old', new_string: 'new' }),
     result('a'),
     call('b', 'read', { file_path: ['q', 'p'] }),
     result('b'),
@@ -75,6 +75,50 @@ test('same path after a successful edit, exact repeat after a successful search,
   assert.equal(counts.successfulPathEdits, 1);
   assert.equal(counts.repeatedSearches, 1);
   assert.equal(counts.searches, 4);
+});
+
+test('an unsuccessful or unfinished read does not count as an immediate reread', () => {
+  for (const kind of ['error', 'skipped', undefined]) {
+    const { counts } = sample([
+      call('a', 'edit', { file_path: 'p', op: null, old_string: 'old', new_string: 'new' }),
+      result('a'),
+      call('b', 'read', { file_path: 'p' }),
+      ...(kind ? [result('b', kind)] : []),
+    ]);
+    assert.equal(counts.successfulPathEdits, 1);
+    assert.equal(counts.immediateRereads ?? 0, 0, kind ?? 'missing result');
+  }
+});
+
+test('an overwrite is a content edit and can be reread', () => {
+  const { counts } = sample([
+    call('a', 'edit', { file_path: 'p', op: 'overwrite', new_string: 'new' }),
+    result('a'),
+    call('b', 'read', { file_path: 'p' }),
+    result('b'),
+  ]);
+  assert.equal(counts.successfulPathEdits, 1);
+  assert.equal(counts.immediateRereads, 1);
+});
+
+test('a move is counted separately even when its destination is read', () => {
+  const { counts } = sample([
+    call('a', 'edit', { file_path: 'from', op: 'move', to: 'to' }),
+    result('a'),
+    call('b', 'read', { file_path: 'to' }),
+    result('b'),
+  ]);
+  assert.equal(counts.successfulPathEdits ?? 0, 0);
+  assert.equal(counts.immediateRereads ?? 0, 0);
+  assert.equal(counts.successfulPathMoves, 1);
+});
+
+test('a delete is counted separately, with or without a failed read of the original', () => {
+  for (const next of [[], [call('b', 'read', { file_path: 'p' }), result('b', 'error')]]) {
+    const { counts } = sample([call('a', 'edit', { file_path: 'p', op: 'delete' }), result('a'), ...next]);
+    assert.deepEqual([counts.successfulPathEdits ?? 0, counts.immediateRereads ?? 0], [0, 0]);
+    assert.equal(counts.successfulPathDeletes, 1);
+  }
 });
 
 test('rereads match literal paths in ranged batches and legacy reads once per edit', () => {
@@ -357,6 +401,26 @@ test('distinct path edits in one response can both be reread in a single read', 
   ]);
   assert.equal(counts.successfulPathEdits, 2);
   assert.equal(counts.immediateRereads, 2);
+});
+
+test('rereads count per edit when multiple edits change the same path', () => {
+  for (const [kind, rereads] of [['normal', 2], ['error', 0]]) {
+    const { counts, byModel } = sample([
+      batch(
+        call('a', 'edit', { file_path: 'p', old_string: 'old first', new_string: 'new first' }),
+        call('b', 'edit', { file_path: 'p', old_string: 'old second', new_string: 'new second' })
+      ),
+      result('a'),
+      result('b'),
+      call('c', 'read', { file_path: 'p' }),
+      result('c', kind),
+    ]);
+    for (const [bucket, group] of [['aggregate', counts], [astra, byModel[astra]]]) {
+      const context = `${bucket} with ${kind} read`;
+      assert.equal(group.successfulPathEdits, 2, context);
+      assert.equal(group.immediateRereads ?? 0, rereads, context);
+    }
+  }
 });
 
 test('group by known leaf but require the same original provider and model for retries', () => {
