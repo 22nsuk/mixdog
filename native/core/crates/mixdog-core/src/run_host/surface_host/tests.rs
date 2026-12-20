@@ -920,7 +920,7 @@ mod unloading {
         .clone();
         header.extend(marks.as_object().expect("marks").clone());
         // The rules were composed for the thread as it stands.
-        let variant = rule_variant(&header, &clean(header.get("provider")), &clean(header.get("model")));
+        let variant = rule_variant(&header, &[], &clean(header.get("provider")), &clean(header.get("model")));
         if let Some(identity) = header.get_mut("promptIdentity").and_then(Value::as_object_mut) {
             identity.insert("ruleVariant".into(), variant);
             if readonly_session(&header_of_mode(&marks)) {
@@ -1379,6 +1379,39 @@ mod unloading {
         let current = store.0.lock().unwrap().clone();
         let (req, _) = host.rebuild_request(&thread, &current).await.unwrap();
         assert!(req.git_context);
+    }
+
+    /// An empty Lead started with a route-dependent tool switched off in the harness and switched on again before its first
+    /// message regains that tool with its rules, and stores the variant of the rules it holds: the next reconcile, with
+    /// nothing changed, keeps the prefix.
+    #[tokio::test]
+    async fn an_empty_lead_that_regains_a_rule_tool_takes_its_rules_with_its_definition() {
+        for (tool, provider, model, rule, key, off, on) in [
+            ("edit", "anthropic", "claude-opus-5-5", "Author files with `edit`.", "edit", Value::Null, json!("edit")),
+            ("explore", "anthropic", "claude-opus-5-5", "# Explore Scope", "explore", json!(false), json!(true)),
+            ("browser", "openai", "gpt-6.3-astra", "check the latest page state before retrying", "browser", json!(false), json!(true)),
+        ] {
+            let store = Arc::new(Store(Mutex::new(Header::new())));
+            let gates = ScriptedGates::new(GateSnapshot { harness: vec![tool.into()], ..GateSnapshot::default() });
+            let host = host_with_harness(store.clone(), Arc::new(RoutedRules), gates.clone(), vec![stub_tool("read"), stub_tool(tool)]);
+            let thread = ThreadId::from("t-regained");
+            let lead: Header = json!({ "toolMode": "lead", "callerDisallowedTools": [] }).as_object().cloned().unwrap();
+            let mut seeded = host.seed_imported(&thread, &lead).await.unwrap();
+            seeded.insert("provider".into(), json!(provider));
+            seeded.insert("model".into(), json!(model));
+            *store.0.lock().unwrap() = seeded;
+            let rules = |header: &Header| (prompt_text(header).contains(rule), header["promptIdentity"]["ruleVariant"][key].clone());
+            host.reconcile_empty(&thread).await.unwrap();
+            assert_eq!(rules(&store.0.lock().unwrap()), (false, off), "{tool}: switched off");
+
+            gates.set(GateSnapshot::default());
+            host.reconcile_empty(&thread).await.unwrap();
+            let regained = store.0.lock().unwrap().clone();
+            assert!(names(&regained, "tools").iter().chain(&names(&regained, "deferredToolCatalog")).any(|name| name == tool), "{tool}: restored");
+            assert_eq!(rules(&regained), (true, on), "{tool}: its rules come back with it");
+            host.reconcile_empty(&thread).await.unwrap();
+            assert_eq!(prefix(&store.0.lock().unwrap()), prefix(&regained), "{tool}: nothing changed, nothing rebuilt");
+        }
     }
 
     #[tokio::test]
