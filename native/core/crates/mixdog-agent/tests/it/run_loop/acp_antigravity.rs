@@ -216,6 +216,41 @@ fn acp_real_compactor(sender: Arc<AcpCountingSummarySender>, archive: Arc<AcpMem
     })
 }
 
+#[tokio::test]
+async fn explicit_compaction_leaves_a_handoff_but_no_context_notice_for_the_next_run() {
+    let sender = AcpCountingSummarySender::new(acp_valid_summary("- explicit handoff"));
+    let compactor = acp_real_compactor(sender, Arc::new(AcpMemoryArchive::new()), 500_000);
+    let messages = vec![AgentMessage::user("previous question"), AgentMessage::assistant("previous answer", Vec::new())];
+    let output = compactor
+        .compact(CompactRequest {
+            messages: &messages,
+            budget_tokens: 10_000,
+            trigger: CompactTrigger::Auto,
+            require_reduction: false,
+            reference_latest_attachments: false,
+            active_turn: false,
+            latest_user_prefix: "",
+            tail_reminder: None,
+            spent: None,
+        })
+        .await
+        .unwrap();
+    let mut history = output.messages;
+    assert!(history.iter().any(|m| m.text().contains("explicit handoff")));
+    assert!(history.iter().all(|m| !m.text().contains("[mixdog-runtime] Context")));
+    let provider = AcpByteCheckingProvider::new();
+    let mut h = Harness::with_adapter(provider.clone());
+    h.real_compactor = Some(compactor);
+    let mut cfg = config();
+    cfg.compact = Some(CompactSettings { context_window: Some(500_000), ..compact_settings() });
+    history.push(AgentMessage::user("continue"));
+    finish(h.run(cfg, vec![], history)).await;
+    let sent = provider.requests();
+    assert_eq!(sent.len(), 1);
+    assert!(wire_dump(&sent[0]).iter().any(|line| line.contains("explicit handoff")));
+    assert!(sent[0].messages.iter().all(|m| m.source != Some(MessageSource::TailReminder)));
+}
+
 // ---- Antigravity CLI (#599) reactive fresh-replay byte fit & no-progress across attempts ------------------
 
 #[tokio::test]
@@ -264,6 +299,7 @@ async fn acp_antigravity_reactive_overflow_compacts_multibyte_fresh_replay_to_fi
 
     let requests = provider.requests();
     assert_eq!(requests.len(), 2, "expected initial over-limit fresh refusal then compacted fit send");
+    assert_eq!(requests[1].messages.last().unwrap().source, Some(MessageSource::TailReminder));
     assert!(acp_wire_replay_bytes(&requests[0].messages) > PROMPT_TEXT_LIMIT);
     assert!(
         acp_wire_replay_bytes(&requests[1].messages) <= PROMPT_TEXT_LIMIT,

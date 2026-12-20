@@ -335,9 +335,7 @@ fn request_policy<'a>(provider: &'a dyn ProviderAdapter, model: &str, retry_529:
     std::borrow::Cow::Owned(policy)
 }
 
-/// The one assembly of a send's request: [`wire_request`] with the reminder `tail`'s rules give for `provider` and
-/// `model` (`provider` is the live route's when seated by a hop, `None` for the session's own; the reminder is also
-/// returned, the turn keeps its text). The loop's sends and the request snapshot both build their request here.
+/// A request snapshot uses the route's reminder without a live run's context reading.
 pub fn assemble_request(
     provider: Option<&str>,
     model: &str,
@@ -428,10 +426,8 @@ impl Run {
         let messages = self.with_image_choices(messages);
         // The tail reminder rides on this request only; the assistant turn it
         // produces keeps its text.
-        let (request, reminder) =
-            assemble_request(self.route_provider.as_deref(), &self.model, options, messages, self.env.tail.as_deref(), self.request_tools());
-        self.last_reminder = reminder;
-        request
+        self.last_reminder = self.pending_tail_reminder();
+        wire_request(&self.model, options, messages, self.last_reminder.as_deref(), self.request_tools())
     }
 
     /// `messages` as the session's image choices project them: an image the person chose to continue without is left out, a
@@ -1878,6 +1874,7 @@ impl Run {
             }
         }
         self.context = Default::default();
+        self.context_notice = Default::default();
         self.config.effort = switch.effort;
         self.config.text_only = switch.text_only;
         self.model = switch.model;

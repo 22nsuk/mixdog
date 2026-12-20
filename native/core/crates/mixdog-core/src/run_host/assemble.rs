@@ -1144,6 +1144,7 @@ impl HostRunParts {
     async fn turn_guards(&self, input: &AssembleInput<'_>, header: &Header, hidden: bool) -> Arc<dyn TurnGuards> {
         let todo_guards = Arc::new(
             TodoGuards::new(self.services.seams.todo_view(input.thread, header), hidden)
+                .todo_available(mixdog_core_session::session::session_options::has_todo_tool(header))
                 .delegated(super::compaction_world::is_agent_owner(header))
                 .with_saved(header.get("todoCheck")),
         );

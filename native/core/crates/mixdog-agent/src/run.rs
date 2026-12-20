@@ -573,6 +573,7 @@ pub struct Run {
     pub(crate) cache_break_keys: std::collections::HashSet<String>,
     /// The provider's last measured context footprint (`session.lastContextTokens`).
     pub(crate) context: crate::boundary::ContextReading,
+    pub(crate) context_notice: crate::boundary::ContextNotice,
     pub(crate) no_tool: NoToolState,
     pub(crate) carry: RunCarry,
     /// Shared repeat guards used by concurrent [`crate::handed::HandedCalls`] lanes so skip/record mutate under one lock.
@@ -747,6 +748,7 @@ impl Run {
             skill_updates_checked: false,
             unsaved: None,
             context,
+            context_notice: Default::default(),
             baseline: None,
             reanchored: false,
             last_request: None,
@@ -1083,6 +1085,7 @@ impl Run {
 
     /// Folds a completed send into the state: usage, baselines, budgets.
     fn settle_send(&mut self, response: &ModelResponse) -> Result<(), AgentError> {
+        self.context_notice.delivered();
         self.context_overflow_retry_used = false;
         self.reactive_overflow_error = None;
         self.model_notice_injected_this_iteration = false;

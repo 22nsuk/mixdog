@@ -462,7 +462,7 @@ async fn outside_compaction_guard_trips_on_no_progress_without_suppressing_remin
         *slot.borrow_mut() = Some(Arc::new(ScriptedHookProcesses::new([r#"{"decision":"block","reason":"keep going"}"#.to_owned(), "{}".to_owned()], None)));
     });
     let world = turn_world_full(scripted(&[]), Arc::new(NoMcp), Vec::new(), false, None, None, Arc::new(MockFileService::default()), false).await;
-    let (id, handle) = started_thread(&world, json!({ "provider": "outside", "model": "default" })).await;
+    let (id, handle) = started_thread(&world, json!({ "provider": "outside", "model": "default", "tools": [{ "name": "todo" }] })).await;
     write_stop_hook_config(world.workspace.path());
     *lock(&world.rig.todos.0) = TodoList {
         phases: vec![TodoPhase {

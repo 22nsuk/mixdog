@@ -287,6 +287,7 @@ async fn outside_turn_failed_compaction_keeps_agent_session_and_suppresses_same_
     let header = json!({
         "provider": "outside",
         "model": "default",
+        "tools": [{ "name": "todo" }],
         "contextWindow": 256_000,
         "compactBoundaryTokens": 256_000,
         "lastContextTokens": 256_000,
@@ -470,6 +471,7 @@ async fn outside_turn_compaction_ok_none_suppresses_same_turn_retries() {
     let header = json!({
         "provider": "outside",
         "model": "default",
+        "tools": [{ "name": "todo" }],
         "contextWindow": 256_000,
         "compactBoundaryTokens": 256_000,
         "lastContextTokens": 256_000,

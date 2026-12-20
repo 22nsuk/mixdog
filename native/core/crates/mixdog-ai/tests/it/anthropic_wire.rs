@@ -476,6 +476,50 @@ fn a_tail_reminder_is_a_turn_scoped_system_message_that_later_requests_replay_be
     assert_eq!(second["messages"][1], messages[1]);
 }
 
+#[test]
+fn context_notices_count_new_text_and_replay_separately() {
+    let measured = "[mixdog-runtime] Context last measured: 144000/200000 tokens (72%). Automatic compaction: trigger 180000 tokens.";
+    let compacted = "[mixdog-runtime] Context after compaction (estimated): 50000/200000 tokens (25%). Automatic compaction: trigger 180000 tokens.";
+    let mut proxy = caps_for(None);
+    proxy.base_url = "https://example.invalid".into();
+    for (codec, model, scoped) in
+        [(api(), "claude-sonnet-5-5", true), (api(), "claude-sonnet-4-6", false), (AnthropicCodec::new(Flavor::ApiKey, proxy), "claude-sonnet-5-5", false)]
+    {
+        let mut history = Vec::new();
+        let mut previous = Vec::new();
+        for fresh in [Some(measured), None, Some(compacted), None] {
+            history.push(text(Role::User, "question"));
+            let mut input = history.clone();
+            input.extend(fresh.map(reminder));
+            let sent = body(&codec, &request(model, input, Vec::new(), RequestOptions::default()));
+            let mut notices = Vec::new();
+            for message in sent["messages"].as_array().unwrap() {
+                for block in message["content"].as_array().into_iter().flatten() {
+                    if let Some(s) = block["text"].as_str().filter(|s| s.starts_with("[mixdog-runtime]")) {
+                        notices.push(s);
+                        if scoped {
+                            assert_eq!(message["role"], "system");
+                            assert_eq!(message["clear_at"], "next_user_message");
+                        } else {
+                            assert_eq!(message["role"], "user");
+                            assert!(message.get("clear_at").is_none());
+                        }
+                    }
+                }
+            }
+            let expected: Vec<_> = previous.iter().copied().chain(fresh).collect();
+            assert_eq!(sent.to_string().matches("[mixdog-runtime]").count(), expected.len());
+            assert_eq!(notices, expected);
+            let mut answer = text(Role::Assistant, "answer");
+            answer.turn_reminder = fresh.map(str::to_owned);
+            history.push(answer);
+            if scoped {
+                previous.extend(fresh);
+            }
+        }
+    }
+}
+
 // A frame the computer tool already sized
 
 #[test]

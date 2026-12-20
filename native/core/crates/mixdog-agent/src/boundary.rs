@@ -177,6 +177,45 @@ impl ContextReading {
     }
 }
 
+#[derive(Default)]
+pub(crate) struct ContextNotice {
+    delivered: u64,
+    pending: u64,
+    compacted: Option<u64>,
+}
+
+impl ContextNotice {
+    fn after_compaction(tokens: u64) -> Self {
+        Self { compacted: Some(tokens), ..Self::default() }
+    }
+
+    fn render(&mut self, reading: ContextReading, settings: &CompactSettings) -> Option<String> {
+        let policy = CompactPolicy::resolve(settings);
+        let window = positive(policy.as_ref().map(|p| p.boundary_tokens).or(settings.context_window))?;
+        let (used, source) = match self.compacted {
+            Some(n) => (n, "after compaction (estimated)"),
+            None if !reading.stale_after_compact => (reading.tokens?, "last measured"),
+            None => return None,
+        };
+        let pct = used.saturating_mul(100) / window;
+        self.pending = match pct {
+            85.. => 85,
+            70.. => 70,
+            _ => 0,
+        };
+        if self.compacted.is_none() && self.pending <= self.delivered {
+            return None;
+        }
+        let auto = policy.map_or_else(|| "off".to_owned(), |p| format!("trigger {} tokens", p.trigger_tokens));
+        Some(format!("[mixdog-runtime] Context {source}: {used}/{window} tokens ({pct}%). Automatic compaction: {auto}."))
+    }
+
+    pub(crate) fn delivered(&mut self) {
+        self.delivered = self.delivered.max(self.pending);
+        self.compacted = None;
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct CompactPolicy {
     pub boundary_tokens: u64,
@@ -426,8 +465,20 @@ impl Run {
         self.prepared_transcript = Some(key);
     }
 
-    fn pending_tail_reminder(&self) -> Option<String> {
-        self.env.tail.as_deref().and_then(|tail| tail.route_text(self.route_provider.as_deref(), &self.model))
+    pub(crate) fn pending_tail_reminder(&mut self) -> Option<String> {
+        let notice = self.config.compact.as_ref().and_then(|settings| self.context_notice.render(self.context, settings));
+        self.request_tail(notice)
+    }
+
+    fn request_tail(&self, notice: Option<String>) -> Option<String> {
+        let ordinary = self.env.tail.as_deref().and_then(|tail| tail.route_text(self.route_provider.as_deref(), &self.model));
+        if self.config.hidden_agent || self.compaction_guard.is_stopped() {
+            return ordinary;
+        }
+        match (ordinary, notice) {
+            (Some(text), Some(notice)) => Some(format!("{text}\n{notice}")),
+            (ordinary, notice) => ordinary.or(notice),
+        }
     }
 
     async fn compactor_reduces(&mut self, compactor: &dyn Compactor, budget_tokens: u64, trigger: CompactTrigger, tail_reminder: Option<&str>) -> bool {
@@ -777,7 +828,10 @@ impl Run {
         let handoff_source = if output.summarized() { "session-local" } else { "rules" };
         let changed = output.messages != self.messages;
         if changed && let Some(limit) = acp_limit {
-            let bytes = projected_fresh_replay_bytes(&output.messages, tail_reminder);
+            // A changed history replaces any pre-pass reading with the estimate on the very first fresh replay.
+            let estimate = policy.estimate_with_reserve(compactor.estimate_tokens(&output.messages));
+            let notice = self.config.compact.as_ref().and_then(|settings| ContextNotice::after_compaction(estimate).render(self.context, settings));
+            let bytes = projected_fresh_replay_bytes(&output.messages, self.request_tail(notice).as_deref());
             if bytes > limit {
                 let message = format!(
                     "Antigravity CLI fresh replay requires {bytes} bytes (limit {limit}) with the active request reminder; refusing to commit an over-limit compaction."
@@ -801,6 +855,9 @@ impl Run {
         // baseline died with the old transcript).
         self.prepare_compactor(compactor.as_ref()).await;
         let after_tokens = policy.estimate_with_reserve(compactor.estimate_tokens(&self.messages));
+        if changed {
+            self.context_notice = ContextNotice::after_compaction(after_tokens);
+        }
         let status = if changed { CompactStatus::Compacted } else { CompactStatus::NoChange };
         if counts_against_guard {
             self.compaction_guard.record_compaction();
@@ -1050,6 +1107,7 @@ impl Run {
         self.provider_state = None;
         self.provider_state_changed = true;
         self.context.stale_after_compact = true;
+        self.context_notice = ContextNotice::default();
         // `invalidateProviderContextBaseline` drops the session's unanchored mark with its reading.
         self.reanchored = true;
         // Receipts point at tool results compaction just removed from context.
@@ -1087,6 +1145,29 @@ impl Run {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pressure_notices_are_sparse_and_recover_after_compaction() {
+        let settings = settings(1_000);
+        let mut meter = ContextNotice::default();
+        let read = |n| ContextReading { tokens: Some(n), stale_after_compact: false };
+        assert!(meter.render(read(850), &CompactSettings::default()).is_none());
+        assert!(meter.render(read(699), &settings).is_none());
+        let first = meter.render(read(700), &settings).unwrap();
+        assert!(first.contains("70%"));
+        assert_eq!(meter.render(read(700), &settings).unwrap(), first);
+        meter.delivered();
+        assert!(meter.render(read(849), &settings).is_none());
+        assert!(meter.render(read(850), &settings).unwrap().contains("85%"));
+        meter.delivered();
+        assert!(meter.render(read(990), &settings).is_none());
+        meter = ContextNotice::after_compaction(315);
+        let stale = ContextReading { tokens: Some(910), stale_after_compact: true };
+        assert!(meter.render(stale, &settings).unwrap().contains("estimated): 315/1000"));
+        meter.delivered();
+        assert!(meter.render(stale, &settings).is_none());
+        assert!(meter.render(read(701), &settings).is_some());
+    }
 
     /// The run's own reading and the baseline its pressure grows from are the context's size, never a turn's sum: a
     /// batch of a turn reads the occupancy the provider measured, the batch that ends the turn reads it too whatever

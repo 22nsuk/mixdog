@@ -80,6 +80,7 @@ fn automatic_without_activity(detail: &Value, goal: Option<&Goal>) -> bool {
 pub struct ContinuationInput {
     pub awaiting_work: bool,
     pub todo: String,
+    pub todo_available: bool,
 }
 
 /// The answer of `continuation`: whether an idle session should start a Goal turn.
@@ -229,7 +230,7 @@ impl GoalRuntime {
         }
         let include_rules = mem.continuation_tier.as_deref() != Some(goal_id.as_str());
         mem.continuation_tier = Some(goal_id);
-        let prompt = continuation_prompt(active, include_rules, &input.todo);
+        let prompt = continuation_prompt(active, include_rules, &input.todo, input.todo_available);
         drop(mem);
         Ok(Continuation { run: true, reason: "idle".into(), goal, prompt: Some(prompt) })
     }

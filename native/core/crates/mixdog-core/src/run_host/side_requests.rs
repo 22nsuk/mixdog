@@ -332,7 +332,13 @@ mod tests {
         let saved = side.store.saved_request(&thread).unwrap();
         assert!(saved.settled);
         assert!(saved.prompt_tokens > 0);
-        let route = SummaryRoute {
+        let response = side.store.fork_sender(&thread).send(&mock_route()).await.unwrap();
+        assert_eq!(response.text, "the summary");
+        assert!(!response.tool_call);
+    }
+
+    fn mock_route() -> SummaryRoute {
+        SummaryRoute {
             step: RouteStep::Session,
             provider_name: "mock".into(),
             model: "mock-model".into(),
@@ -342,10 +348,27 @@ mod tests {
             fast: false,
             effort: None,
             sender: Arc::new(Quiet),
-        };
-        let response = side.store.fork_sender(&thread).send(&route).await.unwrap();
-        assert_eq!(response.text, "the summary");
-        assert!(!response.tool_call);
+        }
+    }
+
+    #[tokio::test]
+    async fn replacing_the_saved_request_leaves_the_foreground_fork_unsent_but_prep_owns_its_slot() {
+        let dir = tempfile::tempdir().unwrap();
+        let side = side(dir.path()).await;
+        let thread = ThreadId::from("t");
+        let old = Arc::new(MockProvider::new([MockAttempt::Body(b"t:old summary\ndone\n".to_vec())]));
+        let new = Arc::new(MockProvider::new([MockAttempt::Body(b"t:new summary\ndone\n".to_vec())]));
+        side.tap(run(old.clone(), false)).begin(&request("first")).settle(&reply("one"));
+        let (_, foreground) = side.store.compaction_fork(&thread).unwrap();
+        let (_, prep) = side.store.prep_fork(&thread).unwrap();
+        side.tap(run(new.clone(), false)).begin(&request("second")).settle(&reply("two"));
+
+        let route = mock_route();
+        assert!(matches!(foreground.send(&route).await, Err(SummaryFailure::NotSent)));
+        assert_eq!((old.attempts.load(Ordering::Relaxed), new.attempts.load(Ordering::Relaxed)), (0, 0));
+        assert_eq!(prep.send(&route).await.unwrap().text, "old summary");
+        let (_, current) = side.store.compaction_fork(&thread).unwrap();
+        assert_eq!(current.send(&route).await.unwrap().text, "new summary");
     }
 
     #[tokio::test]

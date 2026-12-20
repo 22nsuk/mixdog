@@ -7,6 +7,7 @@ mod zone_names;
 use mixdog_core_prompt::prompt::notice;
 use mixdog_core_session::session::prompt_notice::Revisions;
 use mixdog_core_session::session::reminders;
+use mixdog_core_session::session::session_options::has_todo_tool;
 use mixdog_core_session::session::thread_switches::mode_notice_text;
 use mixdog_store::schema::record::Header;
 use serde_json::Value;
@@ -16,9 +17,6 @@ pub use self::listing::AgentEntry;
 pub use self::listing::agent_list_entries;
 pub use self::retained::is_retained;
 pub use self::retained::resubmit;
-
-/// The name of the todo tool (`TODO_TOOL.name`).
-const TODO_TOOL: &str = "todo";
 
 /// What the turn's reminders are read from.
 pub struct Facts<'a> {
@@ -62,10 +60,20 @@ pub fn carried_mode(header: &Header) -> Option<String> {
 /// `todoStartReminder(session)` of a genuine prompt: a delegated agent's brief with no open list asks for one.
 fn todo_start(header: &Header, hidden_agent: bool) -> Option<String> {
     let delegated = mixdog_store::agent_mode::is_agent_owner(header);
-    let has_todo_tool =
-        header.get("tools").and_then(Value::as_array).is_some_and(|tools| tools.iter().any(|tool| tool.get("name").and_then(Value::as_str) == Some(TODO_TOOL)));
     let open = mixdog_core_ports::ports::todo_list::list_of(header).open_items().len();
-    mixdog_core_run::run_host::guards::todo_start_reminder(delegated, hidden_agent, has_todo_tool, open)
+    mixdog_core_run::run_host::guards::todo_start_reminder(delegated, hidden_agent, has_todo_tool(header), open)
+}
+
+#[test]
+fn a_delegated_brief_can_nudge_a_loadable_todo_but_not_a_denied_one() {
+    use serde_json::json;
+    for key in ["tools", "deferredToolCatalog", "deferredLateToolCatalog"] {
+        let mut header = json!({"owner":" Agent ", "toolSpec":"full", "tools":[{"name":"load_tool"}]}).as_object().unwrap().clone();
+        header.insert(key.into(), json!([{"name":"todo"}]));
+        assert!(todo_start(&header, false).is_some(), "{key}");
+        header.insert("disallowedTools".into(), json!(["todo"]));
+        assert!(todo_start(&header, false).is_none(), "{key}");
+    }
 }
 
 impl Reminders {

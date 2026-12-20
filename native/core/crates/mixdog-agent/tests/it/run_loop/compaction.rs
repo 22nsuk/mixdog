@@ -155,6 +155,9 @@ async fn a_compaction_that_replaces_the_transcript_starts_a_new_read_epoch_and_o
     }
 }
 
+const AFTER_TWO: &str = "User:[mixdog-runtime] Context after compaction (estimated): 200/1000 tokens (20%). Automatic compaction: trigger 1000 tokens.";
+const AFTER_THREE: &str = "User:[mixdog-runtime] Context after compaction (estimated): 300/1000 tokens (30%). Automatic compaction: trigger 1000 tokens.";
+
 #[tokio::test]
 async fn compaction_runs_at_the_request_boundary_and_resets_the_epoch() {
     let mut h = Harness::new(vec![turn(vec![text("ok"), done(StopReason::EndTurn)])]);
@@ -167,7 +170,7 @@ async fn compaction_runs_at_the_request_boundary_and_resets_the_epoch() {
     let output = finish(h.run(cfg, vec![], messages)).await;
     let compactor = h.compactor.as_ref().unwrap();
     assert_eq!(*compactor.requests.lock().unwrap(), [(11, CompactTrigger::Auto)]);
-    assert_eq!(wire_dump(&h.provider.requests()[0]), ["User:[summary]", "User:latest"]);
+    assert_eq!(wire_dump(&h.provider.requests()[0]), ["User:[summary]", "User:latest", AFTER_TWO]);
     assert_eq!(output.iterations, 1);
     // The sink is told what the pass took out, as the compactor reported it (10 of 11 left).
     let replaced = h.sink.replaced.lock().unwrap();
@@ -192,7 +195,7 @@ async fn compaction_runs_at_the_request_boundary_and_resets_the_epoch() {
 /// A summary written in the background is swapped in at the trigger with no summary pass of its own; the compaction shows
 /// its record only, no notice of where the summary came from.
 #[tokio::test]
-async fn a_swapped_in_background_summary_compacts_without_a_notice() {
+async fn a_swapped_in_background_summary_has_a_request_tail_but_no_transcript_notice() {
     let mut h = Harness::new(vec![turn(vec![text("ok"), done(StopReason::EndTurn)])]);
     let messages = eleven_messages();
     let prep = Arc::new(mixdog_agent::compact::prep::SummaryPrep::new());
@@ -203,9 +206,10 @@ async fn a_swapped_in_background_summary_compacts_without_a_notice() {
     h.compactor = Some(Arc::new(Compactor100 { prep: Some(prep), ..Default::default() }));
     let mut cfg = config();
     cfg.compact = Some(CompactSettings { precompute: true, ..compact_settings() });
-    finish(h.run(cfg, vec![], messages)).await;
+    let output = finish(h.run(cfg, vec![], messages)).await;
     assert!(h.compactor.as_ref().unwrap().requests.lock().unwrap().is_empty(), "the swap writes no summary of its own");
-    assert_eq!(wire_dump(&h.provider.requests()[0]), ["User:HELD SUMMARY", "User:latest"]);
+    assert_eq!(output.transcript.iter().map(AgentMessage::text).collect::<Vec<_>>(), ["HELD SUMMARY", "latest"]);
+    assert_eq!(wire_dump(&h.provider.requests()[0]), ["User:HELD SUMMARY", "User:latest", AFTER_TWO]);
     assert_eq!(compact_marker(&h).iter().map(|c| c.status).collect::<Vec<_>>(), [CompactStatus::Compacted]);
     let notices: Vec<_> = h.observer.events().into_iter().filter(|e| matches!(e, RunEvent::Stage(Stage::Notice { .. } | Stage::CodedNotice { .. }))).collect();
     assert!(notices.is_empty(), "{notices:?}");
@@ -245,7 +249,41 @@ async fn the_compacting_stage_shows_while_the_pass_waits_on_a_background_summary
     };
     let (_, shown) = tokio::join!(finish(h.run(cfg, vec![], messages)), shown_while_writing);
     assert!(shown, "the compacting stage is shown before the background summary is written");
-    assert_eq!(wire_dump(&h.provider.requests()[0]), ["User:HELD SUMMARY", "User:latest"]);
+    assert_eq!(wire_dump(&h.provider.requests()[0]), ["User:HELD SUMMARY", "User:latest", AFTER_TWO]);
+}
+
+#[tokio::test]
+async fn the_estimate_survives_retry_until_a_recovered_tool_turn_answers() {
+    let mut h = Harness::new(vec![
+        Attempt::Reject(ProviderError::new(ErrorKind::Transient, DeliveryState::NotSent)),
+        turn(vec![call("c1", "echo", json!({})), Step::Fail(truncated())]),
+        turn(vec![text("done"), done(StopReason::EndTurn)]),
+    ]);
+    h.compactor = Some(Arc::new(Compactor100::default()));
+    let mut cfg = config();
+    cfg.compact = Some(compact_settings());
+    finish(h.run(cfg, vec![Echo::tool()], eleven_messages())).await;
+    let requests = h.provider.requests();
+    assert_eq!(requests.len(), 3);
+    for sent in &requests[..2] {
+        assert_eq!(wire_dump(sent), ["User:[summary]", "User:latest", AFTER_TWO]);
+    }
+    assert!(!wire_dump(&requests[2]).iter().any(|s| s.contains("Context after compaction")));
+}
+
+#[tokio::test]
+async fn hidden_or_stopped_runs_omit_the_estimate_even_when_history_changed() {
+    for hidden in [false, true] {
+        let mut h = Harness::new(vec![turn(vec![text("ok"), done(StopReason::EndTurn)])]);
+        h.compactor = Some(Arc::new(Compactor100::default()));
+        let mut cfg = config();
+        cfg.hidden_agent = hidden;
+        cfg.compact = Some(compact_settings());
+        let run = h.run(cfg, vec![], eleven_messages());
+        finish(if hidden { run } else { run.with_compaction_limit(1) }).await;
+        assert_eq!(compact_marker(&h)[0].status, CompactStatus::Compacted);
+        assert!(h.provider.requests()[0].messages.iter().all(|m| m.source != Some(MessageSource::TailReminder)));
+    }
 }
 
 #[tokio::test]
@@ -391,7 +429,7 @@ async fn a_runs_first_send_is_priced_from_the_sessions_provider_reading() {
     let events = compact_marker(&h);
     assert_eq!(events.len(), 1);
     assert_eq!((events[0].status, events[0].pressure_tokens), (CompactStatus::Compacted, 1_050));
-    assert_eq!(wire_dump(&h.provider.requests()[0]), ["User:[summary]", "User:c"]);
+    assert_eq!(wire_dump(&h.provider.requests()[0]), ["User:[summary]", "User:c", AFTER_TWO]);
 }
 
 /// Once a send of the run measured the transcript, the run's own reading prices the next send (600 measured, plus the
@@ -475,7 +513,7 @@ async fn a_send_the_run_measured_lifts_the_unanchored_mark() {
     let requests = h.provider.requests();
     assert_eq!(requests[0].messages.len(), 11, "the mark holds the first send");
     assert_eq!(*h.compactor.as_ref().unwrap().requests.lock().unwrap(), [(14, CompactTrigger::Auto)]);
-    assert_eq!(wire_dump(&requests[1]), ["User:[summary]", "User:referenced"]);
+    assert_eq!(wire_dump(&requests[1]), ["User:[summary]", "User:referenced", AFTER_TWO]);
 }
 
 #[tokio::test]
@@ -547,7 +585,8 @@ async fn a_context_overflow_compacts_reactively_and_replays_once() {
     assert_eq!(output.response.content, "ok");
     let compactor = h.compactor.as_ref().unwrap();
     assert_eq!(*compactor.requests.lock().unwrap(), [(3, CompactTrigger::Reactive)]);
-    assert_eq!(wire_dump(&h.provider.requests()[1]), ["User:[summary]", "User:c"]);
+    let notice = "User:[mixdog-runtime] Context after compaction (estimated): 200/100000 tokens (0%). Automatic compaction: trigger 100000 tokens.";
+    assert_eq!(wire_dump(&h.provider.requests()[1]), ["User:[summary]", "User:c", notice]);
 }
 
 #[tokio::test]
@@ -720,7 +759,7 @@ async fn the_exposure_migration_runs_at_every_request_boundary() {
 
 /// The prompt fold a compaction owes lands in the request that follows the compaction, which writes the conversation anew
 /// anyway: that request carries the rebuilt system text with the compacted history, the fold is asked for once, and the
-/// turn's next request keeps every message the folded one sent.
+/// turn's next request keeps the folded history without the one-shot tail.
 #[tokio::test]
 async fn a_compactions_prompt_fold_lands_in_the_request_that_follows_it() {
     let mut h = Harness::new(vec![turn(vec![call("c1", "echo", json!({})), done(StopReason::ToolUse)]), turn(vec![text("done"), done(StopReason::EndTurn)])]);
@@ -736,9 +775,11 @@ async fn a_compactions_prompt_fold_lands_in_the_request_that_follows_it() {
     assert_eq!(folds.folds(), 1, "one fold, with the compaction");
     let sent = h.provider.requests();
     assert_eq!(sent.len(), 2);
-    assert_eq!(wire_dump(&sent[0]), ["System:folded rules 1", "User:[summary]", "User:latest"], "the compacted history goes out under the folded prompt");
+    assert_eq!(wire_dump(&sent[0]), ["System:folded rules 1", "User:[summary]", "User:latest", AFTER_THREE]);
     let (first, second) = (wire_dump(&sent[0]), wire_dump(&sent[1]));
-    assert_eq!(second[..first.len()], first[..], "the next request keeps what the folded one sent");
+    let history = &first[..first.len() - 1];
+    assert_eq!(second[..history.len()], history[..], "the next request keeps what the folded one sent");
+    assert!(!second.iter().any(|entry| entry.contains("[mixdog-runtime] Context after compaction")));
 }
 
 /// A run with no compaction asks for no fold: a prompt is never rebuilt under a cache the turn holds.
@@ -794,7 +835,7 @@ async fn a_compaction_the_store_did_not_take_is_not_folded() {
     finish(h.run(cfg, vec![Echo::tool()], messages)).await;
     assert_eq!(compact_marker(&h).len(), 1);
     assert_eq!(folds.folds(), 0, "no fold is asked for on a history the store does not hold");
-    assert_eq!(wire_dump(&h.provider.requests()[0]), ["System:old rules", "User:[summary]", "User:latest"]);
+    assert_eq!(wire_dump(&h.provider.requests()[0]), ["System:old rules", "User:[summary]", "User:latest", AFTER_THREE]);
 }
 
 /// A stale request reloads a history compacted elsewhere, inside the send loop. The request that follows carries that
@@ -807,6 +848,7 @@ async fn a_reloaded_history_is_sent_folded_with_the_thinking_of_its_appended_row
     let folds = Arc::new(FoldMcp::default());
     h.mcp = Some(folds.clone());
     let mut config = config();
+    config.compact = Some(CompactSettings { last_context_tokens: Some(850), ..compact_settings() });
     config.options.tail_gate = Some(TailGateHandle(Arc::new(NoBook)));
     config.options.tail_generation = Some(1);
     config.history = Some(Arc::new(AppendedSince));
@@ -814,12 +856,29 @@ async fn a_reloaded_history_is_sent_folded_with_the_thinking_of_its_appended_row
     assert_eq!(folds.folds(), 1, "one fold, with the reloaded history");
     let sent = h.provider.requests();
     assert_eq!(wire_dump(&sent[0])[0], "System:old rules");
+    assert!(wire_dump(&sent[0]).last().unwrap().contains("Context last measured: 850/1000"));
     assert_eq!(wire_dump(&sent[1]), ["System:folded rules 1", "User:compacted: go", "Assistant:step", "User:more"]);
     assert!(sent[1].messages.iter().all(|message| message.thinking_blocks.is_none()), "no thinking signed over the history that left");
     let replaced = h.sink.replaced.lock().unwrap();
     assert_eq!(replaced.len(), 1, "the unbound rows are stored");
     assert!(!replaced[0].1.compaction, "as a silent rewrite: the compaction is the other actor's");
     assert!(replaced[0].0.iter().all(|message| message.message.thinking_blocks.is_none()));
+}
+
+#[tokio::test]
+async fn a_stale_rewrite_retires_the_unanswered_estimate_too() {
+    use mixdog_core_api::domain::cache_tail::{TailGateHandle, TailRefusal};
+    let mut h = Harness::new(vec![Attempt::Reject(ProviderError::tail_refused(TailRefusal::Stale)), turn(vec![text("ok"), done(StopReason::EndTurn)])]);
+    h.compactor = Some(Arc::new(Compactor100::default()));
+    let mut cfg = config();
+    cfg.compact = Some(compact_settings());
+    cfg.options.tail_gate = Some(TailGateHandle(Arc::new(OwnsRewrite)));
+    cfg.options.tail_generation = Some(1);
+    cfg.history = Some(Arc::new(AppendedSince));
+    finish(h.run(cfg, vec![], eleven_messages())).await;
+    let sent = h.provider.requests();
+    assert_eq!(wire_dump(&sent[0]).last().unwrap(), AFTER_TWO);
+    assert_eq!(wire_dump(&sent[1]), ["User:compacted: go", "Assistant:step", "User:more"]);
 }
 
 /// The rewrite of an expired history is made inside the send loop for a delegated agent session: its fold lands in the
