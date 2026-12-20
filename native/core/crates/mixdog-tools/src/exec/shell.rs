@@ -245,6 +245,19 @@ impl ForeignShellTool {
         vec![tool("bash", &[], true), tool("run", &["runcommand", "terminal", "run_terminal_cmd"], false)]
     }
 
+    /// Hooks, approval cards and execution must all see the same command. Leave conflicts for the adapter to refuse.
+    pub(crate) fn normalize_command(tool: &dyn Tool, args: &mut JsonValue) {
+        let spec = tool.spec();
+        if !spec.public
+            && matches!(spec.name.as_str(), "bash" | "run")
+            && let Some(fields) = args.as_object_mut()
+            && (!fields.contains_key("command") || fields.get("command") == fields.get("cmd"))
+            && let Some(cmd) = fields.shift_remove("cmd")
+        {
+            fields.insert("command".into(), cmd);
+        }
+    }
+
     /// The refusal of a call that is not a command: worded by the name the model called, as Node's fallback is.
     fn refusal(&self, ctx: &ToolContext) -> String {
         crate::foreign::refusal(ctx.options.called_as.as_deref().unwrap_or(&self.spec.name))
@@ -258,19 +271,40 @@ impl Tool for ForeignShellTool {
     }
 
     fn bot_outbound_kind(&self, args: &JsonValue) -> Option<ActionKind> {
-        self.shell.bot_outbound_kind(args)
+        self.shell.bot_outbound_kind(args).or_else(|| args.get("cmd").and_then(JsonValue::as_str).and_then(super::guard::gh_outbound_kind))
     }
 
-    /// `adaptBash`: only the command is required; the other CLI's own extras (a description, a timeout in its unit) are
-    /// dropped, but `workdir` reaches the shell's guard so it is refused rather than silently running in the session directory.
-    async fn call(&self, ctx: &ToolContext, args: JsonValue) -> ToolOutcome {
-        let given = match args {
-            JsonValue::Object(given) if given.get("command").and_then(JsonValue::as_str).is_some_and(|command| !command.is_empty()) => given,
-            _ => return Err(failed(ToolErrorCode::InvalidArgs { field: "command".into(), reason: "required".into() }, self.refusal(ctx))),
+    /// `adaptBash`: only the command is required and a description is dropped. `workdir` reaches the shell's guard so it is
+    /// refused rather than silently running in the session directory; any other key `shell` does not take is refused here.
+    async fn call(&self, ctx: &ToolContext, mut args: JsonValue) -> ToolOutcome {
+        Self::normalize_command(self, &mut args);
+        let missing = || failed(ToolErrorCode::InvalidArgs { field: "command".into(), reason: "required".into() }, self.refusal(ctx));
+        let JsonValue::Object(mut given) = args else { return Err(missing()) };
+        let invalid = |key: &str, reason: &str| {
+            failed(
+                ToolErrorCode::InvalidArgs { field: key.into(), reason: reason.into() },
+                format!("Error: invalid shell argument {key:?}. {reason} The command was not started."),
+            )
         };
-        let kept: serde_json::Map<String, JsonValue> =
-            given.into_iter().filter(|(key, _)| matches!(key.as_str(), "command" | "cwd" | "workdir" | "timeout_ms" | "wait_ms" | "background")).collect();
-        self.shell.call_as(ctx, JsonValue::Object(kept), self.posix).await
+        given.shift_remove("description");
+        if given.contains_key("cmd") {
+            return Err(invalid("cmd", "Conflicting command and cmd. Pass only command."));
+        }
+        if !given.get("command").and_then(JsonValue::as_str).is_some_and(|command| !command.is_empty()) {
+            return Err(missing());
+        }
+        if let Some(key) = given.keys().find(|key| !matches!(key.as_str(), "command" | "cwd" | "workdir" | "timeout_ms" | "wait_ms" | "background")) {
+            return Err(invalid(
+                key,
+                "Use command, cwd, timeout_ms (hard limit in milliseconds), wait_ms (milliseconds before backgrounding) or background (boolean).",
+            ));
+        }
+        self.shell.call_as(ctx, JsonValue::Object(given), self.posix).await.map_err(|mut error| {
+            if matches!(error.code, ToolErrorCode::InvalidArgs { .. }) {
+                error.message_for_model.push_str(" The command was not started.");
+            }
+            error
+        })
     }
 }
 
@@ -888,14 +922,16 @@ fn render_foreground_result(
                     marker.push_str(if has_stdout { "\n[note: stderr non-empty; shown after stdout]" } else { "\n[note: stderr non-empty]" });
                 }
             }
-            Ok(text_output(compose(marker, false, code != 0 && benign.is_none())))
+            let mut output = text_output(compose(marker, false, code != 0 && benign.is_none()));
+            output.meta = Some(serde_json::json!({"code": "shell_exit", "exitCode": code}));
+            Ok(output)
         }
     }
 }
 
 /// The result of a command that outlived the hold (`renderBackgroundedResult`).
 #[allow(clippy::result_large_err, reason = "Preserve the canonical structured ToolError and ToolOutcome contract without per-error boxing.")]
-fn backgrounded(job: &Job, command: &str, guard_note: &str, message: &str) -> ToolOutcome {
+fn backgrounded(job: &Job, command: &str, guard_note: &str, message: &str, code: &str) -> ToolOutcome {
     let block = job.render(true, None);
     let partial = job.read_output(ReadOptions { digest: true, initial: true, ..ReadOptions::default() });
     let mut lines = Vec::new();
@@ -907,7 +943,9 @@ fn backgrounded(job: &Job, command: &str, guard_note: &str, message: &str) -> To
     if !partial.is_empty() {
         lines.push(format!("\n{partial}"));
     }
-    Ok(text_output(prepend_warning(command, lines.join("\n"))))
+    let mut output = text_output(prepend_warning(command, lines.join("\n")));
+    output.meta = Some(serde_json::json!({"code": code}));
+    Ok(output)
 }
 
 #[async_trait]
@@ -966,6 +1004,7 @@ mod tests {
             let mut output = ForegroundOutput { payload: "(no output)".into(), ..ForegroundOutput::default() };
             output.recheck_exit(|| Some(ProcessExit { status: ExitStatus::Code(1), killed: None }), || benign_exit_one(command, 1, false, stderr, false));
             let result = render_foreground_result(output, command, "", 0, &cancel, None).unwrap();
+            assert_eq!(result.meta, Some(serde_json::json!({"code": "shell_exit", "exitCode": 1})));
             assert!(matches!(result.parts.as_slice(), [ToolPart::Text(text)] if text == expected), "{stderr:?}");
         }
     }
@@ -1493,10 +1532,10 @@ async fn queue_saturated(
         }),
     ));
     let queued_msg = format!(
-        "shell admission wait exceeded {sat_ms}ms; queued as background task [task_id: {}] that starts when an execution slot frees. Completion arrives automatically as a notification that starts your next turn; do not poll it with task read.",
+        "shell admission wait exceeded {sat_ms}ms; queued as background task [task_id: {}] that starts when an execution slot frees. The task start time records queue entry. Command execution is unconfirmed. Session shutdown or cancellation may stop it. Completion arrives automatically as a notification that starts your next turn; do not poll it with task read.",
         job.id
     );
-    backgrounded(&job, &command, guard_note, &queued_msg)
+    backgrounded(&job, &command, guard_note, &queued_msg, "shell_queued")
 }
 
 async fn discard(runtime: &ExecRuntime, unused: impl IntoIterator<Item = PathBuf>) {
@@ -1949,15 +1988,7 @@ async fn start_command(runtime: &Arc<ExecRuntime>, ctx: &ToolContext, plan: RunP
         time_limit: (time_limit > 0).then(|| Duration::from_millis(time_limit)),
         no_child_processes: false,
     };
-    // A PowerShell script runs in the parked warm standby when it matches (`takeStandby`, `shell-run-spawn.mjs`),
-    // fed what the hand-off sets first; any miss spawns.
     let fresh = request.handle.clone();
-    let standby = match (&fed_script, &request.command) {
-        (Some(_), CommandSpec::Shell { shell: Some(program), .. }) if runtime.config.warm_standby => {
-            runtime.standby.take(&ctx.processes, program, &request.env)
-        }
-        _ => None,
-    };
     let hand_off = super::standby::hand_off_prelude(&request.env, &request.cwd.as_path().to_string_lossy());
     let start_limit = Some(spawn_limit(time_limit, background_limit, ctx.options.answer_by));
     let prov_store = runtime.provenance();
@@ -1976,6 +2007,15 @@ async fn start_command(runtime: &Arc<ExecRuntime>, ctx: &ToolContext, plan: RunP
             discard(runtime, hoist_path.into_iter().chain(tee_path)).await;
             return Err(admit_error_outcome(error));
         }
+    };
+    // Taken only after admission, which can fail or be dropped while it waits: until then the standby stays parked under
+    // its idle timer. A PowerShell script runs in the parked warm standby when it matches (`takeStandby`,
+    // `shell-run-spawn.mjs`), fed what the hand-off sets first; any miss spawns.
+    let standby = match (&fed_script, &request.command) {
+        (Some(_), CommandSpec::Shell { shell: Some(program), .. }) if runtime.config.warm_standby => {
+            runtime.standby.take(&ctx.processes, program, &request.env)
+        }
+        _ => None,
     };
     let started = runtime
         .start(
@@ -2095,11 +2135,16 @@ impl StartedCommand<'_> {
             // Promoting to the background releases the foreground shell slot immediately so running
             // background jobs never count toward the concurrency limit.
             drop(lease);
-            if self.background_limit > 0 {
+            let lifetime = if self.background_limit > 0 {
                 let remaining = job.remaining_time_limit_ms(promoted);
                 // The process may exit between detach and arming the limit.
-                let _ = ctx.processes.arm_time_limit(&job.handle, Duration::from_millis(remaining));
-            }
+                let armed = ctx.processes.arm_time_limit(&job.handle, Duration::from_millis(remaining)).is_ok();
+                if armed { format!(" Background limit at promotion: {remaining}ms.") } else { String::new() }
+            } else if self.time_limit > 0 {
+                format!(" Process timeout: {}ms.", self.time_limit)
+            } else {
+                String::new()
+            };
             runtime.promote(&job.id);
             if env(mixdog_spawn::priority::BG_PRIORITY_ENV).as_deref() != Some("0") {
                 let _ = ctx.processes.lower_priority(&job.handle);
@@ -2108,7 +2153,11 @@ impl StartedCommand<'_> {
             if let Some(tee) = self.tee_path.clone() {
                 runtime.remove_when_settled(job, tee).await;
             }
-            backgrounded(job, &self.command, &self.guard_note, &background_message(reason, runtime.now_ms().saturating_sub(job.started_ms)))
+            let message = format!(
+                "{}\nSession-managed command; shutdown or cancellation may stop it.{lifetime} Backgrounding does not confirm readiness or persistence.",
+                background_message(reason, runtime.now_ms().saturating_sub(job.started_ms))
+            );
+            backgrounded(job, &self.command, &self.guard_note, &message, "shell_background")
         } else {
             drop(lease);
             runtime.release(job);

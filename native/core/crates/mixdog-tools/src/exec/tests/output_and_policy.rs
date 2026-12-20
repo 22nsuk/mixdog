@@ -24,6 +24,16 @@ async fn a_search_that_found_nothing_is_marked_no_match() {
     assert_eq!(text, "[exit code: 1]\n[outcome: no-match]\n\n(no output)");
 }
 
+/// A command that exits within its call, failed or not, gives its exit code in the result's metadata.
+#[tokio::test]
+async fn a_foreground_exit_carries_its_code_in_the_metadata() {
+    let rig = rig();
+    for (call, command, code) in [("c1", "echo hi", 0), ("c2", "fail", 3)] {
+        let out = rig.shell.call(&ctx(&rig, call), serde_json::json!({"command": command})).await.unwrap();
+        assert_eq!(out.meta, Some(serde_json::json!({"code": "shell_exit", "exitCode": code})), "{command}");
+    }
+}
+
 #[tokio::test]
 async fn repeated_output_is_compacted_and_the_full_capture_is_archived() {
     let rig = rig();
@@ -58,10 +68,23 @@ async fn promotion_arms_the_background_limit_without_setting_a_foreground_deadli
     let shell = ShellTool::with_background(rig.runtime.clone(), true);
     let env = |key: &str| (key == "MIXDOG_SHELL_BACKGROUND_MAX_MS").then(|| "5000".to_owned());
     let out = shell.run(&ctx(&rig, "promo"), serde_json::json!({"command": "node fixture.js", "background": true}), false, &env).await;
-    assert!(body(out).contains("task_id: task-promo"));
+    let text = body(out);
+    assert!(text.contains("task_id: task-promo"), "{text}");
     assert_eq!(*rig.processes.spawn_limits.lock().unwrap(), [None]);
     let limits = rig.processes.promotion_limits.lock().unwrap();
     assert!(matches!(&limits[..], [(handle, limit)] if handle.0 == "task-promo" && !limit.is_zero() && limit.as_millis() <= 5000));
+    assert!(text.contains(&format!("Background limit at promotion: {}ms.", limits[0].1.as_millis())), "{text}");
+}
+
+/// A command promoted with a hard run limit reports that limit and arms no background one.
+#[tokio::test]
+async fn a_promoted_command_reports_its_existing_process_timeout() {
+    let rig = rig();
+    let args = serde_json::json!({"command": "node fixture.js", "background": true, "timeout_ms": 41000});
+    let text = body(rig.shell.call(&ctx(&rig, "timed"), args).await);
+    assert!(text.contains("Process timeout: 41000ms."), "{text}");
+    assert!(!text.contains("Background limit"), "{text}");
+    assert!(rig.processes.promotion_limits.lock().unwrap().is_empty());
 }
 
 #[tokio::test]
@@ -81,8 +104,13 @@ async fn a_foreground_only_shell_rejects_background_options_before_starting() {
 #[tokio::test]
 async fn held_command_moves_to_background_and_task_cancels_it() {
     let rig = rig();
-    let text = body(rig.shell.call(&ctx(&rig, "c1"), serde_json::json!({"command": "sleep 100", "background": true})).await);
-    assert!(text.ends_with("\nstarted in the background; still running. Its result is delivered automatically when it finishes."), "{text}");
+    let result = rig.shell.call(&ctx(&rig, "c1"), serde_json::json!({"command": "sleep 100", "background": true})).await;
+    assert_eq!(result.as_ref().unwrap().meta, Some(serde_json::json!({"code": "shell_background"})));
+    let text = body(result);
+    assert!(
+        text.ends_with("\nstarted in the background; still running. Its result is delivered automatically when it finishes.\nSession-managed command; shutdown or cancellation may stop it. Backgrounding does not confirm readiness or persistence."),
+        "{text}"
+    );
     assert!(!text.contains("since you last saw it"), "{text}");
     let c = ctx(&rig, "c2");
     let cancelled = body(rig.task.call(&c, serde_json::json!({"action": "cancel", "task_id": "task-c1"})).await);

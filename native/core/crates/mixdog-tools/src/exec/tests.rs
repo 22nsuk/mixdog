@@ -27,6 +27,8 @@ type Chan = mpsc::UnboundedSender<ProcessEvent>;
 /// Scripted by command text: `echo X`, `fail`, `timeout`; anything else keeps running.
 #[derive(Default)]
 struct FakeProcesses {
+    /// A subscription to an existing process fails (a claimed standby that cannot be watched).
+    fail_subscription: std::sync::atomic::AtomicBool,
     senders: Mutex<HashMap<ProcessHandle, (Chan, u64)>>,
     receivers: Mutex<HashMap<ProcessHandle, mpsc::UnboundedReceiver<ProcessEvent>>>,
     /// Handles whose kill is reported as the run limit expiring.
@@ -122,6 +124,9 @@ impl ProcessManager for FakeProcesses {
     }
 
     fn subscribe_holding(&self, handle: &ProcessHandle, from_seq: Option<u64>) -> Result<Box<dyn EventSource<ProcessEvent>>, ProcessError> {
+        if self.fail_subscription.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(ProcessError::UnknownHandle);
+        }
         self.subscribe(handle, from_seq)
     }
     fn subscribe(&self, handle: &ProcessHandle, _from_seq: Option<u64>) -> Result<Box<dyn EventSource<ProcessEvent>>, ProcessError> {
@@ -160,8 +165,17 @@ impl ProcessManager for FakeProcesses {
         send(tx, seq, |seq| ProcessEvent::Exited { seq, exit: ProcessExit { status: ExitStatus::Signal(9), killed: Some(reason) } });
         Ok(())
     }
+    fn claim(&self, handle: &ProcessHandle, _: ProcessOwner, _: Option<std::time::Duration>) -> Result<(), ProcessError> {
+        self.receivers.lock().unwrap().contains_key(handle).then_some(()).ok_or(ProcessError::UnknownHandle)
+    }
+    /// The processes nothing subscribed to yet (a parked standby), all live.
     fn list(&self) -> Vec<ProcessInfo> {
-        Vec::new()
+        self.receivers
+            .lock()
+            .unwrap()
+            .keys()
+            .map(|handle| ProcessInfo { handle: handle.clone(), pid: 1, owner: ProcessOwner::Internal, pty: None, exit: None })
+            .collect()
     }
 
     fn arm_time_limit(&self, handle: &ProcessHandle, limit: std::time::Duration) -> Result<(), ProcessError> {
@@ -504,6 +518,16 @@ fn rig_on(tokens: mixdog_rt::LaneTokens, elevation: Arc<dyn ElevationGate>, noti
 }
 /// The rig of a session whose shell is PowerShell (`powershell`) or a POSIX one.
 fn rig_shell(tokens: mixdog_rt::LaneTokens, elevation: Arc<dyn ElevationGate>, notifier: Option<Arc<dyn TaskNotifier>>, powershell: bool) -> Rig {
+    rig_configured(tokens, elevation, notifier, powershell, false)
+}
+/// With `warm_standby`, the session is a Windows one whose `pwsh.exe` scripts may run in a parked standby.
+fn rig_configured(
+    tokens: mixdog_rt::LaneTokens,
+    elevation: Arc<dyn ElevationGate>,
+    notifier: Option<Arc<dyn TaskNotifier>>,
+    powershell: bool,
+    warm_standby: bool,
+) -> Rig {
     let review = Arc::new(super::settle::RecordingReview::default());
     let dir = tempfile::tempdir().unwrap();
     let (published, strips) = tokio::sync::watch::channel(0u64);
@@ -526,11 +550,11 @@ fn rig_shell(tokens: mixdog_rt::LaneTokens, elevation: Arc<dyn ElevationGate>, n
         elevation,
         oem: None,
         skill_runtime: None,
-        shell: Arc::new(FixedShell("/bin/sh".into())),
+        shell: Arc::new(FixedShell(if warm_standby { "pwsh.exe" } else { "/bin/sh" }.into())),
         script_syntax: Arc::new(AwaitIsTopLevel),
-        windows: false,
+        windows: warm_standby,
         powershell,
-        warm_standby: false,
+        warm_standby,
         now_ms: Arc::new(golden_ms),
     });
     let processes = Arc::new(FakeProcesses::default());

@@ -110,6 +110,31 @@ async fn foreign_shells_reject_workdir_before_spawn_and_honor_cwd() {
     }
 }
 
+/// A foreign shell name refuses another CLI's execution controls and a `cmd` that conflicts with `command` before anything
+/// starts, saying so; a `cmd` alone is the command, a description is dropped, and a `gh` write in `cmd` is classified.
+#[tokio::test]
+async fn foreign_shell_validates_execution_controls_before_spawn() {
+    use mixdog_core_api::domain::approval::ActionKind;
+    let rig = rig();
+    for tool in ForeignShellTool::of(&Arc::new(ShellTool::new(rig.runtime.clone()))) {
+        for key in ["timeout", "timeoutSeconds", "run_in_background", "cmd"] {
+            let args = serde_json::json!({"command":"echo ok", "background":true, (key):"other"});
+            let err = tool.call(&ctx(&rig, "invalid"), args).await.unwrap_err();
+            assert!(matches!(err.code, ToolErrorCode::InvalidArgs { ref field, .. } if field == key), "{err:?}");
+            assert!(err.message_for_model.contains("not started") && err.message_for_model.contains(key), "{err:?}");
+        }
+        let bad = serde_json::json!({"command":"echo ok","wait_ms":1});
+        let err = tool.call(&ctx(&rig, "invalid"), bad).await.unwrap_err();
+        assert!(err.message_for_model.contains("wait_ms") && err.message_for_model.contains("not started"), "{err:?}");
+        assert_eq!(tool.bot_outbound_kind(&serde_json::json!({"cmd":"gh pr merge 7"})), Some(ActionKind::Delete));
+    }
+    assert!(rig.processes.seen.lock().unwrap().is_empty());
+    let tools = ForeignShellTool::of(&Arc::new(ShellTool::new(rig.runtime.clone())));
+    let args = serde_json::json!({"cmd":"echo ok", "description":"test", "background":true, "timeout_ms":5000});
+    tools[1].call(&ctx(&rig, "valid"), args).await.unwrap();
+    assert_eq!(rig.processes.seen.lock().unwrap().len(), 1);
+}
+
 /// The shell and its foreign names (`bash`, `run`) classify a GitHub write the command runs with `gh` for the outbound gate of
 /// bots and runs alone (never for every session), and no other command: a read, a mention as data, a call without a command.
 #[tokio::test]

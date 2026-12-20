@@ -10,6 +10,65 @@ use tokio::sync::Notify;
 
 use super::*;
 
+/// A PowerShell rig whose first command parked a warm standby, and that standby.
+async fn warm_rig() -> (Rig, ProcessHandle) {
+    let tokens = mixdog_rt::testing::tokens();
+    let r = rig_configured(tokens, Arc::new(OsPromptElevation), None, true, true);
+    r.processes.exit_at_once.store(true, Ordering::SeqCst);
+    let limit = std::time::Duration::from_secs(10);
+    let cold_ctx = ctx(&r, "cold");
+    let cold = r.shell.call(&cold_ctx, serde_json::json!({"command": "echo ready"}));
+    assert!(body(tokio::time::timeout(limit, cold).await.unwrap()).contains("[exit code: 0]"));
+    let parked = tokio::time::timeout(limit, r.runtime.standby.wait_parked()).await.unwrap();
+    (r, parked)
+}
+
+/// Starts a background command whose admission is held, then fences its turn (`reject`) or drops the call while it waits.
+async fn interrupt_admission(r: &Rig, reject: bool) {
+    let prov = TestProvenance::new("rt");
+    prov.pause.store(true, Ordering::SeqCst);
+    r.runtime.set_provenance(prov.clone());
+    let c = ctx(r, "second");
+    let mut call = r.shell.call(&c, serde_json::json!({"command": "echo second", "background": true}));
+    tokio::select! {
+        () = prov.entered.notified() => {}
+        _ = &mut call => panic!("expected background admission"),
+        () = tokio::time::sleep(std::time::Duration::from_secs(5)) => panic!("admission timeout"),
+    }
+    if reject {
+        let _fence = prov.acquire_fence("t", &["r".into()]);
+        prov.resume.notify_one();
+        assert!(matches!(call.await.unwrap_err().code, ToolErrorCode::Cancelled));
+    }
+}
+
+#[tokio::test]
+async fn warm_shell_survives_rejected_admission_in_pool() {
+    let (r, parked) = warm_rig().await;
+    interrupt_admission(&r, true).await;
+    assert_eq!(r.runtime.standby.parked(), Some(parked.clone()));
+    r.runtime.standby.end();
+    assert!(r.processes.killed.lock().unwrap().contains(&parked));
+}
+
+#[tokio::test]
+async fn warm_shell_survives_dropped_admission_in_pool() {
+    let (r, parked) = warm_rig().await;
+    interrupt_admission(&r, false).await;
+    assert_eq!(r.runtime.standby.parked(), Some(parked.clone()));
+    r.runtime.standby.end();
+    assert!(r.processes.killed.lock().unwrap().contains(&parked));
+}
+
+#[tokio::test]
+async fn warm_shell_is_killed_when_subscription_fails() {
+    let (r, parked) = warm_rig().await;
+    r.processes.fail_subscription.store(true, Ordering::SeqCst);
+    assert!(r.shell.call(&ctx(&r, "second"), serde_json::json!({"command": "echo second"})).await.is_err());
+    assert!(r.processes.killed.lock().unwrap().contains(&parked));
+    r.runtime.standby.end();
+}
+
 struct TestFence;
 impl AdmissionFenceGuard for TestFence {
     fn extend_tasks(&self, _task_ids: &[String]) {}
@@ -26,11 +85,22 @@ struct TestProvenance {
     runtime_id: String,
     state: Mutex<TestProvenanceState>,
     admitted: Notify,
+    /// Admission holds (after `entered`) until `resume`.
+    pause: AtomicBool,
+    entered: Notify,
+    resume: Notify,
 }
 
 impl TestProvenance {
     fn new(runtime_id: &str) -> Arc<Self> {
-        Arc::new(Self { runtime_id: runtime_id.to_owned(), state: Mutex::default(), admitted: Notify::new() })
+        Arc::new(Self {
+            runtime_id: runtime_id.to_owned(),
+            state: Mutex::default(),
+            admitted: Notify::new(),
+            pause: AtomicBool::new(false),
+            entered: Notify::new(),
+            resume: Notify::new(),
+        })
     }
 }
 
@@ -51,6 +121,10 @@ impl WorkProvenance for TestProvenance {
     }
 
     async fn admit(&self, mut record: LaunchProvenance) -> Result<WorkLease, AdmitError> {
+        if self.pause.load(Ordering::SeqCst) {
+            self.entered.notify_one();
+            self.resume.notified().await;
+        }
         let task_id = record.task_id.clone();
         {
             let mut st = self.state.lock().unwrap();

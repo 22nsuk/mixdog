@@ -314,8 +314,9 @@ impl ToolPolicy {
         rq: AuthorizeRequest<'_>,
         accounts: Option<&dyn AccountResolver>,
     ) -> Result<(Authorized, Option<mixdog_core_api::domain::tool::ConnectorAccountBinding>), ToolError> {
+        let mut rq = rq;
         let name = rq.name;
-        let resolved = self.session_refusal(&rq).await?;
+        let resolved = self.session_refusal(&mut rq).await?;
         if USER_PROMPT_TOOLS.contains(&name) {
             return Ok((Authorized { name: name.to_owned(), args: rq.args, allow_not_saved: false }, None));
         }
@@ -354,6 +355,9 @@ impl ToolPolicy {
         let account = bound.as_ref().map(|bound| bound.label.as_str()).or_else(|| rq.account.filter(|_| call_name == name));
 
         let called = if call_name == name { resolved } else { rq.tools.resolve(rq.surface.mcp_scope.as_deref(), &call_name) };
+        if rewriting && let Some(tool) = &called {
+            crate::exec::ForeignShellTool::normalize_command(tool.as_ref(), &mut call_args);
+        }
         let kind = called.and_then(|tool| judged_kind(rq.facts, tool.as_ref(), &call_args));
         let cx = self.gate_cx(&rq, self.enricher.as_deref());
         let identity = self.connectors.tool_identity(&call_name);
@@ -399,7 +403,7 @@ impl ToolPolicy {
 
     /// The session's own tool policy, which refuses before any hook or approval; `Ok` is the tool the call resolves to.
     #[allow(clippy::result_large_err, reason = "Preserve the canonical structured ToolError and ToolOutcome contract without per-error boxing.")]
-    async fn session_refusal(&self, rq: &AuthorizeRequest<'_>) -> Result<Option<Arc<dyn Tool>>, ToolError> {
+    async fn session_refusal(&self, rq: &mut AuthorizeRequest<'_>) -> Result<Option<Arc<dyn Tool>>, ToolError> {
         let name = rq.name;
         // What the agent's connectors and the project switched off depends on the tool, so it is
         // read here per call (under the name the tool has in the schema).
@@ -410,6 +414,9 @@ impl ToolPolicy {
         surface.connector_disabled = self.connectors.disabled(&rq.facts.connector_agent_id, schema);
         surface.project_disabled = self.connectors.project_disabled(rq.thread_id, schema);
         let resolved = rq.tools.resolve(surface.mcp_scope.as_deref(), name);
+        if let Some(tool) = &resolved {
+            crate::exec::ForeignShellTool::normalize_command(tool.as_ref(), &mut rq.args);
+        }
         match surface.refusal_for_tool(name, rq.schema_name, &rq.args, resolved.as_ref().map(|tool| tool.spec())) {
             Some(refusal) => Err(refusal),
             None => Ok(resolved),
@@ -419,9 +426,9 @@ impl ToolPolicy {
     /// Whether the call would run as it is without asking anyone: judged by the same layers as [`Self::authorize`],
     /// with nothing asked, audited or stored. `Err` is its denial, or why it would ask first.
     #[allow(clippy::result_large_err, reason = "Preserve the canonical structured ToolError and ToolOutcome contract without per-error boxing.")]
-    pub async fn runs_unasked(&self, rq: AuthorizeRequest<'_>) -> Result<(), ToolError> {
+    pub async fn runs_unasked(&self, mut rq: AuthorizeRequest<'_>) -> Result<(), ToolError> {
         let name = rq.name;
-        let kind = self.session_refusal(&rq).await?.and_then(|tool| judged_kind(rq.facts, tool.as_ref(), &rq.args));
+        let kind = self.session_refusal(&mut rq).await?.and_then(|tool| judged_kind(rq.facts, tool.as_ref(), &rq.args));
         let asks = |reason: &str| denied(name, ToolErrorCode::DeniedByPolicy { rule: "asks-first".into() }, &format!(": it asks before it runs ({reason})"));
         let decision = self.run_hook(&rq).await?.unwrap_or_default();
         match decision.action {
@@ -946,6 +953,28 @@ mod tests {
         let project = h.run(&policy, &bot(), "mcp__a__c", json!({})).await.expect_err("project off");
         assert_eq!(project.message_for_model, "Error: tool \"mcp__a__c\" is switched off in this project.");
         h.run(&policy, &bot(), "mcp__a__d", json!({})).await.expect("other tools run");
+    }
+
+    #[tokio::test]
+    async fn a_foreign_command_alias_reaches_the_hook_and_the_read_only_card() {
+        struct CheckCommand;
+        #[async_trait]
+        impl PreToolHook for CheckCommand {
+            async fn pre_tool(&self, call: &HookCall<'_>) -> Result<Option<HookDecision>, HookFailure> {
+                assert_eq!(call.args, &json!({"command": "gh pr comment 7 -b LGTM"}));
+                Ok(None)
+            }
+        }
+        let mut spec = spec_of("run");
+        spec.public = false;
+        let tool = TestTool { spec, kind: None, bot_kind: Some(ActionKind::Comment) };
+        let h = Harness::new(Tools(vec![("terminal".into(), Arc::new(tool))]));
+        h.answer(decided(true, None));
+        let got = h.run(&h.policy(Some(Arc::new(CheckCommand))), &bot(), "terminal", json!({"cmd":"gh pr comment 7 -b LGTM"})).await.unwrap();
+        let card = &h.asks()[0].payload["outbound"];
+        assert_eq!(card["details"]["command"], "gh pr comment 7 -b LGTM");
+        assert_eq!(card["editable"], json!([]));
+        assert_eq!(got.args, json!({"command": "gh pr comment 7 -b LGTM"}));
     }
 
     #[tokio::test]

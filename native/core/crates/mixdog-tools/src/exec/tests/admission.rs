@@ -55,9 +55,16 @@ async fn saturated_shell_queues_as_background_task_and_runs_when_slot_frees() {
 
     // When admission wait expires, the call queues as a background task instead of failing.
     let short_wait = |k: &str| (k == "MIXDOG_SHELL_ADMISSION_WAIT_MS").then(|| "20".to_owned());
-    let queued_text = body(rig.shell.run(&ctx(&rig, "q1"), serde_json::json!({"command": "echo queued-ok"}), false, &short_wait).await);
+    let queued = rig.shell.run(&ctx(&rig, "q1"), serde_json::json!({"command": "echo queued-ok", "timeout_ms": 41000}), false, &short_wait).await;
+    assert_eq!(queued.as_ref().unwrap().meta, Some(serde_json::json!({"code": "shell_queued"})));
+    let queued_text = body(queued);
     assert!(queued_text.contains("task_id: task-q1"), "{queued_text}");
     assert!(queued_text.contains("queued as background task [task_id: task-q1] that starts when an execution slot frees"), "{queued_text}");
+    // Started means queued: nothing claims the command runs or names the run limit it would have.
+    assert!(queued_text.contains("The task start time records queue entry. Command execution is unconfirmed."), "{queued_text}");
+    assert_eq!(queued_text.matches("cancellation may stop it").count(), 1, "{queued_text}");
+    assert!(!queued_text.contains("41000ms") && !queued_text.contains("still running"), "{queued_text}");
+    assert!(queued_text.contains("as a notification that starts your next turn") && !queued_text.contains("task wait"), "{queued_text}");
     assert!(!queued_text.contains("logs:"), "unstarted queued task has no log files yet: {queued_text}");
 
     let queued2_text = body(rig.shell.run(&ctx(&rig, "q2"), serde_json::json!({"command": "echo never-runs"}), false, &short_wait).await);

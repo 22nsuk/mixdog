@@ -545,7 +545,10 @@ impl Tool for EditTool {
         let written = self.written_digest(&after);
         let observed = Observed { stat, bytes, pre };
         let note = if replaced.typographic { " (matched after typographic normalization)" } else { "" };
-        let text = format!("Updated {shown} ({applied} replacement{}){note}", if applied == 1 { "" } else { "s" });
+        let mut text = format!("Updated {shown} ({applied} replacement{}){note}", if applied == 1 { "" } else { "s" });
+        if let Some(preview) = super::edit_preview::replacement(&full, &content, &next, &replaced.splices, old, new) {
+            text.push_str(&preview);
+        }
         let before_arc = std::sync::Arc::new(content);
         let mut output = text_output(text);
         output.edit_before = Some(std::sync::Arc::clone(&before_arc));
@@ -650,7 +653,7 @@ async fn create(ctx: &ToolContext, state: Option<&ReadState>, abs: &AbsPath, sho
         None,
         new.as_bytes().to_vec(),
         created_dirs,
-        text_output(format!("Created {shown} ({} bytes)", new.len())),
+        text_output(format!("Created {shown} ({} lines) ({} bytes)", new.lines().count(), new.len())),
     )
     .await)
 }
@@ -761,7 +764,7 @@ impl Tool for WriteTool {
         if let Some(state) = &self.state {
             note_edit(ctx, state, &abs, pre, contents.as_bytes()).await;
         }
-        let text = format!("{} {full} ({} bytes)", if existed { "Updated" } else { "Created" }, contents.len());
+        let text = format!("{} {full} ({} lines) ({} bytes)", if existed { "Updated" } else { "Created" }, contents.lines().count(), contents.len());
         Ok(committed_edit(ctx, &abs, before, before_mode, contents.as_bytes().to_vec(), created_dirs, text_output(text)).await)
     }
 }
