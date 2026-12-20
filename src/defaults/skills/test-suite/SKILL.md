@@ -35,10 +35,8 @@ order, and stop at the first source that gives it plus any constraint that
 affects the change (lane, setup, needed service): `AGENTS.md` or `CLAUDE.md`,
 `docs/testing*`, `CONTRIBUTING*`, package scripts (`package.json`, `Makefile`,
 `pyproject.toml`, `Cargo.toml`), then CI workflows. Do not survey every
-manifest or CI lane. Result: one focused command, copied from the project,
-never invented; a broader command only when the change is broad. When nothing
-is documented, fall back to the
-runner's own selection: `node --test <file>`, `vitest run <file>`,
+manifest or CI lane. If the project documents a focused command, use it.
+Otherwise use the runner's own selection: `node --test <file>`, `vitest run <file>`,
 `jest <file>`, `pytest <file>::<test>`, `go test -run <Name> ./<pkg>`,
 `cargo test <name>`.
 
@@ -46,25 +44,25 @@ runner's own selection: `node --test <file>`, `vitest run <file>`,
 
 Tests run on the user's working machine. These hold in every mode.
 
-- One heavy run at a time. Rerun only after a change that addresses the
-  failure.
+- Follow shared Verification for resource limits, evidence reuse and retries.
+  Run heavy checks in sequence. A rerun needs a relevant change unless
+  the failure is confirmed transient and one retry is safe.
 - Never loop a test to "reproduce" flakiness here, and never shard in
   parallel locally; repetition belongs to CI history.
 - Never skip or disable a failing test: fix it, or report it and leave the
   decision to the user. Only a capability skip (a platform or tool the test
   needs is absent) is allowed, and its reason names that capability.
-- Confirm by PID or command line that detached processes you started are gone:
-  a load generator or server left detached outlives the agent and can freeze
-  the machine. Nothing detached survives a report.
+- Stop temporary test processes you started, including detached servers and
+  load generators. Confirm they exited by PID or command line. If the user
+  asked to leave an app or service running, keep it up for the requested
+  duration and verify availability.
 
 ## Run
 
-1. Run the covering file(s) only. Result: the selected count matches the files
+1. Start with the covering file(s). Result: the selected count matches the files
    you meant.
-2. Run a broader lane once after the last edit only if the change touches a
-   shared contract or an integration point; otherwise stop at the covering
-   file. Reuse an earlier pass only when no later edit touched the code it
-   checks.
+2. Finish with checks required by the project and affected contracts. Reuse
+   results under the shared Verification rules.
 
 ## Resources
 

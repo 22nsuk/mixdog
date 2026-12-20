@@ -312,7 +312,7 @@ fn gpt_family_model(model: &str) -> bool {
     rest.strip_prefix("gpt").is_some_and(|after| after.chars().next().is_none_or(|c| matches!(c, '-' | '_' | '.') || c.is_ascii_digit()))
 }
 
-fn model_edit_tool_name(model: &str) -> &'static str {
+pub(super) fn model_edit_tool_name(model: &str) -> &'static str {
     if gpt_family_model(model) { "apply_patch" } else { "edit" }
 }
 
@@ -386,7 +386,7 @@ pub(super) fn entry_withdrawn(tool: &Value, withdrawn: &dyn Fn(&str, &str) -> bo
 }
 
 /// The stored entry lists (`tools` and both catalogs).
-const ENTRY_KEYS: [&str; 3] = ["tools", "deferredToolCatalog", "deferredLateToolCatalog"];
+pub(super) const ENTRY_KEYS: [&str; 3] = ["tools", "deferredToolCatalog", "deferredLateToolCatalog"];
 
 /// A retired built-in whose work a later tool took over: a stored session that held it is offered the successor, and an
 /// allowlist that named it allows the successor in its place. Only that tool: `git`'s plain commands run in the shell, which an

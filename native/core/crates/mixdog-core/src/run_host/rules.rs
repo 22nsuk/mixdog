@@ -553,13 +553,16 @@ pub enum LeadPart {
     Identity,
 }
 
-/// `buildLeadRoleContent`: reads the split Lead files with user overlay and `HarnessMeta` disable; `class` (a Lead's or a
-/// bot's) picks the `harness.json` tool list whose routes it leaves out.
+/// `buildLeadRoleContent`: reads the split Lead files with user overlay and `HarnessMeta` disable. The common file's tool
+/// routes follow the tools the session may call (`omit_tools`, `allow_tools`) and the `harness.json` list of `class` (a
+/// Lead's or a bot's).
+#[allow(clippy::too_many_arguments, reason = "each input selects which rules apply")]
 pub fn build_lead_role_content(
     files: &dyn PromptFiles,
     plugin_root: &Path,
     data_dir: Option<&Path>,
-    include_lead_brief: bool,
+    omit_tools: &[String],
+    allow_tools: Option<&[String]>,
     part: LeadPart,
     class: SessionClass,
 ) -> String {
@@ -577,9 +580,9 @@ pub fn build_lead_role_content(
     if raw.is_empty() {
         return String::new();
     }
-    let mut omit: Vec<String> = if include_lead_brief { Vec::new() } else { vec!["agent".to_owned()] };
+    let mut omit = omit_tools.to_vec();
     extend_with_harness_disabled(&mut omit, meta.disabled_tools_for(class));
-    omit_tool_routes(&raw, &omit, None, false)
+    omit_tool_routes(&raw, &omit, allow_tools, false)
 }
 
 /// Mixy's role file (`# Your Role`) with user overlay, its tool-marked blocks kept only for callable tools.
@@ -1003,9 +1006,9 @@ mod tests {
     #[test]
     fn bundled_rules_split_lead_agents_and_bot_mode() {
         let plugin_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../../src");
-        let identity = build_lead_role_content(&LiveFiles, &plugin_root, None, true, LeadPart::Identity, SessionClass::Lead);
+        let identity = build_lead_role_content(&LiveFiles, &plugin_root, None, &[], None, LeadPart::Identity, SessionClass::Lead);
         assert_eq!(identity, "You are Mixdog, a coding agent.");
-        let common = build_lead_role_content(&LiveFiles, &plugin_root, None, true, LeadPart::Common, SessionClass::Lead);
+        let common = build_lead_role_content(&LiveFiles, &plugin_root, None, &[], None, LeadPart::Common, SessionClass::Lead);
         assert!(common.contains("Before your first tool call on a user request"), "{common}");
         assert!(!common.contains("You are Mixdog, a coding agent."));
         assert!(!common.contains("Brief in English"), "delegation moved to the agents rule");
@@ -1018,6 +1021,49 @@ mod tests {
         assert!(!shared(&["agent"], false).contains("Brief in English"), "no agent tool, no delegation rules");
         assert!(!shared(&[], false).contains("HEARTBEAT_QUIET"), "a coding Lead never reads bot conduct");
         assert!(shared(&[], true).contains("HEARTBEAT_QUIET"));
+    }
+
+    /// A Lead's common text keeps a tool-marked block only for a tool the session may call: a denial, a readonly or
+    /// caller allowlist that leaves the tool out, and the harness list of its class all drop it.
+    #[test]
+    fn lead_common_text_follows_the_tools_the_session_may_call() {
+        let dir = tempfile::tempdir().unwrap();
+        let plugin = dir.path().join("plugin");
+        let data = dir.path().join("data");
+        std::fs::create_dir_all(plugin.join("rules/lead")).unwrap();
+        std::fs::create_dir_all(&data).unwrap();
+        std::fs::write(plugin.join("rules").join(LEAD_REL), "- Plain.\n<!-- tools: agent -->\n- Delegate.\n").unwrap();
+        let common = |omit: &[&str], allow: Option<&[&str]>| {
+            let omit: Vec<String> = omit.iter().map(|name| (*name).to_owned()).collect();
+            let allow: Option<Vec<String>> = allow.map(|names| names.iter().map(|name| (*name).to_owned()).collect());
+            build_lead_role_content(&LiveFiles, &plugin, Some(&data), &omit, allow.as_deref(), LeadPart::Common, SessionClass::Lead)
+        };
+        assert_eq!(common(&[], None), "- Plain.\n- Delegate.");
+        assert_eq!(common(&[], Some(&["Agent", "read"])), "- Plain.\n- Delegate.");
+        assert_eq!(common(&["agent"], None), "- Plain.");
+        assert_eq!(common(&[], Some(&["read"])), "- Plain.", "a readonly Lead's selection leaves `agent` out");
+        std::fs::create_dir_all(harness_meta_path(&data).parent().unwrap()).unwrap();
+        std::fs::write(harness_meta_path(&data), r#"{"classDisabledTools":{"lead":["agent"]}}"#).unwrap();
+        assert_eq!(common(&[], None), "- Plain.");
+    }
+
+    /// `routes/astra.md` holds a browser passage under an inline marker, which the route's rules keep only for a session
+    /// that may call a browser tool, and only on that route.
+    #[test]
+    fn the_astra_route_keeps_its_browser_passage_only_with_a_browser_tool() {
+        let plugin_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../../src");
+        let passage = "- After navigation or stale targets, check the latest page state before retrying.";
+        let route = |model: &str, omit: &[&str], allow: Option<&[&str]>| {
+            let omit: Vec<String> = omit.iter().map(|name| (*name).to_owned()).collect();
+            let allow: Option<Vec<String>> = allow.map(|names| names.iter().map(|name| (*name).to_owned()).collect());
+            build_route_rules_content(&LiveFiles, &plugin_root, None, "openai", model, &omit, allow.as_deref())
+        };
+        assert_eq!(route("gpt-6.3-astra", &[], None), passage);
+        assert_eq!(route("openai/gpt-6.3-astra", &["browser"], None), passage, "browser_devtools alone keeps it");
+        assert_eq!(route("gpt-6.3-astra", &[], Some(&["read", "browser_devtools"])), passage);
+        assert!(route("gpt-6.3-astra", &["browser", "browser_devtools"], None).is_empty());
+        assert!(route("gpt-6.3-astra", &[], Some(&["read"])).is_empty());
+        assert!(!route("gpt-6.2-sol", &[], None).contains(passage));
     }
 
     #[test]
@@ -1043,7 +1089,7 @@ mod tests {
         let pos_first = shared.find("Shipped first.").expect("invalid override fell back to shipped");
         assert!(pos_second < pos_first, "order honored: {shared}");
         assert!(!shared.contains("Third"), "disabled block omitted: {shared}");
-        assert!(build_lead_role_content(&LiveFiles, &plugin, Some(&data), true, LeadPart::Common, SessionClass::Lead).is_empty());
+        assert!(build_lead_role_content(&LiveFiles, &plugin, Some(&data), &[], None, LeadPart::Common, SessionClass::Lead).is_empty());
     }
 
     /// A user's own system rule joins the shared rules at its place in the order, literal (a tool marker in it stays text)
@@ -1090,14 +1136,14 @@ mod tests {
         std::fs::create_dir_all(data.join("rules/agent")).unwrap();
         std::fs::write(plugin.join("rules/lead/identity.md"), "You are Mixdog.\n").unwrap();
         std::fs::write(plugin.join("rules/agent/EXPLORER.md"), "Explore read-only.\n").unwrap();
-        assert_eq!(build_lead_role_content(&LiveFiles, &plugin, Some(&data), true, LeadPart::Identity, SessionClass::Lead), "You are Mixdog.");
+        assert_eq!(build_lead_role_content(&LiveFiles, &plugin, Some(&data), &[], None, LeadPart::Identity, SessionClass::Lead), "You are Mixdog.");
         assert_eq!(build_explorer_prompt_template(&LiveFiles, &plugin, Some(&data)), "Explore read-only.");
         assert_eq!(builtin_agent_user_text(&LiveFiles, &data, MAINTAINER_REL, MAINTAINER_PERSONA_REL), (String::new(), String::new()));
 
         std::fs::write(data.join("rules/lead/PERSONA.md"), "Warm and brief.\n").unwrap();
         std::fs::write(data.join("rules/agent/EXPLORER_PERSONA.md"), "Terse.\n").unwrap();
         std::fs::write(data.join("rules/agent/MAINTAINER.md"), "Flag billing errors.\n").unwrap();
-        let identity = build_lead_role_content(&LiveFiles, &plugin, Some(&data), true, LeadPart::Identity, SessionClass::Lead);
+        let identity = build_lead_role_content(&LiveFiles, &plugin, Some(&data), &[], None, LeadPart::Identity, SessionClass::Lead);
         assert!(identity.starts_with("You are Mixdog.\n\n## Persona\n"), "{identity}");
         assert!(identity.ends_with("Warm and brief."), "{identity}");
         let explorer = build_explorer_prompt_template(&LiveFiles, &plugin, Some(&data));
@@ -1105,7 +1151,7 @@ mod tests {
         assert_eq!(builtin_agent_user_text(&LiveFiles, &data, MAINTAINER_REL, MAINTAINER_PERSONA_REL), ("Flag billing errors.".to_owned(), String::new()));
 
         std::fs::write(data.join("harness.json"), r#"{"disabledBlocks":["role/lead-persona"]}"#).unwrap();
-        assert_eq!(build_lead_role_content(&LiveFiles, &plugin, Some(&data), true, LeadPart::Identity, SessionClass::Lead), "You are Mixdog.");
+        assert_eq!(build_lead_role_content(&LiveFiles, &plugin, Some(&data), &[], None, LeadPart::Identity, SessionClass::Lead), "You are Mixdog.");
     }
 
     /// A seeded Lead session's header: its four system messages and the language it records.

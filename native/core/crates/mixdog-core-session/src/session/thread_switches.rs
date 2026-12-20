@@ -489,6 +489,15 @@ async fn resolve_workflow(session: &Header, surface: &dyn WorkflowSurface, workf
     Ok(Resolution::Found(Resolved { target }))
 }
 
+/// Whether the caller and profile gates let the Lead delegate: the agent list and a workflow switch name agents only then.
+pub fn permits_agent_guidance(header: &Header) -> bool {
+    let agent = |entry: &Value| entry.as_str().is_some_and(|name| name.eq_ignore_ascii_case("agent"));
+    !super::session_options::readonly_session(header)
+        && super::session_options::header_profile_allowlist(header).is_none_or(|names| names.contains(&"agent"))
+        && header.get("schemaAllowedTools").and_then(Value::as_array).is_none_or(|names| names.iter().any(agent))
+        && !header.get("callerDisallowedTools").and_then(Value::as_array).is_some_and(|names| names.iter().any(agent))
+}
+
 /// `workflowOverlay`: what the reminder tells the Lead and which calls are refused.
 async fn workflow_overlay(
     session: &Header,
@@ -527,8 +536,11 @@ async fn workflow_overlay(
         name => name,
     };
     let default_orchestration = format!("# Delegation\n\n{name} has no agents to delegate to: do the work yourself.");
-    let orchestration = if target.orchestration_context.is_empty() { default_orchestration } else { target.orchestration_context.clone() };
-    let instructions = [target.pack_context.as_str(), orchestration.as_str(), target.agent_catalog_context.as_str()]
+    // The new workflow's denials decide here, not the surface the old one left.
+    let delegate = permits_agent_guidance(session) && !denied.contains("agent") && !unavailable.iter().any(|name| name.eq_ignore_ascii_case("agent"));
+    let orchestration = if !delegate || target.orchestration_context.is_empty() { &default_orchestration } else { &target.orchestration_context };
+    let catalog = if delegate { target.agent_catalog_context.as_str() } else { "" };
+    let instructions = [target.pack_context.as_str(), orchestration.as_str(), catalog]
         .iter()
         .map(|part| mixdog_js::js_trim(part))
         .filter(|part| !part.is_empty())
