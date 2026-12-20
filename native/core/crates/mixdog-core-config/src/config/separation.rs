@@ -524,6 +524,11 @@ impl Shared {
             let base = baseline.doc;
             let separating = needs_separation(&base);
             let mut next = if separating { separate_defaults_in_config(&base, data_dir) } else { base.clone() };
+            // Never publish roster changes ahead of the defaults backup. Commit
+            // them alongside the migration so a restart cannot lose explicit opt-outs.
+            if separating || super::desktop_separation::marked_in(&base) {
+                super::agent_routes::adopt_worker_choices(&base, &mut next, data_dir)?;
+            }
             if separating {
                 if !js_deep_equal(&Value::Object(next.clone()), &Value::Object(base.clone())) {
                     backup(lane, &self.path, data_dir, now_ms)?;

@@ -227,10 +227,10 @@ fn retire_skill_copies(lane: &InLane<MaintenanceIo>, paths: &WorkflowPaths, back
 /// The kinds of pack: the folder under the install and data roots, the history section, the entry file and the editor's files.
 const PACK_KINDS: [(&str, &str, &[&str]); 2] = [("workflows", "WORKFLOW.md", &["WORKFLOW.md"]), ("agents", "AGENT.md", &["AGENT.md", "agent.json"])];
 
-/// `retireSeededPackCopies`: workflows, agents, output styles and orchestration modes. Returns what was retired as `<folder>/<name>`.
+/// `retireSeededPackCopies`: workflows, agents, output styles and orchestration modes. Returns whether any worker was deferred.
 /// A collection folder that is a link belongs to the tree it points into: nothing is retired out of it.
-fn retire_pack_copies(paths: &WorkflowPaths, backup: &mut Backup<'_>, history: &History) -> Result<Vec<String>, String> {
-    let mut retired = Vec::new();
+fn retire_pack_copies(paths: &WorkflowPaths, backup: &mut Backup<'_>, history: &History, defer_workers: bool) -> Result<bool, String> {
+    let mut deferred = false;
     for (dir, entry, files) in PACK_KINDS {
         if !real_dir(&paths.data.join(dir)) {
             continue;
@@ -248,8 +248,10 @@ fn retire_pack_copies(paths: &WorkflowPaths, backup: &mut Backup<'_>, history: &
             if !copy_hash.is_some_and(|hash| known.contains(&hash)) {
                 continue;
             }
-            if backup.move_target(&copy) {
-                retired.push(format!("{dir}/{text}"));
+            if defer_workers && dir == "agents" && crate::config::agent_routes::PERSONAL_WORKERS.contains(&text.as_str()) {
+                deferred = true;
+            } else {
+                backup.move_target(&copy);
             }
         }
     }
@@ -266,18 +268,18 @@ fn retire_pack_copies(paths: &WorkflowPaths, backup: &mut Backup<'_>, history: &
             if !file_hash(&copy).is_some_and(|hash| known.contains(&hash)) {
                 continue;
             }
-            if backup.move_target(&copy) {
-                retired.push(format!("{dir}/{text}"));
-            }
+            backup.move_target(&copy);
         }
     }
-    Ok(retired)
+    Ok(deferred)
 }
 
 /// `ensureStandaloneEnvironment({ rootDir, dataDir })` without the process environment it sets: the data dir is made, then copies
 /// equal to the CURRENT shipped version are retired on every start, and the (larger) historical comparison runs once per stamp
 /// (separation version + history content), the stamp being written to the marker file when no move failed.
-pub fn retire_seeded_copies(lane: &InLane<MaintenanceIo>, paths: &WorkflowPaths, now: &dyn Fn() -> String) -> Result<(), String> {
+/// Defer matching worker files until the roster is durable. A failed backup or an
+/// interrupted boot must leave the local evidence and the history sweep retryable.
+pub fn retire_seeded_copies(lane: &InLane<MaintenanceIo>, paths: &WorkflowPaths, now: &dyn Fn() -> String, defer_workers: bool) -> Result<bool, String> {
     std::fs::create_dir_all(&paths.data).map_err(|error| error.to_string())?;
     let mut backup = Backup::new(&paths.data, now);
     let marker: PathBuf = paths.data.join(HISTORY_MARKER_FILE);
@@ -287,10 +289,10 @@ pub fn retire_seeded_copies(lane: &InLane<MaintenanceIo>, paths: &WorkflowPaths,
     let include_history = recorded != stamp;
     let used = if include_history { history } else { empty_history() };
     retire_skill_copies(lane, paths, &mut backup, &used)?;
-    retire_pack_copies(paths, &mut backup, &used)?;
-    if include_history && backup.failures == 0 {
+    let deferred = retire_pack_copies(paths, &mut backup, &used, defer_workers)?;
+    if !deferred && include_history && backup.failures == 0 {
         // The marker only saves repeating the sweep; a failed write is not an error.
         let _ = write_atomic(lane, &marker, format!("{stamp}\n").as_bytes(), false);
     }
-    Ok(())
+    Ok(deferred)
 }

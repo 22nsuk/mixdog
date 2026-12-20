@@ -7,6 +7,11 @@ use serde_json::json;
 use super::*;
 use crate::config::ConfigLanes;
 
+async fn boot(config: &Config) {
+    config.separate_defaults(1_710_000_000_000).await.unwrap();
+    config.separate_desktop_defaults(1_710_000_000_001).await.unwrap();
+}
+
 fn route(model: &str) -> Value {
     json!({ "provider": "openai", "model": model, "effortAuto": false })
 }
@@ -58,7 +63,7 @@ async fn worker_opt_ins_survive_an_official_roster_save_without_reviving_disable
         let dir = tempfile::tempdir().unwrap();
         let old = json!({"defaultsVersion":3,"personalWorkerRosterAdopted":true,"agent":{"agents":models,"enabledAgents":if scenario == "old-off" {json!([])} else {json!([advanced, "reviewer"])}}});
         let first = routes_of(&dir, old).await;
-        first.config.adopt_personal_worker_roster().await.unwrap();
+        boot(&first.config).await;
         if scenario == "turned-off" {
             first.set_disabled(advanced, true).await.unwrap();
         }
@@ -74,9 +79,9 @@ async fn worker_opt_ins_survive_an_official_roster_save_without_reviving_disable
             std::fs::write(folder.join(".deleted"), "").unwrap();
         }
         let returned = routes_of(&dir, Value::Object(official)).await;
-        returned.config.adopt_personal_worker_roster().await.unwrap();
+        boot(&returned.config).await;
         let once = returned.config.full();
-        returned.config.adopt_personal_worker_roster().await.unwrap();
+        boot(&returned.config).await;
         assert_eq!(returned.config.full(), once);
         assert_eq!(returned.is_disabled(advanced), scenario != "enabled", "{scenario}");
         assert!(returned.is_disabled(senior));
@@ -101,7 +106,7 @@ async fn restoring_worker_choices_preserves_desktop_retention_and_checkpoint_set
             "agent":{"enabledAgents":["reviewer"], "agents":{advanced:route("advanced"), senior:route("senior")}}
         });
         let restored = routes_of(&dir, stored).await;
-        restored.config.adopt_personal_worker_roster().await.unwrap();
+        boot(&restored.config).await;
         let file = dir.path().join("mixdog-config.json");
         let saved: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
         assert_eq!(saved["desktop"]["defaultsSeparationVersion"], 2);
@@ -115,14 +120,43 @@ async fn restoring_worker_choices_preserves_desktop_retention_and_checkpoint_set
 }
 
 #[tokio::test]
+async fn personal_workers_preserve_the_defaults_backup_and_pre_delta_opt_outs() {
+    let [advanced, senior] = PERSONAL_WORKERS;
+    for version in [0, 2, 3] {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("mixdog-config.json");
+        let models = json!({advanced:route("active"), senior:route("off")});
+        let original = json!({"defaultsVersion":version, "agent":{"agents":models,"disabledAgents":[senior]}, "desktop":{"zoomFactor":1}});
+        let routes = routes_of(&dir, original.clone()).await;
+        let raw = std::fs::read(&file).unwrap();
+        let config = &routes.config;
+        boot(config).await;
+        let stamp = if version == 3 { "001" } else { "000" };
+        let backup = dir.path().join(format!("backups/defaults-separation-2024-03-09T16-00-00-{stamp}Z/mixdog-config.json"));
+        let bytes = std::fs::read(backup).unwrap();
+        if version == 3 {
+            // The desktop pass serializes the document it read.
+            assert_eq!(serde_json::from_slice::<Value>(&bytes).unwrap(), original);
+        } else {
+            assert_eq!(bytes, raw);
+        }
+        let restarted = super::super::separation::tests::open(dir.path()).await;
+        boot(&restarted).await;
+        let roles = AgentRoutes::new(restarted, dir.path());
+        assert_eq!(roles.config.agent()["agents"], models);
+        assert!(!roles.is_disabled(advanced));
+        assert!(roles.is_disabled(senior));
+    }
+}
+
+#[tokio::test]
 async fn personal_workers_keep_legacy_choices_and_routes_across_restarts() {
     let dir = tempfile::tempdir().unwrap();
     let advanced = "advanced-worker-2";
     let senior = "senior-worker-2";
     let old_routes = json!({ advanced: route("advanced"), senior: route("senior"), "senior-worker": route("archived") });
     let routes = routes(&dir, json!({ "agents": old_routes, "disabledAgents": [senior], "enabledAgents": ["reviewer"] }), false).await;
-    routes.config.adopt_personal_worker_roster().await.unwrap();
-    routes.config.separate_defaults(1_710_000_000_000).await.unwrap();
+    boot(&routes.config).await;
     assert_eq!(routes.config.full()["defaultsVersion"], json!(3));
     assert_eq!(routes.config.agent()["modules"]["autoEffort"]["enabled"], json!(true));
     assert!(!routes.is_disabled(advanced));
@@ -131,7 +165,7 @@ async fn personal_workers_keep_legacy_choices_and_routes_across_restarts() {
     assert_eq!(routes.config.agent()["agents"], old_routes);
     routes.set_disabled(advanced, true).await.unwrap();
     let config = super::super::separation::tests::open(dir.path()).await;
-    config.adopt_personal_worker_roster().await.unwrap();
+    boot(&config).await;
     let reopened = AgentRoutes::new(config, dir.path());
     assert!(reopened.is_disabled(advanced));
     assert_eq!(reopened.own_route(advanced).await.unwrap(), route("advanced"));
@@ -147,7 +181,7 @@ async fn personal_workers_keep_live_custom_definitions_without_reviving_archives
         std::fs::write(folder.join("AGENT.md"), "my role").unwrap();
     }
     std::fs::write(dir.path().join("agents/senior-worker-2/.deleted"), "").unwrap();
-    routes.config.adopt_personal_worker_roster().await.unwrap();
+    boot(&routes.config).await;
     assert!(!routes.is_disabled("advanced-worker-2"));
     assert!(routes.is_disabled("senior-worker-2"));
     assert_eq!(routes.own_route("senior-worker-2").await.unwrap(), route("archived"));
@@ -160,8 +194,7 @@ async fn importing_a_worker_before_first_boot_keeps_other_starters_off() {
     std::fs::create_dir_all(&folder).unwrap();
     std::fs::write(folder.join("AGENT.md"), "my role").unwrap();
     let config = super::super::separation::tests::open(dir.path()).await;
-    config.adopt_personal_worker_roster().await.unwrap();
-    config.separate_defaults(1_710_000_000_000).await.unwrap();
+    boot(&config).await;
     assert_eq!(config.agent()["enabledAgents"], json!(["advanced-worker-2"]));
 }
 
@@ -170,7 +203,7 @@ async fn fresh_personal_workers_stay_off_until_enabled() {
     for desktop_writes_first in [false, true] {
         let dir = tempfile::tempdir().unwrap();
         let config = super::super::separation::tests::open(dir.path()).await;
-        config.adopt_personal_worker_roster().await.unwrap();
+        config.separate_defaults(1_710_000_000_000).await.unwrap();
         assert!(!dir.path().join("mixdog-config.json").exists());
         if desktop_writes_first {
             config.separate_desktop_defaults_stamping(1_710_000_000_000, Some(42)).await.unwrap();
@@ -190,8 +223,7 @@ async fn fresh_personal_workers_stay_off_until_enabled() {
         }
         routes.save_route("advanced-worker-2", route("saved-while-off"), true).await.unwrap();
         let restarted = super::super::separation::tests::open(dir.path()).await;
-        restarted.adopt_personal_worker_roster().await.unwrap();
-        restarted.separate_defaults(1_710_000_100_000).await.unwrap();
+        boot(&restarted).await;
         let routes = AgentRoutes::new(restarted, dir.path());
         assert!(!mixdog_ai::service::admin_route::config_default_auto_effort(&routes.config.agent()));
         assert!(routes.is_disabled("advanced-worker-2"));

@@ -19,13 +19,38 @@ fn write(path: &Path, text: &str) {
 }
 
 async fn pass(root: &Path, data: &Path) {
+    assert!(!retire(root, data, false).await);
+}
+
+async fn retire(root: &Path, data: &Path, defer_workers: bool) -> bool {
     let paths = WorkflowPaths { root: root.to_owned(), data: data.to_owned() };
     mixdog_core_base::support::on_lane(mixdog_rt::testing::tokens().maintenance_io, &CancellationToken::new(), move |lane| {
-        retire_seeded_copies(lane, &paths, &|| NOW.to_owned())
+        retire_seeded_copies(lane, &paths, &|| NOW.to_owned(), defer_workers)
     })
     .await
     .expect("lane job")
-    .expect("the pass never throws here");
+    .expect("the pass never throws here")
+}
+
+#[tokio::test]
+async fn imported_personal_workers_survive_an_interrupted_boot_until_the_roster_is_saved() {
+    let dir = tempfile::tempdir().unwrap();
+    let (root, data) = (dir.path().join("package"), dir.path().join("data"));
+    let worker = "agents/advanced-worker-2/AGENT.md";
+    let explorer = "agents/explore/AGENT.md";
+    for path in [worker, explorer] {
+        write(&root.join(path), "shipped");
+        write(&data.join(path), "shipped");
+    }
+    for _ in 0..2 {
+        assert!(retire(&root, &data, true).await);
+        assert!(!data.join(explorer).exists());
+        assert!(data.join(worker).exists());
+        assert!(!data.join(HISTORY_MARKER_FILE).exists());
+    }
+    pass(&root, &data).await;
+    assert!(!data.join(worker).exists());
+    assert!(data.join(HISTORY_MARKER_FILE).exists());
 }
 
 fn sha32(text: &str) -> String {
