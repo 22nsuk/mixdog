@@ -76,6 +76,37 @@ test('quality shows normal responses and separates state checks and queued shell
   assert.doesNotMatch(text, /private|vendor/);
 });
 
+for (const [recorded, settled, unknown] of [
+  [['a'], 1, 2],
+  [[], 0, 3],
+]) {
+  test(`quality shows ${unknown} rereads no read result settles as unknown beside ${settled} settled`, async (context) => {
+    const sample = qualitySample();
+    const transcript = { modelId: 'vendor/GPT-6.3-Astra', provider: 'private' };
+    const messages = [];
+    for (const [name, path] of ['a', 'b', 'c'].flatMap((path) => [
+      ['edit', path],
+      ['read', path],
+    ])) {
+      const id = String(messages.length);
+      const toolMeta =
+        name === 'read' && recorded.includes(path) ? { code: 'read_targets', delivered: [path] } : undefined;
+      messages.push(
+        { role: 'assistant', toolCalls: [{ id, name, arguments: { file_path: path } }], meta: { transcript } },
+        { role: 'tool', toolCallId: id, toolKind: 'normal', toolMeta }
+      );
+    }
+    measurePage(sample, { messages, messageCount: messages.length });
+    await harness(context, UsageQuality)({ read: async () => sample });
+    const cards = [...document.querySelectorAll('.stats-card')].filter((node) =>
+      node.textContent.includes(t('Unknown results'))
+    );
+    assert.equal(cards.length, 1);
+    assert.ok(cards[0].textContent.includes(t('Rereads after edits')));
+    assert.ok(cards[0].textContent.includes(`${settled} / 3 · ${t('Unknown results')} ${unknown}`));
+  });
+}
+
 function button(label) {
   return [...document.querySelectorAll('button')].find((node) => node.textContent === t(label));
 }

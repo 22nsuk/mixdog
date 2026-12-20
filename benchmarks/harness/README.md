@@ -41,12 +41,20 @@ thread without printing a report.
 - Tool errors divide errors by matched normal and error results. Calls include skipped and
   pending calls. Todo share divides todo calls by all calls in the selected group.
 - The reread metric counts edits, not distinct paths. `successfulPathEdits` counts each
-  successful single-path content edit or overwrite. `immediateRereads` counts each such
-  edit once if a read in the next assistant batch returns a normal result for the same
-  literal path, including multi-path reads. One successful read can count for multiple
-  edits to that path in the preceding batch. Successful moves and deletes are counted
-  separately as `successfulPathMoves` and `successfulPathDeletes`. Patches are outside
-  this metric.
+  successful single-path content edit or overwrite, addressed by `file_path` or, when that
+  is missing or empty, by `path`. Successful moves and deletes are counted separately as
+  `successfulPathMoves` and `successfulPathDeletes`. Patches are outside this metric.
+- A normal read result does not show which targets were read. The tool skips files over its
+  per-call limit and answers a missing path normally. `immediateRereads` therefore counts an
+  edit once only if a read in the next assistant batch names the same literal path, including
+  in multi-path reads, and its result records that literal as delivered: tool metadata with
+  code `read_targets` and a `delivered` list of the requested literals. One such read can
+  count for multiple edits to that path in the preceding batch. An edit left uncounted that
+  a matching read answered normally without that record counts once in `rereadUnknownResult`.
+  Both apply only within one user turn, on the same recorded route, and after a batch whose
+  results all arrived. Read the rate as `immediateRereads / successfulPathEdits` at least,
+  and at most with `rereadUnknownResult` added. Output text is never parsed. The read tool
+  does not write this record yet, so every reread is currently reported as unknown.
 - Compare adjacent assistant batches within one user turn on the same route and recognized
   tool. Reserve identical arguments first (sorted object keys, original array order). One
   remaining failure and one new candidate form a changed pair. Count ambiguous failures

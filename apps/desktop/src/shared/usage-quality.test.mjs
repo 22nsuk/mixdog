@@ -10,6 +10,11 @@ const call = (id, name, args, modelId = astra) => ({
   toolCalls: [{ id, name, arguments: args }],
 });
 const result = (toolCallId, toolKind = 'normal') => ({ role: 'tool', toolCallId, toolKind });
+// A read result carrying the tool's record of the requested literals it delivered.
+const delivered = (toolCallId, ...paths) => ({
+  ...result(toolCallId),
+  toolMeta: { code: 'read_targets', delivered: paths },
+});
 function sample(messages) {
   const out = qualitySample();
   measurePage(out, { messages, messageCount: messages.length + 3 }, 2);
@@ -56,7 +61,7 @@ test('same path after a successful edit, exact repeat after a successful search,
     call('a', 'edit', { file_path: 'p', old_string: 'old', new_string: 'new' }),
     result('a'),
     call('b', 'read', { file_path: ['q', 'p'] }),
-    result('b'),
+    delivered('b', 'q', 'p'),
     call('c', 'grep', { pattern: 'x' }),
     result('c'),
     call('d', 'grep', { pattern: 'x' }),
@@ -87,6 +92,7 @@ test('an unsuccessful or unfinished read does not count as an immediate reread',
     ]);
     assert.equal(counts.successfulPathEdits, 1);
     assert.equal(counts.immediateRereads ?? 0, 0, kind ?? 'missing result');
+    assert.equal(counts.rereadUnknownResult ?? 0, 0, kind ?? 'missing result');
   }
 });
 
@@ -95,7 +101,7 @@ test('an overwrite is a content edit and can be reread', () => {
     call('a', 'edit', { file_path: 'p', op: 'overwrite', new_string: 'new' }),
     result('a'),
     call('b', 'read', { file_path: 'p' }),
-    result('b'),
+    delivered('b', 'p'),
   ]);
   assert.equal(counts.successfulPathEdits, 1);
   assert.equal(counts.immediateRereads, 1);
@@ -106,7 +112,7 @@ test('a move is counted separately even when its destination is read', () => {
     call('a', 'edit', { file_path: 'from', op: 'move', to: 'to' }),
     result('a'),
     call('b', 'read', { file_path: 'to' }),
-    result('b'),
+    delivered('b', 'to'),
   ]);
   assert.equal(counts.successfulPathEdits ?? 0, 0);
   assert.equal(counts.immediateRereads ?? 0, 0);
@@ -122,7 +128,12 @@ test('a delete is counted separately, with or without a failed read of the origi
 });
 
 test('an edit targets file_path, or path when file_path is missing or empty', () => {
-  for (const target of [{ file_path: 'p' }, { path: 'p' }, { file_path: '', path: 'p' }, { file_path: 'p', path: 'q' }]) {
+  for (const target of [
+    { file_path: 'p' },
+    { path: 'p' },
+    { file_path: '', path: 'p' },
+    { file_path: 'p', path: 'q' },
+  ]) {
     const context = JSON.stringify(target);
     const moved = sample([call('a', 'edit', { ...target, op: 'move', to: 'to' }), result('a')]).counts;
     assert.equal(moved.successfulPathMoves, 1, context);
@@ -132,9 +143,61 @@ test('an edit targets file_path, or path when file_path is missing or empty', ()
       call('a', 'edit', { ...target, old_string: 'old', new_string: 'new' }),
       result('a'),
       call('b', 'read', { file_path: 'p' }),
-      result('b'),
+      delivered('b', 'p'),
     ]).counts;
     assert.deepEqual([edited.successfulPathEdits, edited.immediateRereads], [1, 1], context);
+  }
+});
+
+test('a normal read is a reread only of the targets it records as delivered', () => {
+  const eleven = [...Array.from({ length: 10 }, (_, n) => `f${n}`), 'p'];
+  const record = (toolMeta) => ({ ...result('b'), toolMeta });
+  for (const [context, targets, read, expected] of [
+    ['delivered', 'p', delivered('b', 'p'), [1, 0]],
+    ['skipped over the per-call limit', eleven, delivered('b', ...eleven.slice(0, 10)), [0, 0]],
+    ['a missing path answered normally', 'p', delivered('b'), [0, 0]],
+    ['no record', 'p', result('b'), [0, 1]],
+    ['a record that is not a list', 'p', record({ code: 'read_targets', delivered: 'p' }), [0, 1]],
+    ['a record of another kind', 'p', record({ code: 'shell_exit', delivered: ['p'] }), [0, 1]],
+  ]) {
+    for (const next of [[], [{ role: 'user' }], [call('c', 'list', {}), result('c')]]) {
+      const { counts, byModel } = sample([
+        call('a', 'edit', { file_path: 'p', old_string: 'old', new_string: 'new' }),
+        result('a'),
+        call('b', 'read', { file_path: targets }),
+        read,
+        ...next,
+      ]);
+      for (const group of [counts, byModel[astra]]) {
+        assert.deepEqual([group.immediateRereads ?? 0, group.rereadUnknownResult ?? 0], expected, context);
+        assert.equal(group.successfulPathEdits, 1, context);
+      }
+    }
+  }
+});
+
+test('an unknown reread counts once per edit and a recorded delivery in the same batch settles it', () => {
+  const edits = [
+    batch(
+      call('a', 'edit', { file_path: 'p' }),
+      call('b', 'edit', { file_path: 'p' }),
+      call('c', 'edit', { file_path: 'q' })
+    ),
+    result('a'),
+    result('b'),
+    result('c'),
+    batch(call('d', 'read', { file_path: 'p' }), call('e', 'read', { file_path: ['p'] })),
+  ];
+  for (const [context, reads, expected] of [
+    ['two reads without a record', [result('d'), result('e')], [0, 2]],
+    ['a record after a read without one', [result('d'), delivered('e', 'p')], [2, 0]],
+    ['a record before a read without one', [delivered('d', 'p'), result('e')], [2, 0]],
+    ['a record that leaves the path out', [delivered('d'), result('e')], [0, 2]],
+    ['records that leave the path out', [delivered('d'), delivered('e', 'q')], [0, 0]],
+  ]) {
+    const { counts } = sample([...edits, ...reads]);
+    assert.deepEqual([counts.immediateRereads ?? 0, counts.rereadUnknownResult ?? 0], expected, context);
+    assert.equal(counts.successfulPathEdits, 3, context);
   }
 });
 
@@ -154,7 +217,7 @@ test('rereads match literal paths in ranged batches and legacy reads once per ed
       call('a', 'edit', { file_path: 'p' }),
       result('a'),
       call('b', 'read', args),
-      result('b'),
+      delivered('b', 'p'),
     ]);
     assert.equal(counts.immediateRereads ?? 0, expected, JSON.stringify(args));
   }
@@ -225,9 +288,9 @@ test('the failed sibling can be anywhere in the batch and results can arrive out
         call('y', 'read', { file_path: ['p', 'q'] }),
         call('z', 'read', { file_path: 'p' })
       ),
-      result('z'),
+      delivered('z', 'p'),
       result('r'),
-      result('y'),
+      delivered('y', 'p', 'q'),
       result('x'),
     ]).counts;
     assert.equal(counts.changedPairNormal, 1);
@@ -396,7 +459,7 @@ test('an incomplete batch cannot imply a retry or a reread and mixed edits inval
     result('b'),
     failed('a'),
     batch(call('c', 'read', { file_path: 'p' }), grep('d', 'x'), call('e', 'edit', { file_path: 'q' })),
-    result('c'),
+    delivered('c', 'p'),
     result('d'),
     result('e'),
     grep('f', 'x'),
@@ -405,6 +468,7 @@ test('an incomplete batch cannot imply a retry or a reread and mixed edits inval
   assert.equal(counts.unmatchedCalls, 1);
   assert.equal(counts.unchangedAfterError, undefined);
   assert.equal(counts.immediateRereads, undefined);
+  assert.equal(counts.rereadUnknownResult, undefined);
   assert.equal(counts.repeatedSearches, undefined);
 });
 
@@ -414,14 +478,17 @@ test('distinct path edits in one response can both be reread in a single read', 
     result('b'),
     result('a'),
     call('c', 'read', { file_path: ['p', 'p', 'q'] }),
-    result('c'),
+    delivered('c', 'p', 'q'),
   ]);
   assert.equal(counts.successfulPathEdits, 2);
   assert.equal(counts.immediateRereads, 2);
 });
 
 test('rereads count per edit when multiple edits change the same path', () => {
-  for (const [kind, rereads] of [['normal', 2], ['error', 0]]) {
+  for (const [kind, rereads] of [
+    ['normal', 2],
+    ['error', 0],
+  ]) {
     const { counts, byModel } = sample([
       batch(
         call('a', 'edit', { file_path: 'p', old_string: 'old first', new_string: 'new first' }),
@@ -430,9 +497,12 @@ test('rereads count per edit when multiple edits change the same path', () => {
       result('a'),
       result('b'),
       call('c', 'read', { file_path: 'p' }),
-      result('c', kind),
+      kind === 'normal' ? delivered('c', 'p') : result('c', kind),
     ]);
-    for (const [bucket, group] of [['aggregate', counts], [astra, byModel[astra]]]) {
+    for (const [bucket, group] of [
+      ['aggregate', counts],
+      [astra, byModel[astra]],
+    ]) {
       const context = `${bucket} with ${kind} read`;
       assert.equal(group.successfulPathEdits, 2, context);
       assert.equal(group.immediateRereads ?? 0, rereads, context);
@@ -546,7 +616,7 @@ test('rereads and repeated searches require a continuous known raw route', () =>
       call('a', 'edit', { file_path: 'p' }),
       result('a'),
       atRoute(call('b', 'read', { file_path: 'p' })),
-      result('b'),
+      delivered('b', 'p'),
       grep('c'),
       result('c'),
       atRoute(call('d', 'list', {})),
@@ -564,6 +634,7 @@ test('rereads and repeated searches require a continuous known raw route', () =>
     ['edit', 'read', 'grep', 'grep'].flatMap((name, i) => [unknown(String(i), name), result(String(i))])
   );
   assert.equal(counts.immediateRereads, undefined);
+  assert.equal(counts.rereadUnknownResult, undefined);
   assert.equal(counts.repeatedSearches, undefined);
 });
 

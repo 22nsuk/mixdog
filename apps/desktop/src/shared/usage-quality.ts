@@ -45,7 +45,7 @@ type Message = {
   toolCallId?: string;
   toolKind?: string;
   meta?: { transcript?: Transcript };
-  toolMeta?: { code?: string; exitCode?: number };
+  toolMeta?: { code?: string; exitCode?: number; delivered?: unknown };
 };
 type Page = { messages: Message[]; messageCount: number };
 type Thread = {
@@ -105,6 +105,7 @@ type Attempt = {
   group: Group;
   failed?: boolean;
   edited?: string;
+  rereadUnknown?: boolean;
   args?: Call['arguments'];
   followup?: Relation;
 };
@@ -213,6 +214,13 @@ function readPaths({ name, args }: Attempt): string[] {
   });
 }
 
+// A normal read says the call returned, not which targets it delivered: the tool skips files
+// over its per-call limit and answers a missing path normally. Only its own record of the
+// requested literals it delivered shows that a path was read.
+function deliveredPaths({ toolMeta }: Message) {
+  if (toolMeta?.code === 'read_targets' && Array.isArray(toolMeta.delivered)) return toolMeta.delivered as unknown[];
+}
+
 function followupResult(call: Attempt, message?: Message) {
   if (!call.followup) return;
   if (message?.toolKind !== 'normal' && message?.toolKind !== 'error') {
@@ -290,6 +298,7 @@ export function measurePage(sample: QualitySample, page: Page, compactions = 0) 
       followupResult(call);
     }
     pending.clear();
+    for (const edit of editsToReread) if (edit.rereadUnknown) bump(edit, 'rereadUnknownResult');
     editsToReread = [];
   };
   for (const message of page.messages) {
@@ -361,10 +370,15 @@ export function measurePage(sample: QualitySample, page: Page, compactions = 0) 
     if (success && searches.has(name) && searchableBatch) seen.add(call.key);
     if (success && name === 'read' && editsToReread.length) {
       const paths = readPaths(call);
+      const delivered = deliveredPaths(message);
       editsToReread = editsToReread.filter((edit) => {
         if (!edit.edited || !paths.includes(edit.edited)) return true;
-        bump(edit, 'immediateRereads');
-        return false;
+        if (delivered?.includes(edit.edited)) {
+          bump(edit, 'immediateRereads');
+          return false;
+        }
+        if (!delivered) edit.rereadUnknown = true;
+        return true;
       });
     }
     if (success && name === 'edit' && typeof path === 'string' && path) {
