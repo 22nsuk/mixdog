@@ -371,92 +371,31 @@ mod unloading {
         Arc::new(LeadSurfaceHost::new(sources).expect("an empty pool is accepted"))
     }
 
+    /// A readonly conversation cannot load `worktree` (`load_tool` refuses a destructive tool in that mode), so the prompt
+    /// it is composed with carries no worktree rule; the same conversation in full or Lead mode, which can load it, does.
+    /// Every other rule stays as it was: a readonly prompt still has the Plan section and the memory line.
     #[tokio::test]
-    async fn readonly_rules_keep_readable_deferred_tools_and_drop_unavailable_instructions() {
+    async fn a_readonly_conversations_rules_leave_out_the_worktree_tool_it_cannot_load() {
         let plugin_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../../src");
+        let rule = "Separate-branch work goes into a managed worktree";
         for (mode, kept) in [("readonly", false), ("full", true), ("lead", true)] {
-            let header = json!({
-                "id": "t", "promptIdentity": {}, "toolMode": mode, "provider": "anthropic", "model": "m",
-                "tools": [{"name":"read"}, {"name":"todo"}, {"name":"edit"}],
-                "deferredToolCatalog": [{"name":"recall"}, {"name":"agent"}, {"name":"worktree", "annotations":{"destructiveHint":true}}]
-            })
-            .as_object()
-            .unwrap()
-            .clone();
+            let header = json!({ "toolMode": mode, "provider": "anthropic", "model": "m" }).as_object().expect("header").clone();
             let host = host_with(Arc::new(Store(Mutex::new(header.clone()))), Arc::new(NoPrompt), Arc::new(PlainWorkflow));
             let (request, _) = host.rebuild_request(&ThreadId::from("t"), &header).await.expect("the rebuild request");
             let rules = crate::run_host::rules::build_shared_tool_content(
                 &mixdog_core_prompt::prompt::source_files::LiveFiles,
                 &plugin_root,
+                None,
                 &request.denied,
                 request.allow.as_deref(),
                 false,
+                false,
             );
-            for line in [
-                "Separate-branch work goes into a managed worktree",
-                "# Plan",
-                "# Editing",
-                "Use `todo` to track distinct deliverables",
-                "`memory` holds durable user preferences",
-            ] {
-                assert_eq!(rules.contains(line), kept, "{mode}: {line}");
-            }
-            assert!(rules.contains("Reuse visible lines") && rules.contains("`recall` only on request"));
-            assert_eq!(host.current_agents(&ThreadId::from("t"), &header).await.unwrap().is_some(), kept);
-            if !kept {
-                assert_eq!(request.allow.unwrap(), ["read", "recall"]);
+            assert_eq!(rules.contains(rule), kept, "{mode}: {:?}", request.denied);
+            for other in ["# Plan", "Work of several steps keeps a step list with `todo`", "`memory` holds durable user preferences"] {
+                assert!(rules.contains(other), "{mode}: {other}");
             }
         }
-    }
-
-    #[tokio::test]
-    async fn a_new_readonly_lead_gets_rules_for_the_tools_that_survive_selection() {
-        use mixdog_core_session::session::testing::TestTodos;
-        use mixdog_tools::fs::{EditTool, ReadTool};
-        use mixdog_tools::state::todo::TodoTool;
-
-        struct Rules;
-        #[async_trait]
-        impl PromptRebuild for Rules {
-            async fn rebuild(&self, request: RebuildRequest) -> Result<SessionPrompt, String> {
-                let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../../src");
-                let rules = crate::run_host::rules::build_shared_tool_content(
-                    &mixdog_core_prompt::prompt::source_files::LiveFiles,
-                    &root,
-                    &request.denied,
-                    request.allow.as_deref(),
-                    false,
-                );
-                let mut prompt = FromTarget.rebuild(request).await?;
-                prompt.blocks.base = Some(rules);
-                Ok(prompt)
-            }
-        }
-
-        let header = json!({"toolMode":"readonly", "toolSpec":["tools:readonly"]}).as_object().unwrap().clone();
-        let host = host_with(Arc::new(Store(Mutex::new(header.clone()))), Arc::new(Rules), Arc::new(PlainWorkflow));
-        let mut sources = Arc::into_inner(host).unwrap().sources;
-        sources.pool = vec![Arc::new(ReadTool::new(None, None)), Arc::new(EditTool::new()), Arc::new(TodoTool::new(Arc::new(TestTodos::default())))];
-        let host = LeadSurfaceHost::new(sources).unwrap();
-        let seeded = host.seed(&ThreadId::from("t"), &header).await.unwrap();
-        assert_eq!(names(&seeded, "tools"), ["read"]);
-        assert!(names(&seeded, "deferredToolCatalog").contains(&"todo".to_owned()));
-        assert!(!mixdog_core_session::session::session_options::has_todo_tool(&seeded));
-        let rules = prompt_text(&seeded);
-        assert!(rules.contains("Reuse visible lines"));
-        assert!(!rules.contains("# Editing") && !rules.contains("# Plan") && !rules.contains("Separate-branch work"));
-    }
-
-    #[test]
-    fn readonly_selection_at_creation_and_after_loading_respects_the_callers_allowlist() {
-        let mut header = json!({"toolSpec":["tools:readonly"], "tools":[{"name":"read"},{"name":"todo"}]}).as_object().unwrap().clone();
-        let extra = vec![json!({"name":"recall"}), json!({"name":"browser","annotations":{"readOnlyHint":true}}), json!({"name":"agent"})];
-        let allowed = Some(vec!["read".into(), "browser".into(), "todo".into(), "agent".into()]);
-        let seeded = rule_allowlist(&header, &extra, allowed.clone());
-        assert_eq!(seeded.as_deref().unwrap(), ["read", "browser"]);
-        header.insert("deferredLateToolCatalog".into(), json!(extra));
-        assert_eq!(rule_allowlist(&header, &[], allowed), seeded);
-        assert_eq!(rule_allowlist(&header, &[], Some(vec![])), Some(vec![]));
     }
 
     /// This build's registry: `git` retired in 1.5.6, `worktree` took its managed worktrees (an agent's session holds the
@@ -563,11 +502,17 @@ mod unloading {
             }
             let host = host_with(Arc::new(Store(Mutex::new(header.clone()))), Arc::new(NoPrompt), Arc::new(PlainWorkflow));
             let restored = host.restored(&header).await.expect("resume");
-            let (change, _) = host.empty_surface_change(&ThreadId::from("t"), &header).await.expect("empty reconcile");
-            for after in [restored, with_change(header, change)] {
+            let (change, _) = host.empty_surface_change(&ThreadId::from("t"), &header, None).await.expect("empty reconcile");
+            let settled = with_change(header, change);
+            for after in [&restored, &settled] {
                 assert_eq!(after["deferredSurfaceMode"], expected, "{owner} {stored:?}");
-                assert_eq!(names(&after, "tools").contains(&"shell".to_owned()), expected == "lead", "{owner} {stored:?}");
             }
+            // A resumed thread seeded before the loading stamp keeps its mode's eager set: `shell` only in the lead mode.
+            assert!(restored.get("toolLoadingOverrides").is_none(), "{owner} {stored:?}: a resume never stamps");
+            assert_eq!(names(&restored, "tools").contains(&"shell".to_owned()), expected == "lead", "{owner} {stored:?}");
+            // An empty thread has sent nothing: it is stamped and takes its class's set, which holds `shell` for both classes.
+            assert_eq!(settled["toolLoadingOverrides"], json!({}), "{owner} {stored:?}");
+            assert!(names(&settled, "tools").contains(&"shell".to_owned()), "{owner} {stored:?}");
         }
     }
 
@@ -923,6 +868,7 @@ mod unloading {
                 sections,
                 response_language: Value::Null,
                 profile_revision: String::new(),
+                has_project_instructions: false,
             })
         }
     }
@@ -963,8 +909,6 @@ mod unloading {
         .as_object()
         .expect("header")
         .clone();
-        let variant = rule_variant(&header, "anthropic-oauth", "claude-opus-5-5");
-        header.get_mut("promptIdentity").unwrap()["ruleVariant"] = variant;
         header.extend(marks.as_object().expect("marks").clone());
         header
     }
@@ -1030,6 +974,507 @@ mod unloading {
         }
     }
 
+    struct StubBuiltinTool(mixdog_core_api::domain::tool::ToolSpec);
+
+    #[async_trait]
+    impl Tool for StubBuiltinTool {
+        fn spec(&self) -> &mixdog_core_api::domain::tool::ToolSpec {
+            &self.0
+        }
+        fn agent_spec(&self) -> Option<&mixdog_core_api::domain::tool::ToolSpec> {
+            Some(&self.0)
+        }
+        async fn call(&self, _: &mixdog_core_api::domain::tool::ToolContext, _: Value) -> mixdog_core_api::domain::tool::ToolOutcome {
+            unreachable!("stub tool is not called")
+        }
+    }
+
+    fn stub_tool(name: &str) -> Arc<dyn Tool> {
+        Arc::new(StubBuiltinTool(mixdog_core_api::domain::tool::ToolSpec {
+            name: name.into(),
+            title: None,
+            trigger: None,
+            public: true,
+            aliases: Vec::new(),
+            description: format!("{name}."),
+            input_schema: json!({ "type": "object", "properties": {} }),
+            annotations: mixdog_core_api::domain::tool::ToolAnnotations {
+                read_only_hint: Some(true),
+                ..mixdog_core_api::domain::tool::ToolAnnotations::default()
+            },
+            parallel_safe: true,
+            exclusive_with: Vec::new(),
+        }))
+    }
+
+    struct ScriptedGates {
+        current: Mutex<GateSnapshot>,
+        snapshot_calls: std::sync::atomic::AtomicUsize,
+    }
+
+    impl ScriptedGates {
+        fn new(initial: GateSnapshot) -> Arc<Self> {
+            Arc::new(Self { current: Mutex::new(initial), snapshot_calls: std::sync::atomic::AtomicUsize::new(0) })
+        }
+
+        fn set(&self, next: GateSnapshot) {
+            *self.current.lock().expect("gates") = next;
+        }
+    }
+
+    #[async_trait]
+    impl FeatureDenied for ScriptedGates {
+        async fn denied(&self, _: Option<&Header>) -> Result<Vec<String>, String> {
+            Ok(self.current.lock().expect("gates").combined())
+        }
+
+        async fn harness_disabled(&self, _: SessionClass) -> Result<Vec<String>, String> {
+            Ok(self.current.lock().expect("gates").harness.clone())
+        }
+
+        /// The scripted lists, under the class the session's header makes it (`noFileEdits` is never scripted).
+        async fn snapshot(&self, session: Option<&Header>) -> Result<GateSnapshot, String> {
+            self.snapshot_calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let mut snap = self.current.lock().expect("gates").clone();
+            snap.class = crate::run_host::workflow_surface::session_class(session, false);
+            Ok(snap)
+        }
+    }
+
+    struct RecordingPrompt {
+        requests: Mutex<Vec<RebuildRequest>>,
+        fail_next: std::sync::atomic::AtomicBool,
+    }
+
+    impl RecordingPrompt {
+        fn new() -> Arc<Self> {
+            Arc::new(Self { requests: Mutex::new(Vec::new()), fail_next: std::sync::atomic::AtomicBool::new(false) })
+        }
+    }
+
+    #[async_trait]
+    impl PromptRebuild for RecordingPrompt {
+        async fn rebuild(&self, request: RebuildRequest) -> Result<SessionPrompt, String> {
+            if self.fail_next.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                return Err("injected rebuild failure".into());
+            }
+            let denied = request.denied.clone();
+            let git_context = request.git_context;
+            self.requests.lock().expect("requests").push(request);
+            let sections = OwnedSections::default();
+            Ok(SessionPrompt {
+                blocks: SystemBlocks {
+                    base: Some(format!("base git={git_context} denied={denied:?}")),
+                    stable: Some("stable".into()),
+                    core: Some("core".into()),
+                    env: Some("env".into()),
+                    ..SystemBlocks::default()
+                },
+                environment_tail: String::new(),
+                prompt_identity: json!({}),
+                prompt_settings: sections.record(),
+                sections,
+                response_language: Value::Null,
+                profile_revision: String::new(),
+                has_project_instructions: false,
+            })
+        }
+
+        async fn sections(&self, _: &RebuildRequest) -> Result<Option<OwnedSections>, String> {
+            Ok(Some(OwnedSections::default()))
+        }
+    }
+
+    fn host_with_harness(
+        store: Arc<dyn ThreadState>,
+        prompt: Arc<dyn PromptRebuild>,
+        gates: Arc<dyn FeatureDenied>,
+        pool: Vec<Arc<dyn Tool>>,
+    ) -> Arc<LeadSurfaceHost> {
+        let sources = SurfaceSources {
+            mode: "lead".into(),
+            pool,
+            agent_tools: HashSet::new(),
+            mcp: Arc::new(NoMcp),
+            scopes: Arc::new(Scopes),
+            cwd: PathBuf::new(),
+            routes: Arc::new(Routes),
+            feature_denied: gates,
+            connectors: Arc::new(NoConnectors),
+            orchestration_mode: Arc::new(String::new),
+            hidden_agent: Arc::new(|_| false),
+            prompt,
+            skills: Arc::new(NoSkills),
+            tool_host: Arc::new(NoHost),
+            clock: Arc::new(Now),
+            threads: store,
+            messages: Arc::new(NoMessages),
+            live: Arc::new(NoneLive),
+            workflow: Arc::new(PlainWorkflow),
+            config_revision: Arc::new(|| 1),
+            surface_generation: SurfaceGeneration::default(),
+        };
+        Arc::new(LeadSurfaceHost::new(sources).expect("surface host"))
+    }
+
+    fn header_tool_names(header: &Header, key: &str) -> Vec<String> {
+        header.get(key).and_then(Value::as_array).map(|items| items.iter().map(tool_name).collect()).unwrap_or_default()
+    }
+
+    #[tokio::test]
+    async fn empty_session_reenabling_eager_builtin_restores_it_and_seeding_uses_one_snapshot() {
+        let store = Arc::new(Store(Mutex::new(Header::new())));
+        let prompt = RecordingPrompt::new();
+        let gates = ScriptedGates::new(GateSnapshot {
+            feature_only: vec!["worktree".into()],
+            harness: vec!["grep".into(), "git".into(), "find".into(), "worktree".into()],
+            ..GateSnapshot::default()
+        });
+        let pool = vec![stub_tool("read"), stub_tool("grep"), stub_tool("find"), stub_tool("web_fetch"), stub_tool("worktree")];
+        let host = host_with_harness(store.clone(), prompt.clone(), gates.clone(), pool);
+        let thread = ThreadId::from("t-empty");
+
+        // Agent seed performs one snapshot read and excludes independent denials from `harnessDisabledTools`.
+        let agent_header: Header = json!({
+            "id": "t-agent",
+            "owner": "agent",
+            "disallowedTools": ["git"],
+            "callerDisallowedTools": ["find"],
+        })
+        .as_object()
+        .cloned()
+        .unwrap();
+        let seeded_agent = host.seed_agent(&thread, &agent_header).await.unwrap();
+        assert_eq!(gates.snapshot_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(seeded_agent["harnessDisabledTools"], json!(["grep"]));
+        assert!(!header_tool_names(&seeded_agent, "tools").iter().any(|n| n == "grep"));
+
+        // Lead seed performs one snapshot read; disabling `worktree` in harness alone keeps `git_context == true`.
+        gates.set(GateSnapshot { feature_only: Vec::new(), harness: vec!["grep".into(), "worktree".into()], ..GateSnapshot::default() });
+        let lead_header: Header = json!({ "toolMode": "lead", "callerDisallowedTools": [] }).as_object().cloned().unwrap();
+        let mut seeded_lead = host.seed_imported(&thread, &lead_header).await.unwrap();
+        assert_eq!(gates.snapshot_calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+        assert_eq!(seeded_lead["harnessDisabledTools"], json!(["grep", "worktree"]));
+        assert!(!header_tool_names(&seeded_lead, "tools").iter().any(|n| n == "grep"));
+        assert!(header_tool_names(&seeded_lead, "tools").iter().any(|n| n == "read"));
+        assert!(prompt.requests.lock().unwrap().last().unwrap().git_context, "harness-only worktree disable keeps git_context");
+
+        // Ensure `callerDisallowedTools` is present and reconcile the empty thread after re-enabling `grep` and `worktree`.
+        seeded_lead.entry("callerDisallowedTools".to_owned()).or_insert_with(|| json!([]));
+        *store.0.lock().unwrap() = seeded_lead;
+        gates.set(GateSnapshot::default());
+        host.reconcile_empty(&thread).await.unwrap();
+        let after = store.0.lock().unwrap().clone();
+        assert!(header_tool_names(&after, "tools").iter().any(|n| n == "grep"), "re-enabled eager built-in restored: {:?}", after["tools"]);
+        assert!(after.get("harnessDisabledTools").is_none());
+
+        // Turning off the Git feature itself (`feature_only`) sets `git_context == false`.
+        gates.set(GateSnapshot { feature_only: vec!["worktree".into()], harness: Vec::new(), ..GateSnapshot::default() });
+        host.reconcile_empty(&thread).await.unwrap();
+        assert!(!prompt.requests.lock().unwrap().last().unwrap().git_context);
+
+        // `rebuild_request` also keys `git_context` solely on `feature_only`.
+        gates.set(GateSnapshot { feature_only: Vec::new(), harness: vec!["worktree".into()], ..GateSnapshot::default() });
+        let current = store.0.lock().unwrap().clone();
+        let (req, _) = host.rebuild_request(&thread, &current).await.unwrap();
+        assert!(req.git_context);
+    }
+
+    #[tokio::test]
+    async fn seed_agent_hides_setup_memory_goal_and_keeps_recall_while_lead_and_bot_keep_them() {
+        let store = Arc::new(Store(Mutex::new(Header::new())));
+        let prompt = RecordingPrompt::new();
+        let gates = ScriptedGates::new(GateSnapshot { feature_only: Vec::new(), harness: vec!["memory".into(), "setup".into()], ..GateSnapshot::default() });
+        let pool = vec![
+            stub_tool("read"),
+            stub_tool("shell"),
+            stub_tool("agent"),
+            stub_tool("ask_user"),
+            stub_tool("handoff_user"),
+            stub_tool("session"),
+            stub_tool("setup"),
+            stub_tool("memory"),
+            stub_tool("goal"),
+            stub_tool("recall"),
+        ];
+        let host = host_with_harness(store, prompt, gates.clone(), pool);
+
+        let agent_header: Header = json!({ "id": "t-agent", "owner": "agent", "callerDisallowedTools": [] }).as_object().cloned().unwrap();
+        let seeded_agent = host.seed_agent(&ThreadId::from("t-agent"), &agent_header).await.unwrap();
+        let agent_tools = header_tool_names(&seeded_agent, "tools");
+        for denied in ["agent", "ask_user", "handoff_user", "session", "setup", "memory", "goal"] {
+            assert!(!agent_tools.iter().any(|n| n == denied), "seeded agent kept {denied}: {agent_tools:?}");
+        }
+        assert!(agent_tools.iter().any(|n| n == "recall"));
+        assert!(agent_tools.iter().any(|n| n == "shell"));
+        assert!(seeded_agent.get("harnessDisabledTools").is_none(), "class-denied tools must not be adopted by harnessDisabledTools");
+
+        gates.set(GateSnapshot::default());
+        let all_visible = |seeded: &Header| -> Vec<String> {
+            header_tool_names(seeded, "tools").into_iter().chain(header_tool_names(seeded, "deferredToolCatalog")).collect()
+        };
+        let lead_header: Header = json!({ "toolMode": "lead", "callerDisallowedTools": [] }).as_object().cloned().unwrap();
+        let seeded_lead = all_visible(&host.seed_imported(&ThreadId::from("t-lead"), &lead_header).await.unwrap());
+        let bot_header: Header = json!({ "toolMode": "lead", "sessionMode": "agent", "callerDisallowedTools": [] }).as_object().cloned().unwrap();
+        let seeded_bot = all_visible(&host.seed_imported(&ThreadId::from("sess_home_mixy"), &bot_header).await.unwrap());
+        for visible in [&seeded_lead, &seeded_bot] {
+            for kept in ["setup", "memory", "goal", "recall", "shell"] {
+                assert!(visible.iter().any(|n| n == kept), "lead/bot lost {kept}: {visible:?}");
+            }
+        }
+    }
+
+    /// `classToolLoading`: a new session is seeded with its class's overrides (a deferred tool made eager, an eager one made
+    /// deferred) and keeps them stamped; a later change of the setting leaves a live session's tool list as seeded, even
+    /// through a re-apply, while the next new session follows it.
+    #[tokio::test]
+    async fn tool_loading_overrides_reach_new_sessions_and_never_move_a_live_one() {
+        let store = Arc::new(Store(Mutex::new(Header::new())));
+        let overrides: BTreeMap<String, ToolLoading> = [("memory".to_owned(), ToolLoading::Eager), ("grep".to_owned(), ToolLoading::Deferred)].into();
+        let gates = ScriptedGates::new(GateSnapshot { loading: overrides, ..GateSnapshot::default() });
+        let pool = vec![stub_tool("read"), stub_tool("grep"), stub_tool("memory"), stub_tool("office")];
+        let host = host_with_harness(store.clone(), RecordingPrompt::new(), gates.clone(), pool);
+        let lead_header: Header = json!({ "toolMode": "lead", "callerDisallowedTools": [] }).as_object().cloned().unwrap();
+        let thread = ThreadId::from("t-loading");
+        let seeded = host.seed_imported(&thread, &lead_header).await.unwrap();
+        let eager = header_tool_names(&seeded, "tools");
+        assert!(eager.iter().any(|n| n == "memory") && eager.iter().any(|n| n == "read"), "{eager:?}");
+        assert!(!eager.iter().any(|n| n == "grep" || n == "office"), "{eager:?}");
+        assert!(header_tool_names(&seeded, "deferredToolCatalog").iter().any(|n| n == "grep"));
+        assert_eq!(seeded["toolLoadingOverrides"], json!({ "grep": "deferred", "memory": "eager" }));
+
+        // The overrides are cleared and another tool switched off: the live session is re-applied and keeps its loading.
+        *store.0.lock().unwrap() = seeded;
+        gates.set(GateSnapshot { harness: vec!["office".into()], ..GateSnapshot::default() });
+        host.reconcile(&thread, true).await.unwrap();
+        let live = store.0.lock().unwrap().clone();
+        let eager = header_tool_names(&live, "tools");
+        assert!(eager.iter().any(|n| n == "memory") && !eager.iter().any(|n| n == "grep"), "a live session keeps its seeded loading: {eager:?}");
+        assert_eq!(live["toolLoadingOverrides"], json!({ "grep": "deferred", "memory": "eager" }));
+
+        // A new session takes the defaults now in force.
+        let fresh = host.seed_imported(&ThreadId::from("t-loading-2"), &lead_header).await.unwrap();
+        let eager = header_tool_names(&fresh, "tools");
+        assert!(eager.iter().any(|n| n == "grep") && !eager.iter().any(|n| n == "memory"), "{eager:?}");
+        assert_eq!(fresh["toolLoadingOverrides"], json!({}), "a seed without overrides is stamped too");
+
+        // A sub-agent's seed stamps its class's overrides too, and its empty thread's surface follows them.
+        let agent_loading: BTreeMap<String, ToolLoading> = [("read".to_owned(), ToolLoading::Deferred)].into();
+        gates.set(GateSnapshot { loading: agent_loading, ..GateSnapshot::default() });
+        let agent_header: Header = json!({ "id": "t-agent", "owner": "agent", "callerDisallowedTools": [] }).as_object().cloned().unwrap();
+        let seeded_agent = host.seed_agent(&ThreadId::from("t-agent"), &agent_header).await.unwrap();
+        assert_eq!(seeded_agent["toolLoadingOverrides"], json!({ "read": "deferred" }));
+        let (change, _) = host.empty_surface_change(&ThreadId::from("t-agent"), &seeded_agent, None).await.unwrap();
+        let settled = with_change(seeded_agent, change);
+        let eager = header_tool_names(&settled, "tools");
+        assert!(!eager.iter().any(|n| n == "read") && eager.iter().any(|n| n == "grep"), "{eager:?}");
+    }
+
+    /// A `classToolLoading` save reaches a thread still open and empty (nothing sent): its settle is keyed on the loading as it
+    /// is on the disabled tools, so the surface is rebuilt with the new stamp instead of being skipped as already settled.
+    #[tokio::test]
+    async fn a_saved_loading_change_reaches_an_open_empty_thread() {
+        let store = Arc::new(Store(Mutex::new(Header::new())));
+        let gates = ScriptedGates::new(GateSnapshot::default());
+        let pool = vec![stub_tool("read"), stub_tool("grep"), stub_tool("memory")];
+        let host = host_with_harness(store.clone(), RecordingPrompt::new(), gates.clone(), pool);
+        let thread = ThreadId::from("t-empty-loading");
+        let lead_header: Header = json!({ "toolMode": "lead", "callerDisallowedTools": [] }).as_object().cloned().unwrap();
+        let seeded = host.seed_imported(&thread, &lead_header).await.unwrap();
+        assert!(!header_tool_names(&seeded, "tools").iter().any(|n| n == "memory"));
+        *store.0.lock().unwrap() = seeded;
+        gates.set(GateSnapshot { loading: [("memory".to_owned(), ToolLoading::Eager)].into(), ..GateSnapshot::default() });
+        host.reconcile_empty(&thread).await.unwrap();
+        let after = store.0.lock().unwrap().clone();
+        assert_eq!(after["toolLoadingOverrides"], json!({ "memory": "eager" }));
+        assert!(header_tool_names(&after, "tools").iter().any(|n| n == "memory"), "{:?}", after["tools"]);
+    }
+
+    #[tokio::test]
+    async fn warm_turn_harness_toggle_updates_tools_and_prompt_while_unchanged_skips_rebuild() {
+        let schema = json!({ "type": "object", "properties": {} });
+        let doc = |name: &str| json!({ "name": name, "description": format!("{name}."), "inputSchema": schema });
+        let initial = compacted(json!({
+            "toolMode": "lead",
+            "callerDisallowedTools": [],
+            "disallowedTools": [],
+            "tools": [doc("read"), doc("grep")],
+            "deferredToolCatalog": [doc("read"), doc("grep"), doc("web_fetch"), doc("local_fetch")],
+        }));
+        let store = Arc::new(Store(Mutex::new(initial)));
+        let prompt = RecordingPrompt::new();
+        let gates = ScriptedGates::new(GateSnapshot::default());
+        let pool = vec![stub_tool("read"), stub_tool("grep"), stub_tool("web_fetch")];
+        let host = host_with_harness(store.clone(), prompt.clone(), gates.clone(), pool);
+        let thread = ThreadId::from("t-warm");
+
+        // Unchanged warm turn does not rebuild the prompt or alter the prefix.
+        let before = store.0.lock().unwrap().clone();
+        host.reconcile(&thread, true).await.unwrap();
+        assert_eq!(prompt.requests.lock().unwrap().len(), 0);
+        assert_eq!(prefix(&store.0.lock().unwrap()), prefix(&before));
+
+        // Disabling `grep` (eager) and `web_fetch` drops schemas/aliases and rebuilds the warm prompt once.
+        gates.set(GateSnapshot { feature_only: Vec::new(), harness: vec!["grep".into(), "web_fetch".into()], ..GateSnapshot::default() });
+        host.reconcile(&thread, true).await.unwrap();
+        assert_eq!(prompt.requests.lock().unwrap().len(), 1);
+        let disabled = store.0.lock().unwrap().clone();
+        assert!(!header_tool_names(&disabled, "tools").iter().any(|n| n == "grep"));
+        assert!(header_tool_names(&disabled, "tools").iter().any(|n| n == "read"));
+        let catalog = header_tool_names(&disabled, "deferredToolCatalog");
+        assert!(!catalog.iter().any(|n| matches!(n.as_str(), "grep" | "web_fetch" | "local_fetch")));
+        assert_eq!(disabled["harnessDisabledTools"], json!(["grep", "web_fetch"]));
+        let base = disabled["promptBase"].as_str().unwrap_or_default();
+        assert!(base.contains("grep") && base.contains("web_fetch"), "{base}");
+
+        // Repeat warm turn with the same harness set does not rebuild again.
+        host.reconcile(&thread, true).await.unwrap();
+        assert_eq!(prompt.requests.lock().unwrap().len(), 1);
+        assert_eq!(prefix(&store.0.lock().unwrap()), prefix(&disabled));
+
+        // Re-enabling `grep` and `web_fetch` restores `grep` into `tools` and rebuilds the prompt.
+        gates.set(GateSnapshot::default());
+        host.reconcile(&thread, true).await.unwrap();
+        assert_eq!(prompt.requests.lock().unwrap().len(), 2);
+        let restored = store.0.lock().unwrap().clone();
+        assert!(header_tool_names(&restored, "tools").iter().any(|n| n == "grep"), "{:?}", restored["tools"]);
+        assert!(restored.get("harnessDisabledTools").is_none());
+
+        // `snapshot_tools` also filters `harnessDisabledTools` and maps fetch transports under `web_fetch`.
+        let def = |name: &str| mixdog_core_api::domain::provider::ToolDefinition {
+            name: name.into(),
+            description: String::new(),
+            input_schema: Value::Null,
+            defer_loading: false,
+            freeform: None,
+        };
+        let hdr: Header = json!({ "harnessDisabledTools": ["grep", "web_fetch", "load_tool"] }).as_object().cloned().unwrap();
+        let snap = crate::run_host::context_world::snapshot_tools(
+            &hdr,
+            vec![def("read"), def("grep"), def("web_fetch"), def("local_fetch"), def("image_fetch"), def("load_tool")],
+            Vec::new(),
+            "anthropic",
+        );
+        let kept: Vec<&str> = snap.iter().map(|t| t.name.as_str()).collect();
+        assert_eq!(kept, ["read", "load_tool"]);
+    }
+
+    #[tokio::test]
+    async fn warm_turn_harness_fold_preserves_independent_denials_and_retries_after_failure() {
+        let schema = json!({ "type": "object", "properties": {} });
+        let doc = |name: &str| json!({ "name": name, "description": format!("{name}."), "inputSchema": schema });
+        let initial = compacted(json!({
+            "toolMode": "lead",
+            "callerDisallowedTools": [],
+            "disallowedTools": ["git"],
+            "tools": [doc("read"), doc("grep")],
+            "deferredToolCatalog": [doc("read"), doc("grep")],
+        }));
+        let store = Arc::new(Store(Mutex::new(initial)));
+        let prompt = RecordingPrompt::new();
+        let gates = ScriptedGates::new(GateSnapshot::default());
+        let pool = vec![stub_tool("read"), stub_tool("grep"), stub_tool("git")];
+        let host = host_with_harness(store.clone(), prompt.clone(), gates.clone(), pool);
+        let thread = ThreadId::from("t-warm-edge");
+
+        // Record the initial baseline in `applied_to`, then fail a staged disable and revert back to baseline.
+        host.reconcile(&thread, true).await.unwrap();
+        gates.set(GateSnapshot { feature_only: Vec::new(), harness: vec!["git".into(), "grep".into()], ..GateSnapshot::default() });
+        prompt.fail_next.store(true, std::sync::atomic::Ordering::SeqCst);
+        assert!(host.reconcile(&thread, true).await.is_err());
+        let after_fail = store.0.lock().unwrap().clone();
+        assert_eq!(after_fail["harnessDisabledTools"], json!(["grep"]));
+        assert_eq!(after_fail["harnessFoldPending"], json!(true));
+        assert!(header_tool_names(&after_fail, "tools").iter().any(|n| n == "grep"), "eager tool stays until fold succeeds");
+
+        // Reverting back to the previously applied baseline must still re-run staging and clear stale provenance.
+        gates.set(GateSnapshot::default());
+        host.reconcile(&thread, true).await.unwrap();
+        let after_revert = store.0.lock().unwrap().clone();
+        assert!(after_revert.get("harnessDisabledTools").is_none());
+        assert!(after_revert.get("harnessFoldPending").is_none());
+        assert!(header_tool_names(&after_revert, "tools").iter().any(|n| n == "grep"));
+        let revert_denied = strings(after_revert.get("disallowedTools"));
+        assert!(revert_denied.iter().any(|n| n == "git"), "{revert_denied:?}");
+        assert!(!revert_denied.iter().any(|n| n == "grep"), "{revert_denied:?}");
+
+        // Fail a staged disable again, then retry with the same harness set unchanged.
+        gates.set(GateSnapshot { feature_only: Vec::new(), harness: vec!["git".into(), "grep".into()], ..GateSnapshot::default() });
+        prompt.fail_next.store(true, std::sync::atomic::Ordering::SeqCst);
+        assert!(host.reconcile(&thread, true).await.is_err());
+        assert_eq!(store.0.lock().unwrap()["harnessFoldPending"], json!(true));
+
+        host.reconcile(&thread, true).await.unwrap();
+        let after_retry = store.0.lock().unwrap().clone();
+        assert!(after_retry.get("harnessFoldPending").is_none());
+        assert!(!header_tool_names(&after_retry, "tools").iter().any(|n| n == "grep"));
+        assert!(strings(after_retry.get("disallowedTools")).iter().any(|n| n == "git"));
+        assert_eq!(after_retry["harnessDisabledTools"], json!(["grep"]));
+
+        // Repeat turn does not rebuild again.
+        let count_after_retry = prompt.requests.lock().unwrap().len();
+        host.reconcile(&thread, true).await.unwrap();
+        assert_eq!(prompt.requests.lock().unwrap().len(), count_after_retry);
+
+        // Re-enabling both `git` and `grep` restores `grep` while keeping independent `git` denied across the warm fold.
+        gates.set(GateSnapshot::default());
+        host.reconcile(&thread, true).await.unwrap();
+        let after_reopen = store.0.lock().unwrap().clone();
+        assert!(after_reopen.get("harnessDisabledTools").is_none());
+        assert!(after_reopen.get("harnessFoldPending").is_none());
+        assert!(header_tool_names(&after_reopen, "tools").iter().any(|n| n == "grep"));
+        assert!(!header_tool_names(&after_reopen, "tools").iter().any(|n| n == "git"));
+        let after_denied = strings(after_reopen.get("disallowedTools"));
+        assert!(after_denied.iter().any(|n| n == "git"), "{after_denied:?}");
+        assert!(!after_denied.iter().any(|n| n == "grep"), "{after_denied:?}");
+        let last_denied = prompt.requests.lock().unwrap().last().unwrap().denied.clone();
+        assert!(last_denied.iter().any(|n| n == "git"), "{last_denied:?}");
+        assert!(!last_denied.iter().any(|n| n == "grep"), "{last_denied:?}");
+    }
+
+    #[tokio::test]
+    async fn harness_toggle_keeps_an_agents_stored_full_surface_mode() {
+        let schema = json!({ "type": "object", "properties": {} });
+        let doc = |name: &str| json!({ "name": name, "description": format!("{name}."), "inputSchema": schema });
+        for identity in [true, false] {
+            let mut initial = compacted(json!({
+                "owner": "agent",
+                "provider": "openai-oauth",
+                "model": "m",
+                "deferredSurfaceMode": "full",
+                "callerDisallowedTools": [],
+                "disallowedTools": [],
+                "tools": [doc("read"), doc("grep")],
+                "deferredToolCatalog": [doc("read"), doc("grep"), doc("shell")],
+            }));
+            if !identity {
+                initial.shift_remove("promptIdentity");
+            }
+            let store = Arc::new(Store(Mutex::new(initial)));
+            let gates = ScriptedGates::new(GateSnapshot::default());
+            let pool = vec![stub_tool("read"), stub_tool("grep"), stub_tool("shell")];
+            let host = host_with_harness(store.clone(), RecordingPrompt::new(), gates.clone(), pool);
+            let thread = ThreadId::from("t-agent-harness");
+            host.reconcile(&thread, true).await.unwrap();
+
+            gates.set(GateSnapshot { feature_only: Vec::new(), harness: vec!["grep".into()], ..GateSnapshot::default() });
+            host.reconcile(&thread, true).await.unwrap();
+            let disabled = store.0.lock().unwrap().clone();
+            assert_eq!(disabled["deferredSurfaceMode"], "full", "identity={identity}");
+            assert!(!header_tool_names(&disabled, "tools").iter().any(|n| n == "grep" || n == "shell"), "identity={identity}: {:?}", disabled["tools"]);
+
+            gates.set(GateSnapshot::default());
+            host.reconcile(&thread, true).await.unwrap();
+            let restored = store.0.lock().unwrap().clone();
+            assert_eq!(restored["deferredSurfaceMode"], "full", "identity={identity}");
+            let tools = header_tool_names(&restored, "tools");
+            assert!(tools.iter().any(|n| n == "grep") && !tools.iter().any(|n| n == "shell"), "identity={identity}: {tools:?}");
+            // A thread seeded before the loading stamp keeps the `full` mode's eager set through every re-apply.
+            let defaults = names(&restored, "deferredDefaultTools");
+            assert!(!defaults.iter().any(|n| n == "shell"), "identity={identity}: {defaults:?}");
+        }
+    }
+
     /// The configured selection is the "configured" pack in Solo (`none`); a thread names its own. `.0` holds each
     /// mode's instructions, which a test edits.
     struct Modes(Mutex<HashMap<&'static str, &'static str>>);
@@ -1088,6 +1533,7 @@ mod unloading {
                 sections,
                 response_language: Value::Null,
                 profile_revision: String::new(),
+                has_project_instructions: false,
             })
         }
     }
@@ -1131,240 +1577,6 @@ mod unloading {
         let stored = store.0.lock().expect("store").clone();
         assert!(mixdog_core_session::session::reminders::workflow_notice(&stored).is_some(), "the switch's reminder is carried");
         assert_eq!(carried(), None, "and no settings notice tells the switch again");
-    }
-
-    #[tokio::test]
-    async fn a_warm_conversation_refreshes_its_rules_once_per_readonly_transition() {
-        let thread = ThreadId::from("t");
-        let store = Arc::new(Store(Mutex::new(compacted(json!({"toolSpec":"full", "toolMode":"readonly"})))));
-        for (mode, content) in [("readonly", "restricted core"), ("full", "unrestricted core")] {
-            store.0.lock().unwrap().insert("toolMode".into(), json!(mode));
-            let host = host_with(store.clone(), Arc::new(Composed(content)), Arc::new(PlainWorkflow));
-            let refreshed = host.reconcile(&thread, true).await.unwrap();
-            assert_eq!(refreshed["bp3CoreContext"], content);
-            assert_eq!(refreshed["toolSpec"], "full");
-            assert_eq!(refreshed["promptIdentity"].get("readonlyTools").is_some(), mode == "readonly");
-            let resumed = host_with(store.clone(), Arc::new(Composed("unexpected refresh")), Arc::new(PlainWorkflow));
-            let unchanged = resumed.reconcile(&thread, true).await.unwrap();
-            assert_eq!(prefix(&refreshed), prefix(&unchanged));
-        }
-    }
-
-    struct GatedWorkflow;
-    #[async_trait]
-    impl WorkflowSurface for GatedWorkflow {
-        async fn target(&self, header: &Header, _: &str, _: Option<&str>) -> Result<WorkflowTarget, SurfaceFailure> {
-            Ok(WorkflowTarget {
-                summary: header.get("workflow").cloned().unwrap_or_default(),
-                orchestration_mode: String::new(),
-                pack_context: String::new(),
-                orchestration_context: String::new(),
-                agent_catalog_context: "# Available Agents\n\n- Reviewer (reviewer): Review.".into(),
-                contact_catalog_context: String::new(),
-            })
-        }
-        async fn live_denied_tools(&self, header: &Header, _: &Value) -> Result<Vec<String>, SurfaceFailure> {
-            Ok(strings(header.get("disallowedTools")))
-        }
-        async fn internal_tools(&self, _: &Header) -> Result<Vec<Value>, SurfaceFailure> {
-            Ok(Vec::new())
-        }
-        async fn orchestration_instructions(&self, _: &str) -> Result<String, SurfaceFailure> {
-            Ok(String::new())
-        }
-    }
-
-    #[tokio::test]
-    async fn agent_listing_follows_delegation_policy_on_new_and_retained_turns() {
-        use crate::run_host::turn_reminders::{self, Facts};
-        for (marks, allowed) in [
-            (json!({"orchestrationMode":"none","schemaAllowedTools":["agent"]}), true),
-            (json!({"toolProfile":"headless","headlessDelegation":true}), true),
-            (json!({"toolProfile":"headless"}), false),
-            (json!({"workflowOverlay":{"deniedTools":["agent"]}}), false),
-            (json!({"workflowOverlay":{"unavailableTools":["agent"]}}), false),
-            (json!({"callerDisallowedTools":["agent"]}), false),
-            (json!({"disallowedTools":["agent"]}), false),
-            (json!({"schemaAllowedTools":["read"]}), false),
-            (json!({"workflow":{"agentsConfigured":true,"agents":[]}}), false),
-        ] {
-            let header = compacted(marks.clone());
-            let host = host_with(Arc::new(Store(Mutex::new(header.clone()))), Arc::new(NoPrompt), Arc::new(GatedWorkflow));
-            let current = host.current_agents(&ThreadId::from("t"), &header).await.unwrap();
-            let reminders = turn_reminders::build(&Facts {
-                header: &header,
-                prior: &[],
-                prompt_text: "review",
-                genuine: true,
-                current_agents: current.as_deref(),
-                mode_instructions: None,
-                goal: None,
-                hidden_agent: false,
-                now_ms: 1.0,
-            })
-            .unwrap();
-            assert_eq!(reminders.block.contains("available to delegate"), allowed, "{marks}");
-            let brief = json!({"role":"user","content":"review","meta":{"transcript":{"previousCompletions":[]}}});
-            let (resent, _) = turn_reminders::resubmit(&brief, &header, &[], current.as_deref()).unwrap();
-            assert_eq!(resent["content"].as_str().unwrap().contains("available to delegate"), allowed, "{marks}");
-            if !allowed {
-                let prior = json!({"role":"user","meta":{"agentListing":{"added":[{"id":"reviewer","name":"Reviewer"}]}}});
-                let (resent, _) = turn_reminders::resubmit(&brief, &header, &[prior], current.as_deref()).unwrap();
-                assert!(resent["content"].as_str().unwrap().contains("no longer available"), "{marks}");
-            }
-        }
-    }
-
-    #[test]
-    fn explore_variant_tracks_readonly_selection_and_deferred_visibility() {
-        let mut header = compacted(json!({"toolMode":"readonly","deferredLateToolCatalog":[{"name":"explore"}]}));
-        let visible = |header: &Header| rule_variant(header, "custom", "model")["explore"] == true;
-        assert!(!visible(&header));
-        header.get_mut("deferredLateToolCatalog").unwrap()[0]["annotations"] = json!({"readOnlyHint":true});
-        assert!(visible(&header));
-        header.insert("schemaAllowedTools".into(), json!(["read"]));
-        assert!(!visible(&header));
-    }
-
-    #[tokio::test]
-    async fn warm_rules_follow_explore_availability_once_per_change() {
-        let thread = ThreadId::from("t");
-        let header = compacted(json!({
-            "toolMode":"full", "toolSpec":"full", "tools":[{"name":"explore"},{"name":"todo"}],
-            "disallowedTools":[], "callerDisallowedTools":[]
-        }));
-        let store = Arc::new(Store(Mutex::new(header)));
-        let host = host_with(store.clone(), Arc::new(RoutedRules), Arc::new(GatedWorkflow));
-        let start = FoldPoint::TurnStart { core_memory_empty: false };
-        // A saved variant from before Explore joined the key refreshes once.
-        store.0.lock().unwrap().get_mut("promptIdentity").unwrap()["ruleVariant"].as_object_mut().unwrap().shift_remove("explore");
-        host.fold_prompt(&thread, start).await.unwrap().expect("upgrade the old key");
-        for (gates, expected_fold, explore) in [(vec!["tidy".into()], false, true), (vec!["explore".into()], true, false), (vec![], true, true)] {
-            let before = prefix(&store.0.lock().unwrap());
-            let definitions = [json!({"name":"explore"})];
-            crate::run_host::tool_availability::stage_tool_availability(&mut store.0.lock().unwrap(), &gates, &[], &definitions, 1).unwrap();
-            assert_eq!(host.fold_prompt(&thread, start).await.unwrap().is_some(), expected_fold);
-            let next = store.0.lock().unwrap().clone();
-            assert_eq!(before != prefix(&next), expected_fold);
-            let text = prompt_text(&next);
-            assert_eq!(text.contains("Call `explore` alone"), explore);
-            assert_eq!(text.contains("defer initial or due plan updates"), explore);
-            assert!(text.contains("Use `todo` to track distinct deliverables"));
-            for _ in 0..500 {
-                assert!(host.fold_prompt(&thread, start).await.unwrap().is_none());
-            }
-            assert_eq!(prefix(&next), prefix(&store.0.lock().unwrap()));
-        }
-    }
-
-    struct RoutedRules;
-
-    #[async_trait]
-    impl PromptRebuild for RoutedRules {
-        async fn rebuild(&self, mut request: RebuildRequest) -> Result<SessionPrompt, String> {
-            let mut prompt = Composed("core").rebuild(request.clone()).await?;
-            request.denied.push(crate::run_host::tool_surface::unused_model_edit_tool_name(&request.model).into());
-            prompt.blocks.base = Some(crate::run_host::rules::build_base_rules(
-                &mixdog_core_prompt::prompt::source_files::LiveFiles,
-                &std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../../src"),
-                &request.provider,
-                &request.model,
-                &request.denied,
-                request.allow.as_deref(),
-                false,
-            ));
-            prompt.prompt_identity = request.header["promptIdentity"].clone();
-            Ok(prompt)
-        }
-    }
-
-    #[tokio::test]
-    async fn routed_rules_follow_the_advertised_dialect_and_browser_across_sends() {
-        use crate::run_host::route_surface::{PreparedTools, route_surface_change};
-        let thread = ThreadId::from("t");
-        let store = Arc::new(Store(Mutex::new(compacted(json!({"promptIdentity":{"systemPrompt":"keep this"}})))));
-        let host = host_with(store.clone(), Arc::new(RoutedRules), Arc::new(PlainWorkflow));
-        let astra = "gpt-6.3-astra";
-        let sol = "gpt-6.2-sol";
-        let opus = "claude-opus-5-5";
-        for (provider, model, edit, browser, fallback) in [
-            ("custom", astra, "apply_patch", true, false),
-            ("custom", sol, "apply_patch", true, false),
-            ("custom", opus, "edit", true, false),
-            ("other", sol, "apply_patch", true, true),
-            ("other", astra, "apply_patch", true, true),
-            ("custom", astra, "apply_patch", true, false),
-            ("custom", astra, "apply_patch", false, false),
-        ] {
-            {
-                let mut header = store.0.lock().unwrap();
-                let previous = Route::from_iter([("provider".into(), header["provider"].clone()), ("model".into(), header["model"].clone())]);
-                header.insert("model".into(), json!(model));
-                header.insert("provider".into(), json!(provider));
-                let mut tools = vec![json!({"name":edit}), json!({"name":"read"})];
-                if browser {
-                    tools.push(json!({"name":"browser"}));
-                } else {
-                    // A route rebuild unions deferred tools back in. Gate the retained browser explicitly.
-                    header.insert("schemaAllowedTools".into(), json!([edit, "read"]));
-                }
-                let prepared = PreparedTools { tools: json!(tools), tool_spec: json!("full") };
-                let change = route_surface_change(&host.surface(), &Now, &header, &previous, Some(prepared), false);
-                *header = with_change(header.clone(), change);
-            }
-            let next = if fallback {
-                assert!(host.migrate_exposure_with_pending(&thread, true).await.unwrap().is_none());
-                host.migrate_exposure_with_pending(&thread, false).await.unwrap().expect("fallback adopts new rules")
-            } else {
-                host.reconcile(&thread, true).await.unwrap()
-            };
-            let text = prompt_text(&next);
-            assert!(crate::run_host::tool_surface::holds_edit_tool(&next, model));
-            assert!(text.contains(&format!("Author files with `{edit}`.")), "{model}");
-            assert_eq!(text.matches("Author files with").count(), 1);
-            assert_eq!(text.contains("latest page state"), model == astra && browser, "{model}");
-            assert_eq!(next["promptIdentity"]["systemPrompt"], "keep this");
-            assert_eq!(next["promptIdentity"]["ruleVariant"]["provider"], provider);
-            let resumed = host_with(store.clone(), Arc::new(Composed("unexpected refresh")), Arc::new(PlainWorkflow));
-            assert_eq!(prefix(&next), prefix(&resumed.reconcile(&thread, true).await.unwrap()));
-        }
-        let folded = host.fold_compacted(&thread).await.unwrap().unwrap();
-        assert!(!prompt_text(&folded).contains("latest page state"));
-        {
-            let mut header = store.0.lock().unwrap();
-            header.shift_remove("schemaAllowedTools");
-            assert!(names(&header, "deferredToolCatalog").contains(&"browser".to_owned()));
-        }
-        let enabled = host.reconcile(&thread, true).await.unwrap();
-        assert!(prompt_text(&enabled).contains("latest page state"));
-        assert!(host.migrate_exposure_with_pending(&thread, false).await.unwrap().is_none());
-    }
-
-    #[tokio::test]
-    async fn routed_rules_never_offer_missing_agent_edits_or_restricted_lead_edits() {
-        let thread = ThreadId::from("t");
-        for role in ["advisor", "reviewer", "lead"] {
-            let mut header = compacted(json!({
-                "promptIdentity":{"agent":role}, "tools":[{"name":"read"}],
-                "deferredSurfaceMode":"lead", "model":"gpt-6.3-astra"
-            }));
-            if role == "lead" {
-                header.insert("toolMode".into(), json!("readonly"));
-                header.insert("tools".into(), json!([{"name":"read"},{"name":"edit"},{"name":"apply_patch"}]));
-            } else {
-                header.insert("owner".into(), json!("agent"));
-            }
-            let store = Arc::new(Store(Mutex::new(header)));
-            let host = host_with(store.clone(), Arc::new(RoutedRules), Arc::new(PlainWorkflow));
-            for model in ["gpt-6.3-astra", "claude-opus-5-5", "gpt-6.2-sol"] {
-                store.0.lock().unwrap().insert("model".into(), json!(model));
-                let next = host.reconcile(&thread, true).await.unwrap();
-                let text = prompt_text(&next);
-                assert!(text.contains("Reuse visible lines"));
-                assert!(!text.contains("latest page state") && !text.contains("Author files with") && !text.contains("# Editing"), "{role} {model}");
-                assert_eq!(next["deferredSurfaceMode"], "lead");
-            }
-        }
     }
 
     /// Without a compaction's mark the same conversation keeps its prompt at a warm turn start, whatever moved.
@@ -1435,6 +1647,7 @@ mod unloading {
                     sections,
                     response_language: Value::Null,
                     profile_revision: String::new(),
+                    has_project_instructions: false,
                 })
             }
         }
@@ -1636,6 +1849,281 @@ mod unloading {
         host.refresh_mcp(&thread).await.expect("no deferredProviderMode refresh");
         assert_eq!(mcp.tools_calls.load(Ordering::SeqCst), 2);
         assert_eq!(stored_calls.load(Ordering::SeqCst), 3);
+    }
+
+    /// The route every thread of [`preview_host`] takes, the pre-session one included.
+    struct OpusRoutes;
+    impl LiveRoute for OpusRoutes {
+        fn route(&self, _: &ThreadId) -> Route {
+            let mut route = Route::new();
+            route.insert("provider".into(), json!("anthropic"));
+            route.insert("model".into(), json!("claude-opus-5-5"));
+            route
+        }
+        fn adopt_held(&self, _: &ThreadId, _: &Route) {}
+    }
+
+    /// The settings gates switch off `.0`.
+    struct Denied(&'static [&'static str]);
+    #[async_trait]
+    impl FeatureDenied for Denied {
+        async fn denied(&self, _: Option<&Header>) -> Result<Vec<String>, String> {
+            Ok(self.0.iter().map(|name| (*name).to_owned()).collect())
+        }
+    }
+
+    /// The config makes the Review workflow and the Swarm orchestration mode active.
+    struct ReviewWorkflow;
+    #[async_trait]
+    impl WorkflowSurface for ReviewWorkflow {
+        async fn target(&self, _: &Header, _: &str, _: Option<&str>) -> Result<WorkflowTarget, SurfaceFailure> {
+            Ok(WorkflowTarget {
+                summary: json!({ "id": "review", "name": "Review" }),
+                orchestration_mode: "swarm".to_owned(),
+                pack_context: "# Active Workflow: Review\n\nRead twice.".to_owned(),
+                orchestration_context: "# Orchestration Mode: Swarm\n\nDelegate every scope.".to_owned(),
+                agent_catalog_context: String::new(),
+                contact_catalog_context: String::new(),
+            })
+        }
+        async fn live_denied_tools(&self, _: &Header, _: &Value) -> Result<Vec<String>, SurfaceFailure> {
+            Ok(Vec::new())
+        }
+        async fn internal_tools(&self, _: &Header) -> Result<Vec<Value>, SurfaceFailure> {
+            Ok(Vec::new())
+        }
+        async fn orchestration_instructions(&self, _: &str) -> Result<String, SurfaceFailure> {
+            Ok(String::new())
+        }
+    }
+
+    /// A host in `cwd` whose prompts are composed by the real composition over the shipped rules and `data`, with Korean
+    /// as the response language and `denied` switched off by the settings gates.
+    fn preview_host(cwd: &std::path::Path, data: &std::path::Path, denied: &'static [&'static str]) -> Arc<LeadSurfaceHost> {
+        preview_host_with(cwd, data, Arc::new(ReviewWorkflow), Arc::new(Denied(denied)), Arc::new(RuntimeMcp(Vec::new())))
+    }
+
+    /// The scope the runtime's Lead runs in, the only one whose servers' tools [`RuntimeMcp`] lists.
+    const RUNTIME_SCOPE: &str = "runtime-scope";
+
+    /// The runtime's MCP scope and the connected servers' tools `.0` listed in it.
+    struct RuntimeMcp(Vec<Arc<dyn Tool>>);
+    impl SessionMcp for RuntimeMcp {
+        fn tools(&self, scope: Option<&str>, _: &std::path::Path) -> Vec<Arc<dyn Tool>> {
+            if scope == Some(RUNTIME_SCOPE) { self.0.clone() } else { Vec::new() }
+        }
+    }
+    #[async_trait]
+    impl McpScopes for RuntimeMcp {
+        async fn open(&self, _: &str, _: &str, _: &std::path::Path) -> Result<(), ScopeReleased> {
+            Ok(())
+        }
+        fn start(&self, _: &str, _: &str, _: &std::path::Path) -> Result<(), ScopeReleased> {
+            Ok(())
+        }
+        fn release(&self, _: &str) {}
+        fn start_runtime(&self, _: &std::path::Path) -> Result<String, ScopeReleased> {
+            Ok(RUNTIME_SCOPE.to_owned())
+        }
+    }
+
+    /// A connected server's tool.
+    struct McpPing(mixdog_core_api::domain::tool::ToolSpec);
+    #[async_trait]
+    impl Tool for McpPing {
+        fn spec(&self) -> &mixdog_core_api::domain::tool::ToolSpec {
+            &self.0
+        }
+        async fn call(&self, _: &mixdog_core_api::domain::tool::ToolContext, _: Value) -> mixdog_core_api::domain::tool::ToolOutcome {
+            Ok(mixdog_core_api::domain::tool::ToolOutput::default())
+        }
+    }
+
+    fn mcp_ping() -> Arc<dyn Tool> {
+        Arc::new(McpPing(mixdog_core_api::domain::tool::ToolSpec {
+            name: "mcp__demo__ping".into(),
+            title: None,
+            trigger: None,
+            public: true,
+            aliases: Vec::new(),
+            description: "Ping the demo server.".into(),
+            input_schema: json!({ "type": "object", "properties": {} }),
+            annotations: mixdog_core_api::domain::tool::ToolAnnotations::default(),
+            parallel_safe: true,
+            exclusive_with: Vec::new(),
+        }))
+    }
+
+    /// [`preview_host`] over the workflow surface `workflow`, the settings gates `gates` and the MCP servers `mcp`.
+    fn preview_host_with(
+        cwd: &std::path::Path,
+        data: &std::path::Path,
+        workflow: Arc<dyn WorkflowSurface>,
+        gates: Arc<dyn FeatureDenied>,
+        mcp: Arc<RuntimeMcp>,
+    ) -> Arc<LeadSurfaceHost> {
+        let config = json!({ "agent": { "profile": { "language": "ko" } } });
+        let sources = SurfaceSources {
+            mode: "lead".to_owned(),
+            pool: Vec::new(),
+            agent_tools: HashSet::new(),
+            mcp: mcp.clone(),
+            scopes: mcp,
+            cwd: cwd.to_path_buf(),
+            routes: Arc::new(OpusRoutes),
+            feature_denied: gates,
+            connectors: Arc::new(NoConnectors),
+            orchestration_mode: Arc::new(|| "swarm".to_owned()),
+            hidden_agent: Arc::new(|_| false),
+            prompt: Arc::new(crate::run_host::prompt_rebuild::tests::composer_with(data, config)),
+            skills: Arc::new(NoSkills),
+            tool_host: Arc::new(NoHost),
+            clock: Arc::new(Now),
+            threads: Arc::new(Store(Mutex::new(Header::new()))),
+            messages: Arc::new(NoMessages),
+            live: Arc::new(NoneLive),
+            workflow,
+            config_revision: Arc::new(|| 1),
+            surface_generation: SurfaceGeneration::default(),
+        };
+        Arc::new(LeadSurfaceHost::new(sources).expect("host"))
+    }
+
+    /// The `instructions/previewHarness` payload of the Lead session `header`.
+    fn preview_payload(data: &std::path::Path, header: &Header) -> Value {
+        let plugin = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../../src");
+        let options = crate::run_host::rules::HarnessPreviewOptions {
+            role: "lead",
+            provider: "anthropic",
+            model: "claude-opus-5-5",
+            session: Some(header),
+            ..Default::default()
+        };
+        crate::run_host::rules::preview_harness_prompt(&mixdog_core_prompt::prompt::source_files::LiveFiles, &plugin, data, &options).expect("the payload")
+    }
+
+    /// What the preview shows of a Lead is what its turn composes: the response language, the active workflow and the
+    /// orchestration mode are there, and the explore rules leave with the explore tool the settings switch off.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_harness_preview_carries_the_language_workflow_and_mode_and_drops_a_switched_off_tools_rules() {
+        let (data, cwd) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let previewed = |denied: &'static [&'static str]| {
+            let host = preview_host(cwd.path(), data.path(), denied);
+            let data = data.path().to_path_buf();
+            async move {
+                let session = host.preview_harness("lead", "", "", None).await.expect("the preview");
+                let header = session.header.expect("a Lead preview seeds a session");
+                preview_payload(&data, &header)["text"].as_str().expect("text").to_owned()
+            }
+        };
+        let off = previewed(&["explore"]).await;
+        for section in ["# Active Workflow: Review", "# Orchestration Mode: Swarm", "# Language", "# Session", "# Core Memory"] {
+            assert!(off.contains(section), "{section}: {off}");
+        }
+        assert!(!off.contains("# Explore Calls") && !off.contains("# Explore Scope"), "{off}");
+        let on = previewed(&[]).await;
+        assert!(on.contains("# Explore Calls") && on.contains("# Explore Scope"), "{on}");
+    }
+
+    /// The preview is the thread a new Lead is seeded with: the same system messages and tools as a thread seeded under
+    /// the same id, route and settings, and its text is those messages in request order, then the request end.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_harness_preview_is_the_prompt_and_tools_a_new_lead_thread_is_seeded_with() {
+        let (data, cwd) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let host = preview_host(cwd.path(), data.path(), &["explore"]);
+        let preview = host.preview_harness("lead", "anthropic", "claude-opus-5-5", None).await.expect("the preview");
+        let previewed = preview.header.expect("a Lead preview seeds a session");
+        let header = preview_header("lead", ("anthropic", "claude-opus-5-5"), "lead", "", cwd.path()).expect("the header");
+        let seeded = host.seed_control(&ThreadId::from(PREVIEW_THREAD), &header).await.expect("the seed");
+        let blocks = SystemBlocks::from_header(&seeded);
+        assert_eq!(SystemBlocks::from_header(&previewed), blocks);
+        for key in ["tools", "deferredToolCatalog", "disallowedTools"] {
+            assert_eq!(previewed.get(key), seeded.get(key), "{key}");
+        }
+
+        let payload = preview_payload(data.path(), &previewed);
+        let system = [blocks.base, blocks.stable, blocks.core, blocks.env]
+            .into_iter()
+            .flatten()
+            .filter(|block| !block.is_empty())
+            .collect::<Vec<_>>()
+            .join(mixdog_core_prompt::prompt::compose::PART_SEPARATOR);
+        let request_end = payload["blocks"]["requestEnd"].as_str().expect("request end");
+        let expected = if request_end.is_empty() {
+            system
+        } else {
+            format!("{system}{}# Request End\n\n{request_end}", mixdog_core_prompt::prompt::compose::PART_SEPARATOR)
+        };
+        assert_eq!(payload["text"], json!(expected));
+    }
+
+    struct NoEvidence;
+    #[async_trait]
+    impl mixdog_core_agents::agents::AgentEvidence for NoEvidence {
+        async fn home_greeted(&self, _: &str) -> bool {
+            false
+        }
+        async fn home_chatted(&self, _: &str) -> Result<bool, String> {
+            Ok(false)
+        }
+        async fn mixy_owns_routines(&self) -> Result<bool, String> {
+            Ok(false)
+        }
+    }
+
+    struct NoBridges;
+    #[async_trait]
+    impl crate::run_host::workflow_surface::FeatureProbes for NoBridges {
+        async fn read(&self) -> Result<crate::run_host::workflow_surface::FeatureFacts, SurfaceFailure> {
+            Ok(Default::default())
+        }
+    }
+
+    /// A delegated worker's preview is seeded as a dispatch seeds a worker and settled through the daemon's own workflow
+    /// surface: it has its session id (so its Scratch line) and refuses a route without a model as a dispatch does.
+    #[tokio::test(flavor = "multi_thread")]
+    #[allow(clippy::disallowed_methods, reason = "test setup writes the config file")]
+    async fn a_delegated_workers_preview_is_seeded_as_a_dispatched_worker_through_the_real_workflow_surface() {
+        let (dir, cwd) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let data = dir.path().join("data");
+        std::fs::create_dir_all(&data).unwrap();
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../../src");
+        let tokens = mixdog_rt::testing::tokens();
+        let lanes = mixdog_core_config::config::ConfigLanes { read: tokens.interactive_io, write: tokens.durability_io };
+        let path = dir.path().join("mixdog-config.json");
+        std::fs::write(&path, "{}").unwrap();
+        let (config, _) = mixdog_core_config::config::Config::open(path, Arc::new(mixdog_core_api::mock::MockStatePublisher::default()), lanes).await.unwrap();
+        let agents = Arc::new(mixdog_core_agents::agents::AgentDefinitions::new(
+            root.clone(),
+            &data,
+            tokens.interactive_io,
+            mixdog_core_config::config::AgentRoutes::new(config.clone(), &data),
+            Arc::new(NoEvidence),
+            Arc::new(|| Value::Null),
+            dir.path().join("task"),
+        ));
+        let surface = Arc::new(crate::run_host::workflow_surface::RunWorkflowSurface::new(crate::run_host::workflow_surface::SurfaceParts {
+            lane: tokens.interactive_io,
+            paths: mixdog_core_config::workflow::WorkflowPaths { root, data: data.clone() },
+            config,
+            agents,
+            probes: Arc::new(NoBridges),
+            env: Arc::new(|_| None),
+            tool_profile: mixdog_app_protocol::v2::thread::ToolProfile::Interactive,
+            standalone: Vec::new(),
+            agent_tools: Vec::new(),
+            file_write_tools: Vec::new(),
+        }));
+        let host = preview_host_with(cwd.path(), &data, surface.clone(), surface, Arc::new(RuntimeMcp(vec![mcp_ping()])));
+        let preview = host.preview_harness("agent", "anthropic", "claude-opus-5-5", None).await.expect("the worker's preview");
+        let tools: Vec<&str> = preview.tools.immediate.iter().chain(&preview.tools.deferred).filter_map(|tool| tool["name"].as_str()).collect();
+        assert!(tools.contains(&"mcp__demo__ping"), "the worker inherits the runtime Lead's MCP scope: {tools:?}");
+        let header = preview.header.expect("a worker preview seeds a session");
+        assert_eq!((header.get("id"), header.get("owner")), (Some(&json!(PREVIEW_THREAD)), Some(&json!("agent"))));
+        assert_eq!(header.get("mcpScopeId"), Some(&json!(RUNTIME_SCOPE)));
+        let env = SystemBlocks::from_header(&header).env.unwrap_or_default();
+        assert!(env.contains("- Scratch:"), "{env}");
+        assert!(host.preview_harness("agent", "anthropic", "", None).await.is_err(), "a worker route without a model is refused");
     }
 }
 
@@ -2015,6 +2503,7 @@ mod mcp_startup {
                 sections,
                 response_language: Value::Null,
                 profile_revision: String::new(),
+                has_project_instructions: false,
             })
         }
     }

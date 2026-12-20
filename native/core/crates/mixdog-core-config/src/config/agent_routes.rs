@@ -46,67 +46,6 @@ const MIXY_BOT_ID: &str = "mixy";
 /// `DEFAULT_MIXY_NAME` (mixy-name.mjs).
 pub const DEFAULT_MIXY_NAME: &str = "Mixy";
 
-// Private profile marker, independent of upstream's defaultsVersion.
-pub(super) const WORKER_ROSTER_ADOPTED: &str = "personalWorkerRosterAdopted";
-pub(crate) const PERSONAL_WORKERS: [&str; 2] = ["advanced-worker-2", "senior-worker-2"];
-
-// Official builds rewrite enabledAgents against their smaller starter list.
-// Keep only personal opt-ins outside that delta, never a copy of the routes.
-const WORKER_OPT_INS: &str = "personalWorkerOptIns";
-
-fn opted_in(root: &super::Doc) -> Vec<String> {
-    let mut ids = id_list(root.get("agent").and_then(|agent| agent.get("enabledAgents")));
-    ids.retain(|id| PERSONAL_WORKERS.contains(&id.as_str()));
-    ids
-}
-
-pub(super) fn remember_worker_choices(root: &mut super::Doc) {
-    if root.get(WORKER_ROSTER_ADOPTED) == Some(&Value::Bool(true)) {
-        let ids = opted_in(root);
-        if ids.is_empty() {
-            root.shift_remove(WORKER_OPT_INS);
-        } else {
-            root.insert(WORKER_OPT_INS.into(), ids.into());
-        }
-    }
-}
-
-fn roster_current(root: &super::Doc) -> bool {
-    root.get(WORKER_ROSTER_ADOPTED) == Some(&Value::Bool(true)) && id_list(root.get(WORKER_OPT_INS)) == opted_in(root)
-}
-
-/// Read opt-ins from the original document. A pre-v1 separation consumes explicit
-/// disabledAgents while converting the full roster to a delta.
-#[allow(clippy::disallowed_methods, reason = "profile files are checked on the durability lane during defaults separation")]
-pub(super) fn adopt_worker_choices(base: &super::Doc, next: &mut super::Doc, data_dir: &Path) -> Result<(), ConfigError> {
-    if roster_current(base) {
-        return Ok(());
-    }
-    let adopted = base.get(WORKER_ROSTER_ADOPTED) == Some(&Value::Bool(true));
-    let saved = id_list(base.get(WORKER_OPT_INS));
-    let enabled = opted_in(base);
-    let agent = base.get("agent").and_then(Value::as_object);
-    let off = agent.map(disabled_ids).unwrap_or_default();
-    for id in PERSONAL_WORKERS {
-        let dir = data_dir.join("agents").join(id);
-        if off.iter().any(|entry| entry == id) || dir.join(".deleted").try_exists()? {
-            continue;
-        }
-        let retain = if adopted {
-            enabled.is_empty() && saved.iter().any(|entry| entry == id)
-        } else {
-            dir.join("AGENT.md").try_exists()? || agent.and_then(|a| a.get("agents")).and_then(|routes| routes.get(id)).is_some_and(is_complete)
-        };
-        if retain {
-            super::ensure_section(next, "agent");
-            with_disabled(next["agent"].as_object_mut().expect("ensured agent"), id, false);
-        }
-    }
-    next.insert(WORKER_ROSTER_ADOPTED.into(), Value::Bool(true));
-    remember_worker_choices(next);
-    Ok(())
-}
-
 /// Where an agent's route lives.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RouteHome {

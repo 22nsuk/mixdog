@@ -11,7 +11,7 @@ import {
 } from 'react';
 
 import { t } from './i18n';
-import { isMobileRemoteSurface, usePhoneSurfaceMarked } from './mobile-surface';
+import { isMobileDeviceSurface, usePhoneSurfaceMarked } from './mobile-surface';
 import { isComposerNewlineChord } from './renderer-logic.mjs';
 import type { StudioModelEntry, StudioOptionRow, StudioSliderRow } from './studio-route-menu-model';
 import { StudioModelSelect } from './studio-model-select';
@@ -78,7 +78,7 @@ function StudioPriceState({ price, over }: { price: StudioPrice; over: boolean }
         data-tooltip={text}
         data-tone={over ? 'warning' : undefined}
       >
-        <Zap size={13} aria-hidden="true" />
+        <Zap size={14} aria-hidden="true" />
         {total}
         {price.cutout ? '+' : ''}
       </span>
@@ -139,7 +139,8 @@ export function StudioReferenceChips({
         data-clip={clip.kind}
         data-target={cue ? '' : undefined}
         title={clip.name}
-        data-dragging={drag.isDragging(target) ? 'true' : undefined}
+        data-reordering={drag.isDragging(target) ? 'true' : undefined}
+        data-drop-line="column"
         data-drop-position={drag.dropSide(target)}
         {...drag.drag(entry)}
         {...drag.drop(target, true)}
@@ -175,7 +176,8 @@ export function StudioReferenceChips({
             key={referenceKeys[index]}
             className="studio-ref"
             data-target={cue ? '' : undefined}
-            data-dragging={drag.isDragging(target) ? 'true' : undefined}
+            data-reordering={drag.isDragging(target) ? 'true' : undefined}
+            data-drop-line="column"
             data-drop-position={drag.dropSide(target)}
             {...drag.drag(entry)}
             {...drag.drop(target, true)}
@@ -369,9 +371,10 @@ function StudioPromptTextarea({
         void onFiles(files);
       }}
       onKeyDown={(event) => {
-        // Phone keyboards have no Shift+Enter, so Enter keeps its native line
-        // break there and the send button submits.
-        const mobile = isMobileRemoteSurface();
+        // Touch keyboards (phones, tablets, unfolded foldables) have no
+        // Shift+Enter, so Enter keeps its native line break there and the send
+        // button submits.
+        const mobile = isMobileDeviceSurface();
         const composing = event.nativeEvent.isComposing || composingRef.current || event.nativeEvent.keyCode === 229;
         // Windows names a key the IME takes `Process`; its code still says Enter.
         const imeEnter = composing && (event.code === 'Enter' || event.code === 'NumpadEnter');
@@ -545,8 +548,7 @@ export function StudioComposer({
       mountedRef.current = false;
     };
   }, []);
-  const reason: StudioNotice | null =
-    block ?? (prompt.trim() ? null : { tone: 'warning', text: t('Enter a prompt.') });
+  const reason: StudioNotice | null = block ?? (prompt.trim() ? null : { tone: 'warning', text: t('Enter a prompt.') });
   const canGenerate = Boolean(lane && !reason);
   // An error always shows first. A press that cannot run shows why on the card's edge, until the reason changes or
   // an error arrives; a reason that holds again later waits for the next press.

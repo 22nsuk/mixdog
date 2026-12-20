@@ -61,10 +61,6 @@ fn marked(desktop: &Doc) -> bool {
     desktop.get(MARKER).and_then(Value::as_f64).is_some_and(|version| version >= 1.0)
 }
 
-pub(super) fn marked_in(root: &Doc) -> bool {
-    root.get("desktop").and_then(Value::as_object).is_some_and(marked)
-}
-
 pub(super) fn preserve_retention(doc: &mut Doc) {
     let Some(desktop) = doc.get_mut("desktop").and_then(Value::as_object_mut) else { return };
     if desktop.get(MARKER).and_then(Value::as_f64) == Some(1.0) {
@@ -123,7 +119,7 @@ impl Shared {
         let written = self.guard.locked(lane, |baseline| {
             // An intact (or absent) file is the pre-image as it is on disk, not the canonical document of the baseline.
             let preimage = if baseline.forced { baseline.doc } else { read_preimage(&self.path)? };
-            if marked_in(&preimage) {
+            if marked(&record(preimage.get("desktop"))) {
                 return Ok(None);
             }
             // An empty pre-image holds no setting to restore: it takes no backup.
@@ -138,12 +134,8 @@ impl Shared {
             if let Some(at) = stamp {
                 super::stamp_notifications_in(&mut next, at);
             }
-            if preimage.is_empty() {
-                next.entry(DEFAULTS_VERSION_KEY).or_insert(Value::from(DEFAULTS_VERSION_INT));
-            }
-            // Adopt during the first desktop write, after any required backup.
-            if !super::separation::needs_separation(&preimage) {
-                super::agent_routes::adopt_worker_choices(&preimage, &mut next, data_dir)?;
+            if preimage.is_empty() && !next.contains_key(DEFAULTS_VERSION_KEY) {
+                next.insert(DEFAULTS_VERSION_KEY.into(), Value::from(DEFAULTS_VERSION_INT));
             }
             let next = canonical::canonicalize(next);
             super::require_allow_all_actions_confirmation(super::allow_all_actions_enabled(&preimage), &next, false)?;

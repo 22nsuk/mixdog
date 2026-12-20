@@ -251,7 +251,7 @@ mod tests {
         let lists = Arc::new(Lists { list: Mutex::new(listed), fail: false });
         let adopting = AdoptingGoals::new(goals.clone(), lists.clone());
         // `goalContinuation()`: the block the continuation is given names the adopted items.
-        let stale = ContinuationInput { awaiting_work: true, todo: "stale".into(), ..Default::default() };
+        let stale = ContinuationInput { awaiting_work: true, todo: "stale".into() };
         adopting.continuation(&thread, stale).await.expect("continuation");
         let list = lists.read(&thread).await;
         assert_eq!(

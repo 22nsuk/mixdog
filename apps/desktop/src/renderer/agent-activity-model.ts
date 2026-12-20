@@ -1,8 +1,5 @@
 // Agent activity model: the shared agent-pool store, live agent/shell
 // summaries and the activity tree built from pool rows.
-// biome-ignore format: @ts-expect-error must precede the specifier
-// @ts-expect-error The shared runtime module is plain ESM and has no declaration file.
-import { knownAgentName } from '../../../../packages/protocol-client/src/rows/tool-primitives.mjs';
 import type { DesktopAgentPoolRow, DesktopAgentPoolUsage, DesktopApi } from '../shared/contract';
 import {
   createDesktopCancellationLedger,
@@ -310,12 +307,6 @@ function agentUsageTotals(value: unknown): DesktopAgentPoolUsage | null {
 }
 
 export function agentRoleLabel(value: unknown): string {
-  const role = String(value || '').trim();
-  return knownAgentName(role) ?? agentRoleKey(role);
-}
-
-// Keep the original group and fold keys even when two roles share a display name.
-export function agentRoleKey(value: unknown): string {
   const role = String(value || '').trim();
   if (!role) return 'Agent';
   return role
@@ -761,7 +752,7 @@ function agentPlaceKey(ownerSessionId: string, agent: DesktopAgentPoolRow): stri
 export function agentPlace(ownerSessionId: string, agent: DesktopAgentPoolRow): AgentPlace {
   const places = agentPlacesMap();
   const key = agentPlaceKey(ownerSessionId, agent);
-  const kind = agentRoleKey(agent.agent || agent.tag);
+  const kind = agentRoleLabel(agent.agent || agent.tag);
   let place = places.get(key);
   if (!place) {
     place = { seq: ++nextAgentPlaceSeq, kind, provider: '', model: '' };

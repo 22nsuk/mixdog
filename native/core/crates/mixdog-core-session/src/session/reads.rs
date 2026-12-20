@@ -1895,41 +1895,19 @@ impl DirInner {
             thread: id.clone(),
             input: ItemId::from(String::new()),
         };
-        // This read has no current input row to exclude. Count from the same index as the page.
-        if p.limit == Some(0) {
-            let count = context.len().await?;
-            return Ok(Reply::Value(json!({ "messageCount": count, "messages": [] })));
-        }
-        let start = usize::try_from(p.start).unwrap_or(usize::MAX);
-        // read_from decodes its whole suffix in one batch. Keep long ranges on the paged reader.
-        let mut offset = 0;
-        if start > 0 {
-            let count = context.len().await?;
-            if start >= count {
-                return Ok(Reply::Value(json!({ "messageCount": count, "messages": [] })));
-            }
-            if count - start <= super::store::CONTEXT_PAGE_ROWS {
-                offset = start;
-            }
-        }
-        let mut rows = context.read_from(offset).await?;
-        // A concurrent rewrite can move the end before start. Only the actual read
-        // defines the response, so recover the new count if the suffix disappeared.
-        if offset > 0 && rows.is_empty() {
-            offset = 0;
-            rows = context.read().await?;
-        }
-        let count = offset + rows.len();
-        let messages: Vec<Value> = rows
+        let messages: Vec<Value> = context
+            .read()
+            .await?
             .into_iter()
-            .skip(start - offset)
-            .take(p.limit.map_or(usize::MAX, |n| n as usize))
             .map(|(_, mut message)| {
                 mixdog_agent::interrupt::without_recovery_mark(&mut message);
                 message
             })
             .collect();
-        Ok(Reply::Value(json!({ "messageCount": count, "messages": messages })))
+        let start = usize::try_from(p.start).unwrap_or(usize::MAX);
+        let rest = messages.get(start..).unwrap_or_default();
+        let take = p.limit.map_or(rest.len(), |n| (n as usize).min(rest.len()));
+        Ok(Reply::Value(json!({ "messageCount": messages.len(), "messages": rest[..take] })))
     }
 }
 

@@ -832,7 +832,7 @@ fn preserve_eol_part(new: &str, slice: &[u8], file: &[u8], keep_trailing_cr: boo
     result.into_bytes()
 }
 
-pub(super) fn format_line_hint(lines: &[usize], total: usize) -> String {
+fn format_line_hint(lines: &[usize], total: usize) -> String {
     if lines.is_empty() {
         return String::new();
     }

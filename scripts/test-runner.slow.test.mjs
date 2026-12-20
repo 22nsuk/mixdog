@@ -361,7 +361,7 @@ test('re-run classification separates flaky from failed and always states the ex
   assert.match(USAGE, /--exclude-lane electron/);
 });
 
-test('discovery searches package and harness roots, excludes whole directory segments, and sorts paths', async (t) => {
+test('discovery covers the package root, src, scripts, lib and deploy, excludes whole directory segments, and sorts paths', async (t) => {
   const cwd = await fixture(t, {
     'src/a.test.mjs': '',
     // apps/relay keeps its suites beside its entry point and in lib/ + deploy/.
@@ -380,8 +380,6 @@ test('discovery searches package and harness roots, excludes whole directory seg
     'packages/protocol/test/rule.test.ts': '',
     'apps/mixdogd-npm/test/launcher.test.mjs': '',
     'apps/desktop/src/ignored.test.mjs': '',
-    'benchmarks/harness/recovery.test.mjs': '',
-    'benchmarks/run-artifact/ignored.test.mjs': '',
     'src/node_modules/ignored.test.mjs': '',
     'src/.runtime/ignored.test.mjs': '',
     'src/out/ignored.test.mjs': '',
@@ -392,7 +390,6 @@ test('discovery searches package and harness roots, excludes whole directory seg
   });
   assert.deepEqual(await discoverTestFiles(cwd), [
     'apps/mixdogd-npm/test/launcher.test.mjs',
-    'benchmarks/harness/recovery.test.mjs',
     'deploy/release.test.mjs',
     'lib/leg.test.mjs',
     // The package root is shallow, so a nested workspace package (apps/desktop

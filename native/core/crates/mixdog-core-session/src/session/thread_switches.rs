@@ -527,10 +527,8 @@ async fn workflow_overlay(
         name => name,
     };
     let default_orchestration = format!("# Delegation\n\n{name} has no agents to delegate to: do the work yourself.");
-    let delegate = super::session_options::permits_agent_guidance(session) && !denied.contains("agent") && !unavailable.iter().any(|name| name == "agent");
-    let orchestration = if !delegate || target.orchestration_context.is_empty() { &default_orchestration } else { &target.orchestration_context };
-    let catalog = if delegate { target.agent_catalog_context.as_str() } else { "" };
-    let instructions = [target.pack_context.as_str(), orchestration.as_str(), catalog]
+    let orchestration = if target.orchestration_context.is_empty() { default_orchestration } else { target.orchestration_context.clone() };
+    let instructions = [target.pack_context.as_str(), orchestration.as_str(), target.agent_catalog_context.as_str()]
         .iter()
         .map(|part| mixdog_js::js_trim(part))
         .filter(|part| !part.is_empty())
@@ -684,8 +682,7 @@ fn session_mode_is_agent(session: &Header) -> bool {
 /// A Lead of the coding mode: the session whose agents ride the
 /// agent list reminder of every turn.
 pub fn coding_lead(session: &Header) -> bool {
-    let owner = session.get("owner").map(|owner| mixdog_js::js_trim(&mixdog_js::value_to_string(owner)).to_lowercase());
-    truthy(session.get("id")) && truthy(session.get("promptIdentity")) && owner.as_deref() != Some("agent") && !session_mode_is_agent(session)
+    truthy(session.get("id")) && truthy(session.get("promptIdentity")) && !agent_owner(session) && !session_mode_is_agent(session)
 }
 
 /// `switchableConversation(session, what)`: `false` without a conversation (the caller's

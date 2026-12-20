@@ -70,15 +70,11 @@ fn compaction_todo_lead(header: &Header, todo: &mixdog_tools::state::todo::TodoL
         let word = if requests == 1 { "request" } else { "requests" };
         age_parts.push(format!("{requests} {word}"));
     }
-    let mut lead = "Context was compacted; your todo list:".to_owned();
-    let can_update = super::session_options::has_todo_tool(header);
-    if !age_parts.is_empty() {
-        lead.push_str(&format!("\nLast changed {} ago", age_parts.join(" / ")));
-        lead.push_str(if can_update { "; set it again if it no longer matches the summary." } else { "." });
-    } else if can_update {
-        lead.push_str("\nSet it again if it no longer matches the summary.");
+    if age_parts.is_empty() {
+        "Context was compacted; your todo list:\nSet it again if it no longer matches the summary.".to_owned()
+    } else {
+        format!("Context was compacted; your todo list:\nLast changed {} ago; set it again if it no longer matches the summary.", age_parts.join(" / "))
     }
-    lead
 }
 
 /// `snapshotPendingGoalReminder(session, { includePaused: true })` over the session header,
@@ -137,7 +133,7 @@ fn finish(header: &Header, mut change: HeaderChange, revision: f64, goal: Option
         Some(pending) => text(pending.get("reason")),
         None => text(header.get("pendingGoalReminder").and_then(|pending| pending.get("reason"))),
     };
-    let goal_content = mixdog_core_goal::goal::text::goal_state_reminder(goal.as_ref(), &reason, super::session_options::has_todo_tool(header));
+    let goal_content = mixdog_core_goal::goal::text::goal_state_reminder(goal.as_ref(), &reason);
     let todo = if todo_block.is_empty() { String::new() } else { format!("<system-reminder>\n{todo_block}\n</system-reminder>") };
     let content = [goal_content, todo].into_iter().filter(|part| !part.is_empty()).collect::<Vec<_>>().join("\n\n");
     if content.is_empty() {
@@ -225,11 +221,7 @@ mod tests {
         let (reminder, change) = snapshot(&header, Some(goal("active")), &TodoList::default(), 5);
         let reminder = reminder.expect("a reminder");
         assert_eq!(reminder.revision, 2);
-        assert!(reminder.content.contains("changed this Goal") && !reminder.content.contains("todo list"));
-        let mut enabled = header.clone();
-        enabled.insert("tools".into(), json!([{"name":"todo"}]));
-        assert!(snapshot(&enabled, Some(goal("active")), &TodoList::default(), 5).0.unwrap().content.contains("Re-align the todo list"));
-        assert_eq!(reminder.content, mixdog_core_goal::goal::text::goal_state_reminder(Some(&goal("active")), "objective-updated", false));
+        assert_eq!(reminder.content, mixdog_core_goal::goal::text::goal_state_reminder(Some(&goal("active")), "objective-updated"));
         assert!(!change.set.contains_key("pendingGoalReminder") && !change.unset.contains(&"pendingGoalReminder".to_owned()));
         // A newer mark since the turn started stays.
         assert!(acknowledge(&header, 1, 6).is_none());
@@ -254,7 +246,7 @@ mod tests {
         let (reminder, change) = snapshot(&object(json!({})), Some(goal("paused")), &TodoList::default(), 4);
         let reminder = reminder.expect("told when it stalls");
         assert_eq!(reminder.revision, 1);
-        assert_eq!(reminder.content, mixdog_core_goal::goal::text::goal_state_reminder(Some(&goal("paused")), "paused", false));
+        assert_eq!(reminder.content, mixdog_core_goal::goal::text::goal_state_reminder(Some(&goal("paused")), "paused"));
         assert_eq!(change.set.get("goalStalledNotice"), Some(&json!("g1:paused:3")));
         assert_eq!(change.set.get("goalReminderRevision"), Some(&json!(1)));
         assert_eq!(change.set.get("pendingGoalReminder"), Some(&json!({ "version": 1, "type": "goal_state", "revision": 1, "reason": "paused" })));
@@ -294,7 +286,7 @@ mod tests {
         let now = 1_000_000 + 15 * 60_000;
         let header = object(json!({
             "pendingGoalReminder": { "revision": 1, "reason": "compaction" },
-            "tools": [{"name":"todo"}], "todoCheck": { "promptsSinceTodo": 3 }
+            "todoCheck": { "promptsSinceTodo": 3 }
         }));
         let (reminder, _) = snapshot(&header, None, &todo, now);
         let content = reminder.expect("compaction snapshot").content;
@@ -304,15 +296,8 @@ mod tests {
         assert!(!content.contains("Dropped step") && !content.contains("drop note"), "{content}");
         assert!(content.contains("  3. [>] Current step") && content.contains("  4. [ ] Next step"), "{content}");
 
-        let mut restricted = header.clone();
-        restricted.insert("toolMode".into(), json!("readonly"));
-        let restricted = snapshot(&restricted, None, &todo, now).0.unwrap().content;
-        assert!(restricted.contains("Current step") && restricted.contains("Next step") && restricted.contains("15 min / 3 requests"));
-        assert!(restricted.contains("Context was compacted; your todo list:"));
-        assert!(!restricted.to_lowercase().contains("set it again"));
-
         // Without promptsSinceTodo, minutes age alone still appears.
-        let header_no_count = object(json!({ "tools": [{"name":"todo"}], "pendingGoalReminder": { "revision": 1, "reason": "compaction" } }));
+        let header_no_count = object(json!({ "pendingGoalReminder": { "revision": 1, "reason": "compaction" } }));
         let (reminder, _) = snapshot(&header_no_count, None, &todo, now);
         let content = reminder.expect("compaction snapshot").content;
         assert!(content.contains("Last changed 15 min ago; set it again if it no longer matches the summary."), "{content}");

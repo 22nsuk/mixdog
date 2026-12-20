@@ -476,52 +476,6 @@ fn a_tail_reminder_is_a_turn_scoped_system_message_that_later_requests_replay_be
     assert_eq!(second["messages"][1], messages[1]);
 }
 
-#[test]
-fn context_notices_count_new_text_and_replay_separately() {
-    // Same history on each route. No usage response, so cache hits and billed input are unknown.
-    let measured = "[mixdog-runtime] Context last measured: 144000/200000 tokens (72%). Automatic compaction: trigger 180000 tokens.";
-    let compacted = "[mixdog-runtime] Context after compaction (estimated): 50000/200000 tokens (25%). Automatic compaction: trigger 180000 tokens.";
-    let mut proxy = caps_for(None);
-    proxy.base_url = "https://example.invalid".into();
-    for (codec, model, scoped) in
-        [(api(), "claude-opus-4-8", true), (api(), "claude-sonnet-4-6", false), (AnthropicCodec::new(Flavor::ApiKey, proxy), "claude-opus-4-8", false)]
-    {
-        let mut history = Vec::new();
-        let mut previous = Vec::new();
-        for fresh in [Some(measured), None, Some(compacted), None] {
-            history.push(text(Role::User, "question"));
-            let mut input = history.clone();
-            input.extend(fresh.map(reminder));
-            let sent = body(&codec, &request(model, input, Vec::new(), RequestOptions::default()));
-            let mut notices = Vec::new();
-            for message in sent["messages"].as_array().unwrap() {
-                for block in message["content"].as_array().into_iter().flatten() {
-                    if let Some(s) = block["text"].as_str().filter(|s| s.starts_with("[mixdog-runtime]")) {
-                        notices.push(s);
-                        if scoped {
-                            assert_eq!(message["role"], "system");
-                            assert_eq!(message["clear_at"], "next_user_message");
-                        } else {
-                            assert_eq!(message["role"], "user");
-                            assert!(message.get("clear_at").is_none());
-                        }
-                    }
-                }
-            }
-            let expected: Vec<_> = previous.iter().copied().chain(fresh).collect();
-            eprintln!("{model} scoped={scoped} fresh={} wire={} bytes={}", fresh.is_some(), notices.len(), notices.iter().map(|s| s.len()).sum::<usize>());
-            assert_eq!(sent.to_string().matches("[mixdog-runtime]").count(), expected.len());
-            assert_eq!(notices, expected);
-            let mut answer = text(Role::Assistant, "answer");
-            answer.turn_reminder = fresh.map(str::to_owned);
-            history.push(answer);
-            if scoped {
-                previous.extend(fresh);
-            }
-        }
-    }
-}
-
 // A frame the computer tool already sized
 
 #[test]
@@ -558,10 +512,32 @@ fn an_adaptive_model_sends_adaptive_thinking_and_the_effort_it_takes() {
     let (sent, betas) = with_effort(adaptive(&["low", "medium", "high"]), Some("medium"), None);
     assert_eq!(sent["thinking"], json!({ "type": "adaptive" }));
     assert_eq!(sent["output_config"], json!({ "effort": "medium" }));
+    assert_eq!(sent["context_management"], json!({ "edits": [{ "type": "clear_thinking_20251015", "keep": "all" }] }));
+    assert!(betas.contains("context-management-2025-06-27"));
     assert!(betas.contains("effort-2025-11-24"));
     let keys: Vec<&String> = sent.as_object().unwrap().keys().collect();
     let at = |k: &str| keys.iter().position(|key| *key == k).unwrap();
     assert!(at("output_config") < at("thinking"), "{keys:?}");
+    // Compaction requests omit context_management.
+    let compact_opts = RequestOptions { effort: Some("medium".into()), request_kind: Some("compaction".into()), ..RequestOptions::default() };
+    let compact = body(
+        &codec(Flavor::ApiKey, Some(adaptive(&["low", "medium", "high"]))),
+        &request("claude-sonnet-4-6", vec![text(Role::User, "hi")], Vec::new(), compact_opts),
+    );
+    assert!(compact.get("context_management").is_none());
+    // Adaptive 4.7+ defaults to summarized display; explicit thinkingDisplay="updates" opts into progress updates when supported.
+    let opus47 = wire(
+        &codec(Flavor::ApiKey, Some(adaptive(&["low", "high", "xhigh"]))),
+        &request("claude-opus-4-7", vec![text(Role::User, "hi")], Vec::new(), RequestOptions::default()),
+    );
+    assert_eq!(body_of(&opus47)["thinking"], json!({ "type": "adaptive", "display": "summarized" }));
+    assert!(!beta(&opus47).contains("thinking-display-updates"));
+    let mut updates_caps = adaptive(&["low", "high"]);
+    updates_caps.thinking_display_updates = true;
+    let updates_opts = RequestOptions { model_parameters: Some(json!({ "thinkingDisplay": "updates" })), ..RequestOptions::default() };
+    let updates = wire(&codec(Flavor::ApiKey, Some(updates_caps)), &request("claude-sonnet-5-5", vec![text(Role::User, "hi")], Vec::new(), updates_opts));
+    assert_eq!(body_of(&updates)["thinking"], json!({ "type": "adaptive", "display": "updates" }));
+    assert!(beta(&updates).contains("thinking-display-updates-2026-08-18"));
 }
 
 #[test]
@@ -662,9 +638,9 @@ fn max_tokens_follows_the_override_then_the_catalog_then_the_family() {
     };
     assert_eq!(max("claude-sonnet-4-6", Some(manual(20000)), RequestOptions { max_output_tokens_override: Some(500), ..RequestOptions::default() }), 500);
     assert_eq!(max("claude-sonnet-4-6", Some(manual(20000)), RequestOptions::default()), 20000);
-    assert_eq!(max("claude-sonnet-4-6", Some(manual(900_000)), RequestOptions::default()), 65536, "the safety cap");
+    assert_eq!(max("claude-sonnet-4-6", Some(manual(900_000)), RequestOptions::default()), 128_000, "the safety cap");
     assert_eq!(max("claude-opus-4-1", None, RequestOptions::default()), 65536);
-    assert_eq!(max("claude-sonnet-4-6", None, RequestOptions::default()), 16384);
+    assert_eq!(max("claude-sonnet-4-6", None, RequestOptions::default()), 64000);
     assert_eq!(max("claude-haiku-3", None, RequestOptions::default()), 8192);
     // `max_output_tokens_at_most` only narrows what Anthropic would already send.
     assert_eq!(max("claude-sonnet-4-6", Some(manual(64_000)), RequestOptions { max_output_tokens_at_most: Some(45_000), ..RequestOptions::default() }), 45_000);

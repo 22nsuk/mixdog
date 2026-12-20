@@ -943,14 +943,16 @@ html[data-mixdog-mobile-tabs] .composer-island .session-goal-panel {
 }
 .composer-island-close {
   flex: none;
-  width: 28px;
-  height: 28px;
+  width: 24px;
+  height: 24px;
   display: grid;
   place-items: center;
   margin-inline-start: auto;
+  /* Centres the mark over the rows' 28px end column (Stop, dismiss). */
+  margin-inline-end: 2px;
   padding: 0;
   border: 0;
-  border-radius: var(--mx-radius-pill);
+  border-radius: var(--mx-radius-md);
   color: var(--mx-text-muted);
   background: transparent;
   cursor: pointer;
@@ -1203,6 +1205,8 @@ ul.composer-island-jobs > .composer-island-row {
   gap: 8px;
 }
 .composer-island-output-back {
+  width: 28px;
+  height: 28px;
   margin-left: -6px;
 }
 .composer-island-output-cmd {
@@ -1418,9 +1422,6 @@ ul.composer-island-jobs > .composer-island-row {
 .composer-island-agents .agent-row-ring > [data-state="complete"] {
   color: var(--mx-success);
 }
-.composer-island-agents .agent-row-ring > [data-state="failed"] {
-  color: var(--mx-danger);
-}
 .composer-island-agents .agent-row-ring > [data-state="dropped"] {
   color: var(--mx-text-faint);
 }
@@ -1510,24 +1511,6 @@ ul.composer-island-jobs > .composer-island-row {
   color: inherit;
   font-weight: inherit;
 }
-.composer-island-agents .agent-settled-meta {
-  display: flex;
-  align-items: baseline;
-  gap: 6px;
-  min-width: 0;
-  max-width: 65%;
-  margin-inline-start: auto;
-  padding-inline-start: 6px;
-  color: var(--mx-text-muted);
-  font-size: var(--mx-font-supporting);
-  font-variant-numeric: tabular-nums;
-  white-space: nowrap;
-  overflow: hidden;
-}
-.composer-island-agents .agent-settled-meta > span {
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
 .composer-island-agents .agent-activity-status {
   flex: none;
   display: inline-flex;
@@ -1601,7 +1584,7 @@ ul.composer-island-jobs > .composer-island-row {
 /* No part wraps inside itself; the parts wrap between them. What gives way,
    in order: the guidance (it takes only the room left on its line, and when
    that runs out it is hidden, keeping its box so the overflow measurement
-   stays stable); the title, to its short form (useShortTitle); the resume
+   stays stable); the title, to its short form (useCompactQuota); the resume
    button, to a line of its own; the reset, under the title; and last the
    title, cut. The icon and the title are one part, so the icon never stands
    on a line of its own. The text block is the button's height, so one line
@@ -2267,9 +2250,45 @@ html[data-mixdog-mobile-tabs] :is(.composer-island-close, .composer-island-flash
 }
 /* Touch targets: every panel button takes the 44px touch tier; the footer
    row grows around it with its own 7/8px. */
-html[data-mixdog-mobile-tabs] .composer-island-button {
+html[data-mixdog-mobile-tabs] .composer-island-button:where(:not(.composer-quota-card-resume)) {
   height: var(--mx-touch);
   padding-inline: 12px;
+}
+.composer-quota-card[data-inline] {
+  flex-wrap: nowrap;
+}
+.composer-quota-card[data-inline] .composer-quota-card-text {
+  flex-wrap: nowrap;
+  align-items: center;
+}
+.composer-quota-card[data-inline] .composer-quota-card-head {
+  flex: 1;
+  align-items: center;
+}
+.composer-quota-card[data-inline] .composer-quota-card-title {
+  flex: 1;
+}
+.composer-quota-card[data-inline] .composer-quota-card-resume {
+  position: relative;
+  justify-content: center;
+  min-width: 110px;
+  padding-inline: 8px;
+}
+.composer-quota-card[data-inline] .composer-quota-card-resume::after {
+  content: "";
+  position: absolute;
+  inset-inline: 0;
+  height: var(--mx-touch);
+}
+.composer-quota-card[data-compact],
+.composer-quota-card[data-compact] :is(.composer-quota-card-head, .composer-quota-card-resume) {
+  column-gap: 4px;
+}
+.composer-quota-card[data-compact] .composer-quota-card-title {
+  font-size: var(--mx-font-meta);
+}
+.composer-quota-card[data-compact] .composer-quota-card-resume {
+  min-width: 0;
 }
 /* A long branch name in a panel head reads over two lines before it is cut;
    the head row grows with it. */
@@ -2608,6 +2627,21 @@ html:not([data-mixdog-mobile-tabs])
 }
 .composer-readout-item > svg {
   flex: none;
+}
+/* A changing value (ReadoutItem.steady, the tok/s) in the room of the widest it
+   reserves: its hidden copy of that widest sets the box, the value keeps to its
+   end, so a digit more or less never moves the items beside it. */
+.composer-readout-steady {
+  display: inline-block;
+  text-align: end;
+  font-variant-numeric: tabular-nums;
+}
+.composer-readout-steady::after {
+  content: attr(data-fit);
+  display: block;
+  height: 0;
+  overflow: hidden;
+  visibility: hidden;
 }
 /* The worded form's `·`: with the item's 3px gap, as far from its item as the gap after it. */
 .composer-readout-sep {
@@ -3556,30 +3590,20 @@ html:not([data-mixdog-mobile-tabs]) form.composer.composer[data-card] .composer-
   position: relative;
   display: flex;
   flex: 1;
+  /* The field's height eases to the text's (Composer.tsx useEasedHeight); the
+     text rests on its floor, so a new line shows at once and only the top
+     edge travels. */
+  align-items: flex-end;
   min-width: 0;
+}
+.composer-text-field[data-motion] {
+  overflow-y: clip;
 }
 .composer-text-field > textarea {
   position: relative;
 }
-/* Beside the suggested text, which shows as the placeholder. */
-.composer-suggestion-accept {
-  flex: none;
-  align-self: flex-start;
-  margin-left: 6px;
-  padding: 1px 6px;
-  border: 0;
-  border-radius: var(--mx-radius-md);
-  color: var(--mx-text-muted);
-  background: var(--mx-hover);
-  font: inherit;
-  font-size: var(--mx-font-minor);
-  cursor: pointer;
-}
-.composer-suggestion-accept:hover,
-.composer-suggestion-accept:focus-visible {
-  color: var(--mx-text);
-}
-.composer-skill-highlight {
+.composer-skill-highlight,
+.composer-suggestion {
   position: absolute;
   overflow: hidden;
   margin: 0;
@@ -3587,6 +3611,17 @@ html:not([data-mixdog-mobile-tabs]) form.composer.composer[data-card] .composer-
   color: var(--mx-text);
   pointer-events: none;
   user-select: none;
+}
+/* The next-message suggestion over the empty field (its placeholder blank
+   meanwhile): one line, cut with an ellipsis, in the placeholder's ink. */
+.composer-suggestion {
+  color: var(--mx-text-muted);
+}
+.composer-suggestion > span {
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 /* A recognised leading /command: ink only, so glyph widths never change. */
 .composer-slash-token {

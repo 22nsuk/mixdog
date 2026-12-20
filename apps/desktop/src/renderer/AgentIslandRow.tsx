@@ -20,23 +20,8 @@ function agentOwnName(agent: DesktopAgentPoolRow, lead: boolean): string {
 }
 
 function stepGlyph(state: DesktopAgentActivityState, finished: boolean): StepGlyph {
-  if (state === 'failed') return 'failed';
   if (state === 'cancelled') return 'dropped';
   return finished ? 'complete' : 'active';
-}
-
-/** A settled outcome has its own timestamp. Idle and update stamps may refer to other events. */
-function settledTime(agent: DesktopAgentPoolRow, id: string) {
-  const ms = timeMs(agent.settledAt);
-  if (ms <= 0) return null;
-  const date = new Date(ms);
-  if (!Number.isFinite(date.getTime())) return null;
-  const clock = [date.getHours(), date.getMinutes()].map((part) => String(part).padStart(2, '0')).join(':');
-  return (
-    <time id={id} dateTime={date.toISOString()}>
-      {clock}
-    </time>
-  );
 }
 
 /** How long a finished agent's last turn ran; 0 unless the pool still holds that turn's start. */
@@ -69,7 +54,7 @@ export function AgentIslandRow({
   node: AgentActivityNode;
   /** The lifecycle state the island resolved (it merges worker and job entries). */
   state: DesktopAgentActivityState;
-  /** Idle, done, failed or cancelled. */
+  /** Idle, done or cancelled. */
   finished: boolean;
   clock: number;
   /** The row's ledger total; undefined while the ledger has no figure for it. */
@@ -84,15 +69,12 @@ export function AgentIslandRow({
   const { agent } = node;
   const statusId = useId();
   const detailId = useId();
-  const timeId = useId();
   const worked = finished ? workedMs(agent) : 0;
-  const { model, text: routeText } = useAgentRouteText(agent);
-  const end = finished ? settledTime(agent, timeId) : null;
-  const routeLabel = finished && model && !agent.routeObserved ? `${t('Session')} · ${routeText}` : routeText;
+  const routeText = useAgentRouteText(agent);
   const pin = usePinnedAccount(String(agent.provider || ''), String(agent.model || ''), String(agent.account || ''));
   const problem = pin?.problem ? pinnedAccountProblemText(pin.problem) : '';
   const detail = [
-    pin && routeLabel ? `${routeLabel} · ${pin.label}` : routeLabel,
+    pin && routeText ? `${routeText} · ${pin.label}` : routeText,
     problem,
     agent.todo?.current ? agentTodoLabel(agent.todo) : '',
     worked ? t('Worked {{time}}', { time: formatElapsed(worked) }) : '',
@@ -109,7 +91,7 @@ export function AgentIslandRow({
       posInSet={posInSet}
       setSize={setSize}
       ownerSessionId={ownerSessionId}
-      describedBy={[statusId, end && timeId, detail && detailId].filter(Boolean).join(' ')}
+      describedBy={detail ? `${statusId} ${detailId}` : statusId}
       title={detail}
       working={state === 'running' || state === 'waiting'}
       onOpenSession={onOpenSession}
@@ -121,12 +103,6 @@ export function AgentIslandRow({
       <span className="schedules-row-copy agent-pool-heading">
         <b className="agent-pool-name">{agentOwnName(agent, node.sessionId === ownerSessionId)}</b>
         {problem && <i className="route-account-dot" role="img" aria-label={problem} />}
-        {finished && (model || end) && (
-          <span className="agent-settled-meta">
-            {model && <span aria-hidden="true">{model}</span>}
-            {end}
-          </span>
-        )}
       </span>
       <span className="agent-activity-status" id={statusId}>
         {agent.todo && (

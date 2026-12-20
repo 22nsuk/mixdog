@@ -1,6 +1,5 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
 import { deriveToolCardModel } from '../../src/rows/tool-card-model.mjs';
 import { summarizeToolResult } from '../../src/rows/tool-result-summary.mjs';
 import { aggregateToolCategoryEntry, formatToolSurface } from '../../src/rows/tool-surface.mjs';
@@ -28,7 +27,10 @@ test('agent cards are call, check or response, never decided by result content',
     ['cleanup', 'Cleanup'],
   ]) {
     assert.equal(C('agent', { action, agent: 'worker', prompt: 'p' }, 'queued reply text').labelText, `${verb} Worker`);
-    assert.equal(C('agent', { type: action, agent: 'worker', prompt: 'p' }, 'queued reply text').labelText, `${verb} Worker`);
+    assert.equal(
+      C('agent', { type: action, agent: 'worker', prompt: 'p' }, 'queued reply text').labelText,
+      `${verb} Worker`
+    );
   }
   const notification =
     '<task-notification>\n<task-id>t</task-id>\n<tag>x</tag>\n<status>completed</status>\n<summary>Agent "x" completed</summary>\n<result>\nall good\n</result>\n</task-notification>';
@@ -36,18 +38,6 @@ test('agent cards are call, check or response, never decided by result content',
     C('agent', { type: 'result', agent: 'worker', tag: 'x' }, notification).labelText,
     'Response Worker (x)'
   );
-});
-
-test('worker cards show the role name while retaining numbered custom identities', () => {
-  const shipped = ['advanced-worker-2', 'senior-worker-2'].map((id) => {
-    const file = new URL(`../../../../src/agents/${id}/agent.json`, import.meta.url);
-    return JSON.parse(readFileSync(file, 'utf8'));
-  });
-  for (const { id, name } of [...shipped, { id: 'my-worker-2', name: 'My Worker 2' }]) {
-    assert.equal(C('agent', { agent: id }, '').labelText, `Spawn ${name}`);
-    assert.equal(C('agent', { action: 'status', type: 'result', agent: id }, '').labelText, `Status ${name}`);
-    assert.equal(C('agent', { type: 'result' }, `agent: ${id}`).labelText, `Response ${name}`);
-  }
 });
 
 test('terminal status comes from the head envelope, never from file content', () => {
@@ -100,8 +90,8 @@ test('browser args summarize identically as an object or a JSON string', () => {
 test('task control keeps its verbs and a queued envelope reads Queued', () => {
   const body = 'status: completed\ntask_id: t\ncancelled: shell/run';
   assert.equal(C('task', { action: 'cancel', task_id: 't' }, body).labelText, 'Cancel task');
-  const wait = 'background task\ntask_id: t\nsurface: web_search\nstatus: completed\n\nresult text';
-  assert.equal(C('task', { action: 'wait', task_id: 't' }, wait).labelText, 'Wait for task');
+  const done = 'background task\ntask_id: t\nsurface: web_search\nstatus: completed\n\nresult text';
+  assert.equal(C('task', { action: 'read', task_id: 't' }, done).labelText, 'Read task');
   assert.equal(C('task', { action: 'list' }, 'tasks: 0').labelText, 'List tasks');
   assert.equal(
     C('task', { action: 'read', task_id: 't' }, 'background task\ntask_id: t\nsurface: shell\nstatus: queued')
@@ -110,6 +100,19 @@ test('task control keeps its verbs and a queued envelope reads Queued', () => {
   );
   const queued = C('shell', { command: 'x' }, 'background task\ntask_id: t\nsurface: shell\nstatus: queued');
   assert.equal(queued.labelText, 'Queued Shell');
+});
+
+test('a call moved to the background is titled by its tool, as its own card is', () => {
+  const row = (tool, status, body) =>
+    `background task\ntask_id: t\nsurface: tool\ntool: ${tool}\nstatus: ${status}\n\n${body}`;
+  for (const [tool, args, name, response] of [
+    ['web_fetch', { url: 'https://example.com' }, 'Fetch', 'Fetch response'],
+    ['explore', { query: 'where' }, 'Explore', 'Explore response'],
+    ['web_search', { query: 'what' }, 'Web Search', 'Web Search results'],
+  ]) {
+    assert.equal(C(tool, args, row(tool, 'running', 'moved to the background')).labelText, `Started ${name}`);
+    assert.equal(C(tool, args, row(tool, 'completed', 'the page')).labelText, response);
+  }
 });
 
 test('work units are action-aware', () => {

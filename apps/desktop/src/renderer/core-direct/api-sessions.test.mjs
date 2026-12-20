@@ -517,7 +517,10 @@ test('a registration accepted before its follow answers records a failed attempt
   client.resumeThread = () => first.promise;
   t.mock.timers.enable({ apis: ['setTimeout'] });
   assert.equal(await api.setVisibleSessions([S1]), true);
-  assert.deepEqual(records.map((r) => r.stage), ['entry-start', 'follow-start']);
+  assert.deepEqual(
+    records.map((r) => r.stage),
+    ['entry-start', 'follow-start']
+  );
   client.resumeThread = resume;
   first.reject(new Error('private detail'));
   await new Promise(setImmediate);
@@ -534,7 +537,10 @@ test('a registration accepted before its follow answers records a failed attempt
   now = 500;
   t.mock.timers.tick(500);
   await new Promise(setImmediate);
-  assert.deepEqual(records.filter((r) => r.stage === 'follow-start').map((r) => r.attempt), [1, 2]);
+  assert.deepEqual(
+    records.filter((r) => r.stage === 'follow-start').map((r) => r.attempt),
+    [1, 2]
+  );
   assert.equal(records.at(-1).stage, 'follow-attached');
   assert.equal(records.at(-1).attempt, 2);
   assert.equal(records.at(-1).traceId, failed.traceId);
@@ -562,9 +568,10 @@ test('opening during a missed-event replay delivers only the transcript at the r
   client.emitStore({ type: 'thread', threadId: S2, replayComplete: true });
   assert.deepEqual(seen, [['restored']]);
   assert.deepEqual(sent(client), []);
-  assert.deepEqual(records.map((r) => r.stage), [
-    'entry-start', 'follow-restoring', 'follow-attached', 'follow-replay', 'follow-replayed',
-  ]);
+  assert.deepEqual(
+    records.map((r) => r.stage),
+    ['entry-start', 'follow-restoring', 'follow-attached', 'follow-replay', 'follow-replayed']
+  );
 });
 
 test('cache-only resync redelivers the visible baseline with its position and never reads an unfollowed thread', async () => {
@@ -835,39 +842,4 @@ test('a favorite is sent for the trimmed session id with the boolean as given', 
   const { client, api } = await opened();
   await api.setSessionFavorite(` ${S1} `, false);
   assert.deepEqual(sent(client), [['thread/metadata/update', { threadId: S1, favorite: false }]]);
-});
-
-test('quality uses only the current connection and a single bounded read per idle session', async () => {
-  const { api, client } = await opened((method) =>
-    method === 'thread/list'
-      ? { data: [{ id: S1 }, { id: 'running', working: true }] }
-      : { messages: [], messageCount: 0 }
-  );
-  const sample = await api.readUsageQuality(new AbortController().signal);
-  assert.equal(sample.sessions, 1);
-  assert.deepEqual(sent(client).slice(-2), [
-    ['thread/list', { limit: 100 }],
-    ['thread/modelMessages/list', { threadId: S1, start: 0, limit: 100 }],
-  ]);
-});
-
-test('quality forwards the creation cutoff and the latest-context selection to the current connection', async () => {
-  const { api, client } = await opened((method, params) => {
-    if (method === 'thread/list')
-      return {
-        data: [
-          { id: S1, createdAt: 2 },
-          { id: S2, createdAt: 1 },
-        ],
-      };
-    return { messages: params.limit ? Array(100).fill({ role: 'user' }) : [], messageCount: 112 };
-  });
-  const sample = await api.readUsageQuality(new AbortController().signal, { since: 2, position: 'latest' });
-  assert.equal(sample.sessions, 1);
-  assert.equal(sample.counts.messagesOutsideSample, 12);
-  assert.deepEqual(sent(client).slice(-3), [
-    ['thread/list', { limit: 100 }],
-    ['thread/modelMessages/list', { threadId: S1, start: 0, limit: 0 }],
-    ['thread/modelMessages/list', { threadId: S1, start: 12, limit: 100 }],
-  ]);
 });

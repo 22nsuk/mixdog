@@ -54,11 +54,10 @@ pub async fn continuation_input(
     todos: &dyn mixdog_tools::state::todo::TodoStore,
     work: &dyn mixdog_core_run::run_host::guards::RunningWork,
     thread: &mixdog_protocol::ThreadId,
-    todo_available: bool,
 ) -> mixdog_core_goal::goal::ContinuationInput {
     let todo = todos.read(thread).await.context_block("Todo list for this Goal:", true);
     let awaiting_work = mixdog_core_run::run_host::guards::awaiting_background_work(work, thread.as_str()).await;
-    mixdog_core_goal::goal::ContinuationInput { awaiting_work, todo, todo_available }
+    mixdog_core_goal::goal::ContinuationInput { awaiting_work, todo }
 }
 
 /// `markGoalReminder`'s reach into the Goal runtime: the next continuation carries the full

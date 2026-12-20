@@ -648,11 +648,7 @@ test("the Agents section is the island's list: a fold a kind, a line an agent wi
     ['composer-island-agent-fold-name', 'Reviewer'],
     ['svg', 'lucide-chevron-down'],
   ]);
-  assert.equal(
-    review.title.split('\n')[0],
-    `Session · ${fold('Reviewer').title}`,
-    'the settled row labels its saved route'
-  );
+  assert.equal(fold('Reviewer').title, review.title.split('\n')[0], "the route is the kind line's tooltip");
   assert.deepEqual(
     folds().map((node) => [
       node.getAttribute('role'),
@@ -715,16 +711,6 @@ test("the Agents section is the island's list: a fold a kind, a line an agent wi
   assert.match(model, /\S/);
   assert.equal(step, 'To-do 2 of 8 done: Rewrite the fold rules');
   assert.deepEqual(described(rows[0]), ['2/8·11:52', rows[0].title]);
-  assert.equal(rows[0].querySelector('.agent-settled-meta'), null);
-  const auditTime = rows[6].querySelector('.agent-settled-meta time');
-  const end = new Date(now - 287_000);
-  assert.equal(auditTime.dateTime, end.toISOString());
-  assert.equal(
-    auditTime.textContent,
-    [end.getHours(), end.getMinutes()].map((n) => String(n).padStart(2, '0')).join(':')
-  );
-  assert.match(rows[6].querySelector('.agent-settled-meta span').textContent, /fable/i);
-  assert.deepEqual(described(rows[6]), ['Idle', auditTime.textContent, rows[6].title]);
   const [auditModel, worked] = rows[6].title.split('\n');
   assert.notEqual(auditModel, model, 'each its own model');
   assert.equal(worked, 'Worked 11m 53s');
@@ -1154,9 +1140,7 @@ test("an agent's ledger total is its row's tooltip and description, a lower boun
       .getAttribute('aria-describedby')
       .split(' ')
       .slice(1)
-      .map((id) => document.getElementById(id))
-      .filter((part) => part.tagName !== 'TIME')
-      .map((part) => part.textContent)
+      .map((id) => document.getElementById(id).textContent)
       .join('');
   // Not on the line: the words of the ledger's total are the row's tooltip and description.
   const worded = (tokens) => t('Total {{tokens}} tokens', { tokens, defaultValue: '{{tokens}} tokens' });
@@ -1205,7 +1189,7 @@ test("a catalog that arrives after the section is drawn reaches its rows' model 
   const { writeCachedModelCatalog } = await import('./model-catalog-cache.ts');
   const { publishAutoEffort } = await import('./auto-effort-store.ts');
   publishAutoEffort({ autoEffort: { installed: true, enabled: true } });
-  t.after(() => act(async () => publishAutoEffort({ autoEffort: { installed: true, enabled: false } })));
+  t.after(() => publishAutoEffort({ autoEffort: { installed: true, enabled: false } }));
   const pool = [
     {
       ...agent('audit', 'completed'),
@@ -2269,6 +2253,74 @@ test('Context reads its rows again with each reading of a running turn, and keep
   // With no reading the head shows what the rows are estimated to hold, marked as an estimate.
   assert.equal(section().querySelector('.session-rail-sm').textContent, '~14k / 200k · 7.0%');
   assert.equal(messages().textContent, '4.0k');
+});
+
+test("After a compaction, Context keeps the first request's reading when the compaction's own status answers after it", async (t) => {
+  const { ContextSection } = await import('./session-rail-info.tsx');
+  const { publishSessionGlances } = await import('./session-glance-store.ts');
+  const { defaultSessionLaneStore } = await import('./session-lane-store.ts');
+  t.after(() => {
+    publishSessionGlances([]);
+    defaultSessionLaneStore.clear();
+  });
+  const sid = 'compacted-late-status';
+  const replies = [];
+  let core = null;
+  const { document, root } = await mount(t, null, {
+    invokeCapability: (request) => {
+      if (request?.capability !== 'contextStatus') return Promise.resolve({ value: null });
+      const value = core;
+      return new Promise((resolve) => replies.push(() => resolve({ value })));
+    },
+  });
+  const status = (count, compactedAt, fields) => ({
+    sessionId: sid,
+    compaction: { compactCount: count, lastChangedAt: compactedAt, lastCompactAt: compactedAt },
+    messages: { semantic: { system: { tokens: 20000 }, chat: { tokens: 30000 } } },
+    request: { toolSchemaBreakdown: { code: { tokens: 10000 } } },
+    ...fields,
+  });
+  const reading = (tokens, at) => ({
+    currentContextTokens: tokens,
+    currentContextSource: tokens === null ? 'pending' : 'last_api_request',
+    currentContextUpdatedAt: at,
+  });
+  // The panel's snapshot is the session's lane, as the side panel reads it.
+  const show = async (stats) => {
+    const snapshot = { sessionId: sid, contextTokens: 500000, busy: true, stats };
+    defaultSessionLaneStore.apply({ sessionId: sid, frameSource: 'live', snapshot });
+    await act(async () =>
+      root.render(React.createElement(ContextSection, { open: true, onToggle() {}, snapshot, onViewDetails() {} }))
+    );
+  };
+  const answer = async () => {
+    while (replies.length > 0) await act(async () => replies.shift()());
+  };
+  const head = () => document.querySelector('[data-category="context"] .session-rail-sm').textContent;
+  publishSessionGlances([{ id: sid, title: 'L', preview: '', working: true, compactCount: 6 }]);
+  core = status(6, 500, { measurement: { tokens: 498000, source: 'last_api_request', updatedAt: 900 } });
+  await show(reading(498000, 900));
+  await answer();
+  assert.equal(head(), '498k / 500k · 99.6%');
+  // The compaction voids the reading; its status read is still on its way when the next request measures the window.
+  core = status(7, 1000, {
+    usedTokens: 64000,
+    usedSource: 'post_compact',
+    measurement: { tokens: null, source: 'pending', updatedAt: null },
+  });
+  await show(reading(null, null));
+  const compactionRead = replies.splice(0);
+  core = status(7, 1000, { measurement: { tokens: 60000, source: 'last_api_request', updatedAt: 2000 } });
+  await show(reading(60000, 2000));
+  assert.equal(head(), '60k / 500k · 12.0%');
+  for (const reply of compactionRead) await act(async () => reply());
+  assert.equal(head(), '60k / 500k · 12.0%', 'the reading taken after the compaction stands');
+  await answer();
+  assert.equal(head(), '60k / 500k · 12.0%');
+  core = status(7, 1000, { measurement: { tokens: 63000, source: 'last_api_request', updatedAt: 3000 } });
+  await show(reading(63000, 3000));
+  await answer();
+  assert.equal(head(), '63k / 500k · 12.6%', 'and moves with the next measurement');
 });
 
 test('Context mounted on an unmeasured window shows its rows and their estimated sum in the head', async (t) => {

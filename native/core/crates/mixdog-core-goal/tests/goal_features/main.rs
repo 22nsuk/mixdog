@@ -464,7 +464,7 @@ async fn a_settled_turn_moves_the_goal_by_how_it_ended() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_idle_session_continues_an_active_goal_and_repeats_the_rules_only_after_a_reset() {
     let rig = Rig::new();
-    let wait = |awaiting_work| ContinuationInput { awaiting_work, todo: String::new(), todo_available: true };
+    let wait = |awaiting_work| ContinuationInput { awaiting_work, todo: String::new() };
 
     let none = rig.runtime.continuation("s1", wait(false)).await.unwrap();
     assert_eq!((none.run, none.reason.as_str()), (false, "missing"));
@@ -474,20 +474,11 @@ async fn an_idle_session_continues_an_active_goal_and_repeats_the_rules_only_aft
     assert_eq!((first.run, first.reason.as_str()), (true, "idle"));
     let first_prompt = first.prompt.unwrap();
     assert!(first_prompt.contains("ship it") && first_prompt.contains("Rules:"));
-    assert!(first_prompt.contains("Record the steps") && first_prompt.contains("Keep the steps in todo"));
 
     let second = rig.runtime.continuation("s1", wait(false)).await.unwrap().prompt.unwrap();
     assert!(!second.contains("Rules:"), "the rules are delivered once per goal");
     rig.runtime.reset_continuation_rules("s1").unwrap();
     assert!(rig.runtime.continuation("s1", wait(false)).await.unwrap().prompt.unwrap().contains("Rules:"));
-
-    for todo in ["", "existing step"] {
-        rig.runtime.reset_continuation_rules("s1").unwrap();
-        let input = ContinuationInput { todo: todo.into(), ..Default::default() };
-        let prompt = rig.runtime.continuation("s1", input).await.unwrap().prompt.unwrap();
-        assert!(prompt.contains("ship it") && prompt.contains("Rules:") && prompt.contains(todo));
-        assert!(!prompt.contains("Record the steps") && !prompt.contains("Keep the steps in todo"));
-    }
 
     let waiting = rig.runtime.continuation("s1", wait(true)).await.unwrap();
     assert_eq!((waiting.run, waiting.reason.as_str()), (false, "awaiting-work"));

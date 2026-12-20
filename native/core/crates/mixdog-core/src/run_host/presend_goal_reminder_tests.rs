@@ -169,7 +169,6 @@ async fn the_kept_request_carries_the_open_todo_list_and_the_preview_prices_it_w
     for (preview, prefix) in &seen.prefixes {
         assert!(prefix.starts_with("<system-reminder>\n<todo_state>\nContext was compacted; your todo list:"), "preview={preview}: {prefix}");
         assert!(prefix.contains("finish the report"), "{prefix}");
-        assert!(!prefix.contains("Set it again"), "the session has no todo tool: {prefix}");
     }
     assert_eq!(seen.prefixes[0].1, seen.prefixes[1].1, "the preview prices the text the pass carries");
     assert_eq!(seen.pending_after_preview, Value::Null, "a preview marks nothing");

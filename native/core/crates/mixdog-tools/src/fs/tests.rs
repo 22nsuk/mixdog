@@ -1420,69 +1420,6 @@ async fn reviewed_workspace() -> (tempfile::TempDir, AbsPath, Arc<FakeReview>, T
 }
 
 #[tokio::test]
-async fn small_patches_keep_the_summary_without_echoing_content() {
-    for patch in ["*** Update File: a.txt\n@@\n-one\n+ONE\n", "--- a/a.txt\n+++ b/a.txt\n@@ -1,2 +1,2 @@\n-one\n+ONE\n two\n"] {
-        for sequence in [true, false] {
-            let (_dir, _root, _review, ctx) = reviewed_workspace().await;
-            for dry in [true, false] {
-                let args = serde_json::json!({"patch":patch, "sequence":sequence, "dry_run":dry});
-                let (failed, text) = text_of(ApplyPatchTool::new().call(&ctx, args).await);
-                assert!(!failed, "{text}");
-                assert!(text.contains("a.txt") && !text.contains("@@") && !text.contains("ONE"), "{text}");
-                assert!(!text.contains("two"), "{text}");
-            }
-        }
-    }
-}
-
-#[tokio::test]
-async fn edit_reports_corrected_text_or_bounded_original_positions() {
-    let (_dir, root, _review, ctx) = reviewed_workspace().await;
-    for (before, old, new, summary) in [
-        ("old\n", "old", "first  \nlast", "1 replacement)\n@@ 1\n-old\n+first\n+last"),
-        ("old\r\nnext\r\n", "old\nnext", "a\nb", "1 replacement)"),
-        ("old\n".repeat(10).as_str(), "old", "first\nlast", "10 replacements) at lines 1, 2, 3, 4, 5, 6, 7, 8, …"),
-    ] {
-        std::fs::write(root.as_path().join("a.txt"), before).unwrap();
-        let args = serde_json::json!({"file_path":"a.txt","old_string":old,"new_string":new,"replace_all":true});
-        let (failed, text) = text_of(EditTool::new().call(&ctx, args).await);
-        assert!(!failed, "{text}");
-        assert_eq!(text, format!("Updated a.txt ({summary}"));
-    }
-}
-
-#[tokio::test]
-async fn edit_previews_omit_sensitive_paths_values_and_oversized_fragments() {
-    let (_dir, root, _review, ctx) = reviewed_workspace().await;
-    for (file, prefix, new) in
-        [(".env.local", "", "sample"), ("settings.ini", "password=", "sample"), ("config.txt", "", "api_key=sample"), ("long.txt", "", &"한".repeat(600)[..])]
-    {
-        std::fs::write(root.as_path().join(file), format!("{prefix}“old”\n")).unwrap();
-        let args = serde_json::json!({"file_path":file,"old_string":"\"old\"","new_string":new});
-        let (failed, text) = text_of(EditTool::new().call(&ctx, args).await);
-        assert!(!failed && text.contains("typographic normalization") && !text.contains("@@") && !text.contains(new), "{file}: {text}");
-        assert_eq!(std::fs::read_to_string(root.as_path().join(file)).unwrap(), format!("{prefix}{new}\n"));
-    }
-}
-
-#[tokio::test]
-async fn patch_summary_respects_sensitive_files_disjoint_changes_and_partial_failure() {
-    let (_dir, root, _review, ctx) = reviewed_workspace().await;
-    let tool = ApplyPatchTool::new();
-    for (name, patch) in [(".env", "@@\n-one\n+sample"), ("rows.txt", "@@\n-one\n+ONE\n two\n-three\n+THREE")] {
-        std::fs::write(root.as_path().join(name), "one\ntwo\nthree\n").unwrap();
-        let args = serde_json::json!({"patch": format!("*** Update File: {name}\n{patch}\n")});
-        let (failed, text) = text_of(tool.call(&ctx, args).await);
-        assert!(!failed && !text.contains("@@") && !text.contains("sample"), "{text}");
-    }
-    let patch = "*** Begin Patch\n*** Update File: a.txt\n@@\n-one\n+ONE\n*** Update File: old.txt\n@@\n-missing\n+NOT_APPLIED\n*** End Patch";
-    let (failed, text) = text_of(tool.call(&ctx, serde_json::json!({"patch":patch})).await);
-    assert!(failed && text.contains("1/2 file(s) applied") && text.contains("rejected file 2/2: old.txt"), "{text}");
-    assert!(std::fs::read_to_string(root.as_path().join("a.txt")).unwrap().starts_with("ONE"));
-    assert_eq!(std::fs::read_to_string(root.as_path().join("old.txt")).unwrap(), "keep\nme\n");
-}
-
-#[tokio::test]
 async fn a_dry_run_or_refused_patch_leaves_no_review_entry_and_a_move_carries_both_ends() {
     use mixdog_core_api::turn_review::CallChange;
     use mixdog_core_api::turn_review::ReviewContent;
@@ -3066,7 +3003,6 @@ async fn edit_loose_tiers_preserve_unchanged_text_and_report_normalization() {
     let (is_error, text) = text_of(EditTool::new().call(&ctx, nfc_args).await);
     assert!(!is_error, "{text}");
     assert!(text.contains("(matched after typographic normalization)"), "{text}");
-    assert!(text.contains(&format!("-{nfd_hangul} old {nfd_hangul}\n+{nfd_hangul} new {nfd_hangul}")), "{text}");
     assert_eq!(std::fs::read_to_string(&hangul_path).unwrap(), format!("{nfd_hangul} new {nfd_hangul}\n"));
 
     // Curly fallback via replace_all with differing spans preserves each span's unchanged typography.
@@ -3080,7 +3016,6 @@ async fn edit_loose_tiers_preserve_unchanged_text_and_report_normalization() {
     });
     let (is_error, text) = text_of(EditTool::new().call(&ctx, curly_args).await);
     assert!(!is_error, "{text}");
-    assert!(text.ends_with(" at lines 1, 2") && !text.contains("@@"), "{text}");
     assert!(text.contains("(2 replacements) (matched after typographic normalization)"), "{text}");
     assert_eq!(std::fs::read_to_string(&quotes_path).unwrap(), "say \u{201C}hi\u{201D} new\nsay \"hi\u{201D} new\n");
 }
@@ -3105,7 +3040,7 @@ async fn edit_creates_missing_empty_file_and_refuses_existing_file() {
     let create_empty = serde_json::json!({ "file_path": "empty.txt", "old_string": "", "new_string": "" });
     let (is_error, text) = text_of(EditTool::new().call(&ctx, create_empty.clone()).await);
     assert!(!is_error, "{text}");
-    assert!(text.contains("(0 lines) (0 bytes)"), "{text}");
+    assert!(text.contains("0 bytes"), "{text}");
     assert_eq!(std::fs::read(root.as_path().join("empty.txt")).unwrap(), b"");
 
     let err = EditTool::new().call(&ctx, create_empty).await.unwrap_err();
