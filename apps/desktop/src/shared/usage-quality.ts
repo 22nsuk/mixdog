@@ -190,6 +190,14 @@ function relation(before: Attempt, after: Attempt): Relation {
   return 'unknownTarget';
 }
 
+// The edit tool takes file_path, or path when file_path is missing or empty.
+function editPath(args: Call['arguments']) {
+  for (const key of ['file_path', 'path']) {
+    const value = args?.[key];
+    if (typeof value === 'string' && value) return value;
+  }
+}
+
 // Public read batches can mix paths and ranges. Legacy path batches also
 // accept a path key inside each range. Never infer a path from other fields.
 function readPaths({ name, args }: Attempt): string[] {
@@ -303,7 +311,7 @@ export function measurePage(sample: QualitySample, page: Page, compactions = 0) 
           name,
           key: signature([call.name, call.arguments]),
           args: call.arguments,
-          path: call.arguments?.file_path,
+          path: editPath(call.arguments),
           model,
           group,
         };

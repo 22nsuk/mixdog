@@ -121,6 +121,23 @@ test('a delete is counted separately, with or without a failed read of the origi
   }
 });
 
+test('an edit targets file_path, or path when file_path is missing or empty', () => {
+  for (const target of [{ file_path: 'p' }, { path: 'p' }, { file_path: '', path: 'p' }, { file_path: 'p', path: 'q' }]) {
+    const context = JSON.stringify(target);
+    const moved = sample([call('a', 'edit', { ...target, op: 'move', to: 'to' }), result('a')]).counts;
+    assert.equal(moved.successfulPathMoves, 1, context);
+    const deleted = sample([call('a', 'edit', { ...target, op: 'delete' }), result('a')]).counts;
+    assert.equal(deleted.successfulPathDeletes, 1, context);
+    const edited = sample([
+      call('a', 'edit', { ...target, old_string: 'old', new_string: 'new' }),
+      result('a'),
+      call('b', 'read', { file_path: 'p' }),
+      result('b'),
+    ]).counts;
+    assert.deepEqual([edited.successfulPathEdits, edited.immediateRereads], [1, 1], context);
+  }
+});
+
 test('rereads match literal paths in ranged batches and legacy reads once per edit', () => {
   for (const [args, expected] of [
     [{ file_path: ['q', { file_path: 'p', offset: 5, limit: 2 }] }, 1],
