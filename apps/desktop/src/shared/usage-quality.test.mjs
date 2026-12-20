@@ -201,6 +201,50 @@ test('an unknown reread counts once per edit and a recorded delivery in the same
   }
 });
 
+test('an edit the sample stops before settling is unobserved, neither reread nor unknown', () => {
+  const edit = [call('a', 'edit', { file_path: 'p', old_string: 'old', new_string: 'new' }), result('a')];
+  const reads = batch(call('b', 'read', { file_path: 'p' }), call('c', 'read', { file_path: ['p'] }));
+  const measure = (messages, outside, start) => {
+    const out = qualitySample();
+    measurePage(out, { messages, messageCount: (start ?? 0) + messages.length + outside, start });
+    const { counts } = out;
+    assert.equal(counts.successfulPathEdits, 1);
+    return [counts.immediateRereads ?? 0, counts.rereadUnknownResult ?? 0, counts.rereadUnobserved ?? 0];
+  };
+  for (const [context, messages, cut, whole] of [
+    ['the reread has no result in the sample', [...edit, call('b', 'read', { file_path: 'p' })], [0, 0, 1], [0, 0, 0]],
+    ['the next batch is outside the sample', edit, [0, 0, 1], [0, 0, 0]],
+    ['a read without a record beside an unseen one', [...edit, reads, result('b')], [0, 0, 1], [0, 1, 0]],
+    ['the unseen read names another path', [...edit, call('b', 'read', { file_path: 'q' })], [0, 0, 0], [0, 0, 0]],
+    ['a user message ended the turn', [...edit, { role: 'user' }], [0, 0, 0], [0, 0, 0]],
+    ['the reread settled', [...edit, call('b', 'read', { file_path: 'p' }), delivered('b', 'p')], [1, 0, 0], [1, 0, 0]],
+  ]) {
+    assert.deepEqual(measure(messages, 1), cut, `${context}, cut short`);
+    assert.deepEqual(measure(messages, 0), whole, `${context}, whole context`);
+    assert.deepEqual(measure(messages, 0, 7), whole, `${context}, latest page`);
+  }
+});
+
+test('a first page cut before the reread result leaves the edit unobserved and the latest page settles it', async () => {
+  const users = (length) => Array.from({ length }, () => ({ role: 'user' }));
+  const edit = [call('a', 'edit', { file_path: 'p' }), result('a')];
+  const sampled = async (all, position) => {
+    const read = async (method, { start, limit }) =>
+      method === 'thread/list'
+        ? { data: [{ id: 't' }] }
+        : { messages: all.slice(start, start + limit), messageCount: all.length };
+    const { counts } = await readUsageQuality(read, new AbortController().signal, { position });
+    return [counts.successfulPathEdits ?? 0, counts.immediateRereads ?? 0, counts.rereadUnobserved ?? 0];
+  };
+  const reread = [...users(97), ...edit, call('b', 'read', { file_path: 'p' }), delivered('b', 'p')];
+  assert.deepEqual(await sampled(reread, 'first'), [1, 0, 1]);
+  assert.deepEqual(await sampled(reread, 'latest'), [1, 1, 0]);
+  // The latest page starts past the first message and still reaches the end of the context.
+  const ending = [...users(99), ...edit];
+  assert.deepEqual(await sampled(ending, 'first'), [0, 0, 0]);
+  assert.deepEqual(await sampled(ending, 'latest'), [1, 0, 0]);
+});
+
 test('rereads match literal paths in ranged batches and legacy reads once per edit', () => {
   for (const [args, expected] of [
     [{ file_path: ['q', { file_path: 'p', offset: 5, limit: 2 }] }, 1],

@@ -52,9 +52,14 @@ thread without printing a report.
   count for multiple edits to that path in the preceding batch. An edit left uncounted that
   a matching read answered normally without that record counts once in `rereadUnknownResult`.
   Both apply only within one user turn, on the same recorded route, and after a batch whose
-  results all arrived. Read the rate as `immediateRereads / successfulPathEdits` at least,
-  and at most with `rereadUnknownResult` added. Output text is never parsed. The read tool
-  does not write this record yet, so every reread is currently reported as unknown.
+  results all arrived. Output text is never parsed. The read tool does not write this record
+  yet, so every reread is currently reported as unknown.
+- A sample can stop before the context does. `rereadUnobserved` counts an edit whose next
+  batch lies beyond the sample, or whose matching read has no result in it, even if another
+  matching read answered without the record. Such an edit is neither reread nor left alone,
+  so take it out of the denominator. Over `successfulPathEdits - rereadUnobserved`, the rate
+  is `immediateRereads` at least and at most that plus `rereadUnknownResult`. The Quality tab
+  shows this range, and no rate when no edit was observed.
 - Compare adjacent assistant batches within one user turn on the same route and recognized
   tool. Reserve identical arguments first (sorted object keys, original array order). One
   remaining failure and one new candidate form a changed pair. Count ambiguous failures

@@ -76,13 +76,21 @@ test('quality shows normal responses and separates state checks and queued shell
   assert.doesNotMatch(text, /private|vendor/);
 });
 
-for (const [recorded, settled, unknown] of [
-  [['a'], 1, 2],
-  [[], 0, 3],
+const qualityRoute = { modelId: 'vendor/GPT-6.3-Astra', provider: 'private' };
+const qualityCall = (id, name, path) => ({
+  role: 'assistant',
+  toolCalls: [{ id, name, arguments: { file_path: path } }],
+  meta: { transcript: qualityRoute },
+});
+const rereadCard = () =>
+  [...document.querySelectorAll('.stats-card')].find((node) => node.textContent.includes(t('Rereads after edits')));
+
+for (const [recorded, settled, unknown, range] of [
+  [['a'], 1, 2, '33.3%–100.0%'],
+  [[], 0, 3, '0.0%–100.0%'],
 ]) {
-  test(`quality shows ${unknown} rereads no read result settles as unknown beside ${settled} settled`, async (context) => {
+  test(`quality bounds the reread rate when ${unknown} of 3 rereads are unknown and ${settled} settled`, async (context) => {
     const sample = qualitySample();
-    const transcript = { modelId: 'vendor/GPT-6.3-Astra', provider: 'private' };
     const messages = [];
     for (const [name, path] of ['a', 'b', 'c'].flatMap((path) => [
       ['edit', path],
@@ -91,21 +99,33 @@ for (const [recorded, settled, unknown] of [
       const id = String(messages.length);
       const toolMeta =
         name === 'read' && recorded.includes(path) ? { code: 'read_targets', delivered: [path] } : undefined;
-      messages.push(
-        { role: 'assistant', toolCalls: [{ id, name, arguments: { file_path: path } }], meta: { transcript } },
-        { role: 'tool', toolCallId: id, toolKind: 'normal', toolMeta }
-      );
+      messages.push(qualityCall(id, name, path), { role: 'tool', toolCallId: id, toolKind: 'normal', toolMeta });
     }
     measurePage(sample, { messages, messageCount: messages.length });
     await harness(context, UsageQuality)({ read: async () => sample });
     const cards = [...document.querySelectorAll('.stats-card')].filter((node) =>
       node.textContent.includes(t('Unknown results'))
     );
-    assert.equal(cards.length, 1);
-    assert.ok(cards[0].textContent.includes(t('Rereads after edits')));
+    assert.deepEqual(cards, [rereadCard()]);
+    assert.ok(cards[0].textContent.includes(range), cards[0].textContent);
     assert.ok(cards[0].textContent.includes(`${settled} / 3 · ${t('Unknown results')} ${unknown}`));
   });
 }
+
+test('quality shows no reread rate when the sample stopped before the only reread answered', async (context) => {
+  const sample = qualitySample();
+  const messages = [
+    qualityCall('a', 'edit', 'p'),
+    { role: 'tool', toolCallId: 'a', toolKind: 'normal' },
+    qualityCall('b', 'read', 'p'),
+  ];
+  measurePage(sample, { messages, messageCount: messages.length + 1 });
+  assert.deepEqual([sample.counts.successfulPathEdits, sample.counts.rereadUnobserved], [1, 1]);
+  await harness(context, UsageQuality)({ read: async () => sample });
+  const text = rereadCard().textContent;
+  assert.ok(text.includes('—') && text.includes('0 / 0'), text);
+  assert.doesNotMatch(text, /%/);
+});
 
 function button(label) {
   return [...document.querySelectorAll('button')].find((node) => node.textContent === t(label));

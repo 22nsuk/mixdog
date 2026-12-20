@@ -47,7 +47,8 @@ type Message = {
   meta?: { transcript?: Transcript };
   toolMeta?: { code?: string; exitCode?: number; delivered?: unknown };
 };
-type Page = { messages: Message[]; messageCount: number };
+// start is the index of the first message; a page without it starts the context.
+type Page = { messages: Message[]; messageCount: number; start?: number };
 type Thread = {
   id: string;
   createdAt?: string | number;
@@ -292,13 +293,20 @@ export function measurePage(sample: QualitySample, page: Page, compactions = 0) 
   let previousId: string | undefined;
   const seen = new Set<string>();
   let searchableBatch = false;
-  const finishBatch = () => {
+  // A sample can stop before the context does. An edit whose next batch lies beyond it, or
+  // whose matching read has no result in it, was observed neither as reread nor as left alone.
+  const finishBatch = (cut = false) => {
+    const unseen = cut ? [...pending.values()].flatMap(readPaths) : [];
     for (const call of pending.values()) {
       bump(call, 'unmatchedCalls');
       followupResult(call);
     }
     pending.clear();
-    for (const edit of editsToReread) if (edit.rereadUnknown) bump(edit, 'rereadUnknownResult');
+    for (const edit of editsToReread) {
+      if (edit.edited && unseen.includes(edit.edited)) bump(edit, 'rereadUnobserved');
+      else if (edit.rereadUnknown) bump(edit, 'rereadUnknownResult');
+    }
+    if (cut) for (const edit of previous) if (edit.edited) bump(edit, 'rereadUnobserved');
     editsToReread = [];
   };
   for (const message of page.messages) {
@@ -391,7 +399,7 @@ export function measurePage(sample: QualitySample, page: Page, compactions = 0) 
       }
     }
   }
-  finishBatch();
+  finishBatch((page.start ?? 0) + page.messages.length < page.messageCount);
   add(counts, 'messagesSampled', page.messages.length);
   add(counts, 'messagesOutsideSample', page.messageCount - page.messages.length);
   add(counts, 'compactions', compactions);
@@ -415,7 +423,7 @@ export async function readQualityPage(
       messages.length !== Math.min(limit, messageCount - start)
     )
       throw Error('Invalid model message page');
-    return page;
+    return { messages, messageCount, start };
   };
   if (position === 'first') return read(0, 100);
   // thread/list includes display items. Only the model-message endpoint has the right count.
