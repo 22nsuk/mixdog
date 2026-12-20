@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { agentActivityGroups, islandAgentRows } from './agent-activity-model.ts';
+import { agentActivityGroups, agentRoleLabel, agentRoleKey, islandAgentRows } from './agent-activity-model.ts';
 
 const LEAD = 'lead-island';
 const lead = {
@@ -45,4 +45,18 @@ test('a reused agent (no released mark) and a reused descendant of a closed agen
   assert.deepEqual(ids([lead, { ...closedParent, released: undefined }]), ['p']);
   const { released: _released, ...reused } = closedParent;
   assert.deepEqual(ids([lead, reused]), ['p']);
+});
+
+test('personal workers share display names with tool cards and keep distinct group keys', () => {
+  for (const [role, label] of [
+    ['advanced-worker', 'Advanced Worker'],
+    ['senior-worker', 'Senior Worker'],
+  ]) {
+    assert.equal(agentRoleLabel(`${role}-2`), label);
+    assert.equal(agentRoleLabel(role), label);
+    assert.equal(agentRoleKey(`${role}-2`), `${label} 2`);
+    assert.notEqual(agentRoleKey(role), agentRoleKey(`${role}-2`));
+  }
+  assert.equal(agentRoleLabel('custom-worker-2'), 'Custom Worker 2');
+  assert.equal(agentRoleLabel(''), 'Agent');
 });
