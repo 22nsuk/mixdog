@@ -48,6 +48,49 @@ use super::testing::Rig;
 use super::testing::Script;
 use super::testing::lock;
 
+async fn model_page(directory: &SessionDirectory, id: &ThreadId, start: u64, limit: u32) -> Value {
+    let read = CoreRequest {
+        method: Method("thread/modelMessages/list"),
+        params: json!({ "threadId": id, "start": start, "limit": limit }),
+        op: None,
+        ctx: CallContext::internal("test"),
+    };
+    let Reply::Value(page) = directory.request(read).await.expect("model page") else { panic!("a value") };
+    page
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn model_pages_count_without_bodies_and_read_only_the_requested_tail() {
+    let data = tempfile::tempdir().unwrap();
+    let rig = Rig::new();
+    let store = super::testing::CallCounted::new(real_store(data.path()).await);
+    let directory = SessionDirectory::new(rig.deps_on(store.clone()));
+    let handle = start_thread(&directory).await;
+    let id = &handle.id;
+    assert_eq!(model_page(&directory, id, 0, 0).await, json!({"messageCount": 0, "messages": []}));
+    let rows: Vec<_> = (0..260).map(|i| json!({"role": "user", "content": format!("line {i}")})).collect();
+    let append =
+        CoreRequest { method: Method("thread/inheritedRows/append"), params: json!({ "messages": rows }), op: None, ctx: CallContext::internal("test") };
+    handle.request(append).await.unwrap();
+    let before = store.calls().len();
+    assert_eq!(model_page(&directory, id, 0, 0).await, json!({"messageCount": 260, "messages": []}));
+    let calls = store.calls()[before..].to_vec();
+    assert!(!calls.iter().any(|name| name.starts_with("context_") && !name.starts_with("context_len")), "{calls:?}");
+    let before = store.calls().len();
+    let tail = model_page(&directory, id, 160, 100).await;
+    let calls = store.calls()[before..].to_vec();
+    assert!(calls.iter().any(|name| name.starts_with("context_from_io")), "{calls:?}");
+    assert!(!calls.iter().any(|name| name.starts_with("context_io")), "{calls:?}");
+    let full = model_page(&directory, id, 0, 300).await;
+    assert_eq!(full["messages"], json!(rows));
+    assert_eq!(tail, json!({"messageCount": 260, "messages": rows[160..]}));
+    for (start, limit) in [(0, 1), (1, 5), (200, 0), (202, 3), (259, 8), (260, 1), (u64::MAX, 2)] {
+        let lo = start.min(260) as usize;
+        let hi = (lo + limit as usize).min(260);
+        assert_eq!(model_page(&directory, id, start, limit).await, json!({"messageCount": 260, "messages": rows[lo..hi]}));
+    }
+}
+
 pub(crate) fn connection() -> CallContext {
     CallContext::connection(ConnectionId(1), mixdog_protocol::Origin::Local, CancellationToken::new())
 }
