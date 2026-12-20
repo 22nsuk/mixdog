@@ -112,6 +112,16 @@ pub fn readonly_session(header: &Header) -> bool {
         || readonly_tool_spec(header.get("toolSpec"))
 }
 
+/// The caller and profile gates shared by the agent list and workflow switch notices.
+/// A switch evaluates its new workflow's denials separately from the old surface.
+pub fn permits_agent_guidance(header: &Header) -> bool {
+    let agent = |entry: &Value| entry.as_str().is_some_and(|name| name.eq_ignore_ascii_case("agent"));
+    !readonly_session(header)
+        && header_profile_allowlist(header).is_none_or(|names| names.contains(&"agent"))
+        && header.get("schemaAllowedTools").and_then(Value::as_array).is_none_or(|names| names.iter().any(agent))
+        && !header.get("callerDisallowedTools").and_then(Value::as_array).is_some_and(|names| names.iter().any(agent))
+}
+
 /// A stored list can outlive access to the tool. Only request actions the active session can perform.
 pub fn has_todo_tool(header: &Header) -> bool {
     let names_todo = |item: &Value| item.as_str().or_else(|| item.get("name").and_then(Value::as_str)) == Some("todo");

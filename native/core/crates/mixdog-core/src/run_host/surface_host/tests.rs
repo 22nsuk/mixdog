@@ -1150,6 +1150,113 @@ mod unloading {
         }
     }
 
+    struct GatedWorkflow;
+    #[async_trait]
+    impl WorkflowSurface for GatedWorkflow {
+        async fn target(&self, header: &Header, _: &str, _: Option<&str>) -> Result<WorkflowTarget, SurfaceFailure> {
+            Ok(WorkflowTarget {
+                summary: header.get("workflow").cloned().unwrap_or_default(),
+                orchestration_mode: String::new(),
+                pack_context: String::new(),
+                orchestration_context: String::new(),
+                agent_catalog_context: "# Available Agents\n\n- Reviewer (reviewer): Review.".into(),
+                contact_catalog_context: String::new(),
+            })
+        }
+        async fn live_denied_tools(&self, header: &Header, _: &Value) -> Result<Vec<String>, SurfaceFailure> {
+            Ok(strings(header.get("disallowedTools")))
+        }
+        async fn internal_tools(&self, _: &Header) -> Result<Vec<Value>, SurfaceFailure> {
+            Ok(Vec::new())
+        }
+        async fn orchestration_instructions(&self, _: &str) -> Result<String, SurfaceFailure> {
+            Ok(String::new())
+        }
+    }
+
+    #[tokio::test]
+    async fn agent_listing_follows_delegation_policy_on_new_and_retained_turns() {
+        use crate::run_host::turn_reminders::{self, Facts};
+        for (marks, allowed) in [
+            (json!({"orchestrationMode":"none","schemaAllowedTools":["agent"]}), true),
+            (json!({"toolProfile":"headless","headlessDelegation":true}), true),
+            (json!({"toolProfile":"headless"}), false),
+            (json!({"workflowOverlay":{"deniedTools":["agent"]}}), false),
+            (json!({"workflowOverlay":{"unavailableTools":["agent"]}}), false),
+            (json!({"callerDisallowedTools":["agent"]}), false),
+            (json!({"disallowedTools":["agent"]}), false),
+            (json!({"schemaAllowedTools":["read"]}), false),
+            (json!({"workflow":{"agentsConfigured":true,"agents":[]}}), false),
+        ] {
+            let header = compacted(marks.clone());
+            let host = host_with(Arc::new(Store(Mutex::new(header.clone()))), Arc::new(NoPrompt), Arc::new(GatedWorkflow));
+            let current = host.current_agents(&ThreadId::from("t"), &header).await.unwrap();
+            let reminders = turn_reminders::build(&Facts {
+                header: &header,
+                prior: &[],
+                prompt_text: "review",
+                genuine: true,
+                current_agents: current.as_deref(),
+                mode_instructions: None,
+                goal: None,
+                hidden_agent: false,
+                now_ms: 1.0,
+            })
+            .unwrap();
+            assert_eq!(reminders.block.contains("available to delegate"), allowed, "{marks}");
+            let brief = json!({"role":"user","content":"review","meta":{"transcript":{"previousCompletions":[]}}});
+            let (resent, _) = turn_reminders::resubmit(&brief, &header, &[], current.as_deref()).unwrap();
+            assert_eq!(resent["content"].as_str().unwrap().contains("available to delegate"), allowed, "{marks}");
+            if !allowed {
+                let prior = json!({"role":"user","meta":{"agentListing":{"added":[{"id":"reviewer","name":"Reviewer"}]}}});
+                let (resent, _) = turn_reminders::resubmit(&brief, &header, &[prior], current.as_deref()).unwrap();
+                assert!(resent["content"].as_str().unwrap().contains("no longer available"), "{marks}");
+            }
+        }
+    }
+
+    #[test]
+    fn explore_variant_tracks_readonly_selection_and_deferred_visibility() {
+        let mut header = compacted(json!({"toolMode":"readonly","deferredLateToolCatalog":[{"name":"explore"}]}));
+        let visible = |header: &Header| rule_variant(header, "custom", "model")["explore"] == true;
+        assert!(!visible(&header));
+        header.get_mut("deferredLateToolCatalog").unwrap()[0]["annotations"] = json!({"readOnlyHint":true});
+        assert!(visible(&header));
+        header.insert("schemaAllowedTools".into(), json!(["read"]));
+        assert!(!visible(&header));
+    }
+
+    #[tokio::test]
+    async fn warm_rules_follow_explore_availability_once_per_change() {
+        let thread = ThreadId::from("t");
+        let header = compacted(json!({
+            "toolMode":"full", "toolSpec":"full", "tools":[{"name":"explore"},{"name":"todo"}],
+            "disallowedTools":[], "callerDisallowedTools":[]
+        }));
+        let store = Arc::new(Store(Mutex::new(header)));
+        let host = host_with(store.clone(), Arc::new(RoutedRules), Arc::new(GatedWorkflow));
+        let start = FoldPoint::TurnStart { core_memory_empty: false };
+        // A saved variant from before Explore joined the key refreshes once.
+        store.0.lock().unwrap().get_mut("promptIdentity").unwrap()["ruleVariant"].as_object_mut().unwrap().shift_remove("explore");
+        host.fold_prompt(&thread, start).await.unwrap().expect("upgrade the old key");
+        for (gates, expected_fold, explore) in [(vec!["tidy".into()], false, true), (vec!["explore".into()], true, false), (vec![], true, true)] {
+            let before = prefix(&store.0.lock().unwrap());
+            let definitions = [json!({"name":"explore"})];
+            crate::run_host::tool_availability::stage_tool_availability(&mut store.0.lock().unwrap(), &gates, &[], &definitions, 1).unwrap();
+            assert_eq!(host.fold_prompt(&thread, start).await.unwrap().is_some(), expected_fold);
+            let next = store.0.lock().unwrap().clone();
+            assert_eq!(before != prefix(&next), expected_fold);
+            let text = prompt_text(&next);
+            assert_eq!(text.contains("Call `explore` alone"), explore);
+            assert_eq!(text.contains("defer initial or due plan updates"), explore);
+            assert!(text.contains("Use `todo` to track distinct deliverables"));
+            for _ in 0..500 {
+                assert!(host.fold_prompt(&thread, start).await.unwrap().is_none());
+            }
+            assert_eq!(prefix(&next), prefix(&store.0.lock().unwrap()));
+        }
+    }
+
     struct RoutedRules;
 
     #[async_trait]

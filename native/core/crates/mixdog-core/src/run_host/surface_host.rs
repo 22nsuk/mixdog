@@ -23,6 +23,7 @@ use mixdog_core_session::session::EmptyToolSurface;
 use mixdog_core_session::session::NewThreadTools;
 use mixdog_core_session::session::agent_registry::LiveSessions;
 use mixdog_core_session::session::session_options::LEAD_DISALLOWED_TOOLS;
+use mixdog_core_session::session::session_options::permits_agent_guidance;
 use mixdog_core_session::session::session_options::readonly_session;
 use mixdog_core_session::session::session_options::write_lead_record;
 use mixdog_core_session::session::thread_settings::has_conversation_messages;
@@ -408,9 +409,13 @@ pub(super) fn rule_allowlist(header: &Header, extra: &[Value], allowed: Option<V
 // Check the route-dependent tools when assembling the cached rules. Include
 // deferred definitions, but keep rule-only omissions out of the execution policy.
 fn missing_rule_tools(header: &Header, extra: &[Value]) -> Vec<String> {
-    let mut missing = vec!["edit", "apply_patch", "browser", "browser_devtools"];
+    let mut missing = vec!["edit", "apply_patch", "browser", "browser_devtools", "explore"];
+    let readonly = readonly_session(header);
     for tool in super::tool_surface::ENTRY_KEYS.iter().filter_map(|key| header.get(*key)?.as_array()).flatten().chain(extra) {
         if let Some(name) = tool.as_str().or_else(|| tool.get("name").and_then(Value::as_str)) {
+            if readonly && !super::tool_surface::readonly_selectable(tool) {
+                continue;
+            }
             missing.retain(|item| !item.eq_ignore_ascii_case(name));
         }
     }
@@ -421,9 +426,18 @@ fn rule_variant(header: &Header, provider: &str, model: &str) -> Value {
     let mut omitted = missing_rule_tools(header, &[]);
     omitted.extend(strings(header.get("disallowedTools")));
     let allowed = header.get("schemaAllowedTools").and_then(Value::as_array);
-    let visible = |name: &str| !omitted.iter().any(|item| item == name) && allowed.is_none_or(|names| names.iter().any(|item| item == name));
+    let visible = |name: &str| {
+        !omitted.iter().any(|item| item.eq_ignore_ascii_case(name))
+            && allowed.is_none_or(|names| names.iter().any(|item| item.as_str().is_some_and(|s| s.eq_ignore_ascii_case(name))))
+    };
     let edit = super::tool_surface::model_edit_tool_name(model);
-    json!({"provider": provider, "model": model, "edit": visible(edit).then_some(edit), "browser": visible("browser") || visible("browser_devtools")})
+    // Explore gates both its own instructions and the exception to the Todo cadence.
+    // Unrelated deferred-tool changes can still wait for the next ordinary fold.
+    json!({
+        "provider": provider, "model": model, "edit": visible(edit).then_some(edit),
+        "browser": visible("browser") || visible("browser_devtools"),
+        "explore": visible("explore"),
+    })
 }
 
 fn current_rules(header: &Header, provider: &str, model: &str) -> bool {
@@ -1049,9 +1063,22 @@ impl TurnSettings for LeadSurfaceHost {
         if !coding_lead(header) || readonly_session(header) {
             return Ok(None);
         }
+        let overlay = header.get("workflowOverlay");
+        let blocks_agent = |list| strings(list).iter().any(|name| name.eq_ignore_ascii_case("agent"));
+        if !permits_agent_guidance(header)
+            || blocks_agent(header.get("disallowedTools"))
+            || blocks_agent(overlay.and_then(|value| value.get("deniedTools")))
+            || blocks_agent(overlay.and_then(|value| value.get("unavailableTools")))
+        {
+            // An empty catalog also withdraws earlier announcements on a retained turn.
+            return Ok(Some(Vec::new()));
+        }
         let workflow_id = header.get("workflow").and_then(|workflow| workflow.get("id")).and_then(Value::as_str).unwrap_or_default();
         let mode = current_mode(header);
         let target = self.sources.workflow.target(header, workflow_id, Some(mode.as_str())).await.map_err(String::from)?;
+        if workflow_disallows_agent_tool(&target.summary, false) {
+            return Ok(Some(Vec::new()));
+        }
         Ok(Some(agent_list_entries(&target.agent_catalog_context).unwrap_or_default()))
     }
 

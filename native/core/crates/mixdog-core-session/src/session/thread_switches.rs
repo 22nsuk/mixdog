@@ -527,8 +527,10 @@ async fn workflow_overlay(
         name => name,
     };
     let default_orchestration = format!("# Delegation\n\n{name} has no agents to delegate to: do the work yourself.");
-    let orchestration = if target.orchestration_context.is_empty() { default_orchestration } else { target.orchestration_context.clone() };
-    let instructions = [target.pack_context.as_str(), orchestration.as_str(), target.agent_catalog_context.as_str()]
+    let delegate = super::session_options::permits_agent_guidance(session) && !denied.contains("agent") && !unavailable.iter().any(|name| name == "agent");
+    let orchestration = if !delegate || target.orchestration_context.is_empty() { &default_orchestration } else { &target.orchestration_context };
+    let catalog = if delegate { target.agent_catalog_context.as_str() } else { "" };
+    let instructions = [target.pack_context.as_str(), orchestration.as_str(), catalog]
         .iter()
         .map(|part| mixdog_js::js_trim(part))
         .filter(|part| !part.is_empty())
