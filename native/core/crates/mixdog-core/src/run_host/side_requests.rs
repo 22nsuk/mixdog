@@ -10,8 +10,9 @@ use mixdog_agent::kept_messages;
 use mixdog_agent::one_shot::on_own_task;
 use mixdog_agent::response::ModelResponse;
 use mixdog_ai::service::model_proxy_inline::AttachmentReader;
+use mixdog_core_api::domain::cache_tail::TailRefusal;
 use mixdog_core_api::domain::ext::DocumentText;
-use mixdog_core_api::domain::provider::{ModelRequest, ProviderAdapter, Usage};
+use mixdog_core_api::domain::provider::{DeliveryState, ModelRequest, ProviderAdapter, Usage};
 use mixdog_core_api::ids::ThreadId;
 use mixdog_protocol::ProviderId;
 use mixdog_rt::CancellationToken;
@@ -192,6 +193,11 @@ impl RequestFork {
                 })
             }
             Ok(None) => Err(SummaryFailure::Aborted),
+            // Skip declines only the cached prefix. A stale generation, pending rewrite or lost
+            // owner does not authorize a new request, even if the fork never reached the wire.
+            Err(error) if error.delivery == DeliveryState::NotSent && matches!(error.tail_refusal, Some(TailRefusal::Skip(_))) => {
+                Err(SummaryFailure::ColdFork(error.into_message()))
+            }
             Err(error) => {
                 mixdog_ai::service::error_text::trace_compaction_error(self.thread.as_str(), &self.provider_name, &self.request.model, "fork", &error);
                 Err(SummaryFailure::Failed(mixdog_ai::service::error_text::provider_cause_text(&error)))

@@ -69,6 +69,8 @@ pub enum SummaryFailure {
     NextRoute(String),
     /// The call was cancelled: the abort propagates, no route is tried after it.
     Aborted,
+    /// The cache owner declined the optional fork before transport. The isolated route remains unused.
+    ColdFork(String),
     Failed(String),
 }
 
@@ -89,7 +91,7 @@ impl From<SummaryFailure> for CompactError {
         match failure {
             SummaryFailure::Overflow(text) => Self::Overflow(text),
             SummaryFailure::Aborted => Self::Aborted,
-            SummaryFailure::NextRoute(text) | SummaryFailure::Failed(text) => Self::Failed(text),
+            SummaryFailure::NextRoute(text) | SummaryFailure::Failed(text) | SummaryFailure::ColdFork(text) => Self::Failed(text),
         }
     }
 }
@@ -310,6 +312,7 @@ enum FailureReason {
     ContextOverflow,
     ProviderUnavailable,
     ProviderError,
+    ColdFork,
     Aborted,
 }
 
@@ -319,6 +322,7 @@ impl FailureReason {
             SummaryFailure::Overflow(_) => Self::ContextOverflow,
             SummaryFailure::NextRoute(_) => Self::ProviderUnavailable,
             SummaryFailure::Failed(_) => Self::ProviderError,
+            SummaryFailure::ColdFork(_) => Self::ColdFork,
             SummaryFailure::Aborted => Self::Aborted,
         }
     }
@@ -333,6 +337,7 @@ impl FailureReason {
             Self::ContextOverflow => "context_overflow",
             Self::ProviderUnavailable => "provider_unavailable",
             Self::ProviderError => "provider_error",
+            Self::ColdFork => "cold_cache",
             Self::Aborted => "aborted",
         }
     }
@@ -1446,6 +1451,7 @@ async fn summarize_on_shared_prefix_inner(
                 FailureReason::from_sender(&error).as_str(),
             );
             let message = match error {
+                SummaryFailure::ColdFork(text) => return Ok(Forked::Fallback { reason: "cold_cache", spent: None, sent: false, message: Some(text) }),
                 SummaryFailure::NextRoute(text) | SummaryFailure::Failed(text) | SummaryFailure::Overflow(text) => Some(text),
                 SummaryFailure::Aborted => None,
             };

@@ -1443,6 +1443,43 @@ mod send_warmth_tests {
         mixdog_agent::fork::forked_request_stubbed(&material.request, reply.as_ref(), "where?", SIDE_QUESTION_TOOL_STUB)
     }
 
+    // None can also mean a read error or a deleted session. This is not the cache owner's
+    // explicit permission to skip a cold prefix and summarize the current context instead.
+    #[tokio::test]
+    async fn a_missing_stored_request_is_not_a_cold_fork() {
+        use mixdog_agent::compact::summary_run::{RouteStep, SummaryCall, SummaryFailure, SummaryResponse, SummaryRoute, SummarySender};
+
+        struct Quiet;
+        #[async_trait]
+        impl SummarySender for Quiet {
+            async fn send(&self, _: &str, _: &str, _: &SummaryCall) -> Result<SummaryResponse, SummaryFailure> {
+                unreachable!()
+            }
+        }
+
+        let r = rig(true).await;
+        let thread = ThreadId::from("t");
+        let request = sent("hi");
+        let capture = r.send(request.clone(), false);
+        r.settle(&capture, 5000, 5000);
+        store_sent(&r.disk, &request);
+        r.store.rest(&thread).await;
+        let store = Arc::new(r.store);
+        let (saved, fork) = store.compaction_fork(&thread).expect("the settled request was available");
+        *lock(&r.disk.stored) = None;
+        let route = SummaryRoute {
+            step: RouteStep::Session,
+            provider_name: saved.provider_name,
+            model: saved.model,
+            context_window: 200_000,
+            calibration: 1.0,
+            fast: false,
+            effort: None,
+            sender: Arc::new(Quiet),
+        };
+        assert!(matches!(fork.send(&route).await, Err(SummaryFailure::Failed(text)) if text.contains("no longer stored")));
+    }
+
     /// At rest, the request the session last sent is let go by the side-question slot and the warm chain on one stored read,
     /// while the store gives that request again. A `/btw` fork and the next warm send the bytes they sent before, though the
     /// stored rebuild's own options and row ids differ from the send's.

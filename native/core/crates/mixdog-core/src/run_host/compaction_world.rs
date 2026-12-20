@@ -201,6 +201,7 @@ pub(crate) mod tests {
     /// A scripted adapter that declares what its config entry says of its documents.
     struct Declared {
         inner: MockProvider,
+        refusal: Option<mixdog_core_api::domain::cache_tail::TailRefusal>,
         exhausted: bool,
         native_pdf: bool,
         native_documents: Option<bool>,
@@ -221,6 +222,9 @@ pub(crate) mod tests {
             self.inner.keepalive()
         }
         async fn attempt(&self, request: Arc<ModelRequest>) -> Result<Box<dyn ModelStream>, ProviderError> {
+            if let Some(refusal) = self.refusal {
+                return Err(ProviderError::tail_refused(refusal));
+            }
             if self.exhausted {
                 let mut error = ProviderError::new(ErrorKind::QuotaExhausted, DeliveryState::NotSent);
                 error.code = Some("provider_accounts_exhausted".into());
@@ -248,7 +252,13 @@ pub(crate) mod tests {
     impl ProviderBuilder for Builder {
         async fn build(&self, _: &str, config: &Value) -> Result<Arc<dyn ProviderAdapter>, String> {
             Ok(Arc::new(Declared {
-                inner: MockProvider::new(config["refusal"].as_u64().map(|status| rejected(u16::try_from(status).unwrap()))),
+                inner: MockProvider::new(
+                    config["summary"]
+                        .as_str()
+                        .map(|text| MockAttempt::Body(format!("t:{text}\ndone\n").into_bytes()))
+                        .or_else(|| config["refusal"].as_u64().map(|status| rejected(u16::try_from(status).unwrap()))),
+                ),
+                refusal: None,
                 exhausted: config["exhausted"] == true,
                 native_pdf: config.get("nativePdf").and_then(Value::as_bool).unwrap_or(true),
                 native_documents: config.get("nativeDocuments").and_then(Value::as_bool),
@@ -626,6 +636,79 @@ pub(crate) mod tests {
         assert!(output.messages.iter().any(|m| content_text(&m.message.content).contains("summary of the settled work")));
         let calls = |provider: &MockProvider| provider.attempts.load(std::sync::atomic::Ordering::Relaxed);
         assert_eq!((calls(&latest), calls(&old), calls(&other)), (1, 0, 0));
+    }
+
+    #[tokio::test]
+    async fn a_cold_summary_fork_leaves_one_isolated_request_on_the_session_route() {
+        use crate::run_host::side_requests::{RunSide, SideRequests};
+        use mixdog_agent::env::{CompactRequest, CompactTrigger};
+        use mixdog_agent::message::content_text;
+        use mixdog_agent::response::ModelResponse;
+        use mixdog_core_api::domain::cache_tail::{Cold, TailRefusal};
+        use std::sync::atomic::Ordering;
+
+        for (mode, refusal, isolated) in [
+            ("self", TailRefusal::Skip(Cold::Expired), true),
+            ("smart", TailRefusal::Skip(Cold::Unproven), true),
+            ("self", TailRefusal::Stale, false),
+            ("self", TailRefusal::Wait(42), false),
+            ("self", TailRefusal::Unjudged, false),
+            ("self", TailRefusal::Rebuild(mixdog_core_api::domain::cache_tail::ColdRequest { ticket: 42, cold: Cold::Expired }), false),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let cfg = json!({
+                "compaction": { "summaryMode": mode },
+                "providers": { "openai": { "enabled": true, "summary": "isolated answer" } }
+            });
+            let registry = registry_of(cfg["providers"].clone()).await;
+            let services = services_over(dir.path(), cfg.clone(), Arc::default(), Arc::default(), registry, cfg.as_object().unwrap().clone()).await;
+            let side = SideRequests {
+                store: services.requests.saved.clone(),
+                caching: Arc::new(|_, _| true),
+                docs: services.docs.clone(),
+                reader: services.reader.clone(),
+                facts: services.attachment_facts.clone(),
+                clock: Arc::new(Fixed),
+            };
+            let provider =
+                Arc::new(Declared { inner: MockProvider::new([]), refusal: Some(refusal), exhausted: false, native_pdf: false, native_documents: None });
+            let thread = thread();
+            let tap = side.tap(RunSide { thread: thread.clone(), provider_name: "openai".into(), provider: provider.clone(), agent_owner: false });
+            let messages = [AgentMessage::user("current request"), AgentMessage::assistant("reply", vec![])];
+            let request = ModelRequest { model: "m".into(), messages: vec![messages[0].wire()], tools: vec![], options: Default::default() };
+            tap.begin(&request).settle(&ModelResponse { content: "reply".into(), ..Default::default() });
+            let compactors = SessionCompactors::new(Arc::new(ProcessCompactionWorld::new(services)), Arc::new(Fixed));
+            let settings = CompactSettings { context_window: Some(200_000), ..Default::default() };
+            let input = CompactorInput { settings, rows: Arc::new(StoredRows::new()), archive: Arc::new(Archive), blobs: Arc::new(NoBlobs) };
+            let mut hdr = header("openai");
+            hdr.insert("contextWindow".into(), json!(200_000));
+            let compactor = compactors.compactor(&thread, &hdr, &[], input).await.unwrap();
+            let (lines, _guard) = mixdog_rt::node_log::capture_trace();
+            let outcome = compactor
+                .compact(CompactRequest {
+                    messages: &messages,
+                    budget_tokens: 10_000,
+                    trigger: CompactTrigger::Auto,
+                    require_reduction: false,
+                    reference_latest_attachments: false,
+                    active_turn: true,
+                    latest_user_prefix: "",
+                    tail_reminder: None,
+                    spent: None,
+                })
+                .await;
+            let log = lines.lock().unwrap();
+            let attempts = |kind: &str| log.iter().filter(|(_, _, line)| line.contains("[compact] summary-request") && line.contains(kind)).count();
+            assert_eq!(provider.inner.attempts.load(Ordering::Relaxed), 0);
+            assert_eq!((attempts("request=fork"), attempts("request=isolated")), (1, usize::from(isolated)), "{mode} {refusal:?}: {log:?}");
+            if !isolated {
+                assert!(outcome.is_err());
+                continue;
+            }
+            let output = outcome.unwrap();
+            assert!(output.summary_route.is_some_and(|route| !route.forked));
+            assert!(output.messages.iter().any(|m| content_text(&m.message.content).contains("isolated answer")));
+        }
     }
 
     #[tokio::test]
