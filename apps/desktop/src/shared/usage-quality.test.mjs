@@ -77,6 +77,28 @@ test('same path after a successful edit, exact repeat after a successful search,
   assert.equal(counts.searches, 4);
 });
 
+test('rereads match literal paths in ranged batches and legacy reads once per edit', () => {
+  for (const [args, expected] of [
+    [{ file_path: ['q', { file_path: 'p', offset: 5, limit: 2 }] }, 1],
+    [{ file_path: [{ file_path: 'p' }, 'p'] }, 1],
+    [{ path: 'p' }, 1],
+    ['p', 0],
+    [{ path: [{ path: 'p', limit: 2 }] }, 1],
+    [{ path: [{ file_path: 'p' }] }, 1],
+    [{ file_path: [{ path: 'p' }, null, ['p'], { file_path: 'P' }] }, 0],
+    [{ file_path: 'p', path: 'q' }, 0],
+    [{ file_path: [{ file_path: 'q', text: 'p' }] }, 0],
+  ]) {
+    const { counts } = sample([
+      call('a', 'edit', { file_path: 'p' }),
+      result('a'),
+      call('b', 'read', args),
+      result('b'),
+    ]);
+    assert.equal(counts.immediateRereads ?? 0, expected, JSON.stringify(args));
+  }
+});
+
 test('no private model, tool, paths, content, output or identifiers in the aggregate', () => {
   const out = sample([
     call('private-id', 'private-tool', { file_path: 'private-path' }, 'private-model'),

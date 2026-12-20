@@ -171,6 +171,21 @@ function relation(before: Attempt, after: Attempt): Relation {
   return 'unknownTarget';
 }
 
+// Public read batches can mix paths and ranges. Legacy path batches also
+// accept a path key inside each range. Never infer a path from other fields.
+function readPaths({ name, args }: Attempt): string[] {
+  if (name !== 'read' || !args || typeof args !== 'object' || ('file_path' in args && 'path' in args)) return [];
+  const legacy = 'path' in args;
+  const targets = legacy ? args.path : args.file_path;
+  if (typeof targets === 'string') return [targets];
+  if (!Array.isArray(targets)) return [];
+  return targets.flatMap((entry) => {
+    if (typeof entry === 'string') return [entry];
+    const path = legacy ? (entry?.path ?? entry?.file_path) : entry?.file_path;
+    return typeof path === 'string' ? [path] : [];
+  });
+}
+
 function followupResult(call: Attempt, message?: Message) {
   if (!call.followup) return;
   if (message?.toolKind !== 'normal' && message?.toolKind !== 'error') {
@@ -273,7 +288,7 @@ export function measurePage(sample: QualitySample, page: Page, compactions = 0) 
         };
       });
       if (id && id === previousId) matchRetries(previous, current);
-      const reads = new Set(current.filter((call) => call.name === 'read').flatMap((call) => [call.path].flat()));
+      const reads = new Set(current.flatMap(readPaths));
       for (const call of previous) {
         if (call.edited && reads.has(call.edited)) bump(call, 'immediateRereads');
       }
