@@ -2764,7 +2764,8 @@ async fn compaction_runs_at_the_request_boundary_and_resets_the_epoch() {
     let output = finish(h.run(cfg, vec![], messages)).await;
     let compactor = h.compactor.as_ref().unwrap();
     assert_eq!(*compactor.requests.lock().unwrap(), [(11, CompactTrigger::Auto)]);
-    assert_eq!(wire_dump(&h.provider.requests()[0]), ["User:[summary]", "User:latest"]);
+    let notice = "User:[mixdog-runtime] Context after compaction (estimated): 200/1000 tokens (20%). Automatic compaction: trigger 1000 tokens.";
+    assert_eq!(wire_dump(&h.provider.requests()[0]), ["User:[summary]", "User:latest", notice]);
     assert_eq!(output.iterations, 1);
     // The sink is told what the pass took out, as the compactor reported it (10 of 11 left).
     let replaced = h.sink.replaced.lock().unwrap();
@@ -2950,7 +2951,8 @@ async fn a_runs_first_send_is_priced_from_the_sessions_provider_reading() {
     let events = compact_marker(&h);
     assert_eq!(events.len(), 1);
     assert_eq!((events[0].status, events[0].pressure_tokens), (CompactStatus::Compacted, 1_050));
-    assert_eq!(wire_dump(&h.provider.requests()[0]), ["User:[summary]", "User:c"]);
+    let notice = "User:[mixdog-runtime] Context after compaction (estimated): 200/1000 tokens (20%). Automatic compaction: trigger 1000 tokens.";
+    assert_eq!(wire_dump(&h.provider.requests()[0]), ["User:[summary]", "User:c", notice]);
 }
 
 /// Once a send of the run measured the transcript, the run's own reading prices the next send (600 measured, plus the
@@ -3034,7 +3036,8 @@ async fn a_send_the_run_measured_lifts_the_unanchored_mark() {
     let requests = h.provider.requests();
     assert_eq!(requests[0].messages.len(), 11, "the mark holds the first send");
     assert_eq!(*h.compactor.as_ref().unwrap().requests.lock().unwrap(), [(14, CompactTrigger::Auto)]);
-    assert_eq!(wire_dump(&requests[1]), ["User:[summary]", "User:referenced"]);
+    let notice = "User:[mixdog-runtime] Context after compaction (estimated): 200/1000 tokens (20%). Automatic compaction: trigger 1000 tokens.";
+    assert_eq!(wire_dump(&requests[1]), ["User:[summary]", "User:referenced", notice]);
 }
 
 #[tokio::test]
@@ -3106,7 +3109,8 @@ async fn a_context_overflow_compacts_reactively_and_replays_once() {
     assert_eq!(output.response.content, "ok");
     let compactor = h.compactor.as_ref().unwrap();
     assert_eq!(*compactor.requests.lock().unwrap(), [(3, CompactTrigger::Reactive)]);
-    assert_eq!(wire_dump(&h.provider.requests()[1]), ["User:[summary]", "User:c"]);
+    let notice = "User:[mixdog-runtime] Context after compaction (estimated): 200/100000 tokens (0%). Automatic compaction: trigger 100000 tokens.";
+    assert_eq!(wire_dump(&h.provider.requests()[1]), ["User:[summary]", "User:c", notice]);
 }
 
 #[tokio::test]
@@ -5023,9 +5027,20 @@ async fn a_compactions_prompt_fold_lands_in_the_request_that_follows_it() {
     assert_eq!(folds.folds(), 1, "one fold, with the compaction");
     let sent = h.provider.requests();
     assert_eq!(sent.len(), 2);
-    assert_eq!(wire_dump(&sent[0]), ["System:folded rules 1", "User:[summary]", "User:latest"], "the compacted history goes out under the folded prompt");
+    let notice = "User:[mixdog-runtime] Context after compaction (estimated): 300/1000 tokens (30%). Automatic compaction: trigger 1000 tokens.";
+    assert_eq!(
+        wire_dump(&sent[0]),
+        ["System:folded rules 1", "User:[summary]", "User:latest", notice],
+        "the compacted history goes out under the folded prompt"
+    );
     let (first, second) = (wire_dump(&sent[0]), wire_dump(&sent[1]));
-    assert_eq!(second[..first.len()], first[..], "the next request keeps what the folded one sent");
+    // The post-compaction notice rides on that request alone; the history before it carries on.
+    let history = &first[..first.len() - 1];
+    assert_eq!(second[..history.len()], history[..], "the next request keeps what the folded one sent");
+    assert!(
+        !second.iter().any(|entry| entry.contains("[mixdog-runtime] Context after compaction")),
+        "the next request does not replay the post-compaction notice: {second:?}"
+    );
 }
 
 /// A run with no compaction asks for no fold: a prompt is never rebuilt under a cache the turn holds.
@@ -5093,7 +5108,8 @@ async fn a_compaction_the_store_did_not_take_is_not_folded() {
     finish(h.run(cfg, vec![Echo::tool()], messages)).await;
     assert_eq!(compact_marker(&h).len(), 1);
     assert_eq!(folds.folds(), 0, "no fold is asked for on a history the store does not hold");
-    assert_eq!(wire_dump(&h.provider.requests()[0]), ["System:old rules", "User:[summary]", "User:latest"]);
+    let notice = "User:[mixdog-runtime] Context after compaction (estimated): 300/1000 tokens (30%). Automatic compaction: trigger 1000 tokens.";
+    assert_eq!(wire_dump(&h.provider.requests()[0]), ["System:old rules", "User:[summary]", "User:latest", notice]);
 }
 
 /// The store's history after a compaction another actor made: its summary, then the rows this run appended since that

@@ -45,9 +45,10 @@ type Message = {
   toolCallId?: string;
   toolKind?: string;
   meta?: { transcript?: Transcript };
-  toolMeta?: { code?: string; exitCode?: number };
+  toolMeta?: { code?: string; exitCode?: number; delivered?: unknown };
 };
-type Page = { messages: Message[]; messageCount: number };
+// start is the index of the first message; a page without it starts the context.
+type Page = { messages: Message[]; messageCount: number; start?: number };
 type Thread = {
   id: string;
   createdAt?: string | number;
@@ -105,6 +106,7 @@ type Attempt = {
   group: Group;
   failed?: boolean;
   edited?: string;
+  rereadUnknown?: boolean;
   args?: Call['arguments'];
   followup?: Relation;
 };
@@ -190,6 +192,14 @@ function relation(before: Attempt, after: Attempt): Relation {
   return 'unknownTarget';
 }
 
+// The edit tool takes file_path, or path when file_path is missing or empty.
+function editPath(args: Call['arguments']) {
+  for (const key of ['file_path', 'path']) {
+    const value = args?.[key];
+    if (typeof value === 'string' && value) return value;
+  }
+}
+
 // Public read batches can mix paths and ranges. Legacy path batches also
 // accept a path key inside each range. Never infer a path from other fields.
 function readPaths({ name, args }: Attempt): string[] {
@@ -203,6 +213,13 @@ function readPaths({ name, args }: Attempt): string[] {
     const path = legacy ? (entry?.path ?? entry?.file_path) : entry?.file_path;
     return typeof path === 'string' ? [path] : [];
   });
+}
+
+// A normal read says the call returned, not which targets it delivered: the tool skips files
+// over its per-call limit and answers a missing path normally. Only its own record of the
+// requested literals it delivered shows that a path was read.
+function deliveredPaths({ toolMeta }: Message) {
+  if (toolMeta?.code === 'read_targets' && Array.isArray(toolMeta.delivered)) return toolMeta.delivered as unknown[];
 }
 
 function followupResult(call: Attempt, message?: Message) {
@@ -272,15 +289,25 @@ export function measurePage(sample: QualitySample, page: Page, compactions = 0) 
   const { counts } = sample;
   const pending = new Map<string, Attempt>();
   let previous: Attempt[] = [];
+  let editsToReread: Attempt[] = [];
   let previousId: string | undefined;
   const seen = new Set<string>();
   let searchableBatch = false;
-  const finishBatch = () => {
+  // A sample can stop before the context does. An edit whose next batch lies beyond it, or
+  // whose matching read has no result in it, was observed neither as reread nor as left alone.
+  const finishBatch = (cut = false) => {
+    const unseen = cut ? [...pending.values()].flatMap(readPaths) : [];
     for (const call of pending.values()) {
       bump(call, 'unmatchedCalls');
       followupResult(call);
     }
     pending.clear();
+    for (const edit of editsToReread) {
+      if (edit.edited && unseen.includes(edit.edited)) bump(edit, 'rereadUnobserved');
+      else if (edit.rereadUnknown) bump(edit, 'rereadUnknownResult');
+    }
+    if (cut) for (const edit of previous) if (edit.edited) bump(edit, 'rereadUnobserved');
+    editsToReread = [];
   };
   for (const message of page.messages) {
     if (message.role === 'user') {
@@ -301,17 +328,14 @@ export function measurePage(sample: QualitySample, page: Page, compactions = 0) 
           name,
           key: signature([call.name, call.arguments]),
           args: call.arguments,
-          path: call.arguments?.file_path,
+          path: editPath(call.arguments),
           model,
           group,
         };
       });
       if (id && id === previousId) {
         matchRetries(previous, current);
-        const reads = new Set(current.flatMap(readPaths));
-        for (const call of previous) {
-          if (call.edited && reads.has(call.edited)) bump(call, 'immediateRereads');
-        }
+        editsToReread = previous.filter((call) => call.edited);
       } else {
         seen.clear();
       }
@@ -352,12 +376,30 @@ export function measurePage(sample: QualitySample, page: Page, compactions = 0) 
     }
     if (message.toolKind === 'skipped') bump(call, 'skipped');
     if (success && searches.has(name) && searchableBatch) seen.add(call.key);
+    if (success && name === 'read' && editsToReread.length) {
+      const paths = readPaths(call);
+      const delivered = deliveredPaths(message);
+      editsToReread = editsToReread.filter((edit) => {
+        if (!edit.edited || !paths.includes(edit.edited)) return true;
+        if (delivered?.includes(edit.edited)) {
+          bump(edit, 'immediateRereads');
+          return false;
+        }
+        if (!delivered) edit.rereadUnknown = true;
+        return true;
+      });
+    }
     if (success && name === 'edit' && typeof path === 'string' && path) {
-      call.edited = path;
-      bump(call, 'successfulPathEdits');
+      const op = call.args?.op;
+      if (op === 'move') bump(call, 'successfulPathMoves');
+      else if (op === 'delete') bump(call, 'successfulPathDeletes');
+      else if (op == null || op === 'overwrite') {
+        call.edited = path;
+        bump(call, 'successfulPathEdits');
+      }
     }
   }
-  finishBatch();
+  finishBatch((page.start ?? 0) + page.messages.length < page.messageCount);
   add(counts, 'messagesSampled', page.messages.length);
   add(counts, 'messagesOutsideSample', page.messageCount - page.messages.length);
   add(counts, 'compactions', compactions);
@@ -381,7 +423,7 @@ export async function readQualityPage(
       messages.length !== Math.min(limit, messageCount - start)
     )
       throw Error('Invalid model message page');
-    return page;
+    return { messages, messageCount, start };
   };
   if (position === 'first') return read(0, 100);
   // thread/list includes display items. Only the model-message endpoint has the right count.
@@ -392,12 +434,23 @@ export async function readQualityPage(
   return page;
 }
 
+export function mergeCounts(target: Counts, source: Counts) {
+  for (const [key, n] of Object.entries(source)) add(target, key, n);
+}
+
 function merge(target: Group, source: Group) {
-  for (const [key, n] of Object.entries(source.counts)) add(target.counts, key, n);
+  mergeCounts(target.counts, source.counts);
   for (const [model, counts] of Object.entries(source.byModel)) {
     target.byModel[model] ??= {};
-    for (const [key, n] of Object.entries(counts)) add(target.byModel[model], key, n);
+    mergeCounts(target.byModel[model], counts);
   }
+}
+
+export function mergeQualitySample(target: QualitySample, source: QualitySample) {
+  target.sessions += source.sessions;
+  target.unavailable += source.unavailable;
+  merge(target, source);
+  merge(target.legacy, source.legacy);
 }
 
 /** Direct desktop only. Read one bounded sample at a time, never request tool output separately. */
@@ -419,9 +472,7 @@ export async function readUsageQuality(
       sample.unavailable++;
       continue;
     }
-    sample.sessions++;
-    merge(sample, page);
-    merge(sample.legacy, page.legacy);
+    mergeQualitySample(sample, page);
   }
   signal.throwIfAborted();
   return sample;

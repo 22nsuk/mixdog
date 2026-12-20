@@ -27,6 +27,12 @@ change between reads invalidates that sample. Do not add both positions together
 overlap. A page can start after compaction or split a tool batch. Message coverage uses the
 available context. Session compactions and CLI token totals cover the thread snapshot.
 
+The CLI reports `selected` threads, successful `sessions`, and `unavailable` threads.
+Only threads with both a valid page and a context token snapshot contribute to the aggregates.
+`tokenCoverage` reports attempted, succeeded, and unavailable snapshots separately; a failed
+page never attempts token collection. Use `--strict` to exit nonzero at the first unavailable
+thread without printing a report.
+
 - Top-level tool counters and model groups exclude retired standalone `git` and `github`.
   Their counters live under `legacy`. Git commands run with `shell` stay in the main group.
   The lowercase final segment of the recorded model ID determines the group, including
@@ -34,8 +40,26 @@ available context. Session compactions and CLI token totals cover the thread sna
   batches requires the same nonempty original provider and model ID, even within a group.
 - Tool errors divide errors by matched normal and error results. Calls include skipped and
   pending calls. Todo share divides todo calls by all calls in the selected group.
-- A successful single-path edit counts as reread once if the next assistant batch reads
-  the same literal path, including multi-path reads. Patches are outside this metric.
+- The reread metric counts edits, not distinct paths. `successfulPathEdits` counts each
+  successful single-path content edit or overwrite, addressed by `file_path` or, when that
+  is missing or empty, by `path`. Successful moves and deletes are counted separately as
+  `successfulPathMoves` and `successfulPathDeletes`. Patches are outside this metric.
+- A normal read result does not show which targets were read. The tool skips files over its
+  per-call limit and answers a missing path normally. `immediateRereads` therefore counts an
+  edit once only if a read in the next assistant batch names the same literal path, including
+  in multi-path reads, and its result records that literal as delivered: tool metadata with
+  code `read_targets` and a `delivered` list of the requested literals. One such read can
+  count for multiple edits to that path in the preceding batch. An edit left uncounted that
+  a matching read answered normally without that record counts once in `rereadUnknownResult`.
+  Both apply only within one user turn, on the same recorded route, and after a batch whose
+  results all arrived. Output text is never parsed. The read tool does not write this record
+  yet, so every reread is currently reported as unknown.
+- A sample can stop before the context does. `rereadUnobserved` counts an edit whose next
+  batch lies beyond the sample, or whose matching read has no result in it, even if another
+  matching read answered without the record. Such an edit is neither reread nor left alone,
+  so take it out of the denominator. Over `successfulPathEdits - rereadUnobserved`, the rate
+  is `immediateRereads` at least and at most that plus `rereadUnknownResult`. The Quality tab
+  shows this range, and no rate when no edit was observed.
 - Compare adjacent assistant batches within one user turn on the same route and recognized
   tool. Reserve identical arguments first (sorted object keys, original array order). One
   remaining failure and one new candidate form a changed pair. Count ambiguous failures
