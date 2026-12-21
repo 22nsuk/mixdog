@@ -405,7 +405,15 @@ async fn acp_antigravity_compaction_leaves_room_for_the_notice_the_next_request_
 struct AcpRoomKeepingHandoff {
     text: String,
     calls: std::sync::atomic::AtomicUsize,
+    /// The one call that fails, counted from one.
+    failing_call: Option<usize>,
     failed_room: Mutex<Option<usize>>,
+}
+
+impl AcpRoomKeepingHandoff {
+    fn new(text: String, failing_call: Option<usize>) -> Arc<Self> {
+        Arc::new(Self { text, calls: Default::default(), failing_call, failed_room: Mutex::new(None) })
+    }
 }
 
 #[async_trait]
@@ -432,7 +440,10 @@ impl mixdog_agent::compact::compactor::HandoffSource for AcpRoomKeepingHandoff {
         _: u64,
         _: Option<&mixdog_agent::env::SummarySpendLog>,
     ) -> Result<mixdog_agent::compact::compactor::Handoff, CompactError> {
-        self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let call = self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+        if self.failing_call == Some(call) {
+            return Err(CompactError::Failed("summary route down".into()));
+        }
         Ok(mixdog_agent::compact::compactor::Handoff { text: self.text.clone(), usage: None, input_excludes_cache: false, summary_ms: 1.0, route: None })
     }
 }
@@ -445,21 +456,32 @@ impl TailReminder for AcpRouteReminder {
     }
 }
 
-/// A summary that fits only without the notice of the next request is paid for once: the notice the retry's first pass
-/// goes without is no room gained. A byte the request itself gives up, in its message or its route's reminder, is.
+/// A conversation whose summary fits only without the notice of the next request pays in its first attempt alone, whether
+/// the pass sized with the notice writes a summary too or finds no room for the shortest valid one: the notice the retry's
+/// first pass goes without is no room gained. A byte the request itself gives up, in its message or its route's reminder,
+/// is, and so are records of the turn that can still be cut.
 #[tokio::test]
 async fn acp_antigravity_retry_pays_for_no_summary_until_the_request_leaves_more_room() {
     const LIMIT: usize = mixdog_ai::providers::antigravity_cli::host::PROMPT_TEXT_LIMIT;
     const NEON_WINDOW: u64 = 1_048_576;
 
-    /// The bytes sent after the compaction (`None` when the turn fails) and the summaries the turn paid for.
-    async fn attempt(handoff: &Arc<AcpRoomKeepingHandoff>, pad: usize, reminder: usize) -> (Option<usize>, usize) {
-        let messages = vec![
+    /// The bytes sent after the compaction (`None` when the turn fails) and the summaries the turn asked for, over a latest
+    /// request of `pad` bytes followed by `records` tool results.
+    async fn attempt_with(handoff: &Arc<AcpRoomKeepingHandoff>, pad: usize, reminder: usize, records: usize) -> (Option<usize>, usize) {
+        let mut messages = vec![
             system_message("Session rules."),
             AgentMessage::user(format!("earlier question {}", "q".repeat(2_000))),
             AgentMessage::assistant(format!("earlier answer {}", "a".repeat(2_000)), Vec::new()),
             AgentMessage::user(format!("latest request {}", "x".repeat(pad))),
         ];
+        for i in 1..=records {
+            let id = format!("c{i}");
+            messages.push(AgentMessage::assistant(
+                String::new(),
+                vec![ToolCall { id: id.clone(), name: "read".into(), arguments: json!({ "path": format!("src/{id}.rs") }), native_type: None }],
+            ));
+            messages.push(AgentMessage::tool_text(&id, format!("record-{i}: {}", "r".repeat(13_000)), ToolKind::Normal));
+        }
         let paid = handoff.calls.load(std::sync::atomic::Ordering::SeqCst);
         let provider = AcpByteCheckingProvider::new();
         let mut h = Harness::with_adapter(provider.clone());
@@ -470,31 +492,46 @@ async fn acp_antigravity_retry_pays_for_no_summary_until_the_request_leaves_more
         let sent = h.run(cfg, vec![], messages).run().await.is_ok().then(|| acp_wire_replay_bytes(&provider.requests().last().unwrap().messages));
         (sent, handoff.calls.load(std::sync::atomic::Ordering::SeqCst) - paid)
     }
-    let handoff = || {
-        Arc::new(AcpRoomKeepingHandoff {
-            text: acp_valid_summary(&format!("- earlier exchange {}", "s".repeat(600))),
-            calls: Default::default(),
-            failed_room: Mutex::new(None),
-        })
-    };
+    async fn attempt(handoff: &Arc<AcpRoomKeepingHandoff>, pad: usize, reminder: usize) -> (Option<usize>, usize) {
+        attempt_with(handoff, pad, reminder, 0).await
+    }
 
-    for reminder in [0, 400] {
-        let probe = 147_000;
-        let (sent, _) = attempt(&handoff(), probe, reminder).await;
-        let full = probe + LIMIT - sent.expect("the probe fits");
+    let long = acp_valid_summary(&format!("- earlier exchange {}", "s".repeat(600)));
+    let shortest = mixdog_agent::compact::summary_schema::minimum_valid_schema_summary();
+    // The second pass writes a long summary before it is refused; without room for the shortest it is refused unwritten.
+    for (text, first) in [(&long, 2), (&shortest, 1)] {
+        for reminder in [0, 400] {
+            let probe = 147_000;
+            let (sent, _) = attempt(&AcpRoomKeepingHandoff::new(text.clone(), None), probe, reminder).await;
+            let full = probe + LIMIT - sent.expect("the probe fits");
 
-        let kept = handoff();
-        assert_eq!(attempt(&kept, full + 1, reminder).await, (None, 2), "the pass, then the one sized with the notice");
-        for _ in 0..2 {
-            assert_eq!(attempt(&kept, full + 1, reminder).await, (None, 0), "reminder {reminder}: the same request has no more room");
-        }
-        assert_eq!(attempt(&kept, full, reminder).await, (Some(LIMIT), 1), "a byte less of the message is room gained");
+            let kept = AcpRoomKeepingHandoff::new(text.clone(), None);
+            assert_eq!(attempt(&kept, full + 1, reminder).await, (None, first));
+            for _ in 0..2 {
+                assert_eq!(attempt(&kept, full + 1, reminder).await, (None, 0), "first {first}, reminder {reminder}: the same request has no more room");
+            }
+            assert_eq!(attempt(&kept, full, reminder).await, (Some(LIMIT), 1), "a byte less of the message is room gained");
 
-        if reminder > 0 {
-            assert_eq!(attempt(&kept, full + 1, reminder).await, (None, 2));
-            assert_eq!(attempt(&kept, full + 1, reminder - 1).await, (Some(LIMIT), 1), "a byte less of the route's reminder is room gained");
+            if first == 2 {
+                let kept = AcpRoomKeepingHandoff::new(text.clone(), Some(2));
+                assert_eq!(attempt(&kept, full + 1, reminder).await, (None, 2), "the second summary fails on its route");
+                assert_eq!(attempt(&kept, full + 1, reminder).await, (None, 0), "the first one had not fitted, and nothing is left to cut");
+            }
+
+            if reminder > 0 {
+                assert_eq!(attempt(&kept, full + 1, reminder).await, (None, first));
+                assert_eq!(attempt(&kept, full + 1, reminder - 1).await, (Some(LIMIT), 1), "a byte less of the route's reminder is room gained");
+            }
         }
     }
+
+    // The summary of the second pass fails on its route: the records it would have cut are still there for the retry.
+    let (sent, _) = attempt_with(&AcpRoomKeepingHandoff::new(long.clone(), None), 0, 0, 14).await;
+    let over = LIMIT - sent.expect("the probe fits") + 1;
+    let kept = AcpRoomKeepingHandoff::new(long, Some(2));
+    assert_eq!(attempt_with(&kept, over, 0, 14).await, (None, 2));
+    let (sent, asked) = attempt_with(&kept, over, 0, 14).await;
+    assert!(sent.is_some_and(|bytes| bytes <= LIMIT) && asked == 2, "{sent:?} after {asked}");
 }
 
 #[tokio::test]
@@ -604,6 +641,7 @@ async fn acp_antigravity_irreducible_and_no_progress_overflow_stops_across_attem
                 pipeline_ms: 0.0,
                 summary_ms: None,
                 summary_route: None,
+                replay_room: None,
             })
         }
     }

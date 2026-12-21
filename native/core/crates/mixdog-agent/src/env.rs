@@ -778,6 +778,9 @@ pub struct CompactOutput {
     pub summary_ms: Option<f64>,
     /// The route that wrote the summary; `None` when no summary was written.
     pub summary_route: Option<SummaryRouteUsed>,
+    /// The bytes the replay limit of the Antigravity CLI left for the summary written, the context notice left out;
+    /// `None` when none was written or the route has no such limit.
+    pub replay_room: Option<usize>,
 }
 
 /// The route a pass's summary was written on (`pipeline.summaryRoute`, `freshContextResult.summaryProvider` and
@@ -921,6 +924,10 @@ pub trait Compactor: Send + Sync {
 
     /// Effects of adopting a compacted transcript, never of proposing one.
     async fn adopted(&self, _messages: &[AgentMessage]) {}
+
+    /// The summary of an output was turned down: the request after it does not fit, and its replay left the summary
+    /// `replay_room` ([`CompactOutput::replay_room`]).
+    fn refused(&self, _replay_room: usize) {}
 
     /// `preflightAttachments`: the transcript with the attachments that would crowd the model
     /// window carried by reference from this send on; `None` when nothing must be. Asked before

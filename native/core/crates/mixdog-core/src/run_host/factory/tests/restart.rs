@@ -255,6 +255,7 @@ impl Compactor for CompactsAfterAResult {
             pipeline_ms: 0.0,
             summary_ms: None,
             summary_route: None,
+            replay_room: None,
         })
     }
 }

@@ -873,6 +873,10 @@ impl Run {
                 )));
             }
             if let Some(error) = refused {
+                // Whatever ended the second pass, a summary already written did not fit: a retry needs more room than it had.
+                if let Some(room) = output.replay_room {
+                    compactor.refused(room);
+                }
                 let (CompactError::Overflow(message) | CompactError::Failed(message) | CompactError::RouteFailed(message, _)) = &error else {
                     return Err(AgentError::Aborted);
                 };

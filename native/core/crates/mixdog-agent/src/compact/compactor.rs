@@ -25,7 +25,6 @@ use super::fresh::FreshError;
 use super::fresh::FreshOptions;
 use super::fresh::PlannedFresh;
 use super::fresh::antigravity_fresh_replay_limit;
-use super::fresh::fresh_context_compact_messages_with_skills;
 use super::fresh::fresh_context_compact_messages_with_skills_and_room;
 use super::fresh::projected_fresh_replay_bytes;
 use super::skills::CurrentSkills;
@@ -466,17 +465,18 @@ impl Compactor for FreshCompactor {
         }
         let ctx = self.parts.context(&meter, false);
         let options = self.options(&request, handoff_text, false, false);
-        let result = match fresh_context_compact_messages_with_skills(
+        let PlannedFresh { result, replay_room, .. } = match fresh_context_compact_messages_with_skills_and_room(
             &ctx,
             request.messages,
             request.budget_tokens,
             &options,
             self.parts.skills.as_deref(),
             self.parts.file_restore.as_deref(),
+            None,
         )
         .await
         {
-            Ok(result) => result,
+            Ok(planned) => planned,
             Err(FreshError::HandoffReplayOverflow { message, available_room_bytes }) => {
                 if !copy && let Some(summary) = self.summary.as_ref() {
                     summary.record_acp_handoff_overflow(available_room_bytes + notice_bytes(&request));
@@ -507,7 +507,14 @@ impl Compactor for FreshCompactor {
         {
             summary.clear_acp_handoff_overflow();
         }
-        Ok(CompactOutput { messages, usage, input_excludes_cache, dropped_count, dropped, skipped, pipeline_ms, summary_ms, summary_route })
+        let replay_room = replay_room.filter(|_| summary_ms.is_some()).map(|room| room + notice_bytes(&request));
+        Ok(CompactOutput { messages, usage, input_excludes_cache, dropped_count, dropped, skipped, pipeline_ms, summary_ms, summary_route, replay_room })
+    }
+
+    fn refused(&self, replay_room: usize) {
+        if let Some(summary) = self.summary.as_ref() {
+            summary.record_acp_handoff_overflow(replay_room);
+        }
     }
 
     async fn adopted(&self, messages: &[AgentMessage]) {
@@ -576,6 +583,7 @@ impl Compactor for FreshCompactor {
                 pipeline_ms,
                 summary_ms: None,
                 summary_route: None,
+                replay_room: None,
             });
         }
         let (dropped_count, dropped) = self.dropped_by(request.messages, &result.messages).await?;
@@ -590,6 +598,7 @@ impl Compactor for FreshCompactor {
             pipeline_ms,
             summary_ms: Some(prepared.summary_ms),
             summary_route: prepared.route.clone(),
+            replay_room: None,
         })
     }
 }

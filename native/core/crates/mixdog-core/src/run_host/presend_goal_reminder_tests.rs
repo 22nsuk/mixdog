@@ -43,6 +43,7 @@ struct Inner {
     pass: Pass,
     /// The `latest_user_prefix` of every request it was given: `(preview, prefix)`.
     prefixes: Arc<Mutex<Vec<(bool, String)>>>,
+    refused: Arc<Mutex<Vec<usize>>>,
 }
 
 fn output(messages: Vec<AgentMessage>, skipped: bool) -> CompactOutput {
@@ -56,6 +57,7 @@ fn output(messages: Vec<AgentMessage>, skipped: bool) -> CompactOutput {
         pipeline_ms: 0.0,
         summary_ms: None,
         summary_route: None,
+        replay_room: None,
     }
 }
 
@@ -78,6 +80,10 @@ impl Compactor for Inner {
             Pass::Unchanged => Ok(output(request.messages.to_vec(), false)),
             Pass::Fails => Err(CompactError::Failed("the summary failed".into())),
         }
+    }
+
+    fn refused(&self, replay_room: usize) {
+        self.refused.lock().unwrap().push(replay_room);
     }
 }
 
@@ -113,7 +119,10 @@ async fn observe(pass: Pass) -> Observed {
         let (done_tx, release_rx) = hooks.lock().unwrap().take().expect("one turn");
         let (seen, slot, during, thread) = (seen.clone(), slot.clone(), during.clone(), thread.clone());
         Box::pin(async move {
-            let compactor = GoalReminderCompactor::new(Arc::new(Inner { pass, prefixes: seen }), run.port.clone());
+            let refused = Arc::new(Mutex::new(Vec::new()));
+            let compactor = GoalReminderCompactor::new(Arc::new(Inner { pass, prefixes: seen, refused: refused.clone() }), run.port.clone());
+            compactor.refused(180);
+            assert_eq!(*refused.lock().unwrap(), [180], "the wrapped compactor is told of a summary turned down");
             let messages: Vec<AgentMessage> =
                 ["first", "second"].iter().map(|text| message_of(&json!({ "role": "user", "content": text })).expect("a stored row")).collect();
             let request = || CompactRequest {

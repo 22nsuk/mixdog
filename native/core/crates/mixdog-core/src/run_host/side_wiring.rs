@@ -124,6 +124,7 @@ mod tests {
                 pipeline_ms: 0.0,
                 summary_ms: None,
                 summary_route: None,
+                replay_room: None,
             })
         }
         fn request_media(&self, _: &[mixdog_agent::message::AgentMessage]) -> bool {
