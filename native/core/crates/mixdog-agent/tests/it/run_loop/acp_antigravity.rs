@@ -317,6 +317,55 @@ async fn acp_antigravity_reactive_overflow_compacts_multibyte_fresh_replay_to_fi
     assert!(!archive.written().is_empty(), "omitted execution must be archived losslessly");
 }
 
+/// A compaction that fits the replay limit only without the notice the request after it carries is sized once more with
+/// that notice instead of failing the turn, at the price of writing its summary again. No other pass pays that, and the
+/// notice takes nothing from the room a transcript with nothing left to cut has.
+#[tokio::test]
+async fn acp_antigravity_compaction_leaves_room_for_the_notice_the_next_request_carries() {
+    const LIMIT: usize = mixdog_ai::providers::antigravity_cli::host::PROMPT_TEXT_LIMIT;
+    const NEON_WINDOW: u64 = 1_048_576;
+
+    /// The bytes of the request sent after the compaction and the summaries written for it, for a latest request padded
+    /// by `pad` bytes.
+    async fn compacted_send(pad: usize) -> Result<(usize, usize), String> {
+        let mut messages = vec![
+            system_message("Session rules."),
+            AgentMessage::user(format!("earlier question {}", "q".repeat(2_000))),
+            AgentMessage::assistant(format!("earlier answer {}", "a".repeat(2_000)), Vec::new()),
+            AgentMessage::user(format!("latest request {}", "x".repeat(pad))),
+        ];
+        for i in 1..=14 {
+            let id = format!("c{i}");
+            messages.push(AgentMessage::assistant(
+                String::new(),
+                vec![ToolCall { id: id.clone(), name: "read".into(), arguments: json!({ "path": format!("src/{id}.rs") }), native_type: None }],
+            ));
+            messages.push(AgentMessage::tool_text(&id, format!("record-{i}: {}", "r".repeat(13_000)), ToolKind::Normal));
+        }
+        let provider = AcpByteCheckingProvider::new();
+        let mut h = Harness::with_adapter(provider.clone());
+        let summary = AcpCountingSummarySender::new(acp_valid_summary("- earlier exchange"));
+        h.real_compactor = Some(acp_real_compactor(summary.clone(), Arc::new(AcpMemoryArchive::new()), NEON_WINDOW));
+        let mut cfg = RunConfig::new(ThreadId::from("t"), TurnId::from("r"), "gemini-4-neon");
+        cfg.compact = Some(CompactSettings { auto: true, context_window: Some(NEON_WINDOW), token_calibration: 1.0, ..CompactSettings::default() });
+        h.run(cfg, vec![], messages).run().await.map_err(|failure| failure.error.to_string())?;
+        let requests = provider.requests();
+        assert_eq!(requests.len(), 2, "the over-limit refusal, then the compacted send");
+        assert_eq!(requests[1].messages.last().unwrap().source, Some(MessageSource::TailReminder));
+        Ok((acp_wire_replay_bytes(&requests[1].messages), summary.prompts().len()))
+    }
+
+    let (roomy, summaries) = compacted_send(0).await.unwrap();
+    assert!(roomy <= LIMIT);
+    // One byte past the room the same cut left, the notice no longer fits beside it.
+    let (bytes, resized) = compacted_send(LIMIT - roomy + 1).await.unwrap();
+    assert!(bytes <= LIMIT, "{bytes} bytes");
+    assert_eq!(resized, summaries + 1);
+    // With nothing left to cut, the latest request may fill the limit to the byte beside the notice.
+    let (bare, _) = compacted_send(147_000).await.unwrap();
+    assert_eq!(compacted_send(147_000 + LIMIT - bare).await, Ok((LIMIT, summaries)));
+}
+
 #[tokio::test]
 async fn acp_antigravity_irreducible_overflow_uses_the_next_route_without_resubmitting_to_acp() {
     let provider = AcpByteCheckingProvider::new();
