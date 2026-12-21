@@ -34,6 +34,7 @@ import {
 } from './app-shell-components';
 import { useSidePanelOpenFlip } from './app-side-panel-flip';
 import { usePageHideFlush } from './layout-persistence';
+import { isPhoneSurfaceMarked } from './mobile-surface';
 import { NEW_SCHEDULE_REQUEST_EVENT } from './routine-editor-request';
 import { BOTTOM_SHEET_QUERY, NARROW_SHELL_QUERY, useResponsiveShellBands } from './use-responsive-shell-bands';
 
@@ -238,6 +239,10 @@ export function useAppShellPanels(activeBottomPanelPaneId: string) {
     if (activeSidePanelLayout.sidebarLockedOpen) return true;
     return !responsiveSidePanels && readSidebarOpen();
   });
+  // A window booted on the phone surface (a folded foldable) has no wide-window
+  // state yet: once it leaves the phone surface (unfolded), the saved preference
+  // is restored. A phone only turned sideways stays on the phone surface.
+  const [bootedOnPhone] = useState(() => responsiveSidePanels && isPhoneSurfaceMarked());
   const desktopSidebarOpen = useRef(sidebarOpen);
   const persistSidebarState = useCallback(() => {
     if (narrowShell || wasNarrowShell.current) return;
@@ -361,10 +366,15 @@ export function useAppShellPanels(activeBottomPanelPaneId: string) {
       if (sidebarOpenIntent.current) applySidebarOpen(false, 'instant');
       return;
     }
+    if (bootedOnPhone && !isPhoneSurfaceMarked()) {
+      desktopSidebarOpen.current =
+        desktopFeatureEnabled('sessions') &&
+        (sidePanelLayout(preferredSidePanelMode).sidebarLockedOpen || readSidebarOpen());
+    }
     if (desktopSidebarOpen.current !== sidebarOpenIntent.current) {
       applySidebarOpen(desktopSidebarOpen.current, 'instant');
     }
-  }, [narrowShell, applySidebarOpen]);
+  }, [narrowShell, applySidebarOpen, bootedOnPhone, preferredSidePanelMode]);
   const wasBottomSheetBand = useBottomPanelBandRestore(bottomPanel, bottomSheetBand);
   const {
     mountedSidebarPanels,

@@ -271,7 +271,9 @@ impl Tool for ForeignShellTool {
     }
 
     fn bot_outbound_kind(&self, args: &JsonValue) -> Option<ActionKind> {
-        self.shell.bot_outbound_kind(args).or_else(|| args.get("cmd").and_then(JsonValue::as_str).and_then(super::guard::gh_outbound_kind))
+        self.shell
+            .outbound_kind_as(args, self.posix)
+            .or_else(|| self.shell.outbound_kind_as(&serde_json::json!({ "command": args.get("cmd")? }), self.posix))
     }
 
     /// `adaptBash`: only the command is required and a description is dropped. `workdir` reaches the shell's guard so it is
@@ -957,7 +959,7 @@ impl Tool for ShellTool {
     /// A GitHub write the command runs with `gh` (a comment, a review, a merge or deletion) is outbound where a bot acts or a run
     /// owns the session; every other command, and any command of an interactive coding session, is not.
     fn bot_outbound_kind(&self, args: &JsonValue) -> Option<ActionKind> {
-        args.get("command").and_then(JsonValue::as_str).and_then(super::guard::gh_outbound_kind)
+        self.outbound_kind_as(args, false)
     }
 
     async fn call(&self, ctx: &ToolContext, args: JsonValue) -> ToolOutcome {
@@ -966,6 +968,20 @@ impl Tool for ShellTool {
 }
 
 impl ShellTool {
+    /// `bot_outbound_kind` for a call that asks for the POSIX shell when `posix`, the command read in the shell it runs in. A
+    /// POSIX call runs in bash on Windows only when one resolves, which only the call probes, so there both readings count.
+    fn outbound_kind_as(&self, args: &JsonValue, posix: bool) -> Option<ActionKind> {
+        let command = args.get("command")?.as_str()?;
+        let config = &self.runtime.config;
+        let shells: &[bool] = match (config.powershell, posix) {
+            (false, _) => &[false],
+            (true, false) => &[true],
+            (true, true) if config.windows => &[true, false],
+            (true, true) => &[false],
+        };
+        super::guard::gh_outbound_kind(command, shells)
+    }
+
     /// The call, its misuse guards reading the command as POSIX syntax when `posix` and a bash resolves (`requestedShellType`: a call a foreign
     /// CLI's `bash` name makes asks for the POSIX shell) and as the default shell's otherwise.
     #[allow(clippy::result_large_err, reason = "Preserve the canonical structured ToolError and ToolOutcome contract without per-error boxing.")]
@@ -1564,16 +1580,26 @@ fn process_env(name: &str) -> Option<String> {
 async fn cancel_foreground(runtime: &Arc<ExecRuntime>, ctx: &ToolContext, job: &Arc<Job>) {
     // A kill of a process that just exited is not an error.
     let _ = ctx.processes.kill(&job.handle);
+    release_when_settled(runtime, job).await;
+}
+
+/// Releases a killed foreground job once its exit is confirmed (`true` when that was within the kill check); until then its
+/// row is held and the job stays tracked, and processes it leaves behind become a survivors task when it exits.
+async fn release_when_settled(runtime: &Arc<ExecRuntime>, job: &Arc<Job>) -> bool {
     if mixdog_rt::time::timeout(runtime.kill_verify(), job.settled()).await.is_ok() {
         runtime.release(job);
-        return;
+        return true;
     }
     runtime.hold_unconfirmed(job);
     let (runtime, job) = (runtime.clone(), job.clone());
     mixdog_rt::spawn("shell-unconfirmed-exit", mixdog_rt::TaskClass::Work, async move {
         job.settled().await;
         runtime.release(&job);
+        if job.survivor_successor().is_none() {
+            survivors_warning(&runtime, &job).await;
+        }
     });
+    false
 }
 /// The command a call runs, as the guards, policy, rewrites and hoisting leave it.
 struct PreparedCommand {
@@ -1865,16 +1891,22 @@ impl ShellTool {
         let reason = tokio::select! {
             biased;
             error = &mut write_failed => {
-                let _ = mixdog_rt::time::timeout(runtime.kill_verify(), job.settled()).await;
+                let settled = release_when_settled(runtime, job).await;
                 drop(lease);
-                runtime.release(job);
                 if ended_by_run_limit(job) {
                     return started.finish().await;
                 }
                 if let Some(tee) = started.tee_path.clone() {
                     runtime.remove_when_settled(job, tee).await;
                 }
-                return Err(input_failure(error));
+                let mut failure = input_failure(error);
+                if settled {
+                    let warning = survivors_warning(runtime, job).await;
+                    if !warning.is_empty() {
+                        failure.message_for_model.push_str(&format!("\n\n{warning}"));
+                    }
+                }
+                return Err(failure);
             }
             () = job.settled() => {
                 drop(lease);
