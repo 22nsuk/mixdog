@@ -46,12 +46,12 @@ function Results({ sample }: { sample: QualitySample }) {
         </span>
       </div>
       {!!sample.legacy.counts.calls && (
-        <fieldset className="stats-ranges" aria-label={t('Tools')}>
+        // biome-ignore lint/a11y/useSemanticElements: the app's segmented switch is a div group; a fieldset would change the DOM
+        <div className="mx-segmented mx-segmented-compact" role="group" aria-label={t('Tools')}>
           {[false, true].map((old) => (
             <button
               type="button"
               key={String(old)}
-              className={legacy === old ? 'stats-range is-active' : 'stats-range'}
               aria-pressed={legacy === old}
               onClick={() => {
                 showLegacy(old);
@@ -62,21 +62,16 @@ function Results({ sample }: { sample: QualitySample }) {
               {statsCount((old ? sample.legacy : sample).counts.calls ?? 0)}
             </button>
           ))}
-        </fieldset>
+        </div>
       )}
-      <fieldset className="stats-ranges" aria-label={t('Model')}>
+      {/* biome-ignore lint/a11y/useSemanticElements: the app's segmented switch is a div group; a fieldset would change the DOM */}
+      <div className="mx-segmented mx-segmented-compact" role="group" aria-label={t('Model')}>
         {['', ...Object.keys(group.byModel).sort()].map((id) => (
-          <button
-            key={id}
-            type="button"
-            className={model === id ? 'stats-range is-active' : 'stats-range'}
-            aria-pressed={model === id}
-            onClick={() => select(id)}
-          >
+          <button key={id} type="button" aria-pressed={model === id} onClick={() => select(id)}>
             {id === 'other' ? t('Other') : id === 'unknown' ? t('Unknown') : id || t('All')}
           </button>
         ))}
-      </fieldset>
+      </div>
       <div className="stats-controls">
         <span>
           {t('Requests')} {statsCount(counts.calls ?? 0)} · {t('Results')} {statsCount(counts.completed ?? 0)} ·{' '}
@@ -208,7 +203,7 @@ export function UsageQuality({ read, ssh }: { read: Read; ssh: boolean }) {
           <option value="first">{t('First 100 messages')}</option>
           <option value="latest">{t('Latest 100 messages')}</option>
         </select>
-        <button type="submit" className="stats-range" disabled={!ready && !dirty}>
+        <button type="submit" className="mx-button is-sm" disabled={!ready && !dirty}>
           {dirty ? t('Apply') : t('Refresh')}
         </button>
       </form>

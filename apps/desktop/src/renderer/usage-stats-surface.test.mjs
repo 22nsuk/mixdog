@@ -50,6 +50,50 @@ test('quality shows normal responses and separates state checks and queued shell
   assert.doesNotMatch(text, /private|vendor/);
 });
 
+test('quality marks the chosen tool set and model on the segmented switch the app styles', async (context) => {
+  const sample = qualitySample();
+  const messages = [];
+  for (const [name, modelId] of [
+    ['read', 'vendor/GPT-6.3-Astra'],
+    ['read', 'vendor/Claude-Opus-5-5'],
+    ['git', 'vendor/GPT-6.3-Astra'],
+  ]) {
+    const id = String(messages.length);
+    messages.push(
+      {
+        role: 'assistant',
+        toolCalls: [{ id, name, arguments: {} }],
+        meta: { transcript: { modelId, provider: 'private' } },
+      },
+      { role: 'tool', toolCallId: id, toolKind: 'normal' }
+    );
+  }
+  measurePage(sample, { messages, messageCount: messages.length });
+  await harness(context, UsageQuality)({ read: async () => sample });
+  const pressed = () =>
+    [...document.querySelectorAll('.usage-quality .mx-segmented.mx-segmented-compact[role="group"]')].map((group) => [
+      group.getAttribute('aria-label'),
+      [...group.querySelectorAll('button[aria-pressed="true"]')].map((node) => node.textContent),
+    ]);
+  const press = (text) =>
+    act(async () =>
+      [...document.querySelectorAll('.mx-segmented button')].find((node) => node.textContent === text).click()
+    );
+  assert.deepEqual(pressed(), [
+    [t('Tools'), [`${t('Current')} · 2`]],
+    [t('Model'), [t('All')]],
+  ]);
+  await press('claude-opus-5-5');
+  assert.deepEqual(pressed()[1], [t('Model'), ['claude-opus-5-5']]);
+  await press(`${t('Legacy git / github')} · 1`);
+  assert.deepEqual(pressed(), [
+    [t('Tools'), [`${t('Legacy git / github')} · 1`]],
+    [t('Model'), [t('All')]],
+  ]);
+  assert.equal(document.querySelector('.usage-quality button[type="submit"]').className, 'mx-button is-sm');
+  assert.equal(document.querySelector('.usage-quality .stats-range'), null);
+});
+
 const qualityRoute = { modelId: 'vendor/GPT-6.3-Astra', provider: 'private' };
 const qualityCall = (id, name, path) => ({
   role: 'assistant',

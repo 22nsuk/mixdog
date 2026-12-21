@@ -457,9 +457,11 @@ test('quality is opt-in, connection scoped and never restored on opening', async
   assert.match(quality().textContent, /7 \/ 10/);
   assert.ok(quality().textContent.includes(t('Sessions unavailable')));
   assert.ok(quality().textContent.includes('—'));
-  await act(async () => quality().querySelector('fieldset:last-of-type button:last-child').click());
+  await act(async () =>
+    [...quality().querySelectorAll('.mx-segmented')].at(-1).querySelector('button:last-child').click()
+  );
   assert.match(quality().textContent, /50\.0%/);
-  await act(async () => quality().querySelector('fieldset:first-of-type button:last-child').click());
+  await act(async () => quality().querySelector('.mx-segmented button:last-child').click());
   assert.match(quality().textContent, /100\.0%/);
   assert.doesNotMatch(quality().textContent, /shell/);
   const date = quality().querySelector('input[type=date]');
