@@ -837,6 +837,7 @@ impl Run {
         if changed && let Some(limit) = acp_limit {
             let mut carried = self.compacted_tail_reminder(compactor.as_ref(), policy, &output.messages);
             let mut bytes = projected_fresh_replay_bytes(&output.messages, carried.as_deref());
+            let mut refused = None;
             if bytes > limit {
                 // The pass was sized with the tail of the request before it. Sized once more with the tail the request
                 // after it carries, a transcript that only just fitted gives up more instead of failing the turn.
@@ -866,18 +867,23 @@ impl Run {
                             bytes = projected_fresh_replay_bytes(&output.messages, carried.as_deref());
                         }
                     }
-                    // Nothing smaller was made: the pass fails as the over-limit one it is.
-                    Err(_) => {}
+                    // The second pass's own failure is what the pass fails with.
+                    Err(error) => refused = Some(error),
                 }
             }
-            if bytes > limit {
-                let message = format!(
+            if refused.is_none() && bytes > limit {
+                refused = Some(CompactError::Failed(format!(
                     "Antigravity CLI fresh replay requires {bytes} bytes (limit {limit}) with the active request reminder; refusing to commit an over-limit compaction."
-                );
+                )));
+            }
+            if let Some(error) = refused {
+                let (CompactError::Overflow(message) | CompactError::Failed(message) | CompactError::RouteFailed(message, _)) = &error else {
+                    return Err(AgentError::Aborted);
+                };
                 let failed = make_pass(pre_pass, request_tools, PassStage::Failed { message: message.clone(), duration_ms: duration(&*self.env.clock) });
                 let compact = event(CompactStatus::Failed, before, pressure, duration(&*self.env.clock), 0, None);
                 self.report_failed_pass(failed, compact, counts_against_guard);
-                return Err(self.compact_error(CompactError::Failed(message), policy, budget, pressure));
+                return Err(self.compact_error(error, policy, budget, pressure));
             }
         }
         let handoff_source = if output.summarized() { "session-local" } else { "rules" };

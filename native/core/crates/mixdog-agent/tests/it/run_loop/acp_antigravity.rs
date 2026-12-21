@@ -118,11 +118,13 @@ impl mixdog_agent::compact::summary_run::ForkSource for AcpColdFork {
 struct AcpCountingSummarySender {
     response: String,
     prompts: Mutex<Vec<String>>,
+    /// The call from which the sender fails, counted from one.
+    fail_from: Option<usize>,
 }
 
 impl AcpCountingSummarySender {
     fn new(response: String) -> Arc<Self> {
-        Arc::new(Self { response, prompts: Mutex::new(Vec::new()) })
+        Arc::new(Self { response, prompts: Mutex::new(Vec::new()), fail_from: None })
     }
     fn prompts(&self) -> Vec<String> {
         self.prompts.lock().unwrap().clone()
@@ -137,7 +139,14 @@ impl mixdog_agent::compact::summary_run::SummarySender for AcpCountingSummarySen
         prompt: &str,
         _: &mixdog_agent::compact::summary_run::SummaryCall,
     ) -> Result<mixdog_agent::compact::summary_run::SummaryResponse, mixdog_agent::compact::summary_run::SummaryFailure> {
-        self.prompts.lock().unwrap().push(prompt.to_owned());
+        let calls = {
+            let mut prompts = self.prompts.lock().unwrap();
+            prompts.push(prompt.to_owned());
+            prompts.len()
+        };
+        if self.fail_from.is_some_and(|from| calls >= from) {
+            return Err(mixdog_agent::compact::summary_run::SummaryFailure::Failed("summary route down".into()));
+        }
         Ok(mixdog_agent::compact::summary_run::SummaryResponse {
             text: self.response.clone(),
             tool_call: false,
@@ -326,8 +335,8 @@ async fn acp_antigravity_compaction_leaves_room_for_the_notice_the_next_request_
     const NEON_WINDOW: u64 = 1_048_576;
 
     /// The bytes of the request sent after the compaction and the summaries written for it, for a latest request padded
-    /// by `pad` bytes.
-    async fn compacted_send(pad: usize) -> Result<(usize, usize), String> {
+    /// by `pad` bytes; the failed pass's message when the turn fails.
+    async fn compacted_send(pad: usize, fail_from: Option<usize>) -> Result<(usize, usize), String> {
         let mut messages = vec![
             system_message("Session rules."),
             AgentMessage::user(format!("earlier question {}", "q".repeat(2_000))),
@@ -344,26 +353,38 @@ async fn acp_antigravity_compaction_leaves_room_for_the_notice_the_next_request_
         }
         let provider = AcpByteCheckingProvider::new();
         let mut h = Harness::with_adapter(provider.clone());
-        let summary = AcpCountingSummarySender::new(acp_valid_summary("- earlier exchange"));
+        let summary = Arc::new(AcpCountingSummarySender { response: acp_valid_summary("- earlier exchange"), prompts: Mutex::new(Vec::new()), fail_from });
         h.real_compactor = Some(acp_real_compactor(summary.clone(), Arc::new(AcpMemoryArchive::new()), NEON_WINDOW));
         let mut cfg = RunConfig::new(ThreadId::from("t"), TurnId::from("r"), "gemini-4-neon");
         cfg.compact = Some(CompactSettings { auto: true, context_window: Some(NEON_WINDOW), token_calibration: 1.0, ..CompactSettings::default() });
-        h.run(cfg, vec![], messages).run().await.map_err(|failure| failure.error.to_string())?;
+        if h.run(cfg, vec![], messages).run().await.is_err() {
+            let failed = h.observer.events().into_iter().find_map(|event| match event {
+                RunEvent::CompactPass(pass) => match pass.stage {
+                    PassStage::Failed { message, .. } => Some(message),
+                    _ => None,
+                },
+                _ => None,
+            });
+            return Err(failed.unwrap_or_default());
+        }
         let requests = provider.requests();
         assert_eq!(requests.len(), 2, "the over-limit refusal, then the compacted send");
         assert_eq!(requests[1].messages.last().unwrap().source, Some(MessageSource::TailReminder));
         Ok((acp_wire_replay_bytes(&requests[1].messages), summary.prompts().len()))
     }
 
-    let (roomy, summaries) = compacted_send(0).await.unwrap();
+    let (roomy, summaries) = compacted_send(0, None).await.unwrap();
     assert!(roomy <= LIMIT);
     // One byte past the room the same cut left, the notice no longer fits beside it.
-    let (bytes, resized) = compacted_send(LIMIT - roomy + 1).await.unwrap();
+    let (bytes, resized) = compacted_send(LIMIT - roomy + 1, None).await.unwrap();
     assert!(bytes <= LIMIT, "{bytes} bytes");
     assert_eq!(resized, summaries + 1);
+    // A second pass that fails is what the pass reports, not the size of the first.
+    let failed = compacted_send(LIMIT - roomy + 1, Some(summaries + 1)).await.unwrap_err();
+    assert!(failed.contains("summary route down") && !failed.contains("refusing to commit"), "{failed}");
     // With nothing left to cut, the latest request may fill the limit to the byte beside the notice.
-    let (bare, _) = compacted_send(147_000).await.unwrap();
-    assert_eq!(compacted_send(147_000 + LIMIT - bare).await, Ok((LIMIT, summaries)));
+    let (bare, _) = compacted_send(147_000, None).await.unwrap();
+    assert_eq!(compacted_send(147_000 + LIMIT - bare, None).await, Ok((LIMIT, summaries)));
 }
 
 #[tokio::test]
