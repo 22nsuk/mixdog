@@ -95,7 +95,7 @@ pub trait HandoffSource: Send + Sync {
         None
     }
 
-    /// Minimum available ACP replay room (bytes for `\n\n{handoff}`) required before an automatic
+    /// Minimum available ACP replay room (bytes for `\n\n{handoff}`, the context notice left out) required before an automatic
     /// compaction (`active_turn = true` or `CompactTrigger::AutoClear`) runs another paid summary
     /// after a prior completed handoff overflowed on this route. `None` when no overflow marker applies.
     fn acp_handoff_room_floor(&self) -> Option<usize> {
@@ -103,7 +103,7 @@ pub trait HandoffSource: Send + Sync {
     }
 
     /// Records that a completed ACP handoff overflowed the replay byte limit when only
-    /// `available_room_bytes` remained for `\n\n{handoff}`.
+    /// `available_room_bytes` remained for `\n\n{handoff}`, the context notice left out.
     fn record_acp_handoff_overflow(&self, _available_room_bytes: usize) {}
 
     /// Clears any recorded completed-handoff-overflow marker after an actual successful compaction.
@@ -245,6 +245,17 @@ fn failure(error: FreshError) -> CompactError {
     CompactError::Failed(error.message().to_owned())
 }
 
+fn tail_text<'a>(request: &CompactRequest<'a>) -> Option<&'a str> {
+    request.tail_reminder.map(|tail| tail.text.as_str())
+}
+
+/// What the context notice takes of a request's replay. A failed handoff's room is kept as if there were none: the
+/// notice after a compaction is longer than the one before it, and a retry sized with the shorter one has gained nothing.
+fn notice_bytes(request: &CompactRequest<'_>) -> usize {
+    let bytes = |text| projected_fresh_replay_bytes(&[], Some(text));
+    request.tail_reminder.map_or(0, |tail| bytes(&tail.text) - bytes(tail.without_notice()))
+}
+
 fn enforces_acp_handoff_room_floor(request: &CompactRequest<'_>) -> bool {
     request.active_turn || matches!(request.trigger, CompactTrigger::AutoClear | CompactTrigger::CacheExpired)
 }
@@ -286,7 +297,7 @@ impl FreshCompactor {
             preview_summary,
             require_reduction: request.require_reduction,
             latest_user_prefix: request.latest_user_prefix.to_owned(),
-            tail_reminder: request.tail_reminder.map(str::to_owned),
+            tail_reminder: tail_text(request).map(str::to_owned),
             open_end: false,
         }
     }
@@ -310,7 +321,7 @@ impl FreshCompactor {
         };
         let min_handoff_room = |summarize: bool| -> Option<usize> {
             if summarize && enforces_acp_handoff_room_floor(request) && max_replay_bytes.is_some() {
-                self.summary.as_deref().and_then(HandoffSource::acp_handoff_room_floor)
+                self.summary.as_deref().and_then(HandoffSource::acp_handoff_room_floor).map(|floor| floor.saturating_sub(notice_bytes(request)))
             } else {
                 None
             }
@@ -400,8 +411,8 @@ impl Compactor for FreshCompactor {
                 let after = meter.compact_messages(&planned.result.messages) + reserve;
                 let token_reduces = after < meter.compact_messages(request.messages);
                 let byte_reduces = max_replay_bytes.is_some_and(|limit| {
-                    projected_fresh_replay_bytes(request.messages, request.tail_reminder) > limit
-                        && projected_fresh_replay_bytes(&planned.result.messages, request.tail_reminder) <= limit
+                    projected_fresh_replay_bytes(request.messages, tail_text(request)) > limit
+                        && projected_fresh_replay_bytes(&planned.result.messages, tail_text(request)) <= limit
                 });
                 let reduces = token_reduces || byte_reduces;
                 if !reduces && !prepared {
@@ -468,7 +479,7 @@ impl Compactor for FreshCompactor {
             Ok(result) => result,
             Err(FreshError::HandoffReplayOverflow { message, available_room_bytes }) => {
                 if !copy && let Some(summary) = self.summary.as_ref() {
-                    summary.record_acp_handoff_overflow(available_room_bytes);
+                    summary.record_acp_handoff_overflow(available_room_bytes + notice_bytes(&request));
                 }
                 return Err(CompactError::Failed(message));
             }
@@ -479,8 +490,8 @@ impl Compactor for FreshCompactor {
         let reduces = !request.require_reduction
             || meter.compact_messages(&result.messages) < meter.compact_messages(request.messages)
             || max_replay_bytes.is_some_and(|limit| {
-                projected_fresh_replay_bytes(request.messages, request.tail_reminder) > limit
-                    && projected_fresh_replay_bytes(&result.messages, request.tail_reminder) <= limit
+                projected_fresh_replay_bytes(request.messages, tail_text(&request)) > limit
+                    && projected_fresh_replay_bytes(&result.messages, tail_text(&request)) <= limit
             });
         let pipeline_ms = elapsed_ms(started);
         let (messages, dropped_count, dropped, skipped) = if reduces {
