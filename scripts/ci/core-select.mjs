@@ -244,10 +244,10 @@ function classifyChanges({ changed, all, owner, readers }) {
         continue;
       }
       direct.add(crate.name);
-      // A tests/ filename is not ownership proof: other crates use #[path]
-      // to compile those very modules (app-server-daemon reads app-server tests).
-      // Propagate all owned changes; a reader propagates when its product sources read the path.
-      propagate.add(crate.name);
+      // A file of the crate's own tests/, benches/ or examples/ targets is compiled by no dependent: the crate alone is tested
+      // again. It is no ownership proof either: other crates use #[path] to compile those very modules (app-server-daemon reads
+      // app-server tests), and the readers below find them by the path. A reader propagates when its product sources read it.
+      if (!TARGET_ONLY.test(path.slice(crate.dir.length + 1))) propagate.add(crate.name);
       // Readers of the file by its path, and of the crate's folder by name (a test that walks the crate's sources).
       for (const found of [readers(path), readers(crate.dir)]) {
         for (const name of found.product) {
@@ -309,7 +309,7 @@ const DOCTEST_DIRS = JSON.parse(
 
 // Where the macOS jobs outside the core's single-job build/test run while the project's own Mac is on (GitHub's macOS runners
 // are few: a job waiting for one was cancelled unacquired, run 46456221656, and a release failed for it).
-// `mixdog-m4-gate` is reserved for signing and packaging, except non-release `core-real (macos)` below.
+// `mixdog-m4-gate` is reserved for signing and packaging, except non-release `core-real (macos)` and `core-lint (macos)` below.
 const OWN_MACS = { macos_side: 'mixdog-m4-build2' };
 
 // A push can overlap both Mac release builds. Releases retain the warm runners even when occupied.
@@ -531,14 +531,17 @@ export function storeInputs({ root, crates, stage, paths = stagePaths(stage), pa
   return { built, inputs };
 }
 
-// dev-controls links session::tests and worktree_tests through test-support. For every other candidate,
-// dev-store.mjs must prove absence from Cargo's dep-info before the job may save under the reduced key.
+// dev-controls links session::tests (with its submodules in session/tests/) and worktree_tests through test-support, so
+// their contents stay in the dev key. For every other candidate, dev-store.mjs must prove absence from Cargo's dep-info before
+// the job may save under the reduced key.
+const DEV_LINKED_TESTS = 'native/core/crates/mixdog-core-session/src/session/tests/';
 export function devTestSource(path) {
   return (
     path.startsWith('native/core/crates/') &&
     path.endsWith('.rs') &&
     TEST_ONLY.test(path) &&
     path !== 'native/core/crates/mixdog-core-session/src/session/tests.rs' &&
+    !path.startsWith(DEV_LINKED_TESTS) &&
     path !== 'native/core/crates/mixdog-core-session/src/session/worktree_tests.rs'
   );
 }
@@ -661,25 +664,34 @@ export function selectCore({
     return { os, ...system, runner: useOwn ? ownRunner : system.runner };
   });
   const shippingOnLinux2 = real.some(({ runner }) => runner === 'mixdog-pc-linux2');
+  // `mixdog-pc-linux2` is WSL on the PC that builds core-tests (windows), the full gate's longest job (median 894 s, ending
+  // at 972 s in 15 runs): lint there was the fourth Rust build on that PC. On a hosted runner it took the same time (median
+  // 367 s against 364 s, ending at 497 s against 429 s, 5 and 12 runs), far inside the Windows job.
+  const windowsOnPc = build.windows.some(({ runner }) => runner === 'mixdog-pc');
   // Clippy and the plain stable compile on the systems the core is built for (the full gate's three, Linux otherwise).
   const lint =
     scope === 'none'
       ? []
-      : // macOS lint runs on the M4's second build runner (`mixdog-m4-build2`), never on `mixdog-m4-build`, so it never
-        // delays core-tests-macos. Windows lint runs on `mixdog-pc2` when online on non-release runs so a 4-vCPU hosted
+      : // macOS lint never runs on `mixdog-m4-build`, so it never delays core-tests-macos (below: `mixdog-m4-gate` or
+        // `mixdog-m4-build2`). Windows lint runs on `mixdog-pc2` when online on non-release runs so a 4-vCPU hosted
         // runner does not recompile workspace crates, unless the dev daemon builds there: queued behind that build it ended
         // the run (48550744143: 12:47 queued, 12:35 run), and on a hosted runner it ends (613-973 s on release calls) before
         // desktop-computer, which waits for that build. Linux lint uses `mixdog-pc-linux2` unless a manual shipping
         // build needs it (keeping `mixdog-pc-linux` free for `core-build-linux` and `mixdogd-linux`). On release calls, both stay on
         // their hosted runners so `mixdog-pc2` and `mixdog-pc-linux2` stay free for `mixdogd-build.yml`.
+        // A push or a manual run without the shipping build lints macOS on `mixdog-m4-gate`, which then holds only the dev
+        // core-real: `mixdog-m4-build2` queued the side jobs behind the lint (half its jobs waited 30 s or more, up to 11.5 min).
+        // A call keeps it off: core-real builds the shipping mixdogd there, and a release signs there.
         SYSTEMS.filter((system) => systems.includes(system.os)).map(({ os, runner }) => ({
           os,
           runner:
-            os === 'macos' && ownMachines.includes(OWN_MACS.macos_side)
+            os === 'macos' && !release && !shippingDispatch && ownMachines.includes(REAL.macos.ownRunner)
+              ? REAL.macos.ownRunner
+              : os === 'macos' && ownMachines.includes(OWN_MACS.macos_side)
               ? OWN_MACS.macos_side
               : os === 'windows' && !reserveForMixdogd && !daemonOnPc2 && ownMachines.includes('mixdog-pc2')
                 ? 'mixdog-pc2'
-                : os === 'linux' && !reserveForMixdogd && !shippingOnLinux2 && ownMachines.includes('mixdog-pc-linux2')
+                : os === 'linux' && !reserveForMixdogd && !shippingOnLinux2 && !windowsOnPc && ownMachines.includes('mixdog-pc-linux2')
                   ? 'mixdog-pc-linux2'
                   : runner,
         }));

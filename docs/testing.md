@@ -201,7 +201,7 @@ path. The handoff downloads the worker's manifest by artifact ID and stages the 
   existing tag at another commit fails the run. `publish`, `publish-npm`, `publish-mobile-android`, `publish-mobile-ios` and `submit-mobile-ios-review` need `push-release-refs`.
   `publish-npm`, `publish-mobile-android` and `publish-mobile-ios` also need `publish`: the npm package, Android APK (`mobile-vX.Y.Z`) and iOS archive (TestFlight) go out only once the desktop release is public.
   A failed `publish-npm` fails Deploy without blocking the mobile releases or `deploy-relay`, which serves the matching web client.
-  `recover-relay.yml` is restricted to the public v1.5.6 release while it is Latest. It gates the recovery commit and verifies the original tag and archive digest before restaging the web client. It never republishes desktop, npm or mobile artifacts.
+  `recover-relay.yml` is restricted to the public v1.5.8 release while it is Latest. It gates the recovery commit, builds its Linux x64 relay and verifies the original tag and staged-archive digest before deploying the released web client with that relay. It never republishes desktop, npm or mobile artifacts.
   A finished Deploy run's candidate refs are deleted seven days after it
   ended, with its staging artifacts (`candidate-refs-cleanup.yml`). Every artifact a gate
   call produces or consumes (manifest, evidence, listings, the core-tests archive, `mixdogd-dev`) is scoped to the run and named by
@@ -479,6 +479,12 @@ benchmark fixtures and the relay pages). They were found by a scan of the core's
 `#[path]`, the testkit's `fixture!` macros, the `..` joins and `ancestors()`/`parent()` climbs of `CARGO_MANIFEST_DIR`), and
 `release-gate-wiring.slow.test.mjs` runs the scan: a core source that reads a path outside the set fails it, and a reach to the
 repository root it cannot resolve fails it until `REVIEWED` says what that code reads.
+
+A push that changes only `native/core` runs the desktop and root lanes only when it touches a core path they read:
+`DESKTOP_CORE` and `RUNTIME_CORE` in the `changes` job of `release-gate.yml` list them, and the full gate runs every lane anyway.
+`scripts/ci/lane-core-reads.mjs`, a step of `changes`, follows the imports of every desktop and root lane test, the desktop
+sources and the build and test scripts the lanes run, and fails when one of them reads a `native/core` path neither list matches.
+A test that starts reading a new core path adds that path to the list of its lane.
 
 The `complete` job covers every other job: one whose own `if` selected it must have
 succeeded, so a selected job that ends skipped fails the gate; a job that was not selected may be skipped. Each job's `if` is

@@ -238,7 +238,10 @@ jobs:
           # and every file outside the crates that a core-*/mixdogd-* job runs or reads, with the modules those import
           # (scripts/ci/release-gate-wiring.slow.test.mjs derives that set from this workflow and checks it).
           SHARED_RE='^(\.github/|scripts/ci/|scripts/rust-core/|rust-toolchain\.toml$|native/rustfmt\.toml$|native/\.config/|native/core/(Cargo\.(toml|lock)$|clippy\.toml$|\.cargo/|\.config/|build-support/|vendor/|crates/mixdog-workspace-hack/)|package(-lock)?\.json$|bin/|scripts/(cargo-cache-key|rust-crates-notice|check-npm-packages|check-release-version|npm-platforms|npm-runtime-assets)\.mjs$|apps/desktop/scripts/(core-layout|deploy-core-artifact|macho-signature|remote-js-roots|stage-core|stage-js-bundle)\.mjs$|apps/desktop/src/main/ssh/server-manifest\.mjs$|benchmarks/token-lang/|benchmarks/terminal-bench-2\.1/harness/(anthropic_oauth_preflight_rust|prebake-rust)\.)'
-          if [[ "$EVENT_NAME" == push ]] && grep -Eq "$SHARED_RE" /tmp/changed; then FULL_GATE=true; fi
+          # A Node test under scripts/rust-core is run by core-real alone, which a push of it selects (core_scripts): on its own it
+          # is no shared input, and its push runs core-real on Linux instead of the full gate.
+          grep -Ev '^scripts/rust-core/.*\.test\.mjs$' /tmp/changed > /tmp/changed-shared || true
+          if [[ "$EVENT_NAME" == push ]] && grep -Eq "$SHARED_RE" /tmp/changed-shared; then FULL_GATE=true; fi
           # The full gate (a push of shared inputs, a call, a manual run that asks for it) runs every lane on every system it is
           # declared for, and the reconciliation in `complete` then requires the evidence of all of them; any other push and a
           # pull request run the lanes their change can affect.
@@ -251,9 +254,7 @@ jobs:
             echo "desktop_css_only=false" >> "$GITHUB_OUTPUT"
             exit 0
           fi
-          # Gate selection patterns (grep -E). deploy.yml's RELEASE_CRITICAL_PATHS
-          # (native, scripts, src, packages, bin and the package manifests) is the
-          # set of roots RUNTIME_RE selects from; keep the two in step.
+          # Gate selection patterns (grep -E).
           MANIFESTS='package\.json$|package-lock\.json$'
           # What every job that compiles or runs through this workflow consumes: the workflow itself and, for the jobs that build
           # Rust, the toolchain pin. The core's own jobs take both from core-select.mjs (WHOLE). A change to either selects each
@@ -264,10 +265,19 @@ jobs:
           COMPUTER_HELPER='native/mixdog-computer/'
           STANDALONE_NEXTEST_CONFIG='native/\.config/nextest-standalone\.toml$'
           STANDALONE_NEXTEST_INPUTS="${TOOLCHAIN}|${WORKFLOW}|\.github/actions/install-nextest/action\.yml$|${STANDALONE_NEXTEST_CONFIG}"
-          DESKTOP_RE="^(${WORKFLOW}|apps/desktop/|apps/mobile/src/|apps/relay/lib/(feedback-attachments|media-http|relay-close-codes)\.mjs$|native/core/|packages/|src/|vendor/|LICENSES/|README\.md$|NOTICE\.md$|CHANGELOG\.md$|changelog/[^/]*\.md$|${MANIFESTS}|scripts/(prune-desktop-runtime|prune-embedding-runtime|native-binary-arch|native-tool-download|runtime-dependency-cache-key)(\.test)?\.mjs$)"
+          # What the desktop's build and suites read from the core: the bundled browser-engine page assets, the protocol schema and
+          # fixtures, the native module's crates (build-test-native.mjs), the parity data, and the few sources its tests parse. The
+          # rest of the core is tested by the core's own jobs.
+          DESKTOP_CORE='native/core/(Cargo\.(toml|lock)$|vendor/(icu_collator|regress)/|crates/(mixdog-app-protocol|mixdog-browser-engine|mixdog-browser-rules|mixdog-js|mixdog-office-design|mixdog-testkit/parity|mixdog-tui/src|mixdog-workspace/src/pageserver|mixdog-tools/src/orch/defs)/|crates/mixdog-agent/src/tail_rules\.rs$|crates/mixdog-core-config/src/config/settings\.rs$|crates/mixdog-core-domains/src/domains/diagnostics\.rs$|crates/mixdog-services/src/memory/pg/cluster\.rs$)'
+          DESKTOP_RE="^(${WORKFLOW}|apps/desktop/|apps/mobile/src/|apps/relay/lib/(feedback-attachments|media-http|relay-close-codes)\.mjs$|${DESKTOP_CORE}|packages/|src/|vendor/|LICENSES/|README\.md$|NOTICE\.md$|CHANGELOG\.md$|changelog/[^/]*\.md$|${MANIFESTS}|scripts/(prune-desktop-runtime|prune-embedding-runtime|native-binary-arch|native-tool-download|runtime-dependency-cache-key)(\.test)?\.mjs$)"
           # The Rust toolchain pin is not here: it selects the Rust core's jobs (core-select.mjs), the only ones that
-          # compile. bin/ is the npm launcher; its test is in the root lane.
-          RUNTIME_RE="^(\.github/workflows/|native/|scripts/|src/|packages/|apps/mixdogd-npm/|bin/|benchmarks/harness/|benchmarks/terminal-bench-2\.1/analysis/|benchmarks/terminal-bench-2\.1/harness/score-grep-terminal\.|apps/mobile/fixtures/|${MANIFESTS})"
+          # compile. bin/ is the npm launcher; its test is in the root lane. Of the core, the root lanes read the protocol crates,
+          # the parity data and the programs the npm package check starts (mixdogd-linux builds them), and the build's own inputs;
+          # every standalone tool under native/ is theirs.
+          RUNTIME_CORE='native/core/(Cargo\.(toml|lock)$|\.cargo/|\.config/|build-support/|fixtures/|vendor/|crates/(mixdog-app-protocol|mixdog-app-server-client|mixdog-askpass|mixdog-cli|mixdog-entry|mixdog-office-design|mixdog-testkit/parity)/|crates/mixdog-migrate/src/desktop_profile/supplement\.rs$)'
+          RUNTIME_RE="^(\.github/workflows/|native/[^c/][^/]*/|native/[^/]*$|${RUNTIME_CORE}|scripts/|src/|packages/|apps/mixdogd-npm/|bin/|benchmarks/harness/|benchmarks/terminal-bench-2\.1/analysis/|benchmarks/terminal-bench-2\.1/harness/score-grep-terminal\.|apps/mobile/fixtures/|${MANIFESTS})"
+          # For the check that these two cover every core path the lanes' tests read (scripts/ci/lane-core-reads.mjs).
+          printf 'desktop_re=%s\nruntime_re=%s\n' "$DESKTOP_RE" "$RUNTIME_RE" >> "$GITHUB_OUTPUT"
           # Native patch changes are tested from the checkout, not the published binary.
           PATCH_RE="^(native/mixdog-patch/|${STANDALONE_NEXTEST_INPUTS}|${MANIFESTS})"
           MOBILE_RE="^(apps/mobile/|\.github/workflows/release-gate\.yml$|\.github/workflows/mobile-[^/]*\.yml$)"
@@ -451,6 +461,17 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          # The selection below trusts that no core source reads a path outside native/core that core-inputs.mjs does not declare.
+          # The root slow lane checks it too, but a push of core sources alone no longer selects that lane.
+          node --input-type=module -e '
+            import { execFileSync } from "node:child_process";
+            import { readFileSync } from "node:fs";
+            import { inputProblems } from "./scripts/ci/core-inputs.mjs";
+            const tracked = execFileSync("git", ["ls-files", "-z"], { encoding: "utf8", maxBuffer: 1 << 28 }).split("\0").filter(Boolean);
+            const problems = inputProblems(tracked, (path) => readFileSync(path, "utf8"));
+            for (const problem of problems) console.log(`::error::${problem}`);
+            process.exit(problems.length ? 1 : 0);
+          '
           args=(--changed /tmp/changed --mixdogd-dev "$MIXDOGD_DEV" --mixdogd-windows "$MIXDOGD_WINDOWS")
           if [[ "$FULL" == true ]]; then args+=(--all); fi
           # A proved release commit: no crate is built or tested, and core-real boots the shipped mixdogd of every system.
@@ -549,6 +570,18 @@ jobs:
         # An explicit bash runs with pipefail: a discovery that dies must not be hidden by the tee.
         shell: bash
         run: node scripts/ci/node-shards.mjs | tee -a "$GITHUB_OUTPUT"
+
+      # A push of core sources selects the desktop and root lanes only for the core paths they read (step `paths`): a test of
+      # theirs that reads a path the patterns miss fails here. The root test that reads every crate runs here, on every event.
+      - name: Check that the lanes' patterns cover the core paths their tests read
+        if: steps.paths.outputs.desktop_re != ''
+        env:
+          DESKTOP_RE: ${{ steps.paths.outputs.desktop_re }}
+          RUNTIME_RE: ${{ steps.paths.outputs.runtime_re }}
+        run: node scripts/ci/lane-core-reads.mjs
+      - name: Check the crates' versions against the release version
+        if: steps.paths.outputs.release_commit != 'true'
+        run: node --test scripts/set-core-version.test.mjs
 
       # Deploy refuses to reuse the published voice runtime once its build
       # inputs changed without a runtimeVersion bump; catch that on push.
@@ -1052,7 +1085,7 @@ jobs:
         if: needs.changes.outputs.desktop_css_only != 'true'
         shell: bash
         run: |
-          manifest=$(node scripts/manifest-cache-key.mjs package-lock.json apps/desktop/package-lock.json)
+          manifest=$(node scripts/manifest-cache-key.mjs package-lock.json apps/desktop/package-lock.json apps/desktop/package.json)
           echo "manifest=$manifest" >> "$GITHUB_OUTPUT"
       # Restored by every run; saved (below, once the build succeeded) by a push or a manual run only, so a pull
       # request never leaves a copy of its own in the repository's cache budget.
@@ -1064,9 +1097,6 @@ jobs:
           path: apps/desktop/out
           key: >-
             desktop-out-v8-${{ steps.desktop-key.outputs.manifest }}-${{ hashFiles(
-              'CHANGELOG.md',
-              'changelog/*.md',
-              'apps/desktop/package.json',
               'apps/desktop/src/**',
               'apps/desktop/scripts/**',
               'apps/desktop/electron.vite.config.ts',
@@ -1151,11 +1181,27 @@ jobs:
         env:
           MIXDOG_RECEIPT: ${{ runner.temp }}/receipts/css-regressions.json
         run: node scripts/ci/check-skips.mjs receipts "$MIXDOG_RECEIPT"
+      # `npm run build` is the typecheck and then the bundle; neither reads the other's output (the typecheck emits nothing),
+      # so they run side by side, each waited on by its own PID so either failure fails the step.
       - name: Build desktop
         if: >-
           needs.changes.outputs.desktop_css_only != 'true'
           && steps.desktop-out.outputs.cache-hit != 'true'
-        run: npm run build --prefix apps/desktop
+        shell: bash
+        working-directory: apps/desktop
+        run: |
+          npm run typecheck &
+          typecheck_pid=$!
+          npm run build:fast &
+          bundle_pid=$!
+          status=0
+          wait "$typecheck_pid" || status=1
+          wait "$bundle_pid" || status=1
+          exit "$status"
+      # The key leaves out the version and changelogs (apps/desktop/scripts/app-meta.mjs): a restored output gets this commit's.
+      - name: Stamp the app version and changelogs
+        if: needs.changes.outputs.desktop_css_only != 'true'
+        run: node apps/desktop/scripts/app-meta.mjs --out=apps/desktop/out
       - name: Save the release desktop output
         if: >-
           github.event_name != 'pull_request'
@@ -1719,8 +1765,9 @@ jobs:
       MIXDOG_LEG: linux/mobile/1of1
       MIXDOG_LEG_OS: linux
       # The release's call builds nothing here: release.yml `mixdogd-linux-x64` (mixdogd-build.yml) builds the shipping relay of this
-      # run for Linux x64, and the transport suite below runs against that build.
-      SHIPPED_BUILD: ${{ inputs.gate == 'release' }}
+      # run for Linux x64, and the transport suite below runs against that build. recover-relay.yml calls the gate after its own
+      # build of the same targets, so its call takes that build too.
+      SHIPPED_BUILD: ${{ inputs.gate == 'release' || inputs.gate == 'relay-recovery' }}
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
@@ -3967,11 +4014,19 @@ jobs:
               };
               walk("native/core");
               clippyConfigs.sort();
-              for (const f of [...clippyConfigs, "scripts/ci/clippy-dispatch.rs", "native/core/Cargo.toml"]) {
+              for (const f of [...clippyConfigs, "scripts/ci/clippy-dispatch.rs"]) {
                 h.update(f + ":");
                 h.update(existsSync(f) ? readFileSync(f) : "<missing>");
                 h.update("\n");
               }
+              // Of the workspace manifest only its lint tables: cargo rebuilds whatever else it changes on its own.
+              let lints = false;
+              const kept = [];
+              for (const line of readFileSync("native/core/Cargo.toml", "utf8").split(/\r?\n/)) {
+                if (/^\s*\[/.test(line)) lints = /^\s*\[workspace\.lints[.\]]/.test(line);
+                if (lints) kept.push(line);
+              }
+              h.update("native/core/Cargo.toml[workspace.lints]:" + kept.join("\n") + "\n");
               console.log(h.digest("hex"));
             '
           )
@@ -4147,8 +4202,8 @@ jobs:
       # `core-session` receipt required by full-gate reconciliation and gate-proof.mjs).
       SHIPPING: ${{ inputs.ref != '' || (github.event_name == 'workflow_dispatch' && inputs.full_gate) }}
       # The release's call builds nothing here: release.yml's Linux x64 and macOS arm64 jobs build the shipping mixdogd of this
-      # run for every target, and the smoke below runs on that build.
-      SHIPPED_BUILD: ${{ inputs.gate == 'release' }}
+      # run for every target, and the smoke below runs on that build. recover-relay.yml's call follows its build of Linux x64 alone.
+      SHIPPED_BUILD: ${{ inputs.gate == 'release' || (inputs.gate == 'relay-recovery' && matrix.os == 'linux') }}
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
@@ -4186,12 +4241,16 @@ jobs:
         run: >-
           node scripts/ci/forget-kept-programs.mjs
           --manifest-path native/core/Cargo.toml --manifest-path scripts/rust-core/tree-helper/Cargo.toml
+      # The macOS shipping build is the gate's last job to finish: with 4 jobs on the M4's 10 cores its timings averaged 8.5 ready
+      # crates waiting for a job slot through the first 11 of 13 minutes (run 50697300765), while the Mac's other gate jobs end minutes earlier.
       - name: Cap parallel compile jobs on self-hosted runners
         if: runner.environment == 'self-hosted'
         run: |
           if [[ "${{ matrix.os }}" == macos && "${{ env.SHIPPING }}" != true ]]; then
             echo "CARGO_BUILD_JOBS=2" >> "$GITHUB_ENV"
             echo "MIXDOG_RUSTC_THREADS=2" >> "$GITHUB_ENV"
+          elif [[ "${{ matrix.os }}" == macos ]]; then
+            echo "CARGO_BUILD_JOBS=8" >> "$GITHUB_ENV"
           else
             echo "CARGO_BUILD_JOBS=4" >> "$GITHUB_ENV"
             if [[ "${{ env.SHIPPING }}" != true ]]; then echo "MIXDOG_RUSTC_THREADS=3" >> "$GITHUB_ENV"; fi

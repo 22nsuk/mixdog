@@ -11,6 +11,7 @@ import { SHIPPED_MIXDOGD, SHIPPED_RELAY } from './coverage/wiring.mjs';
 import { fileURLToPath } from 'node:url';
 import { buildScriptReads, inputProblems, isCoreInput, outsideReads } from './core-inputs.mjs';
 import { readWorkspace, selectCore, STORES, storeInputs } from './core-select.mjs';
+import { LANES, laneReadProblems, laneSources, WHOLE_CORE_READERS } from './lane-core-reads.mjs';
 import { familyOfKey } from './prune-predecessor-cache.mjs';
 
 // The wiring of .github/workflows/release-gate.yml and rust-core-unix.yml that a typo breaks silently: a job that needs a job that
@@ -790,7 +791,12 @@ test('release-gate.yml: release calls take the shipped relay and use version-neu
   const relaySteps = stepsOf(relayJob);
   assert.equal(relayJob['timeout-minutes'], "${{ inputs.gate == 'release' && 120 || 45 }}");
   assert.equal(relayJob.permissions?.actions, 'read', 'relay-rust needs actions: read to wait for the shipped relay');
-  assert.equal(relayJob.env.SHIPPED_BUILD, "${{ inputs.gate == 'release' }}");
+  assert.equal(relayJob.env.SHIPPED_BUILD, "${{ inputs.gate == 'release' || inputs.gate == 'relay-recovery' }}");
+  // the relay recovery calls the gate after its own Linux x64 build, as the release does
+  const recover = parse(read('.github/workflows/recover-relay.yml')).jobs;
+  assert.equal(recover['coverage-gate'].needs, 'mixdogd-linux-x64');
+  assert.equal(recover['coverage-gate'].with.gate, 'relay-recovery');
+  assert.equal(recover['mixdogd-linux-x64'].with.platforms, 'linux-x64');
   const waitRelay = relaySteps.find((step) => /wait-for-artifact\.sh/.test(step.run ?? ''));
   const downloadRelay = relaySteps.find(
     (step) => step.uses?.startsWith('actions/download-artifact@') && step.with.name === SHIPPED_RELAY
@@ -1059,7 +1065,7 @@ test('release-gate.yml: toolchain actions consume the root pin and desktop outpu
   assert.equal(manifestCommand(gate.jobs.desktop), manifestCommand(release.jobs['desktop-build']));
   assert.match(
     manifestCommand(gate.jobs.desktop),
-    /manifest-cache-key\.mjs package-lock\.json apps\/desktop\/package-lock\.json/
+    /manifest-cache-key\.mjs package-lock\.json apps\/desktop\/package-lock\.json apps\/desktop\/package\.json\)$/m
   );
   for (const input of [
     'packages/**',
@@ -1071,6 +1077,17 @@ test('release-gate.yml: toolchain actions consume the root pin and desktop outpu
     'apps/relay/lib/relay-close-codes.mjs',
   ]) {
     assert.ok(key.includes(input));
+  }
+  // The version and changelogs are stamped after the build (apps/desktop/scripts/app-meta.mjs), so a release bump keeps the key.
+  for (const input of ['CHANGELOG.md', 'changelog/', 'apps/desktop/package.json']) assert.ok(!key.includes(input), input);
+  for (const job of [gate.jobs.desktop, release.jobs['desktop-build']]) {
+    const steps = stepsOf(job);
+    const stamp = steps.findIndex((step) => step.run === 'node apps/desktop/scripts/app-meta.mjs --out=apps/desktop/out');
+    assert.ok(stamp > steps.findIndex((step) => step.id === 'desktop-out'), 'stamps after the restore');
+    assert.ok(
+      stamp < steps.findIndex((step) => /upload-artifact|cache\/save/.test(step.uses ?? '')),
+      'stamps before the output leaves the job'
+    );
   }
 });
 
@@ -1436,7 +1453,7 @@ function baseCommit(dir, renames = []) {
 // The base commit without renames, made once and copied into each selection's repository.
 let plainBase;
 test.after(() => plainBase && rmSync(plainBase.dir, { recursive: true, force: true }));
-function selected(changedPaths, { renames = [], changedOut, eventName = 'pull_request', proven = '' } = {}) {
+function selected(changedPaths, { renames = [], changedOut, outputsOut, eventName = 'pull_request', proven = '' } = {}) {
   const script = stepsOf(gate.jobs.changes).find((step) => step.id === 'paths').run;
   const dir = mkdtempSync(join(tmpdir(), 'gate-select-'));
   const slash = (path) => path.replaceAll('\\', '/');
@@ -1492,6 +1509,9 @@ function selected(changedPaths, { renames = [], changedOut, eventName = 'pull_re
       },
     });
     if (changedOut) changedOut.push(...readFileSync(join(dir, 'changed'), 'utf8').split('\n').filter(Boolean));
+    if (outputsOut)
+      for (const line of readFileSync(output, 'utf8').split('\n').filter(Boolean))
+        outputsOut[line.slice(0, line.indexOf('='))] = line.slice(line.indexOf('=') + 1);
     const flags = Object.fromEntries(
       readFileSync(output, 'utf8')
         .split('\n')
@@ -2285,6 +2305,17 @@ exit 0`
     writeFileSync(join(lintDir, 'native/core/crates/crate-a/clippy.toml'), 'disallowed-methods = []\n');
     const afterCrateConfig = runCleanStep();
     assert.equal(afterCrateConfig.cleaned, true, 'new per-crate clippy.toml must invalidate stamp and trigger clean');
+    // 7. Of the workspace manifest only its lint tables count: cargo rebuilds what any other edit changes.
+    assert.equal(runPlainWithStamp(afterCrateConfig.stamp).status, 0);
+    writeFileSync(join(lintDir, 'native/core/Cargo.toml'), '[workspace]\nmembers = ["crates/*"]\n');
+    const afterManifest = runCleanStep();
+    assert.equal(afterManifest.cleaned, false, 'a manifest edit outside [workspace.lints] keeps the workspace crates');
+    assert.equal(runPlainWithStamp(afterManifest.stamp).status, 0);
+    writeFileSync(
+      join(lintDir, 'native/core/Cargo.toml'),
+      '[workspace]\nmembers = ["crates/*"]\n\n[workspace.lints.clippy]\ndbg_macro = "deny"\n'
+    );
+    assert.equal(runCleanStep().cleaned, true, 'a [workspace.lints] edit must invalidate stamp and trigger clean');
   } finally {
     rmSync(lintDir, { recursive: true, force: true });
   }
@@ -2488,6 +2519,21 @@ test('release-gate.yml: a push of shared inputs is a full run, any other push se
   ])
     assert.ok(selected([shared], { eventName: 'push' }).includes('full'), shared);
   assert.deepEqual(selected(['docs/notes.md'], { eventName: 'push' }), []);
+  // core-real runs a Node test of scripts/rust-core; on its own it selects that job, not the full gate
+  assert.deepEqual(selected(['scripts/rust-core/process-tree.test.mjs'], { eventName: 'push' }), ['core_scripts', 'runtime']);
+  assert.ok(selected(['scripts/rust-core/lib/core-session.mjs'], { eventName: 'push' }).includes('full'));
+  // a core source the desktop and the root lanes do not read selects neither; what they read selects them
+  assert.deepEqual(selected(['native/core/crates/mixdog-services/src/memory/tests/boot.rs'], { eventName: 'push' }), [
+    'rustfmt',
+  ]);
+  for (const [path, lanes] of [
+    ['native/core/crates/mixdog-browser-engine/assets/page/fill-ref.js', ['desktop', 'desktop_tests']],
+    ['native/core/crates/mixdog-app-protocol/schema/methods.json', ['desktop', 'desktop_tests', 'runtime']],
+    ['native/core/crates/mixdog-cli/src/main.rs', ['runtime']],
+  ]) {
+    const got = selected([path], { eventName: 'push' });
+    for (const lane of lanes) assert.ok(got.includes(lane), `${path} must select ${lane}; selected ${got.join(', ')}`);
+  }
   const renderer = selected(['apps/desktop/src/renderer/app.tsx'], { eventName: 'push' });
   assert.ok(
     !renderer.includes('full') && renderer.includes('desktop') && !renderer.includes('rustfmt'),
@@ -2507,6 +2553,60 @@ test('release-gate.yml: a push of shared inputs is a full run, any other push se
     changedOut: changed,
   });
   assert.deepEqual(changed.sort(), ['native/core/crates/a/tests/moved.rs', 'native/core/crates/b/tests/moved.rs']);
+});
+
+test('release-gate.yml: the desktop and root lane patterns cover every core path their tests read, and changes checks it', () => {
+  const outputs = {};
+  selected(['docs/notes.md'], { outputsOut: outputs });
+  const patterns = { DESKTOP_RE: new RegExp(outputs.desktop_re), RUNTIME_RE: new RegExp(outputs.runtime_re) };
+  const tracked = execFileSync('git', ['ls-files', '-z'], { cwd: ROOT, encoding: 'utf8', maxBuffer: 1 << 28 })
+    .split('\0')
+    .filter(Boolean);
+  assert.deepEqual(laneReadProblems(tracked, read, patterns), []);
+  // an unlisted reader is named: a desktop test, by a string or by join() segments, and a module a root test imports
+  const extra = {
+    'apps/desktop/src/main/new-reader.test.mjs':
+      "readFileSync(new URL('../../../../native/core/crates/mixdog-scm/src/desktop.rs', import.meta.url));\n" +
+      "readdirSync(join(root, 'native', 'core', 'crates', 'mixdog-tools', 'src', 'exec'));\n" +
+      '// native/core/crates/mixdog-mcp/src/lib.rs is prose\n',
+    // resolved as the lanes' loaders resolve them: a side-effect import, an extensionless folder import, a `.js` written
+    // for its TypeScript source, require()
+    'apps/desktop/scripts/new-reader.test.mjs':
+      "import './new-side-effect';\nimport { y } from './new-extless';\nimport { z } from './new-ts-source.js';\n",
+    'apps/desktop/scripts/new-side-effect.ts': "readFileSync('native/core/crates/mixdog-cli/src/main.rs');\n",
+    'apps/desktop/scripts/new-extless/index.ts': "export const y = 'native/core/crates/mixdog-relay/src/lib.rs';\n",
+    'apps/desktop/scripts/new-ts-source.ts': "export const z = 'native/core/crates/mixdog-core-api/src/lib.rs';\n",
+    'src/runtime/new-reader.test.mjs':
+      "import { x } from './new-reader-lib.mjs';\nconst { w } = require('./new-required.cjs');\n",
+    'src/runtime/new-reader-lib.mjs': "export const x = readFileSync('native/core/crates/mixdog-ai/src/lib.rs');\n",
+    'src/runtime/new-required.cjs': "exports.w = 'native/core/crates/mixdog-services/src/lib.rs';\n",
+  };
+  const withExtra = [...tracked, ...Object.keys(extra)];
+  const problems = laneReadProblems(withExtra, (path) => extra[path] ?? read(path), patterns);
+  assert.deepEqual(
+    problems.map((problem) => problem.split(', and ')[0]).sort(),
+    [
+      'apps/desktop/scripts/new-extless/index.ts reads native/core/crates/mixdog-relay/src/lib.rs',
+      'apps/desktop/scripts/new-side-effect.ts reads native/core/crates/mixdog-cli/src/main.rs',
+      'apps/desktop/scripts/new-ts-source.ts reads native/core/crates/mixdog-core-api/src/lib.rs',
+      'apps/desktop/src/main/new-reader.test.mjs reads native/core/crates/mixdog-scm/src/desktop.rs',
+      'apps/desktop/src/main/new-reader.test.mjs reads native/core/crates/mixdog-tools/src/exec',
+      'src/runtime/new-reader-lib.mjs reads native/core/crates/mixdog-ai/src/lib.rs',
+      'src/runtime/new-required.cjs reads native/core/crates/mixdog-services/src/lib.rs',
+    ]
+  );
+  // the scripts the lanes run through npm count too: the desktop tests' pretest hook and the build's config
+  const desktop = laneSources(tracked, read, LANES.DESKTOP_RE);
+  for (const file of ['apps/desktop/scripts/build-test-native.mjs', 'apps/desktop/electron.vite.config.ts'])
+    assert.ok(desktop.includes(file), file);
+  const steps = stepsOf(gate.jobs.changes);
+  const check = steps.find((step) => step.run === 'node scripts/ci/lane-core-reads.mjs');
+  assert.deepEqual(check.env, {
+    DESKTOP_RE: '${{ steps.paths.outputs.desktop_re }}',
+    RUNTIME_RE: '${{ steps.paths.outputs.runtime_re }}',
+  });
+  for (const reader of WHOLE_CORE_READERS)
+    assert.ok(steps.some((step) => step.run === `node --test ${reader}` && !/desktop_re/.test(step.if ?? '')), reader);
 });
 
 test('release-gate.yml: every file outside the crates that a Rust job runs or reads, with its imports, is a shared input of a push', () => {
