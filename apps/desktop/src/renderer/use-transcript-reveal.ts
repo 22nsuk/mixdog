@@ -2,6 +2,7 @@ import { useLayoutEffect, useRef, useState, type MutableRefObject, type RefObjec
 import { flushSync } from 'react-dom';
 import type { TranscriptEntryWait } from '../shared/transcript-read-diagnostics';
 import { syncScrollProgress } from './scroll-progress';
+import { END_TOLERANCE_PX } from './transcript-follow-rules';
 import { dockInsetMatches, onDockInsetLaidOut, transcriptDockInset } from './transcript-list-dock-inset';
 import { TRANSCRIPT_ENTRY_LAYOUT_ATTRIBUTE, TRANSCRIPT_RELEARN_ATTRIBUTE } from './transcript-virtual-cache';
 import { transcriptScrollPosition } from './use-transcript-follow';
@@ -11,11 +12,11 @@ const notAsking = () => false;
 
 /** A body still to parse (a reply's Markdown), not a turn's changes read: those draw from the turn's records. */
 export const BODY_PENDING = '[data-transcript-pending]:not([data-transcript-pending="read"])';
-// A reply still streaming: its box changes for as long as it streams, and is never waited for.
+// A live reply waits only for its initial worker parse, never for the stream to settle.
 const STREAMING = '.message.streaming';
 const ROW = '.transcript-virtual-row';
 
-/** Whether a row under `space` that is not streaming still waits for its body, in view of `root`, or also below it
+/** Whether a row under `space` still waits for its initial body, in view of `root`, or also below it
  *  (`below`: rows whose growth moves where a place below can be reached). */
 export function bodyPendingInView(root: HTMLElement, space: HTMLElement, below = false): boolean {
   const markers = space.querySelectorAll(BODY_PENDING);
@@ -24,7 +25,8 @@ export function bodyPendingInView(root: HTMLElement, space: HTMLElement, below =
   const bottom = view.bottom - transcriptDockInset(root);
   for (const marker of markers) {
     const row = marker.closest<HTMLElement>(ROW);
-    if (!row || row.querySelector(STREAMING)) continue;
+    if (!row || (marker.getAttribute('data-transcript-pending') !== 'live-entry' && row.querySelector(STREAMING)))
+      continue;
     const box = row.getBoundingClientRect();
     if (box.bottom > view.top && (below || box.top < bottom)) return true;
   }
@@ -160,7 +162,8 @@ export function useTranscriptReveal({
     const holding = (root: HTMLElement, space: HTMLElement): TranscriptEntryWait | null => {
       const position = transcriptScrollPosition(root);
       const set = pinnedRef.current
-        ? position.maxScrollTop - position.top <= 1 || root.scrollHeight - root.clientHeight - root.scrollTop <= 1
+        ? position.maxScrollTop - position.top <= END_TOLERANCE_PX ||
+          root.scrollHeight - root.clientHeight - root.scrollTop <= END_TOLERANCE_PX
         : placedRef.current();
       if (!set) return 'reader';
       if (position.maxScrollTop < 1 && (growingRef.current || askingRef.current())) return 'read-older';

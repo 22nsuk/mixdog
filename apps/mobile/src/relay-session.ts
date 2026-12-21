@@ -201,8 +201,12 @@ export class RelaySession {
    *  in the transport, and a resume on a new socket takes it up again. */
   private kept = false;
   /** The socket a kept session is being resumed on, until the PC's `e2ee-resumed` or the end of the attempt. */
-  private resuming: { ws: RelaySocket; deadline: ReturnType<typeof setTimeout>; challenge: string | null; inbox: unknown[] } | null =
-    null;
+  private resuming: {
+    ws: RelaySocket;
+    deadline: ReturnType<typeof setTimeout>;
+    challenge: string | null;
+    inbox: unknown[];
+  } | null = null;
   /** A suspension still completing (what was handed to the socket leaving first); `woken` once the page came back meanwhile. */
   private suspending: { woken: boolean } | null = null;
 
@@ -281,7 +285,8 @@ export class RelaySession {
   private endsWith(ws: RelaySocket): void {
     ws.onclose = (event) => {
       // The PC asked for the device key that the challenge it answered never offered: the offer was removed on the way.
-      const keyRequired = event.code === DEVICE_KEY_REQUIRED_CLOSE.code && event.reason === DEVICE_KEY_REQUIRED_CLOSE.reason;
+      const keyRequired =
+        event.code === DEVICE_KEY_REQUIRED_CLOSE.code && event.reason === DEVICE_KEY_REQUIRED_CLOSE.reason;
       if (keyRequired && this.keyless) {
         this.keyEnd = 'withheld';
         this.finish(CLOSE_PROTOCOL_ERROR, DEVICE_KEY_WITHHELD, true);
@@ -316,6 +321,7 @@ export class RelaySession {
   private keep(code: number, reason: string): boolean {
     if (!this.resumable()) return false;
     this.kept = true;
+    this.deps.kept?.();
     this.clearWakeTimer();
     this.awaitingPong = false;
     this.unproven = false;
@@ -351,7 +357,9 @@ export class RelaySession {
     ws.onerror = () => {};
     ws.onclose = (event) => this.giveUp(attempt, 'resume failed', undefined, event);
     ws.onmessage = (event) => {
-      chain = chain.then(() => this.resumeFrame(attempt, event.data)).catch(() => this.giveUp(attempt, 'resume failed'));
+      chain = chain
+        .then(() => this.resumeFrame(attempt, event.data))
+        .catch(() => this.giveUp(attempt, 'resume failed'));
     };
     return true;
   }
@@ -553,7 +561,7 @@ export class RelaySession {
         .catch(() => undefined)
         .finally(() => {
           if (this.suspending === suspension) this.suspending = null;
-          if (!this.keep(CLOSE_NORMAL, 'background')) this.fail(CLOSE_NORMAL, 'background');
+          if (!this.kept && !this.keep(CLOSE_NORMAL, 'background')) this.fail(CLOSE_NORMAL, 'background');
           else if (suspension.woken) this.resumeKept();
         });
       return;
@@ -606,7 +614,12 @@ export class RelaySession {
     this.stopTimers();
     this.closePeer();
     if (this.unproven) this.quiet = true;
-    this.deps.closed?.(code, reason, { ready: this.ready, remote, quiet: this.quiet, ...(this.keyEnd ? { deviceKey: this.keyEnd } : {}) });
+    this.deps.closed?.(code, reason, {
+      ready: this.ready,
+      remote,
+      quiet: this.quiet,
+      ...(this.keyEnd ? { deviceKey: this.keyEnd } : {}),
+    });
     if (this.ready) this.sink.closed(code, reason);
     else this.rejectOpen(new Error(`relay socket closed before ready (${code}${reason ? ` ${reason}` : ''})`));
   }

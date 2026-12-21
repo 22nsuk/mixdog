@@ -59,9 +59,21 @@ pub fn carried_mode(header: &Header) -> Option<String> {
 
 /// `todoStartReminder(session)` of a genuine prompt: a delegated agent's brief with no open list asks for one.
 fn todo_start(header: &Header, hidden_agent: bool) -> Option<String> {
-    let delegated = header.get("owner").and_then(Value::as_str) == Some("agent");
+    let delegated = mixdog_store::agent_mode::is_agent_owner(header);
     let open = mixdog_core_ports::ports::todo_list::list_of(header).open_items().len();
     mixdog_core_run::run_host::guards::todo_start_reminder(delegated, hidden_agent, has_todo_tool(header), open)
+}
+
+#[test]
+fn a_delegated_brief_can_nudge_a_loadable_todo_but_not_a_denied_one() {
+    use serde_json::json;
+    for key in ["tools", "deferredToolCatalog", "deferredLateToolCatalog"] {
+        let mut header = json!({"owner":" Agent ", "toolSpec":"full", "tools":[{"name":"load_tool"}]}).as_object().unwrap().clone();
+        header.insert(key.into(), json!([{"name":"todo"}]));
+        assert!(todo_start(&header, false).is_some(), "{key}");
+        header.insert("disallowedTools".into(), json!(["todo"]));
+        assert!(todo_start(&header, false).is_none(), "{key}");
+    }
 }
 
 impl Reminders {

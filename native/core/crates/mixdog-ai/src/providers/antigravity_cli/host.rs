@@ -7511,7 +7511,7 @@ mod tests {
         }
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn abandoned_parked_turn_triggers_idle_shutdown_after_watchdog() {
         let _ = mixdog_rt::testing::tokens();
         let (conn, mut prompts) = FakeAcpConnection::new("sess-abandoned");
@@ -7559,8 +7559,10 @@ mod tests {
         driver.await.expect("driver finished");
 
         // Caller never sends another run_step; post-watchdog idle timer must shut down the child.
-        mixdog_rt::time::sleep(Duration::from_millis(160)).await;
-        assert!(conn.was_shut_down(), "abandoned parked turn must be shut down after watchdog + idle_stop");
+        assert!(
+            wait_for_condition(&conn.shutdown_notify(), Duration::from_secs(60), || conn.was_shut_down()).await,
+            "abandoned parked turn must be shut down after watchdog + idle_stop"
+        );
     }
 
     #[tokio::test]
@@ -9988,7 +9990,7 @@ mod tests {
             assert_eq!(err.exposure, Exposure::default());
         }
 
-        // Part B: final `⚠` quota notice inside ThoughtChunk fails as RateLimited even when PromptResult carries usage.
+        // Part B: final `⚠` plan-quota notice inside ThoughtChunk fails as QuotaExhausted even when PromptResult carries usage.
         let events = run_single_turn_script(
             "sess-thought-final-quota",
             "Final thought quota",
@@ -10007,8 +10009,8 @@ mod tests {
             )),
             "final thought quota notice must not leak output: {events:?}"
         );
-        let err = events.into_iter().find_map(Result::err).expect("expected RateLimited error");
-        assert_eq!(err.kind, ErrorKind::RateLimited);
+        let err = events.into_iter().find_map(Result::err).expect("expected QuotaExhausted error");
+        assert_eq!(err.kind, ErrorKind::QuotaExhausted);
         assert_eq!(err.status, Some(429));
         assert_eq!(err.exposure, Exposure::default());
 
@@ -10038,7 +10040,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn final_quota_warning_in_text_with_usage_fails_as_rate_limited() {
+    async fn final_quota_warning_in_text_with_usage_fails_as_plan_quota() {
         let _ = mixdog_rt::testing::tokens();
         let events = run_single_turn_script(
             "sess-text-final-quota-usage",
@@ -10055,8 +10057,9 @@ mod tests {
             !events.iter().any(|e| matches!(e, Ok(StreamEvent::OutputStarted | StreamEvent::TextDelta(_) | StreamEvent::Completed { .. }))),
             "final text quota warning with usage must not leak text or complete: {events:?}"
         );
-        let err = events.into_iter().find_map(Result::err).expect("expected RateLimited error");
-        assert_eq!(err.kind, ErrorKind::RateLimited);
+        let err = events.into_iter().find_map(Result::err).expect("expected QuotaExhausted error");
+        assert_eq!(err.kind, ErrorKind::QuotaExhausted);
+        assert!(err.reset_at.is_some(), "the notice's reset is kept");
         assert_eq!(err.status, Some(429));
         assert_eq!(err.exposure, Exposure::default());
     }

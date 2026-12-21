@@ -145,6 +145,8 @@ fn inline_golden() -> Value {
     })
 }
 
+/// A switch names the new workflow's agents and delegation text only when the thread may delegate under that workflow:
+/// a readonly thread, a caller allowlist or denial without `agent`, or the new workflow's own denial leaves them out.
 #[tokio::test]
 async fn workflow_switch_only_lists_agents_the_new_surface_permits() {
     for (marks, denied, allowed) in [
@@ -153,6 +155,7 @@ async fn workflow_switch_only_lists_agents_the_new_surface_permits() {
         (json!({"toolMode":"readonly"}), json!([]), false),
         (json!({"schemaAllowedTools":["read"]}), json!([]), false),
         (json!({"callerDisallowedTools":["agent"]}), json!(["agent"]), false),
+        (json!({"toolProfile":"headless"}), json!([]), false),
         (json!({}), json!(["agent"]), false),
     ] {
         let mut surface = Table::of(&inline_golden());
@@ -161,9 +164,10 @@ async fn workflow_switch_only_lists_agents_the_new_surface_permits() {
         session.insert("pendingWorkflowId".into(), json!("alpha"));
         apply_pending(&mut session, &surface, 1).await.unwrap();
         let text = session["workflowOverlay"]["content"].as_str().unwrap();
-        assert!(text.contains("PACK alpha"));
+        assert!(text.contains("PACK alpha"), "{marks}");
         assert_eq!(text.contains("AGENTS alpha"), allowed, "{marks}");
         assert_eq!(text.contains("ORCH alpha"), allowed, "{marks}");
+        assert_eq!(text.contains("Alpha has no agents to delegate to"), !allowed, "{marks}");
     }
 }
 

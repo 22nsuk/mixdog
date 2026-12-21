@@ -41,6 +41,29 @@ fn prompt_state(input: &TurnInput, submitter: Option<&Submitter>, wake: bool) ->
     }))
 }
 
+/// Who asked for the work of the turn whose input row is `body` ([`TURN_REQUESTER`](super::super::reads::TURN_REQUESTER)): a
+/// person's typed prompt, a routine's fire and a person's Retry from a connection are the user's; a prompt with no source and
+/// typed by nobody is another session's (a send or create, a hand-off, a worker's start). The runtime's continuations (a quota
+/// auto-resume, a completion's wake, a Goal's continuation, an untyped steer) are the requester of the work they continue,
+/// `inherited`: the newest admitted turn's.
+fn requester_of(body: &Value, wake: bool, inherited: &'static str) -> &'static str {
+    use super::super::reads::{REQUESTED_BY_SESSION, REQUESTED_BY_USER};
+    let transcript = body.pointer("/meta/transcript");
+    if let Some(by) = transcript.and_then(|transcript| transcript.get(super::super::quota_lane::RETRIED_BY)).and_then(Value::as_str) {
+        return if by == super::super::quota_lane::RETRIED_BY_USER { REQUESTED_BY_USER } else { inherited };
+    }
+    if wake {
+        return inherited;
+    }
+    if mixdog_protocol::message_class::is_typed(body) || transcript.and_then(|transcript| transcript.get("routineTrigger")).is_some_and(Value::is_object) {
+        return REQUESTED_BY_USER;
+    }
+    if mixdog_protocol::message_class::meta_source(body).is_some_and(|source| !source.is_empty()) {
+        return inherited;
+    }
+    REQUESTED_BY_SESSION
+}
+
 struct TurnLaunch {
     turn: TurnId,
     admitted_pick: Option<Value>,
@@ -133,6 +156,10 @@ impl SessionActor {
         if typed {
             pending::record_typed(&mut body);
         }
+        self.start_prompt(input, body, op_ref, reply, prompt);
+    }
+
+    pub(super) fn start_prompt(&mut self, input: TurnInput, body: Value, op_ref: Option<OpRef>, reply: Option<Effect>, prompt: Option<String>) {
         // A direct start's identity is allocated here, at its admission, not when its input row is read.
         let submissions = submission_id(&input).map(str::to_owned).into_iter().collect();
         let work = self.work_of(new_id(), Vec::new(), submissions, &input, false);
@@ -161,6 +188,8 @@ impl SessionActor {
             self.start_next_queued();
             return;
         }
+        // A turn is starting: the idle summary's timer starts nothing.
+        self.disarm_idle_prep();
         // A guess of the next message is of the conversation this turn moves on from.
         let (cancel_side, stale_waiters) = self.side_asks.turn_starts();
         if cancel_side {
@@ -212,6 +241,8 @@ impl SessionActor {
             self.check_idle_clear(gate);
             return;
         }
+        // Past the auto-clear, which swapped in any summary written for it: one still held is of no use to this turn.
+        self.deps.compaction.drop_idle_prep(&self.id);
         if self.retry_provenance.is_none()
             && let Some(options) = input.options.as_ref()
             && (options.retry_failed_turn == Some(true) || options.retry_turn_id.is_some())
@@ -415,6 +446,23 @@ impl SessionActor {
         goal_reminder
     }
 
+    /// Stores who asked for the work of `turn` ([`TURN_REQUESTER`](super::super::reads::TURN_REQUESTER)).
+    fn store_requester(&mut self, turn: &str, requester: &'static str) {
+        let mut set = serde_json::Map::new();
+        set.insert(super::super::reads::TURN_REQUESTER.into(), json!({ "turnId": turn, "requester": requester }));
+        self.accept_header(Some(HeaderChange { set, ..Default::default() }));
+    }
+
+    /// A person took part in the work of the newest admitted turn, `turn` (a typed steer it took): from now on that work, and
+    /// what continues it, is the user's. Another turn's record, and a session that stored none (the user's already), are left
+    /// as they are.
+    pub(super) fn requested_by_user(&mut self, turn: &str) {
+        let (stored, requester) = super::super::reads::turn_requester(&self.projected.header);
+        if stored == Some(turn) && requester != super::super::reads::REQUESTED_BY_USER {
+            self.store_requester(turn, super::super::reads::REQUESTED_BY_USER);
+        }
+    }
+
     fn stamp_retry(&mut self, body: &mut Value) {
         if let Some(Some(provenance)) = self.retry_provenance.take() {
             body["meta"]["provenance"] = provenance;
@@ -445,11 +493,17 @@ impl SessionActor {
             let rid = run.turn.as_str().to_owned();
             self.draft_push(super::super::turn_draft::DraftWrite::Append { rid, body }, None);
         }
-        let submission_ids: Vec<String> = input_body
+        let mut submission_ids: Vec<String> = input_body
             .pointer("/meta/transcript/submissionIds")
             .and_then(Value::as_array)
             .map(|ids| ids.iter().filter_map(Value::as_str).filter(|id| !id.is_empty()).map(str::to_owned).collect())
             .unwrap_or_default();
+        // A drained queue entry's input row carries no `submissionIds`; its run's work still names the submission.
+        for id in self.run.iter().flat_map(|run| run.work.submissions.iter()) {
+            if !id.is_empty() && !submission_ids.contains(id) {
+                submission_ids.push(id.clone());
+            }
+        }
         let route = self.admitted_route(admitted_pick);
         let start = TurnStart { turn_id: turn.as_str().to_owned(), started_at_ms: self.deps.clock.now_ms(), submission_ids, route };
         for listener in self.cell.turn_listeners() {
@@ -499,26 +553,7 @@ impl SessionActor {
         }
         // Honour `starts_gated()` if a non-undo gate (clear, compaction, move, prune, unsaved barrier) opened while reading facts.
         if self.starts_gated() {
-            let InputStart { work, admitted_pick, input, body, op_ref, reply, prompt, wake, agent, routine, .. } = start;
-            if let Some(agent) = agent {
-                let sub = agent.turn.hooks.submission_id.clone();
-                self.cell.agent_starts.lock().unwrap_or_else(|p| p.into_inner()).insert(sub, agent);
-            }
-            if let Some(routine) = routine
-                && let Some(sub) = input.options.as_ref().and_then(|o| o.client_submission_id.clone())
-            {
-                self.cell.routine_starts.lock().unwrap_or_else(|p| p.into_inner()).insert(sub, routine);
-            }
-            if admitted_pick.is_some() {
-                self.admitted_pick = Some((work.id.clone(), admitted_pick));
-            }
-            self.submitter = submitter;
-            self.pending_work = None;
-            let unsaved = self.outbox.has_unsaved();
-            self.retry_due = unsaved;
-            self.deferred_start = Some(DeferredStart { input, body, op_ref, reply, prompt, wake, retried: unsaved, work });
-            self.wake_undo_idle_waiters();
-            return;
+            return self.defer_gated_start(start, submitter);
         }
         #[cfg(any(test, feature = "test-support"))]
         self.cell.start_fence("check");
@@ -568,7 +603,9 @@ impl SessionActor {
         let review = super::super::turn_snapshot::TurnSnapshot::new(self.deps.turn_review.clone(), self.id.as_str(), checkpoint);
         self.stamp_retry(&mut body);
         let input_body = body.clone();
-        let hidden = std::mem::take(&mut self.retry_hidden);
+        // A generated retry has no prompt row, but publishes busy immediately like any new attempt.
+        let hold_runtime = std::mem::take(&mut self.retry_hidden);
+        let hidden = hold_runtime || input_body.pointer("/meta/transcript/retryContinuation") == Some(&Value::Bool(true));
         let prompt = if hidden { None } else { prompt };
         let answer = match reply {
             Some(Effect::Reply { op, tx, .. }) => Some(Effect::Reply { op, tx, value }),
@@ -601,6 +638,11 @@ impl SessionActor {
         // `startUsageMetricsTurn` goes out with the turn's first save (the user message's), not the debounce: a process
         // killed before that save keeps neither.
         self.accept_header(super::super::usage_books::turn_started(&self.projected.header));
+        // Who asked for the turn's work goes out with its start, so a reopen reads it for the turn's answer and a continuation
+        // admitted after it inherits it.
+        let requester = requester_of(&input_body, wake, super::super::reads::turn_requester(&self.projected.header).1);
+        self.store_requester(turn.as_str(), requester);
+        self.goal_retried_by_user = false;
         let started = Record::Run(RunRecord {
             rid: id(turn.as_str()),
             phase: RunPhase::Started,
@@ -667,7 +709,7 @@ impl SessionActor {
             input_item: input_iid.clone(),
             automatic: super::super::goal_lane::automatic(&input_body),
             wake,
-            hidden,
+            hidden: hold_runtime,
             tool_calls: 0,
             cancel: cancel.clone(),
             token: token.clone(),
@@ -682,12 +724,15 @@ impl SessionActor {
             typed_input: None,
             started_at,
             loop_started_at,
+            paused: Default::default(),
             transcript: input_body.pointer("/meta/transcript").cloned().unwrap_or(Value::Null),
             review: review.clone(),
-            live: Default::default(),
+            live: super::super::live_end::LiveCounts::requested(started_at),
             verb: super::super::live_end::done_verb(self.turns_closed),
-            live_call: Default::default(),
+            live_call: super::super::live_call::LiveCall::requested(started_at),
+            live_output: Default::default(),
             tokens_at_start: self.stats.tokens(),
+            speed_at_start: self.stats.speed_sums(),
             shown: shown.clone(),
             _core_abort: core_abort,
         });
@@ -751,6 +796,30 @@ impl SessionActor {
             notice,
             unattended,
         });
+    }
+
+    /// A start a gate closed on while its row was read waits in `deferred_start`, with its agent or routine start parked for
+    /// its submission, until the gate opens.
+    fn defer_gated_start(&mut self, start: InputStart, submitter: Option<Submitter>) {
+        let InputStart { work, admitted_pick, input, body, op_ref, reply, prompt, wake, agent, routine, .. } = start;
+        if let Some(agent) = agent {
+            let sub = agent.turn.hooks.submission_id.clone();
+            self.cell.agent_starts.lock().unwrap_or_else(|p| p.into_inner()).insert(sub, agent);
+        }
+        if let Some(routine) = routine
+            && let Some(sub) = input.options.as_ref().and_then(|o| o.client_submission_id.clone())
+        {
+            self.cell.routine_starts.lock().unwrap_or_else(|p| p.into_inner()).insert(sub, routine);
+        }
+        if admitted_pick.is_some() {
+            self.admitted_pick = Some((work.id.clone(), admitted_pick));
+        }
+        self.submitter = submitter;
+        self.pending_work = None;
+        let unsaved = self.outbox.has_unsaved();
+        self.retry_due = unsaved;
+        self.deferred_start = Some(DeferredStart { input, body, op_ref, reply, prompt, wake, retried: unsaved, work });
+        self.wake_undo_idle_waiters();
     }
 
     /// Wires `RunPort`, workspace admission, `RunStart`, and `TurnTask` for an admitted turn and spawns `session-run`.

@@ -46,15 +46,13 @@ const MIXY_BOT_ID: &str = "mixy";
 /// `DEFAULT_MIXY_NAME` (mixy-name.mjs).
 pub const DEFAULT_MIXY_NAME: &str = "Mixy";
 
-// Private profile marker, independent of upstream's defaultsVersion.
 pub(super) const WORKER_ROSTER_ADOPTED: &str = "personalWorkerRosterAdopted";
 pub(crate) const PERSONAL_WORKERS: [&str; 2] = ["advanced-worker-2", "senior-worker-2"];
 
-// Official builds rewrite enabledAgents against their smaller starter list.
-// Keep only personal opt-ins outside that delta, never a copy of the routes.
+// Official builds can rewrite enabledAgents without the personal roles.
 const WORKER_OPT_INS: &str = "personalWorkerOptIns";
 
-fn opted_in(root: &super::Doc) -> Vec<String> {
+pub(super) fn opted_in(root: &super::Doc) -> Vec<String> {
     let mut ids = id_list(root.get("agent").and_then(|agent| agent.get("enabledAgents")));
     ids.retain(|id| PERSONAL_WORKERS.contains(&id.as_str()));
     ids
@@ -71,31 +69,31 @@ pub(super) fn remember_worker_choices(root: &mut super::Doc) {
     }
 }
 
-fn roster_current(root: &super::Doc) -> bool {
-    root.get(WORKER_ROSTER_ADOPTED) == Some(&Value::Bool(true)) && id_list(root.get(WORKER_OPT_INS)) == opted_in(root)
-}
-
-/// Read opt-ins from the original document. A pre-v1 separation consumes explicit
-/// disabledAgents while converting the full roster to a delta.
-#[allow(clippy::disallowed_methods, reason = "profile files are checked on the durability lane during defaults separation")]
-pub(super) fn adopt_worker_choices(base: &super::Doc, next: &mut super::Doc, data_dir: &Path) -> Result<(), ConfigError> {
-    if roster_current(base) {
-        return Ok(());
-    }
+/// Use the original roster: pre-v1 separation consumes explicit opt-outs while converting it to a delta.
+pub(super) fn adopt_worker_choices(lane: &InLane<DurabilityIo>, base: &super::Doc, next: &mut super::Doc, data_dir: &Path) -> Result<(), ConfigError> {
     let adopted = base.get(WORKER_ROSTER_ADOPTED) == Some(&Value::Bool(true));
     let saved = id_list(base.get(WORKER_OPT_INS));
     let enabled = opted_in(base);
+    if adopted && saved == enabled {
+        return Ok(());
+    }
     let agent = base.get("agent").and_then(Value::as_object);
     let off = agent.map(disabled_ids).unwrap_or_default();
     for id in PERSONAL_WORKERS {
         let dir = data_dir.join("agents").join(id);
-        if off.iter().any(|entry| entry == id) || dir.join(".deleted").try_exists()? {
+        let metadata = |name| match mixdog_statefile::metadata(lane, &dir.join(name)) {
+            Ok(metadata) => Ok(Some(metadata)),
+            Err(error) if matches!(error.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory) => Ok(None),
+            Err(error) => Err(error),
+        };
+        if off.iter().any(|entry| entry == id) || metadata(".deleted")?.is_some() {
             continue;
         }
         let retain = if adopted {
             enabled.is_empty() && saved.iter().any(|entry| entry == id)
         } else {
-            dir.join("AGENT.md").try_exists()? || agent.and_then(|a| a.get("agents")).and_then(|routes| routes.get(id)).is_some_and(is_complete)
+            metadata("AGENT.md")?.is_some_and(|entry| entry.is_file())
+                || agent.and_then(|a| a.get("agents")).and_then(|routes| routes.get(id)).is_some_and(is_complete)
         };
         if retain {
             super::ensure_section(next, "agent");

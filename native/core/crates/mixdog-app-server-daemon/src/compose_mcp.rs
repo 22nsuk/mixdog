@@ -343,16 +343,6 @@ impl mixdog_mcp::mcp_service::SessionToasts for LateSessionToasts {
     }
 }
 
-/// `getQuotaAutoResume()` for the providers status reader (wp-ai-admin-4 `QuotaAutoResumeSetting`): the closure the sessions and the
-/// resume timer read (`quota_lane::auto_resume_enabled` over the config), so the whole core has one switch.
-pub struct QuotaSwitch(pub Arc<dyn Fn() -> bool + Send + Sync>);
-
-impl mixdog_core_domains::domains::ai_admin::provider_status::QuotaAutoResumeSetting for QuotaSwitch {
-    fn enabled(&self) -> bool {
-        (self.0)()
-    }
-}
-
 use mixdog_js::truthy;
 
 /// The ids `requires` can name that `builtinFeatureActive` decides from the config.
@@ -461,14 +451,14 @@ impl SessionSetupCallers {
         if let Some(home) = agent_id_of_home_session(id) {
             return if home == MIXY_AGENT_ID { CallerScope::Human } else { CallerScope::Agent { agent_id: home, unattended: false } };
         }
-        if self.heartbeat.is_marked(id) {
-            return CallerScope::Agent { agent_id: MIXY_AGENT_ID.to_owned(), unattended: false };
+        if let Some(agent_id) = self.heartbeat.agent_of(id) {
+            return CallerScope::Agent { agent_id, unattended: false };
         }
         let Some(header) = header.filter(|_| !id.is_empty()) else { return CallerScope::Headless };
         let text = |key: &str| header.get(key).filter(|v| truthy(v)).map(mixdog_js::value_to_string).unwrap_or_default();
         let source_type = text("sourceType").to_lowercase();
         let owner = text("ownerSessionId");
-        let headless = text("owner").trim().to_lowercase() == "agent"
+        let headless = mixdog_store::agent_mode::is_agent_owner(&header)
             || !text("parentSessionId").is_empty()
             || (!owner.is_empty() && owner != id)
             || !matches!(source_type.as_str(), "" | "lead" | "cli");
@@ -571,6 +561,8 @@ pub struct SetupSeams {
     /// one `SetupService::with_status` each. A domain is served by one reader, so none repeats a
     /// domain `mcp_services` registers itself.
     pub other_status: Vec<Arc<dyn StatusReader>>,
+    /// The instructions service, for Mixy's instructions in `read_definition`/`save_definition` (built after this one).
+    pub instructions: Arc<dyn DomainService>,
 }
 
 pub struct McpInputs {
@@ -708,7 +700,7 @@ pub fn mcp_services(inputs: McpInputs) -> McpComposed {
         .with_actions(Arc::new(HookRuleSetup::new(hook_rules_path(env, data_dir), tokens.maintenance_io, inputs.hooks.clone(), inputs.hook_observer.clone())))
         .with_actions(automation.clone())
         .with_status(automation)
-        .with_actions(Arc::new(DefinitionSetup::new(agents.clone(), callers.clone(), workflow.clone(), skills.clone())))
+        .with_actions(Arc::new(DefinitionSetup::new(agents.clone(), callers.clone(), workflow.clone(), skills.clone(), inputs.setup.instructions.clone())))
         .with_status(Arc::new(ServiceStatus::new(mcp.clone(), skills.clone(), plugins.clone(), inputs.hooks.clone())));
     let callers_out: Arc<dyn SetupCallers> = callers;
     for owner in &inputs.setup.other_actions {
@@ -1023,7 +1015,7 @@ mod tests {
             mixdog_core_config::tool_modules::External {
                 embedding_info: Value::Null,
                 onnx_supported: false,
-                git_available: false,
+                git_available: Some(false),
                 local_provider: Value::Null,
                 installation_command_error: None,
                 effort_judge: mixdog_core_config::tool_modules::EffortJudgeState {
@@ -1213,6 +1205,7 @@ mod tests {
                 automation: quiet,
                 other_actions: Vec::new(),
                 other_status: Vec::new(),
+                instructions: Arc::new(mixdog_core_api::mock::MockDomain::serving(&[])),
             },
         });
         Composed { composed, extensions, dir, data, feeds }

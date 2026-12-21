@@ -180,9 +180,9 @@ test('the request log tab lists requests with every column', async (context) => 
     ['Time', 'Session', 'Model', 'Tokens', 'Cost', 'Time taken', 'Status'].map((label) => t(label))
   );
   assert.equal(
-    document.querySelector('.stats-ranges [aria-pressed="true"]').textContent,
+    document.querySelector(`.stats-ranges [role="combobox"][aria-label="${t('Period')}"]`).textContent,
     t('Last 24 hours'),
-    'the shared period chips, on the same default'
+    'the shared period dropdown, on the same default'
   );
   assert.equal(bodyRows().length, 50);
   assertRowsSpanTheHeader();
@@ -451,6 +451,7 @@ test('quality is opt-in, connection scoped and never restored on opening', async
   await act(async () => tab('Quality').click());
   const quality = () => document.querySelector('.usage-quality');
   assert.equal(signals.length, 1);
+  assert.ok(quality().textContent.startsWith(t('Local')));
   assert.match(quality().textContent, /25\.0%/);
   assert.match(quality().textContent, /1 \/ 4/);
   assert.match(quality().textContent, /7 \/ 10/);
@@ -483,6 +484,27 @@ test('quality is opt-in, connection scoped and never restored on opening', async
   assert.equal(signals.length, 2);
 });
 
+test('quality opens after a ledger failure and does not start a ledger read on a new host', async (context) => {
+  const { render } = harness(context);
+  const ledgerReads = [];
+  const direct = {
+    invokeCapability: async ({ capability }) => {
+      ledgerReads.push(capability);
+      throw Error('ledger offline');
+    },
+    readUsageQuality: async () => ({ sessions: 0, unavailable: 0 }),
+  };
+  const props = { surface: 'stats', open: true, onClose() {}, api: direct };
+  await render(props);
+  assert.ok(document.querySelector('.stats-error'));
+  await act(async () => tab('Quality').click());
+  assert.equal(document.querySelector('.stats-error'), null);
+  assert.ok(document.querySelector('.usage-quality').textContent.includes(t('No results')));
+  await render({ ...props, api: { ...direct, connection: { kind: 'ssh' } } });
+  assert.deepEqual(ledgerReads, ['getUsageStats']);
+  assert.equal(document.querySelector('[role="dialog"]').getAttribute('aria-busy'), 'false');
+});
+
 test('quality does not show stale results, raw errors or a misleading zero after a host failure', async (context) => {
   const { render } = harness(context);
   window.localStorage.clear();
@@ -504,6 +526,7 @@ test('quality does not show stale results, raw errors or a misleading zero after
     ...props,
     api: {
       ...api,
+      connection: { kind: 'ssh' },
       readUsageQuality: async () => {
         throw Error('private');
       },
@@ -511,6 +534,7 @@ test('quality does not show stale results, raw errors or a misleading zero after
   });
   await act(async () => release({ sessions: 0, unavailable: 0 }));
   const body = document.querySelector('.usage-quality');
+  assert.ok(body.textContent.startsWith(t('Remote')));
   assert.ok(body.textContent.includes(t("Couldn't load usage.")));
   assert.doesNotMatch(body.textContent, /private|0%/);
 });

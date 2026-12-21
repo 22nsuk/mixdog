@@ -424,7 +424,6 @@ fn titleize_display_name(value: &str) -> String {
     js_words(&spaced).map(title_token).collect::<Vec<_>>().join(" ")
 }
 
-/// Stable role IDs can outlive their display names. Unknown IDs use each surface's existing title casing.
 pub(crate) fn known_agent_name(text: &str) -> Option<&'static str> {
     match collapse_underscore_space(&js_to_lowercase(text)).as_str() {
         "maintainer" => Some("Maintainer"),
@@ -440,9 +439,6 @@ pub(crate) fn known_agent_name(text: &str) -> Option<&'static str> {
 /// An agent's name as shown (`heavy-worker` is `Heavy Worker`).
 pub fn display_agent_name(value: &str) -> String {
     let text = js_trim(value);
-    if text.is_empty() {
-        return String::new();
-    }
     known_agent_name(text).map_or_else(|| titleize_display_name(text), str::to_owned)
 }
 

@@ -51,6 +51,8 @@ pub use contact_ids::ContactIds;
 pub use greetings::{AgentGreetings, GreetAgent, GreetingDeps, agent_greeting_kickoff};
 pub use home_api::{AgentHomeService, AgentHomeSessions, AgentMemoryHost, DepError, HOME_METHODS, HomeDeps, MemoryRuntime};
 pub use lead::LeadAppearance;
+pub use lead::PERSONA_FILE;
+pub use lead::lead_text_revision;
 pub use lead_service::DesktopLeadStatus;
 pub use lead_service::LEAD_METHODS;
 pub use lead_service::LeadService;
@@ -376,6 +378,19 @@ impl AgentDefinitions {
         Ok(json!({ "id": id, "deleted": true, "revertedToBuiltIn": reverted }))
     }
 
+    /// `resetAgentDefinition(agentId)`: removes a shipped role's user override directory so its
+    /// shipped definition applies again, without archiving or writing `.deleted`.
+    pub async fn reset(&self, agent_id: &str) -> Result<Value, AgentsError> {
+        let writes = self.writes()?;
+        let turn = lifecycle(&self.folders.data, &agent_editor_id(agent_id)).await;
+        let wanted = agent_id.to_owned();
+        let plan = self.job(move |folders, lane| edit::plan_reset(folders, lane, &wanted)).await?.map_err(AgentsError::Refused)?;
+        let id = plan.id.clone();
+        let (removed, _turn) = self.write_job(&writes, turn, move |_, _| edit::reset_files(&plan)).await?;
+        removed.map_err(AgentsError::Refused)?;
+        writes.effects.agents_changed().await;
+        self.get(&id).await
+    }
     /// `restoreAgentDefinition(agentId)`: an archived agent back as it was.
     pub async fn restore(&self, agent_id: &str) -> Result<Value, AgentsError> {
         let writes = self.writes()?;
@@ -640,6 +655,13 @@ impl AgentDefinitions {
                 .await?;
             report
         };
+        if !split.failed && !split.busy {
+            let (data, shipped) = (data.clone(), self.folders.shipped.clone());
+            let (mixy_body, _) = self.write_job(&writes, None, move |_, lane| store_migration::migrate_mixy_agent_body(lane, &data, &shipped)).await?;
+            if mixy_body.migrated {
+                writes.effects.agents_changed().await;
+            }
+        }
         Ok((kinds, split))
     }
 

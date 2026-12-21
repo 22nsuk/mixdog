@@ -43,7 +43,7 @@ Suggested starting rosters for new profiles:
 - Swarm (`swarm`): Worker, Reviewer, Heavy Worker, Advisor, Writer, Front
   Worker.
 
-Maintainer and Web Search are on in every mode. The default suggestion follows
+Suggest Maintainer and Web Search for every mode. The default suggestion follows
 the Lead provider's plan (`plan` in `status providers`): no subscription or a
 free tier (Anthropic `none`; OpenAI `free`, `none`; Google `free-tier`) Solo;
 Anthropic `pro`, OpenAI `plus`, Google `standard-tier`, `legacy-tier` Focused;

@@ -161,10 +161,15 @@ const HARNESS = `
       state = { ...state, liveItem: { ...state.liveItem, text } };
       for (const listener of listeners) listener();
     },
-    // The reader's hand on the trackpad nudges the view up a pixel in the first frame the content has grown in from now.
-    nudgeOnGrowth() { nudgeArmed = true; },
+    // The reader's hand on the trackpad nudges the view up a pixel in the first frame the content has grown in from now;
+    // \`then\` ([action, arg]) runs right after the nudge, in that frame.
+    nudgeOnGrowth(then) {
+      nudgeArmed = true;
+      nudgeThen = then ?? null;
+    },
   };
   let nudgeArmed = false;
+  let nudgeThen = null;
   /** Frames until the view has stood still for a while, fonts loaded and laid out. */
   const settle = async () => {
     await document.fonts.ready;
@@ -203,6 +208,7 @@ const HARNESS = `
     async play(plan, count) {
       const out = [];
       nudgeArmed = false;
+      nudgeThen = null;
       let painted = sample();
       const probe = document.createElement('div');
       probe.style.cssText = 'position:fixed;left:-20px;top:0;width:1px;height:1px';
@@ -219,6 +225,7 @@ const HARNESS = `
           nudgeArmed = false;
           now.nudged = true;
           actions.wheelUp(1);
+          if (nudgeThen) actions[nudgeThen[0]](nudgeThen[1]);
         }
         const act = plan[frame];
         if (act) actions[act[0]](act[1]);
@@ -340,7 +347,10 @@ const streaming = {
   busy: true,
   liveItem: { kind: 'assistant', id: 'r1', text: replyText, at: 1_100, streaming: true },
 };
-const settled = { items: [...history, prompt, { kind: 'assistant', id: 'r1', text: replyText, at: 1_100 }], busy: false };
+const settled = {
+  items: [...history, prompt, { kind: 'assistant', id: 'r1', text: replyText, at: 1_100 }],
+  busy: false,
+};
 
 /** A page following a streaming reply, at rest at the end. */
 async function followingStream(t, session = 's1') {
@@ -420,7 +430,12 @@ test('a session opened, a send and the jump control land at the end at once', as
   // A send: the prompt row comes into view at once.
   const sent = await play(
     page,
-    { 0: ['step', { items: [...settled.items, { kind: 'user', id: 'u2', text: 'And one more thing', at: 2_000 }], busy: true }] },
+    {
+      0: [
+        'step',
+        { items: [...settled.items, { kind: 'user', id: 'u2', text: 'And one more thing', at: 2_000 }], busy: true },
+      ],
+    },
     8
   );
   assert.ok(sent.at(-1).end > sent[0].end, 'the send grew the transcript');
@@ -491,7 +506,10 @@ const GESTURE_WINDOW_MS = 250;
  *  of the first growth after the wheel, and stays there. */
 function assertLandedAtOnce(frames, { wheel, label }) {
   const growth = frames.findIndex((frame, at) => at > wheel + 1 && frame.end > frames[at - 1].end);
-  assert.ok(growth > wheel + 1 && frames.at(-1).end > frames[wheel].end + 20, `${label}: the content grew after the wheel`);
+  assert.ok(
+    growth > wheel + 1 && frames.at(-1).end > frames[wheel].end + 20,
+    `${label}: the content grew after the wheel`
+  );
   assert.ok(frames[wheel + 1].top < frames[wheel].top, `${label}: the wheel moved the view up`);
   assert.ok(
     frames.every((frame) => frame.following),
@@ -521,9 +539,9 @@ for (const [label, plan] of [
   ['a block', { 0: ['wheelUp', 1], 2: ['grow', 120] }],
   // The nudge, then a block grows the reply twice in the gesture's window.
   ['a block twice', { 0: ['wheelUp', 1], 2: ['grow', 120], 6: ['grow', 120] }],
-  // A list item streams in, the nudge comes in the frame its line opens, and a second item streams in while the
-  // gesture's window still runs.
-  ['streamed Markdown twice', { 0: ['say', nextItem], 1: ['nudgeOnGrowth'], 4: ['say', `${nextItem}- Checked.\n`] }],
+  // A list item streams in, the nudge comes in the frame its line opens, and a second item streams in from that frame,
+  // while the gesture's window still runs.
+  ['streamed Markdown twice', { 0: ['say', nextItem], 1: ['nudgeOnGrowth', ['say', `${nextItem}- Checked.\n`]] }],
 ]) {
   test(`a one-pixel trackpad nudge up at the end as ${label} grows the reply its last: follow holds and the view lands on the end once the gesture is over`, async (t) => {
     const { page, errors } = await followingStream(t);
@@ -560,7 +578,9 @@ for (const [label, plan, wheel] of [
       try {
         assertLandedAtOnce(frames, { wheel, label: `${px}px` });
       } catch (error) {
-        t.diagnostic(`${px}px: ${JSON.stringify(frames.map((frame) => [Math.round(frame.at - frames[0].at), frame.top, frame.end]))}`);
+        t.diagnostic(
+          `${px}px: ${JSON.stringify(frames.map((frame) => [Math.round(frame.at - frames[0].at), frame.top, frame.end]))}`
+        );
         throw error;
       }
     }
@@ -571,7 +591,10 @@ for (const [label, plan, wheel] of [
 test('a streaming reply removed from the rows leaves no observer watching its content', async (t) => {
   const { page, errors } = await followingStream(t);
   assert.ok(await page.evaluate(() => window.fixture.noteStreamingContent()), 'the streaming row is shown');
-  assert.ok((await page.evaluate(() => window.fixture.noted())).watchers >= 1, 'its content is watched while it streams');
+  assert.ok(
+    (await page.evaluate(() => window.fixture.noted())).watchers >= 1,
+    'its content is watched while it streams'
+  );
   await play(page, { 0: ['step', { items: [...history, prompt], busy: false }] }, 12);
   assert.deepEqual(await page.evaluate(() => window.fixture.noted()), { connected: false, watchers: 0 });
   assert.deepEqual(errors, []);

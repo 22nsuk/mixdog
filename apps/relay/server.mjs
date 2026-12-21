@@ -571,7 +571,10 @@ function attachDesktop(relay, deviceId, socket) {
     const superseded = Boolean(previous.socket && previous.socket.readyState === previous.socket.OPEN);
     if (previous.socket) {
       try {
-        previous.socket.close(4000, 'superseded');
+        // A half-open leg would hold its queued phone uploads until ws's close
+        // timeout; destroying it settles their send callbacks now.
+        if (previous.socket.bufferedAmount > 0) previous.socket.terminate();
+        else previous.socket.close(4000, 'superseded');
       } catch {
         /* already gone */
       }
@@ -929,6 +932,10 @@ if (invokedDirectly) {
     process.env.RENDERER_RELEASES_DIR || (rendererDir ? join(dirname(resolve(rendererDir)), 'renderer-releases') : '');
   const tlsCert = process.env.TLS_CERT || '';
   const tlsKey = process.env.TLS_KEY || '';
+  // An end-to-end test of the relay process shortens the offline window (as the Rust relay reads it: a whole number of ms above
+  // zero, else the default); unset in production.
+  const graceText = process.env.MIXDOG_RELAY_TEST_OFFLINE_GRACE_MS ?? '';
+  const graceMs = /^\+?\d+$/.test(graceText) ? Number(graceText) : 0;
   startRelay({
     port,
     dataDir,
@@ -939,6 +946,7 @@ if (invokedDirectly) {
     feedbackEnv: process.env,
     nativePushEnv: process.env,
     turnEnv: process.env,
+    offlineGraceMs: graceMs > 0 && Number.isSafeInteger(graceMs) ? graceMs : undefined,
   })
     .then((relay) => {
       const scheme = tlsCert && tlsKey ? 'https' : 'http';

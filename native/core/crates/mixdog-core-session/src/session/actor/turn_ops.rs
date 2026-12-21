@@ -7,6 +7,7 @@ use super::*;
 type FireReply = oneshot::Sender<Result<super::super::quota_resume_scheduler::FireOutcome, String>>;
 
 use super::super::quota_lane::failure_text as error_text;
+use mixdog_core_goal::quota_settlement::{RETRY_CONTINUE_INSTRUCTION, RetryPrompt};
 
 #[derive(PartialEq, Eq)]
 pub(super) enum RouteSwitchCompaction {
@@ -27,6 +28,9 @@ const COMPACTION_RUNNING: &str = "compact skipped: compaction in progress";
 
 /// What a given-up idle clear's compaction is aborted with when the next compaction starts.
 const CLEAR_SUPERSEDED: &str = "auto-clear given up: another compaction started";
+
+/// What an idle clear's compaction still running past its wait is aborted with as the turn it held back starts.
+const CLEAR_GIVEN_UP: &str = "auto-clear given up: the turn started";
 
 /// A manual compaction's answer to its actor. A session closed, deleted or shut down under the compaction has no actor
 /// left to take it: the compaction's result (Node returns it after the close) goes straight to the request waiting for it.
@@ -75,6 +79,11 @@ pub(super) struct SideAsks {
 }
 
 impl SideAsks {
+    /// A question, the user's or a background one, still waits for its answer.
+    pub(super) fn in_flight(&self) -> bool {
+        self.user > 0 || self.background.is_some()
+    }
+
     /// A turn starts: advances generation, clears cached state, and takes any pending background waiters so the actor
     /// immediately replies empty to them. Returns `(cancel_side, stale_waiters)`.
     pub(super) fn turn_starts(&mut self) -> (bool, Vec<(Option<OpId>, Waiter)>) {
@@ -162,7 +171,7 @@ impl SessionActor {
                     StartHold::Held if matches!(req.ctx.caller, Caller::Connection(_)) => Err(mixdog_core_base::support::failed("session", HOLD_REFUSAL)),
                     StartHold::Closed(drain_reason) => Err(CoreError::ServerShuttingDown { drain_reason }),
                     _ => {
-                        self.retry_failed(req.op.clone(), tx, params.turn_key);
+                        self.retry_failed(req.op.clone(), tx, params.turn_key, matches!(req.ctx.caller, Caller::Connection(_)));
                         return Ok(());
                     }
                 }
@@ -205,8 +214,9 @@ impl SessionActor {
         let generation = self.side_asks.generation;
         if background {
             // The session's one side run is the user's question: it is not ended for a guess. A turn under way has
-            // moved on from the conversation the guess is of, and a failed or interrupted turn skips suggestions.
-            if self.side_asks.user > 0 || self.turn_busy() || self.side_asks.last_turn_completed == Some(false) {
+            // moved on from the conversation the guess is of, a failed or interrupted turn skips suggestions, and so does an
+            // approval still waiting on the person, whose answer comes before any next message.
+            if self.side_asks.user > 0 || self.turn_busy() || self.side_asks.last_turn_completed == Some(false) || self.book.open_requests().next().is_some() {
                 self.effect_done(Effect::Reply { op: req.op, tx: Some(tx), value: json!({ "text": "" }) });
                 return Ok(());
             }
@@ -282,6 +292,7 @@ impl SessionActor {
     /// The compaction's number once it starts; `None` when it is refused (its answer is given). `requested`: a user's own
     /// compaction, told when it changed nothing.
     pub(super) fn compact_start(&mut self, op: Option<OpId>, tx: Waiter, options: Option<Value>, requested: bool) -> Option<u64> {
+        self.disarm_idle_prep();
         if self.pending_undo_blocking() {
             self.replied(op, tx, Err(undo_pending()));
             return None;
@@ -400,7 +411,7 @@ impl SessionActor {
         use super::super::idle_auto_clear::idle_window_elapsed;
         use super::super::idle_auto_clear::session_activity_timestamp;
         let header = &self.acked.header;
-        if header.get("owner").is_some_and(|owner| mixdog_js::js_trim(&mixdog_js::value_to_string(owner)).eq_ignore_ascii_case("agent")) {
+        if mixdog_store::agent_mode::is_agent_owner(header) {
             return None;
         }
         let options = input.options.as_ref();
@@ -433,6 +444,79 @@ impl SessionActor {
         idle_window_elapsed(&config, activity, now).then_some((config, activity, now))
     }
 
+    /// The auto-clear settings an idle summary is prepared under: a Lead or chat thread with auto-clear on. A worker's
+    /// thread never gets one: it is rarely resumed and is reaped.
+    fn idle_prep_config(&self) -> Option<super::super::idle_auto_clear::IdleConfig> {
+        let header = &self.acked.header;
+        if super::super::close::is_worker(header) || self.deleting || self.tombstoned || self.cell.closed.load(SeqCst) {
+            return None;
+        }
+        let route = self.deps.compaction.route_config(header);
+        route.auto_clear.as_ref().and_then(super::super::idle_auto_clear::idle_config_of).filter(|config| config.enabled)
+    }
+
+    /// A turn settled: shortly before the cache of the thread's last request expires, its summary is written in the
+    /// background on that still-warm cache and held, never applied while the thread sits idle; the auto-clear at the next
+    /// send swaps it in. Each arm and each turn start replaces the one before.
+    pub(super) fn arm_idle_prep(&mut self) {
+        self.disarm_idle_prep();
+        if self.idle_prep_config().is_none() {
+            return;
+        }
+        let Some(at) = self.deps.compaction.idle_prep_at(&self.id, &self.acked.header) else { return };
+        let delay = Duration::from_millis((at - self.deps.clock.now_ms() as f64).max(0.0) as u64);
+        let (jobs, generation, due) = (self.jobs_tx.clone(), self.idle_prep.load(SeqCst), self.deps.clock.sleep(delay));
+        self.idle_prep_timer = Some(super::IdlePrepTask(tokio::spawn(async move {
+            due.await;
+            let _ = jobs.send(JobDone::IdlePrepDue(generation));
+        })));
+        self.idle_prep_armed = true;
+    }
+
+    /// A turn starts, the history is rewound or compacted (or the thread is armed anew): the idle summary's timer, a meter
+    /// read under way and a host task not yet at its fork start nothing. A closed or unloaded thread drops the task.
+    pub(super) fn disarm_idle_prep(&mut self) {
+        self.idle_prep.fetch_add(1, SeqCst);
+        self.idle_prep_timer = None;
+        self.idle_prep_armed = false;
+    }
+
+    fn idle_prep_blocked(&self, generation: u64) -> bool {
+        generation != self.idle_prep.load(SeqCst) || self.turn_held() || self.compacting() || self.idle_clearing
+    }
+
+    /// The idle summary's time came: the context meter decides whether the context is worth one (`minContextPercent` of the
+    /// trigger, as the auto-clear decides).
+    pub(super) fn idle_prep_due(&mut self, generation: u64) {
+        // A stale wake must not detach the timer a later arm holds.
+        if generation != self.idle_prep.load(SeqCst) {
+            return;
+        }
+        self.idle_prep_timer = None;
+        if self.idle_prep_blocked(generation) {
+            return;
+        }
+        let Some(config) = self.idle_prep_config() else { return };
+        let (jobs, gauge, thread) = (self.jobs_tx.clone(), self.deps.context_status.clone(), self.id.clone());
+        tokio::spawn(async move {
+            use super::super::idle_auto_clear::{context_status_of, idle_prep_worth};
+            let status = gauge.context_status(Some(thread), None).await.unwrap_or(Value::Null);
+            let _ = jobs.send(JobDone::IdlePrepChecked(generation, idle_prep_worth(&config, &context_status_of(&status))));
+        });
+    }
+
+    /// Still idle and worth it: the host starts the summary, tracked so a turn start stops it, and asking right before its
+    /// fork whether a turn began meanwhile; nothing of the transcript changes.
+    pub(super) fn idle_prep_checked(&mut self, generation: u64, worth: bool) {
+        if !worth || self.idle_prep_blocked(generation) {
+            return;
+        }
+        let (compaction, thread, live) = (self.deps.compaction.clone(), self.id.clone(), self.idle_prep.clone());
+        self.idle_prep_timer = Some(super::IdlePrepTask(tokio::spawn(async move {
+            compaction.prepare_idle(&thread, &move || live.load(SeqCst) == generation).await;
+        })));
+    }
+
     /// The start waiting in `deferred_start` is checked against the context meter (`idleAutoClearDue`): a context below the
     /// minimum share of the compaction trigger is not worth a clear. No turn starts until the answer.
     pub(super) fn check_idle_clear(&mut self, gate: (super::super::idle_auto_clear::IdleConfig, f64, f64)) {
@@ -461,8 +545,8 @@ impl SessionActor {
         self.after_compaction = Some(AfterCompaction { waiting: Vec::new(), goal_active: false });
         self.idle_clear_compaction = self.compact_start(None, tx, Some(json!({ "requireReduction": true })), false);
         let jobs = self.jobs_tx.clone();
-        // `compactWithinTimeout`: the wait is bounded, not the compaction. One that outlasts it keeps running; its result is
-        // applied only if no turn has begun by then (`compaction_rows`), and the turn does not wait for it.
+        // `compactWithinTimeout`: the wait is bounded, not the compaction. One that outlasts it is aborted as the turn goes on
+        // (`idle_clear_ended`), and the turn does not wait for it.
         tokio::spawn(async move {
             let bound = Duration::from_millis(super::super::idle_auto_clear::AUTO_CLEAR_COMPACT_TIMEOUT_MS);
             let skipped = match mixdog_rt::time::timeout(bound, rx).await {
@@ -479,12 +563,13 @@ impl SessionActor {
     /// transcript notice), and the turn that waited goes on once what was asked meanwhile ran.
     pub(super) fn idle_clear_ended(&mut self, skipped: Option<String>) {
         self.idle_cleared = true;
-        // Still running, its wait gave up: it holds nothing back from here, though a Stop, a close or a delete still reaches it.
+        // Still running, its wait gave up: the turn takes over, so the compaction is aborted rather than left to commit beside it.
         if let Some(id) = self.idle_clear_compaction.take() {
+            self.cell.abort_compaction(&mixdog_agent::cancel::Abort { message: CLEAR_GIVEN_UP.into(), reason: mixdog_agent::interrupt::AbortReason::Unnamed });
             self.given_up.push(id);
         }
-        // `performAutoClear`'s `finally`: the wait that blocked the turn ended (the compaction did, or the wait gave up and a
-        // slow compaction runs on), and the command's status ends with it.
+        // `performAutoClear`'s `finally`: the wait that blocked the turn ended (the compaction did, or the wait gave up and the
+        // slow compaction was aborted), and the command's status ends with it.
         self.end_command_status();
         if let Some(reason) = skipped {
             tracing::warn!(session = self.id.as_str(), reason = %reason, "auto-clear skipped");
@@ -567,8 +652,8 @@ impl SessionActor {
             return;
         }
         let retries = std::mem::take(&mut self.settling_retries);
-        for (op, tx, key) in retries {
-            self.retry_failed(op, tx, key);
+        for (op, tx, key, by_user) in retries {
+            self.retry_failed(op, tx, key, by_user);
         }
     }
 
@@ -576,7 +661,7 @@ impl SessionActor {
     pub(super) fn refuse_settling_retries(&mut self) -> bool {
         let retries = std::mem::take(&mut self.settling_retries);
         let refused = !retries.is_empty();
-        for (op, tx, _) in retries {
+        for (op, tx, _, _) in retries {
             self.replied(op, tx, Ok(Value::Bool(false)));
         }
         refused
@@ -591,16 +676,17 @@ impl SessionActor {
         mixdog_core_goal::quota_settlement::latest_quota_failure(&self.failed_turn_items()).is_some()
     }
 
-    fn retry_failed(&mut self, op: Option<OpId>, tx: Waiter, key: String) {
+    /// `by_user`: a person asked for the retry from a connection.
+    fn retry_failed(&mut self, op: Option<OpId>, tx: Waiter, key: String, by_user: bool) {
         if key.is_empty()
             || self.retry_blocked_hard()
             || self.retry_claim == format!("{}\0{key}", self.id.as_str())
-            || self.settling_retries.iter().any(|(_, _, pending_key)| pending_key == &key)
+            || self.settling_retries.iter().any(|(_, _, pending_key, _)| pending_key == &key)
         {
             return self.replied(op, tx, Ok(Value::Bool(false)));
         }
         if self.retry_settling() {
-            self.settling_retries.push((op, tx, key));
+            self.settling_retries.push((op, tx, key, by_user));
             return;
         }
         if super::super::quota_lane::latest_failed_turn_key(&self.failed_turn_items()) != key {
@@ -609,16 +695,17 @@ impl SessionActor {
         let (check, jobs) = (self.resume_check(), self.jobs_tx.clone());
         tokio::spawn(async move {
             let basis = check.retry_basis().await;
-            let _ = jobs.send(JobDone::RetryChecked { op, tx, key, retained: basis.retained, provenance: basis.provenance });
+            let _ = jobs.send(JobDone::RetryChecked { op, tx, key, retained: basis.retained, provenance: basis.provenance, by_user });
         });
     }
 
     /// `retryFailedTurn(key)`'s entry: the retained failed message resent as stored (already on
-    /// screen), else the prompt the failed turn replays.
+    /// screen), else the prompt the failed turn replays. `by_user`: a person asked for it from a connection.
     fn retry_turn(
         retained: Option<super::super::quota_lane::Retained>,
-        prompt: Option<String>,
+        prompt: Option<RetryPrompt>,
         provenance: Option<Value>,
+        by_user: bool,
     ) -> Result<Option<super::super::quota_lane::RetryTurn>, CoreError> {
         if let Some(retained) = retained {
             let prior = retained.prior();
@@ -633,18 +720,24 @@ impl SessionActor {
             };
             return Ok(Some(super::super::quota_lane::RetryTurn {
                 input: TurnInput { prompt, options: Some(options) },
-                hidden: true,
+                continuation: retained.continuation,
                 provenance,
                 prior: Some(prior),
+                by_user,
             }));
         }
         Ok(prompt.map(|prompt| {
-            let options = mixdog_protocol::thread::SubmitOptions { display_text: Some(prompt.clone()), retry_failed_turn: Some(true), ..Default::default() };
+            let (prompt, display_text, continuation) = match prompt {
+                RetryPrompt::Replay(text) => (text.clone(), Some(text), false),
+                RetryPrompt::Continue => (RETRY_CONTINUE_INSTRUCTION.to_owned(), None, true),
+            };
+            let options = mixdog_protocol::thread::SubmitOptions { display_text, retry_failed_turn: Some(true), ..Default::default() };
             super::super::quota_lane::RetryTurn {
                 input: TurnInput { prompt: PromptContent::Text(prompt), options: Some(options) },
-                hidden: false,
+                continuation,
                 provenance,
                 prior: None,
+                by_user,
             }
         }))
     }
@@ -658,12 +751,17 @@ impl SessionActor {
             self.cell.gate_holds.fetch_add(1, SeqCst);
             return;
         }
-        self.retry_hidden = retry.hidden;
+        let mut body = self.deps.transcript.user_message(&retry.input, 0);
+        if retry.continuation {
+            body["meta"]["synthetic"] = Value::Bool(true);
+            body["meta"]["transcript"]["retryContinuation"] = Value::Bool(true);
+        }
+        let by = if retry.by_user { super::super::quota_lane::RETRIED_BY_USER } else { super::super::quota_lane::RETRIED_BY_RUNTIME };
+        body["meta"]["transcript"][super::super::quota_lane::RETRIED_BY] = json!(by);
+        self.retry_hidden = retry.prior.is_some() && !retry.continuation;
         self.retry_provenance = Some(retry.provenance);
         self.retry_prior = retry.prior;
-        // A retry is no new acceptance: a hidden one runs the visible message again and shows no row, a visible one is a
-        // fresh text prompt; neither records a missing original, and neither was typed for this turn.
-        self.start_run(retry.input, 0, None, None, None, false);
+        self.start_prompt(retry.input, body, None, None, None);
     }
 
     /// The rest of `retryFailedTurn`: the claim, then either the retry turn starts at once (and
@@ -675,6 +773,7 @@ impl SessionActor {
         key: String,
         retained: Option<super::super::quota_lane::Retained>,
         provenance: Option<Value>,
+        by_user: bool,
     ) {
         let items = self.failed_turn_items();
         let goal_id = self.deps.quota.goals.suspended(self.id.as_str(), &key);
@@ -688,13 +787,13 @@ impl SessionActor {
             return self.replied(op, tx, Ok(Value::Bool(false)));
         }
         let generation = self.deps.quota.goals.entry_generation(self.id.as_str());
-        let retry = match Self::retry_turn(retained, prompt, provenance) {
+        let retry = match Self::retry_turn(retained, prompt, provenance, by_user) {
             Ok(retry) => retry,
             Err(error) => return self.replied(op, tx, Err(error)),
         };
         self.retry_claim = claim;
         if !goal_id.is_empty() {
-            return self.resume_goal(op, tx, key, goal_id, generation, retry);
+            return self.resume_goal(op, tx, key, goal_id, generation, retry, by_user);
         }
         if let Some(retry) = retry {
             self.begin_retry(retry);
@@ -842,7 +941,7 @@ impl SessionActor {
             FireStep::Retry { turn_key } => (turn_key, String::new()),
         };
         let prompt = mixdog_core_goal::quota_settlement::failed_turn_retry_prompt(&self.failed_turn_items(), &turn_key);
-        let retry = match Self::retry_turn(retained, prompt, provenance) {
+        let retry = match Self::retry_turn(retained, prompt, provenance, false) {
             Ok(retry) => retry,
             Err(error) => return drop(tx.send(Err(error_text(&error)))),
         };
@@ -857,7 +956,7 @@ impl SessionActor {
         // `resumeGoal(...).then((accepted) => (accepted ? 'fired' : 'rejected'))`; its failure is
         // the rejection the fire raises.
         let (answer_tx, answer) = oneshot::channel();
-        self.resume_goal(None, answer_tx, turn_key, goal_id, Some(generation), retry);
+        self.resume_goal(None, answer_tx, turn_key, goal_id, Some(generation), retry, false);
         tokio::spawn(async move {
             let outcome = match answer.await {
                 Ok(Ok(Reply::Value(Value::Bool(true)))) => Ok(FireOutcome::Fired),
@@ -872,6 +971,7 @@ impl SessionActor {
     /// `resumeGoal`: the Goal runtime revives the suspended Goal through the lane's admission;
     /// the retry is let through only while the failed turn is still the latest, unsuperseded
     /// and its queued resume (by generation) is the one answered.
+    #[allow(clippy::too_many_arguments, reason = "the resume as its two callers hold it")]
     fn resume_goal(
         &mut self,
         op: Option<OpId>,
@@ -880,6 +980,7 @@ impl SessionActor {
         goal_id: String,
         generation: Option<u64>,
         retry: Option<super::super::quota_lane::RetryTurn>,
+        by_user: bool,
     ) {
         let token = Arc::new(super::super::quota_lane::ResumeToken::default());
         let (settlement, goals, cell, id) = (self.quota.settlement.clone(), self.deps.quota.goals.clone(), self.cell.clone(), self.id.as_str().to_owned());
@@ -915,14 +1016,14 @@ impl SessionActor {
         let jobs = self.jobs_tx.clone();
         tokio::spawn(async move {
             let result = goals.resume(&id, &goal_id, admission).await;
-            let _ = jobs.send(JobDone::Resumed(Box::new(ResumeDone { op, tx, key, goal_id, generation, token, result })));
+            let _ = jobs.send(JobDone::Resumed(Box::new(ResumeDone { op, tx, key, goal_id, generation, token, result, by_user })));
         });
     }
 
     /// The Goal resume answered: a revived Goal finishes the resume and lets its retry (or the
     /// Goal's own continuation) run; a refusal frees the claim; a failure shows its notice.
     pub(super) fn resumed(&mut self, done: ResumeDone) {
-        let ResumeDone { op, tx, key, goal_id, generation, token, result } = done;
+        let ResumeDone { op, tx, key, goal_id, generation, token, result, by_user } = done;
         let admitted = token.admitted.lock().unwrap_or_else(|p| p.into_inner()).take();
         let (accepted, answer, release) = match &result {
             Ok(goal) => (goal.as_ref().is_some_and(|goal| mixdog_core_goal::goal::js::string(goal, "status") == "active") && admitted.is_some(), Ok(()), true),
@@ -947,7 +1048,11 @@ impl SessionActor {
             self.quota_pending = None;
             match admitted.filter(|_| accepted) {
                 Some(Some(retry)) => self.begin_retry(retry),
-                Some(None) => self.schedule_goal_continuation(),
+                Some(None) => {
+                    // A person's Retry with no retry turn of its own: the Goal's continuation carries on the work they asked for.
+                    self.goal_retried_by_user = by_user;
+                    self.schedule_goal_continuation();
+                }
                 None => self.start_next_queued(),
             }
         }
@@ -1029,6 +1134,7 @@ impl SessionActor {
         snapshot: Vec<mixdog_core_api::ids::ItemId>,
         compaction: super::super::run::Compaction,
         header: Option<super::super::turn_ops::CompactionHeader>,
+        cancel: Option<mixdog_agent::cancel::Cancel>,
         tx: oneshot::Sender<Result<super::super::turn_ops::CompactionCommit, CoreError>>,
     ) {
         use super::super::turn_ops::CompactionCommit;
@@ -1045,7 +1151,7 @@ impl SessionActor {
         let (jobs, begun) = (self.jobs_tx.clone(), self.runs_begun);
         tokio::spawn(async move {
             let rows = context.read().await;
-            let _ = jobs.send(JobDone::CompactionRows(Box::new(CommitRows { snapshot, compaction, header, begun, rows, tx })));
+            let _ = jobs.send(JobDone::CompactionRows(Box::new(CommitRows { snapshot, compaction, header, cancel, begun, rows, tx })));
         });
     }
 
@@ -1056,13 +1162,15 @@ impl SessionActor {
 
     pub(super) fn compaction_rows(&mut self, done: CommitRows) {
         use super::super::turn_ops::CompactionCommit;
-        let CommitRows { snapshot, mut compaction, header, begun, rows, tx } = done;
+        let CommitRows { snapshot, mut compaction, header, cancel, begun, rows, tx } = done;
         let rows = match rows {
             Ok(rows) => rows,
             Err(error) => return drop(tx.send(Err(error))),
         };
         let extends = rows.len() >= snapshot.len() && rows.iter().zip(&snapshot).all(|((iid, _), planned)| iid == planned);
-        if self.compaction_blocked() || self.runs_begun != begun || !extends {
+        // An aborted compaction's result never lands: a given-up clear's summary that finished after the turn took over included.
+        let aborted = cancel.as_ref().is_some_and(mixdog_agent::cancel::Cancel::is_aborted);
+        if aborted || self.compaction_blocked() || self.runs_begun != begun || !extends {
             return drop(tx.send(Ok(CompactionCommit::Moved)));
         }
         let appended: Vec<_> = rows.into_iter().skip(snapshot.len()).collect();

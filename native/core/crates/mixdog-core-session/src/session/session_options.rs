@@ -94,7 +94,6 @@ pub fn model_tool_allowlist(profile: ToolProfile) -> Option<&'static [&'static s
     }
 }
 
-/// `resolveDeferredSelectMode(session) === 'readonly'`.
 pub fn readonly_tool_spec(spec: Option<&Value>) -> bool {
     match spec {
         Some(Value::String(spec)) => spec == "readonly",
@@ -106,30 +105,23 @@ pub fn readonly_tool_spec(spec: Option<&Value>) -> bool {
     }
 }
 
-/// Switching modes can leave the original tool spec frozen on an existing conversation.
 pub fn readonly_session(header: &Header) -> bool {
     header.get("toolMode").and_then(Value::as_str).is_some_and(|mode| super::thread_settings::normalize_tool_mode(mode) == "readonly")
         || readonly_tool_spec(header.get("toolSpec"))
 }
 
-/// The caller and profile gates shared by the agent list and workflow switch notices.
-/// A switch evaluates its new workflow's denials separately from the old surface.
-pub fn permits_agent_guidance(header: &Header) -> bool {
-    let agent = |entry: &Value| entry.as_str().is_some_and(|name| name.eq_ignore_ascii_case("agent"));
-    !readonly_session(header)
-        && header_profile_allowlist(header).is_none_or(|names| names.contains(&"agent"))
-        && header.get("schemaAllowedTools").and_then(Value::as_array).is_none_or(|names| names.iter().any(agent))
-        && !header.get("callerDisallowedTools").and_then(Value::as_array).is_some_and(|names| names.iter().any(agent))
-}
-
-/// A stored list can outlive access to the tool. Only request actions the active session can perform.
+/// A stored list can outlive access to the tool. Both catalogs can supply it on demand.
 pub fn has_todo_tool(header: &Header) -> bool {
-    let names_todo = |item: &Value| item.as_str().or_else(|| item.get("name").and_then(Value::as_str)) == Some("todo");
-    let lists_todo = |key: &str| header.get(key).and_then(Value::as_array).is_some_and(|items| items.iter().any(names_todo));
-    lists_todo("tools")
+    let lists_todo = |key: &str| {
+        header.get(key).and_then(Value::as_array).is_some_and(|items| {
+            items.iter().any(|item| item.as_str().or_else(|| item.get("name").and_then(Value::as_str)).is_some_and(|name| name.eq_ignore_ascii_case("todo")))
+        })
+    };
+    ["tools", "deferredToolCatalog", "deferredLateToolCatalog"].into_iter().any(lists_todo)
         && !readonly_session(header)
-        && !lists_todo("disallowedTools")
+        && header.get("deferredSurfaceMode").and_then(Value::as_str) != Some("readonly")
         && header_profile_allowlist(header).is_none_or(|names| names.contains(&"todo"))
+        && mixdog_tools::policy::surface::SessionSurface::from_header(header, Vec::new()).refusal_for_call("todo", None, &Value::Null).is_none()
 }
 
 /// The allowlist of the profile a thread was started under (`toolProfile` on its header), which fences the
@@ -309,26 +301,6 @@ mod tests {
     }
 
     #[test]
-    fn a_stored_todo_or_frozen_tool_definition_does_not_grant_access() {
-        let mut header = Header::new();
-        header.insert("todo".into(), json!({"phases":[]}));
-        assert!(!has_todo_tool(&header));
-        header.insert("tools".into(), json!([{"name":"todo"}]));
-        assert!(has_todo_tool(&header));
-        for (key, value) in [
-            ("toolMode", json!("readonly")),
-            ("toolSpec", json!(["tools:readonly"])),
-            ("disallowedTools", json!(["todo"])),
-            ("toolProfile", json!("headless")),
-            ("toolProfile", json!("heartbeat")),
-        ] {
-            header.insert(key.into(), value);
-            assert!(!has_todo_tool(&header), "{key}");
-            header.shift_remove(key);
-        }
-    }
-
-    #[test]
     fn a_headless_session_is_fenced_to_its_tools_as_nodes_header_makes_it() {
         let mut header = Header::new();
         write_header(&headless(), &mut header);
@@ -386,6 +358,28 @@ mod tests {
         write_lead_record(&mut header, 1, 1);
         assert_eq!(header["schemaAllowedTools"], json!(HEADLESS_MODEL_TOOL_NAMES));
         assert_eq!(header["sourceType"], "exec");
+    }
+
+    #[test]
+    fn a_stored_todo_or_frozen_tool_definition_does_not_grant_access() {
+        let mut header = Header::new();
+        header.insert("todo".into(), json!({"phases":[]}));
+        assert!(!has_todo_tool(&header));
+        header.insert("tools".into(), json!([{"name":"todo"}]));
+        assert!(has_todo_tool(&header));
+        for (key, value) in [
+            ("toolMode", json!(" Readonly ")),
+            ("toolSpec", json!(["tools:readonly"])),
+            ("disallowedTools", json!(["todo"])),
+            ("schemaAllowedTools", json!(["read"])),
+            ("workflowOverlay", json!({"deniedTools":["todo"]})),
+            ("toolProfile", json!("headless")),
+            ("toolProfile", json!("heartbeat")),
+        ] {
+            header.insert(key.into(), value);
+            assert!(!has_todo_tool(&header), "{key}");
+            header.shift_remove(key);
+        }
     }
 
     #[test]

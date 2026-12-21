@@ -381,7 +381,6 @@ pub async fn compose<R: Send + 'static>(
 #[allow(clippy::disallowed_methods, clippy::disallowed_types, reason = "test setup builds a real repository")]
 mod tests {
     mod shipped_personal_guidance;
-
     use std::process::Command;
 
     use mixdog_agent::env::Clock;

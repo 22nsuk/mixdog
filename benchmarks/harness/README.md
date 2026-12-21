@@ -84,9 +84,9 @@ node --import tsx benchmarks/harness/measure-notices.mjs <mixdogd>
 node --import tsx --test benchmarks/harness/recovery.test.mjs apps/desktop/src/shared/usage-quality.test.mjs
 ```
 
-From `native/core`, run `cargo test --locked -p mixdog-ai --features test-support --test it context_notices_count -- --nocapture`
-to inspect the Anthropic request bodies offline. The four requests use a fixed history
-with two fresh notices, including a synthetic post-compaction notice. The direct Opus 4.8
+From `native/core`, run `cargo test --locked -p mixdog-ai --features test-support --test it context_notices_count`
+to check the Anthropic request bodies offline. The four requests use a fixed history
+with two fresh notices, including a synthetic post-compaction notice. The direct Sonnet 5.5
 codec sends 1, 1, 2, 2 copies (two fresh, four historical). Each system reminder clears at
 the next user message. Sonnet 4.6 and a custom endpoint send 1, 0, 1, 0. Real compaction can
 discard earlier history. These counts describe serialized text only. The CLI reports cache

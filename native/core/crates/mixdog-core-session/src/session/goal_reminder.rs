@@ -294,7 +294,8 @@ mod tests {
         let now = 1_000_000 + 15 * 60_000;
         let header = object(json!({
             "pendingGoalReminder": { "revision": 1, "reason": "compaction" },
-            "tools": [{"name":"todo"}], "todoCheck": { "promptsSinceTodo": 3 }
+            "tools": [{"name":"todo"}],
+            "todoCheck": { "promptsSinceTodo": 3 }
         }));
         let (reminder, _) = snapshot(&header, None, &todo, now);
         let content = reminder.expect("compaction snapshot").content;

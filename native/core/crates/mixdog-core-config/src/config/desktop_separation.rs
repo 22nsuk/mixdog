@@ -138,12 +138,11 @@ impl Shared {
             if let Some(at) = stamp {
                 super::stamp_notifications_in(&mut next, at);
             }
-            if preimage.is_empty() {
-                next.entry(DEFAULTS_VERSION_KEY).or_insert(Value::from(DEFAULTS_VERSION_INT));
+            if preimage.is_empty() && !next.contains_key(DEFAULTS_VERSION_KEY) {
+                next.insert(DEFAULTS_VERSION_KEY.into(), Value::from(DEFAULTS_VERSION_INT));
             }
-            // Adopt during the first desktop write, after any required backup.
             if !super::separation::needs_separation(&preimage) {
-                super::agent_routes::adopt_worker_choices(&preimage, &mut next, data_dir)?;
+                super::agent_routes::adopt_worker_choices(lane, &preimage, &mut next, data_dir)?;
             }
             let next = canonical::canonicalize(next);
             super::require_allow_all_actions_confirmation(super::allow_all_actions_enabled(&preimage), &next, false)?;

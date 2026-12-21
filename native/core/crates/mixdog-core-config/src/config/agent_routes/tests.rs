@@ -55,13 +55,28 @@ async fn routes(dir: &tempfile::TempDir, agent: Value, split: bool) -> AgentRout
     let (config, _) = Config::open(path, Arc::new(MockStatePublisher::default()), lanes).await.unwrap();
     AgentRoutes::new(config, dir.path())
 }
+
+#[tokio::test]
+async fn importing_a_worker_before_first_boot_keeps_other_starters_off() {
+    let dir = tempfile::tempdir().unwrap();
+    let folder = dir.path().join("agents/advanced-worker-2");
+    std::fs::create_dir_all(&folder).unwrap();
+    std::fs::write(folder.join("AGENT.md"), "my role").unwrap();
+    let config = super::super::separation::tests::open(dir.path()).await;
+    boot(&config).await;
+    assert_eq!(config.agent()["enabledAgents"], json!(["advanced-worker-2"]));
+}
+
 #[tokio::test]
 async fn worker_opt_ins_survive_an_official_roster_save_without_reviving_disabled_or_archived_roles() {
     let [advanced, senior] = PERSONAL_WORKERS;
     let models = json!({advanced: {"provider":"p","model":"a","account":"pinned","effort":"high","fallbacks":[route("other")]}, senior:route("s")});
     for scenario in ["enabled", "turned-off", "archived", "explicit-off", "old-off"] {
         let dir = tempfile::tempdir().unwrap();
-        let old = json!({"defaultsVersion":3,"personalWorkerRosterAdopted":true,"agent":{"agents":models,"enabledAgents":if scenario == "old-off" {json!([])} else {json!([advanced, "reviewer"])}}});
+        let old = json!({
+            "defaultsVersion":3, "personalWorkerRosterAdopted":true,
+            "agent":{"agents":models,"enabledAgents":if scenario == "old-off" {json!([])} else {json!([advanced, "reviewer"])}}
+        });
         let first = routes_of(&dir, old).await;
         boot(&first.config).await;
         if scenario == "turned-off" {
@@ -129,13 +144,11 @@ async fn personal_workers_preserve_the_defaults_backup_and_pre_delta_opt_outs() 
         let original = json!({"defaultsVersion":version, "agent":{"agents":models,"disabledAgents":[senior]}, "desktop":{"zoomFactor":1}});
         let routes = routes_of(&dir, original.clone()).await;
         let raw = std::fs::read(&file).unwrap();
-        let config = &routes.config;
-        boot(config).await;
+        boot(&routes.config).await;
         let stamp = if version == 3 { "001" } else { "000" };
         let backup = dir.path().join(format!("backups/defaults-separation-2024-03-09T16-00-00-{stamp}Z/mixdog-config.json"));
         let bytes = std::fs::read(backup).unwrap();
         if version == 3 {
-            // The desktop pass serializes the document it read.
             assert_eq!(serde_json::from_slice::<Value>(&bytes).unwrap(), original);
         } else {
             assert_eq!(bytes, raw);
@@ -150,15 +163,35 @@ async fn personal_workers_preserve_the_defaults_backup_and_pre_delta_opt_outs() 
 }
 
 #[tokio::test]
+async fn a_failed_desktop_backup_keeps_saved_opt_ins_through_the_rest_of_boot() {
+    let dir = tempfile::tempdir().unwrap();
+    let routes = routes_of(
+        &dir,
+        json!({"defaultsVersion":3,"personalWorkerRosterAdopted":true,"personalWorkerOptIns":["advanced-worker-2"],"desktop":{"zoomFactor":1}}),
+    )
+    .await;
+    let config = &routes.config;
+    config.separate_defaults(1_710_000_000_000).await.unwrap();
+    let blocked = dir.path().join("backups");
+    std::fs::write(&blocked, "not a directory").unwrap();
+    assert!(config.separate_desktop_defaults(1_710_000_000_001).await.is_err());
+    assert!(routes.is_disabled("advanced-worker-2"));
+    config.stamp_notifications(1_710_000_000_000).await.unwrap();
+    std::fs::remove_file(blocked).unwrap();
+    let restarted = super::super::separation::tests::open(dir.path()).await;
+    boot(&restarted).await;
+    assert!(!AgentRoutes::new(restarted, dir.path()).is_disabled("advanced-worker-2"));
+}
+
+#[tokio::test]
 async fn personal_workers_keep_legacy_choices_and_routes_across_restarts() {
     let dir = tempfile::tempdir().unwrap();
-    let advanced = "advanced-worker-2";
-    let senior = "senior-worker-2";
+    let [advanced, senior] = PERSONAL_WORKERS;
     let old_routes = json!({ advanced: route("advanced"), senior: route("senior"), "senior-worker": route("archived") });
     let routes = routes(&dir, json!({ "agents": old_routes, "disabledAgents": [senior], "enabledAgents": ["reviewer"] }), false).await;
     boot(&routes.config).await;
     assert_eq!(routes.config.full()["defaultsVersion"], json!(3));
-    assert_eq!(routes.config.agent()["modules"]["autoEffort"]["enabled"], json!(true));
+    assert!(!mixdog_ai::service::admin_route::config_default_auto_effort(&routes.config.agent()));
     assert!(!routes.is_disabled(advanced));
     assert!(routes.is_disabled(senior));
     assert!(!routes.is_disabled("reviewer"));
@@ -188,17 +221,6 @@ async fn personal_workers_keep_live_custom_definitions_without_reviving_archives
 }
 
 #[tokio::test]
-async fn importing_a_worker_before_first_boot_keeps_other_starters_off() {
-    let dir = tempfile::tempdir().unwrap();
-    let folder = dir.path().join("agents/advanced-worker-2");
-    std::fs::create_dir_all(&folder).unwrap();
-    std::fs::write(folder.join("AGENT.md"), "my role").unwrap();
-    let config = super::super::separation::tests::open(dir.path()).await;
-    boot(&config).await;
-    assert_eq!(config.agent()["enabledAgents"], json!(["advanced-worker-2"]));
-}
-
-#[tokio::test]
 async fn fresh_personal_workers_stay_off_until_enabled() {
     for desktop_writes_first in [false, true] {
         let dir = tempfile::tempdir().unwrap();
@@ -225,7 +247,6 @@ async fn fresh_personal_workers_stay_off_until_enabled() {
         let restarted = super::super::separation::tests::open(dir.path()).await;
         boot(&restarted).await;
         let routes = AgentRoutes::new(restarted, dir.path());
-        assert!(!mixdog_ai::service::admin_route::config_default_auto_effort(&routes.config.agent()));
         assert!(routes.is_disabled("advanced-worker-2"));
         routes.set_disabled("advanced-worker-2", false).await.unwrap();
         assert!(!routes.is_disabled("advanced-worker-2"));

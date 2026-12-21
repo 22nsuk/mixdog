@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { agentActivityGroups, agentRoleLabel, agentRoleKey, islandAgentRows } from './agent-activity-model.ts';
+import { agentActivityGroups, islandAgentRows } from './agent-activity-model.ts';
 
 const LEAD = 'lead-island';
 const lead = {
@@ -47,16 +47,33 @@ test('a reused agent (no released mark) and a reused descendant of a closed agen
   assert.deepEqual(ids([lead, reused]), ['p']);
 });
 
-test('personal workers share display names with tool cards and keep distinct group keys', () => {
-  for (const [role, label] of [
+test('personal workers share display names with tool cards but have distinct island folds', async (t) => {
+  const { installTestDom } = await import('./test-support/test-dom.mjs');
+  const { root, document } = installTestDom(t, { rootId: 'root' });
+  const React = (await import('react')).default;
+  const { AgentGroupList } = await import('./island-agent-list.tsx');
+  const agents = [
+    ['advanced-worker-2', 'Advanced Worker'],
     ['advanced-worker', 'Advanced Worker'],
-    ['senior-worker', 'Senior Worker'],
-  ]) {
-    assert.equal(agentRoleLabel(`${role}-2`), label);
-    assert.equal(agentRoleLabel(role), label);
-    assert.equal(agentRoleKey(`${role}-2`), `${label} 2`);
-    assert.notEqual(agentRoleKey(role), agentRoleKey(`${role}-2`));
-  }
-  assert.equal(agentRoleLabel('custom-worker-2'), 'Custom Worker 2');
-  assert.equal(agentRoleLabel(''), 'Agent');
+    ['senior-worker-2', 'Senior Worker'],
+    ['custom-worker-2', 'Custom Worker 2'],
+  ];
+  const rows = islandAgentRows([lead, ...agents.map(([agent], i) => child(`fold-${i}`, { agent }))], LEAD);
+  await React.act(async () => {
+    root.render(
+      React.createElement(AgentGroupList, {
+        sessionId: LEAD,
+        agents: rows,
+        kindsOpen: false,
+        usage: { agentRowTokens: new Map(), agentRowFloors: new Set() },
+        clock: 0,
+      })
+    );
+  });
+  const folds = [...document.querySelectorAll('.composer-island-agent-fold')];
+  assert.deepEqual(
+    folds.map((fold) => fold.querySelector('.composer-island-agent-fold-name').textContent),
+    agents.map(([, label]) => label)
+  );
+  assert.equal(new Set(folds.map((fold) => fold.dataset.fold)).size, agents.length);
 });

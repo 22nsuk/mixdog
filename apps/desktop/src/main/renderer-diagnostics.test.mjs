@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -10,9 +11,38 @@ import {
   normalizeRendererDiagnostic,
   normalizeRendererFollowReleaseDiagnostic,
   normalizeRendererFollowRearmDiagnostic,
+  normalizeRendererScrollJumpDiagnostic,
   normalizeRendererWhatsNewDiagnostic,
   rendererRecoveryDecision,
 } from './renderer-recovery.ts';
+
+test('a transcript scroll jump is recorded with both places, the list events before it and the rows in view', () => {
+  const place = { scrollTop: 840.4, scrollHeight: 4000, clientHeight: 800, anchorKey: 's1:h4', anchorOffset: 12.6 };
+  const events = Array.from({ length: 14 }, (_, at) => ({ at, kind: 'row-height', key: `s1:h${at}`, a: 40, b: 120 }));
+  const record = normalizeRendererScrollJumpDiagnostic({
+    kind: 'scroll-jump',
+    at: 1_700_000_000_000,
+    session: 's1',
+    delta: -400.2,
+    following: false,
+    before: place,
+    after: { ...place, scrollTop: 1240.4, anchorKey: 's1:h6 <b>' },
+    events,
+    visible: ['s1:h6', 's1:h7'],
+  });
+  assert.equal(record.delta, -400);
+  assert.deepEqual(record.before, {
+    scrollTop: 840,
+    scrollHeight: 4000,
+    clientHeight: 800,
+    anchorKey: 's1:h4',
+    anchorOffset: 13,
+  });
+  assert.equal(record.after.anchorKey, 's1:h6b', 'free text is stripped from keys');
+  assert.equal(record.events.length, 10, 'at most ten events');
+  assert.deepEqual(record.visible, ['s1:h6', 's1:h7']);
+  assert.equal(normalizeRendererScrollJumpDiagnostic({ kind: 'follow-rearm' }), null);
+});
 
 test('a renderer the system ended is reloaded, and one that keeps ending is offered a reload', () => {
   // out of memory, the OS ends the renderer: Electron reports it killed or evicted, not crashed
@@ -159,6 +189,27 @@ test('coalesced diagnostics bursts preserve all lines across rotation and respec
         .some((line) => JSON.parse(line).seq === 15),
       'flush drains the final queued write'
     );
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('writeSync lands queued lines and its own before returning, so a force-killed quit keeps them', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'mixdog-diag-sync-'));
+  const filePath = join(dir, 'nested', 'desktop-diagnostics.jsonl');
+  try {
+    const diagnostics = createDesktopDiagnostics(filePath, { appVersion: '1.1.1', packaged: true });
+    diagnostics.write('window-closed', { seq: 0 });
+    diagnostics.writeSync('will-quit', { seq: 1 });
+    const seqs = () =>
+      readFileSync(filePath, 'utf8')
+        .trim()
+        .split('\n')
+        .map((line) => JSON.parse(line).seq);
+    assert.deepEqual(seqs(), [0, 1], 'nothing awaited: both lines are on disk in order');
+    diagnostics.write('later', { seq: 2 });
+    await diagnostics.flush();
+    assert.deepEqual(seqs(), [0, 1, 2], 'the async queue keeps working after a sync write, without duplicates');
   } finally {
     await rm(dir, { recursive: true, force: true });
   }

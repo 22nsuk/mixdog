@@ -430,27 +430,11 @@ pub(super) fn separate_defaults_in_config(root: &Doc, data_dir: &Path) -> Doc {
         }
     }
     if from < 3.0 && !root.is_empty() {
-        // Prior to v3, Auto effort defaulted to on and the writer stripped `enabled: true`,
-        // so an existing pre-v3 config with no key means Auto on. Materialize it once.
+        // Normalize explicit pre-v3 boolean shorthand; leave an absent key unset (Auto stays off).
         let mut agent = config_object(next.get("agent"));
-        let raw_entry = agent.get("modules").and_then(|modules| modules.get("autoEffort"));
-        let is_bool_shorthand = raw_entry.is_some_and(Value::is_boolean);
-        let explicit = raw_entry.and_then(|entry| match entry {
-            Value::Object(map) => map.get("enabled").and_then(Value::as_bool),
-            Value::Bool(flag) => Some(*flag),
-            _ => None,
-        });
-        match explicit {
-            Some(flag) => {
-                if is_bool_shorthand {
-                    crate::tool_modules::edit::set_module_enabled(&mut agent, "autoEffort", flag);
-                    next.insert("agent".into(), Value::Object(agent));
-                }
-            }
-            None => {
-                crate::tool_modules::edit::set_module_enabled(&mut agent, "autoEffort", true);
-                next.insert("agent".into(), Value::Object(agent));
-            }
+        if let Some(flag) = agent.get("modules").and_then(|modules| modules.get("autoEffort")).and_then(Value::as_bool) {
+            crate::tool_modules::edit::set_module_enabled(&mut agent, "autoEffort", flag);
+            next.insert("agent".into(), Value::Object(agent));
         }
     }
     next
@@ -524,13 +508,13 @@ impl Shared {
             let base = baseline.doc;
             let separating = needs_separation(&base);
             let mut next = if separating { separate_defaults_in_config(&base, data_dir) } else { base.clone() };
-            // Never publish roster changes ahead of the defaults backup. Commit
-            // them alongside the migration so a restart cannot lose explicit opt-outs.
+            // A version-only migration still needs no backup if adoption changed only its private marker.
+            let defaults_changed = separating && !js_deep_equal(&Value::Object(next.clone()), &Value::Object(base.clone()));
             if separating || super::desktop_separation::marked_in(&base) {
-                super::agent_routes::adopt_worker_choices(&base, &mut next, data_dir)?;
+                super::agent_routes::adopt_worker_choices(lane, &base, &mut next, data_dir)?;
             }
             if separating {
-                if !js_deep_equal(&Value::Object(next.clone()), &Value::Object(base.clone())) {
+                if defaults_changed || next.get("agent") != base.get("agent") {
                     backup(lane, &self.path, data_dir, now_ms)?;
                 }
                 next.insert(DEFAULTS_VERSION_KEY.into(), Value::from(DEFAULTS_VERSION_INT));

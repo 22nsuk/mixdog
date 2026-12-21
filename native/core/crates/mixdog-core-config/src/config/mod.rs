@@ -42,6 +42,7 @@ pub(crate) use separation::source_mode;
 mod browser_permissions;
 mod channel_follow;
 mod desktop;
+pub mod harness;
 pub mod hidden_agents;
 mod network_proxy_store;
 mod notifications;
@@ -112,6 +113,8 @@ pub use desktop::computer_backend;
 pub use desktop::desktop_settings;
 pub use desktop::session_auto_delete_checkpoints;
 pub use desktop::session_retention;
+pub use harness::HarnessMeta;
+pub use harness::ModelRuleSpec;
 pub use notifications::PairedClient;
 pub use notifications::unstored_device;
 pub use output_style::OutputStyles;
@@ -1002,13 +1005,17 @@ impl Shared {
             let mut next = baseline.doc;
             let was_enabled = allow_all_actions_enabled(&next);
             let fresh = next.is_empty();
+            let worker_choices = agent_routes::opted_in(&next);
             change(&mut next)?;
             // A file created by this code is born separated: the first write into an empty config stamps the current version.
             if fresh {
                 next.entry(separation::DEFAULTS_VERSION_KEY).or_insert(Value::from(separation::DEFAULTS_VERSION_INT));
                 next.insert(agent_routes::WORKER_ROSTER_ADOPTED.into(), Value::Bool(true));
             }
-            agent_routes::remember_worker_choices(&mut next);
+            // An unrelated save must not discard opt-ins still waiting for a failed separation to retry.
+            if fresh || agent_routes::opted_in(&next) != worker_choices {
+                agent_routes::remember_worker_choices(&mut next);
+            }
             // `writeAll`: a save writes the canonical document, whatever the edit put back.
             let next = canonical::canonicalize(next);
             require_allow_all_actions_confirmation(was_enabled, &next, confirmed)?;

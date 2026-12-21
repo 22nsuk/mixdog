@@ -277,8 +277,7 @@ fn retire_pack_copies(paths: &WorkflowPaths, backup: &mut Backup<'_>, history: &
 /// `ensureStandaloneEnvironment({ rootDir, dataDir })` without the process environment it sets: the data dir is made, then copies
 /// equal to the CURRENT shipped version are retired on every start, and the (larger) historical comparison runs once per stamp
 /// (separation version + history content), the stamp being written to the marker file when no move failed.
-/// Defer matching worker files until the roster is durable. A failed backup or an
-/// interrupted boot must leave the local evidence and the history sweep retryable.
+/// Deferred workers remain as adoption evidence until the roster is durable; the history sweep must remain retryable.
 pub fn retire_seeded_copies(lane: &InLane<MaintenanceIo>, paths: &WorkflowPaths, now: &dyn Fn() -> String, defer_workers: bool) -> Result<bool, String> {
     std::fs::create_dir_all(&paths.data).map_err(|error| error.to_string())?;
     let mut backup = Backup::new(&paths.data, now);

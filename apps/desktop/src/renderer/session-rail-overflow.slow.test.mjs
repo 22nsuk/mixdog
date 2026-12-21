@@ -1476,9 +1476,18 @@ test("an agent row is one line at the panel's narrowest in every language, its t
           const name = row.querySelector('.agent-pool-name');
           const state = row.querySelector(':scope > .agent-activity-status');
           const time = row.querySelector('.agent-settled-meta time');
+          // Whole on the meta's one line between the name and the state, or wrapped under it because the meta is
+          // narrower than the time; anything else is a time cut, or dropped with room to show it.
+          const timeState = () => {
+            const meta = time.parentElement;
+            const room = meta.clientWidth - Number.parseFloat(getComputedStyle(meta).paddingInlineStart);
+            if (box(time).top >= box(meta).bottom) return room < box(time).width - 0.5 ? 'off' : 'dropped with room';
+            const inside = box(time).bottom <= box(meta).bottom + 0.5 && box(time).left >= box(meta).left - 0.5;
+            const between = box(time).right <= box(state).left && box(time).left >= box(name).right;
+            return inside && between && box(time).width > 0 ? 'whole' : 'cut';
+          };
           return {
-            timeVisible:
-              !!time && box(time).width > 0 && box(time).right <= box(state).left && box(time).left >= box(name).right,
+            time: time ? timeState() : 'none',
             title: row.title,
             height: box(row).height,
             nameCut: name.scrollWidth > name.clientWidth + 0.5,
@@ -1497,8 +1506,9 @@ test("an agent row is one line at the panel's narrowest in every language, its t
         const what = `${language} (${state}), row ${index}`;
         if (row.height > 37) found.push(`${what}: ${row.height}px, more than a line`);
         if (row.nameCut) found.push(`${what}: its short name cut`);
-        if (row.timeVisible !== (index === 0 && state !== 'running'))
-          found.push(`${what}: wrong completion time visibility`);
+        const settled = index === 0 && state !== 'running';
+        if (settled ? !['whole', 'off'].includes(row.time) : row.time !== 'none')
+          found.push(`${what}: its completion time ${row.time}`);
         if (!row.stateWhole) found.push(`${what}: its state not whole`);
         if (!row.title.includes('999.9M')) found.push(`${what}: no total in its tooltip: ${JSON.stringify(row.title)}`);
       }

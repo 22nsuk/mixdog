@@ -151,7 +151,6 @@ impl TodoGuards {
         Self { view, hidden_agent, delegated: false, todo_available: true, check: Mutex::new(Check::default()) }
     }
 
-    /// Keep session state across tool-mode changes without asking for unavailable actions.
     pub fn todo_available(mut self, available: bool) -> Self {
         self.todo_available = available;
         self

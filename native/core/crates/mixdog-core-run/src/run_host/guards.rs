@@ -283,7 +283,9 @@ mod tests {
         let sent = json!({ "role": "user", "content": format!("brief\n\n{reminder}"), "meta": { "runtimeUserContext": { "prefix": "", "suffix": format!("\n\n{reminder}") } } });
         assert!(carries_todo_start(&sent));
         assert!(reminder.contains("Skip todo for a focused lookup"));
-        assert!(carries_todo_start(&json!({"meta":{"runtimeUserContext":{"suffix":PREVIOUS_TODO_START}}})));
+        let old =
+            "\n\n<system-reminder>\nApply the Plan rule to this brief now, before your first tool call. Do not mention this reminder.\n</system-reminder>";
+        assert!(carries_todo_start(&json!({"meta":{"runtimeUserContext":{"suffix":old}}})));
         let quoted = json!({ "role": "user", "content": format!("what does this mean: {reminder}") });
         assert!(!carries_todo_start(&quoted), "the user's own words never count");
         let quoted_with_suffix =

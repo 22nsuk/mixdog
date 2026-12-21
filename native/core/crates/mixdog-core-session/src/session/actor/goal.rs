@@ -210,6 +210,7 @@ impl SessionActor {
     /// change (Node decides inside `scheduleGoalContinuation`'s `setImmediate`): the idle clock is left as it is.
     pub(super) fn goal_decision(&mut self, decision: Option<mixdog_core_goal::goal::Continuation>) {
         self.goal_scheduled = false;
+        let retried_by_user = std::mem::take(&mut self.goal_retried_by_user);
         if self.goal_decision_cut_epoch != self.undo_cut_epoch {
             return;
         }
@@ -219,8 +220,11 @@ impl SessionActor {
         if !decision.run || prompt.is_empty() || !self.goal_idle() {
             return;
         }
-        let entry =
+        let mut entry =
             super::super::goal_lane::continuation_entry(decision.prompt.as_deref().unwrap_or_default(), decision.goal.as_ref(), self.deps.clock.now_ms());
+        if retried_by_user {
+            entry[super::super::quota_lane::RETRIED_BY] = json!(super::super::quota_lane::RETRIED_BY_USER);
+        }
         self.enqueue_goal_entry(entry);
         self.start_next_queued();
     }
@@ -308,7 +312,7 @@ impl SessionActor {
         &mut self,
         turn: TurnId,
         request: DrainRequest,
-        reply: oneshot::Sender<Vec<SteerInput>>,
+        reply: producer::SteerTakeReply,
         checked: std::collections::HashMap<String, bool>,
         entries: Vec<(String, Value)>,
     ) {

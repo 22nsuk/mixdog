@@ -42,9 +42,17 @@ on:
         required: false
         type: string
         default: ""
+      # The SHA-256 of the prepared runtime tar, which a prepare job on the project's own runner also keeps on that machine:
+      # a package job there takes the kept copy instead of downloading the artifact only when its bytes have this digest.
+      prepared_runtime_sha256:
+        required: false
+        type: string
+        default: ""
     outputs:
       prepared_runtime_id:
         value: ${{ jobs.prepare.outputs.prepared_runtime_id }}
+      prepared_runtime_sha256:
+        value: ${{ jobs.prepare.outputs.prepared_runtime_sha256 }}
       windows_runtime_receipt_id:
         value: ${{ jobs.prepare.outputs.windows_runtime_receipt_id }}
       assets:
@@ -95,6 +103,7 @@ jobs:
     runs-on: ${{ inputs.runner }}
     outputs:
       prepared_runtime_id: ${{ steps.prepared-runtime-artifact.outputs.artifact-id }}
+      prepared_runtime_sha256: ${{ steps.prepared-runtime-kept.outputs.sha256 }}
       windows_runtime_receipt_id: ${{ steps.windows-runtime-receipt.outputs.artifact-id }}
     timeout-minutes: 45
     permissions:
@@ -273,6 +282,14 @@ jobs:
           done
           exit 1
         working-directory: apps/desktop
+      # Saved where `npm ci` is slowest (74s on macos-15-intel, run 50010271791) and from this job, which ends long before its
+      # package job starts: that job restores it instead of installing. Before prepare:runtime, so the tree is what `npm ci` wrote.
+      - name: Save desktop node_modules
+        if: inputs.runner == 'macos-15-intel' && steps.desktop-node-modules.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: apps/desktop/node_modules
+          key: ${{ steps.desktop-node-modules.outputs.cache-primary-key }}
       # Linux ships mixdog-computer/-graph (and mixdog_main_native.node) built in manylinux_2_28
       # (native tools glibc 2.28; the package floor is 2.31 because of the
       # runtime); graph must come from there, never from the pinned release
@@ -361,6 +378,21 @@ jobs:
       - name: Pack the prepared runtime
         shell: bash
         run: COPYFILE_DISABLE=1 tar -cf - -C apps/desktop .runtime > "$RUNNER_TEMP/prepared-runtime.tar"
+      # The project's own macOS runner also packages this lane (release.yml): it keeps the tar under its digest so `package`
+      # there skips downloading what this machine uploaded. Kept copies older than a day are removed here.
+      - name: Keep the prepared runtime on this runner
+        id: prepared-runtime-kept
+        if: runner.environment == 'self-hosted'
+        shell: bash
+        run: |
+          set -euo pipefail
+          keep="$HOME/.mixdog-ci/prepared-runtime"
+          mkdir -p "$keep"
+          find "$keep" -type f -mtime +1 -delete
+          sha=$(node -e 'const h = require("node:crypto").createHash("sha256"); require("node:fs").createReadStream(process.argv[1]).on("data", (d) => h.update(d)).on("end", () => console.log(h.digest("hex")))' "$RUNNER_TEMP/prepared-runtime.tar")
+          cp "$RUNNER_TEMP/prepared-runtime.tar" "$keep/$sha.tar.partial"
+          mv "$keep/$sha.tar.partial" "$keep/$sha.tar"
+          echo "sha256=$sha" >> "$GITHUB_OUTPUT"
       - name: Upload the prepared runtime
         id: prepared-runtime-artifact
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
@@ -457,7 +489,7 @@ jobs:
           path: ${{ steps.runtime-dependencies.outputs.npm_cache }}
           key: desktop-npm-${{ runner.os }}-${{ runner.arch }}-${{ inputs.arch }}-${{ steps.runtime-dependencies.outputs.npm_key }}
       - name: Install desktop dependencies
-        if: steps.desktop-node-modules.outputs.cache-hit != 'true'
+        if: inputs.platform != 'darwin' && steps.desktop-node-modules.outputs.cache-hit != 'true'
         shell: bash
         run: |
           for attempt in 1 2 3; do
@@ -477,13 +509,41 @@ jobs:
           if [ "${{ inputs.platform }}" = "win32" ]; then
             [[ "$WINDOWS_RECEIPT_ID" =~ ^[0-9]+$ ]]
           fi
+      # The copy is checked after it is taken into this job's own folder, so the bytes unpacked are the bytes that matched.
+      - name: Take the prepared runtime this runner kept
+        id: prepared-runtime-kept
+        if: runner.environment == 'self-hosted' && inputs.prepared_runtime_sha256 != ''
+        shell: bash
+        env:
+          EXPECTED_SHA256: ${{ inputs.prepared_runtime_sha256 }}
+        run: |
+          set -euo pipefail
+          [[ "$EXPECTED_SHA256" =~ ^[0-9a-f]{64}$ ]]
+          kept="$HOME/.mixdog-ci/prepared-runtime/$EXPECTED_SHA256.tar"
+          if [ ! -f "$kept" ]; then
+            echo "taken=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          taken="$RUNNER_TEMP/prepared-runtime/prepared-runtime.tar"
+          mkdir -p "$(dirname "$taken")"
+          cp "$kept" "$taken"
+          actual=$(node -e 'const h = require("node:crypto").createHash("sha256"); require("node:fs").createReadStream(process.argv[1]).on("data", (d) => h.update(d)).on("end", () => console.log(h.digest("hex")))' "$taken")
+          if [ "$actual" != "$EXPECTED_SHA256" ]; then
+            echo "::warning title=Kept prepared runtime refused::$kept has digest $actual, not $EXPECTED_SHA256; downloading the artifact."
+            rm -f "$taken"
+            echo "taken=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          echo "taken=true" >> "$GITHUB_OUTPUT"
       - name: Download the prepared runtime
+        if: steps.prepared-runtime-kept.outputs.taken != 'true'
         uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
           artifact-ids: ${{ inputs.prepared_runtime_id }}
           digest-mismatch: error
           path: ${{ runner.temp }}/prepared-runtime
       - name: Unpack the prepared runtime
+        if: inputs.platform != 'darwin'
         shell: bash
         run: |
           rm -rf apps/desktop/.runtime
@@ -507,6 +567,7 @@ jobs:
       # second install of the whole root tree. The helper it starts every child through is built once per run
       # (mixdogd-build.yml, artifact treerun-<target>).
       - name: Put the desktop install's ws where the core smoke runner resolves it
+        if: inputs.platform != 'darwin'
         shell: bash
         run: |
           mkdir -p node_modules
@@ -553,7 +614,46 @@ jobs:
       # against that manifest. A package takes neither the bundles nor the other platforms' mixdogd: the job that uploads
       # the bundles checks them against the manifest and against every mixdogd of the run (release.yml
       # server-bundle-assets), and publish waits for it.
+      # On the project's own Mac, the mixdogd and mixdog-askpass that machine built for this run (mixdogd-build.yml keeps its
+      # build folder there) are taken instead of downloaded, only when the copies in this job's folder have the digests of
+      # the run's programs (server-cores-build.yml, artifact mixdogd-digests); otherwise the artifact is downloaded.
+      - name: Download the digests of the run's mixdogd programs
+        if: runner.environment == 'self-hosted' && runner.os == 'macOS'
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: mixdogd-digests
+          digest-mismatch: error
+          path: ${{ runner.temp }}/mixdogd-digests
+      - name: Take the mixdogd this machine built
+        id: mixdogd-kept
+        if: runner.environment == 'self-hosted' && runner.os == 'macOS'
+        shell: bash
+        env:
+          TARGET: ${{ steps.helper.outputs.target }}
+        run: |
+          set -euo pipefail
+          kept="${MIXDOG_BUILD_ROOT:-$HOME}/mixdog-release-build/target-$TARGET/$TARGET/release"
+          staged="native/core/target/$TARGET/release"
+          mkdir -p "$staged"
+          for program in mixdogd mixdog-askpass; do
+            expected=$(awk -v file="$TARGET/release/$program" '$2 == file { print $1 }' "$RUNNER_TEMP/mixdogd-digests/mixdogd.sha256")
+            actual=""
+            if [ -f "$kept/$program" ]; then
+              cp "$kept/$program" "$staged/$program"
+              actual=$(shasum -a 256 "$staged/$program" | awk '{ print $1 }')
+            fi
+            if [[ ! "$expected" =~ ^[0-9a-f]{64}$ ]] || [ "$actual" != "$expected" ]; then
+              echo "::notice title=Kept mixdogd not taken::$kept/$program does not have the digest of this run's $program; downloading the artifact."
+              rm -f "$staged/mixdogd" "$staged/mixdog-askpass"
+              echo "taken=false" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+          done
+          chmod +x "$staged/mixdogd" "$staged/mixdog-askpass"
+          echo "staged $TARGET from $kept"
+          echo "taken=true" >> "$GITHUB_OUTPUT"
       - uses: ./.github/actions/stage-mixdogd
+        if: steps.mixdogd-kept.outputs.taken != 'true'
         with:
           target: ${{ steps.helper.outputs.target }}
       - name: Download the server manifest
@@ -562,8 +662,39 @@ jobs:
           name: server-cores-manifest
           path: server-cores-in
       - name: Stage the cores (the app's own and the manifest of the server cores)
+        if: inputs.platform != 'darwin'
         shell: bash
         run: node apps/desktop/scripts/stage-core.mjs --platform=${{ inputs.platform }} --arch=${{ inputs.arch }} --server-manifest=server-cores-in
+      # macOS overlaps `npm ci` (apps/desktop/node_modules) with unpacking `.runtime` and `stage-core.mjs` (apps/desktop/.runtime).
+      - name: Install dependencies and stage macOS runtime
+        id: mac-inputs
+        if: inputs.platform == 'darwin'
+        shell: bash
+        env:
+          DESKTOP_NODE_MODULES_HIT: ${{ steps.desktop-node-modules.outputs.cache-hit }}
+        run: |
+          set -uo pipefail
+          npm_pid=""
+          if [ "$DESKTOP_NODE_MODULES_HIT" != "true" ]; then
+            (
+              cd apps/desktop || exit 1
+              for attempt in 1 2 3; do
+                npm ci --prefer-offline --no-audit --no-fund && exit 0
+                echo "npm ci failed (attempt ${attempt}/3)" >&2
+                sleep $((attempt * 10))
+              done
+              exit 1
+            ) &
+            npm_pid=$!
+          fi
+          stage_status=0
+          { rm -rf apps/desktop/.runtime \
+            && tar -xf - -C apps/desktop < "$RUNNER_TEMP/prepared-runtime/prepared-runtime.tar" \
+            && node apps/desktop/scripts/stage-core.mjs --platform=darwin --arch=${{ inputs.arch }} --server-manifest=server-cores-in; } || stage_status=$?
+          npm_status=0
+          if [ -n "$npm_pid" ]; then wait "$npm_pid" || npm_status=$?; fi
+          test "$npm_status" -eq 0 && test "$stage_status" -eq 0 || exit 1
+          mkdir -p node_modules && cp -r apps/desktop/node_modules/ws node_modules/ws
       - name: Select the fresh unpacked package output
         id: package-output
         shell: bash
@@ -707,6 +838,7 @@ jobs:
           XZ_DEFAULTS: ${{ inputs.platform == 'linux' && '-T0' || '' }}
         run: |
           set -euo pipefail
+          builder_args=(--${{ inputs.target }} --${{ inputs.arch }} --publish never)
           signed=false
           if [ "${{ inputs.platform }}" = darwin ]; then
             # Sign and notarize only with the complete credential set: a signed
@@ -733,6 +865,10 @@ jobs:
               export CSC_KEY_PASSWORD="$MAC_CERTIFICATE_PASSWORD"
               export APPLE_API_KEY="$key_path"
               signed=true
+              # Keep ZIP compression stable so the updater can reuse blocks from older releases.
+              if [ "${{ inputs.arch }}" = x64 ]; then
+                builder_args+=(--config.dmg.format=ULFO)
+              fi
             elif [ "$present" -eq 0 ]; then
               echo "::warning title=Unsigned macOS package::Developer ID signing secrets are not configured; packaging an unsigned app."
               export CSC_IDENTITY_AUTO_DISCOVERY=false
@@ -743,7 +879,7 @@ jobs:
           fi
           unset MAC_CERTIFICATE_P12_BASE64 MAC_CERTIFICATE_PASSWORD APPLE_API_KEY_P8
           echo "signed=$signed" >> "$GITHUB_OUTPUT"
-          npx --no-install electron-builder --${{ inputs.target }} --${{ inputs.arch }} --publish never
+          npx --no-install electron-builder "${builder_args[@]}"
       - name: Clean up macOS signing material and keychain search list
         if: always() && inputs.platform == 'darwin'
         shell: bash
@@ -824,6 +960,9 @@ jobs:
           # look it up on Apple's CloudKit service again (exit 68 on a dropped connection). Gatekeeper's assessment
           # below reads the stapled ticket offline, so a missing or invalid one still fails here.
           spctl --assess --type execute --verbose=4 "$app"
+          if [ "${{ inputs.arch }}" = x64 ]; then
+            hdiutil verify dist/mixdog-desktop-mac-x64.dmg
+          fi
       - name: Verify Linux package payloads (native-tool hashes, glibc floor <= 2.31)
         if: inputs.platform == 'linux'
         shell: bash

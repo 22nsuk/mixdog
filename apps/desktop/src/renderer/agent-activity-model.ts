@@ -314,7 +314,7 @@ export function agentRoleLabel(value: unknown): string {
   return knownAgentName(role) ?? agentRoleKey(role);
 }
 
-// Keep the original group and fold keys even when two roles share a display name.
+// Existing folds keep their keys even when two roles share a display name.
 export function agentRoleKey(value: unknown): string {
   const role = String(value || '').trim();
   if (!role) return 'Agent';

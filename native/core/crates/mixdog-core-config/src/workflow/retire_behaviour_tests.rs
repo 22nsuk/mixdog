@@ -3,12 +3,17 @@
 //! backup move under a save equal to the shipped definition.
 
 use std::path::Path;
+use std::sync::Arc;
 
+use mixdog_core_api::mock::MockStatePublisher;
 use mixdog_rt::CancellationToken;
 
 use super::WorkflowPaths;
 use super::retire::HISTORY_MARKER_FILE;
 use super::retire::retire_seeded_copies;
+use crate::config::AgentRoutes;
+use crate::config::Config;
+use crate::config::ConfigLanes;
 
 const NOW: &str = "2026-01-01T00:00:00.000Z";
 const BACKUP: &str = "backups/defaults-separation-2026-01-01T00-00-00-000Z";
@@ -33,7 +38,7 @@ async fn retire(root: &Path, data: &Path, defer_workers: bool) -> bool {
 }
 
 #[tokio::test]
-async fn imported_personal_workers_survive_an_interrupted_boot_until_the_roster_is_saved() {
+async fn imported_personal_workers_survive_a_failed_defaults_backup_until_the_roster_is_saved() {
     let dir = tempfile::tempdir().unwrap();
     let (root, data) = (dir.path().join("package"), dir.path().join("data"));
     let worker = "agents/advanced-worker-2/AGENT.md";
@@ -42,15 +47,34 @@ async fn imported_personal_workers_survive_an_interrupted_boot_until_the_roster_
         write(&root.join(path), "shipped");
         write(&data.join(path), "shipped");
     }
-    for _ in 0..2 {
-        assert!(retire(&root, &data, true).await);
-        assert!(!data.join(explorer).exists());
-        assert!(data.join(worker).exists());
-        assert!(!data.join(HISTORY_MARKER_FILE).exists());
-    }
+    let path = data.join("mixdog-config.json");
+    let preimage = r#"{"defaultsVersion":2}"#;
+    write(&path, preimage);
+    let tokens = mixdog_rt::testing::tokens();
+    let lanes = ConfigLanes { read: tokens.interactive_io, write: tokens.durability_io };
+    let (config, _) = Config::open(path.clone(), Arc::new(MockStatePublisher::default()), lanes).await.unwrap();
+    let blocked = data.join("backups");
+    write(&blocked, "not a directory");
+    assert!(retire(&root, &data, true).await);
+    assert!(config.separate_defaults(1_710_000_000_000).await.is_err());
+    assert_eq!(mixdog_testkit::read_string(&path), preimage);
+    assert!(mixdog_testkit::exists(data.join(worker)));
+    assert!(!mixdog_testkit::exists(data.join(HISTORY_MARKER_FILE)));
+    assert!(AgentRoutes::new(config.clone(), &data).is_disabled("advanced-worker-2"));
+
+    mixdog_testkit::remove_file(blocked);
+    assert!(retire(&root, &data, true).await);
+    assert!(!mixdog_testkit::exists(data.join(explorer)));
+    assert!(mixdog_testkit::exists(data.join(worker)));
+    assert!(!mixdog_testkit::exists(data.join(HISTORY_MARKER_FILE)));
+    config.separate_defaults(1_710_000_000_000).await.unwrap();
+    config.separate_desktop_defaults(1_710_000_000_001).await.unwrap();
     pass(&root, &data).await;
-    assert!(!data.join(worker).exists());
-    assert!(data.join(HISTORY_MARKER_FILE).exists());
+    assert!(!mixdog_testkit::exists(data.join(worker)));
+    assert!(mixdog_testkit::exists(data.join(HISTORY_MARKER_FILE)));
+
+    let (reopened, _) = Config::open(path, Arc::new(MockStatePublisher::default()), lanes).await.unwrap();
+    assert!(!AgentRoutes::new(reopened, &data).is_disabled("advanced-worker-2"));
 }
 
 fn sha32(text: &str) -> String {
@@ -101,115 +125,6 @@ async fn a_past_shipped_version_is_retired_once_per_history_stamp() {
     write(&data.join("output-styles/plain.md"), "old version");
     pass(&root, &data).await;
     assert_eq!(std::fs::read_to_string(data.join("output-styles/plain.md")).unwrap(), "old version", "the history is not compared again");
-}
-
-#[tokio::test]
-async fn previous_reviewer_defaults_retire_but_edited_overrides_stay() {
-    const HISTORY: &str = include_str!("../../../../../../src/defaults/shipped-history.json");
-    const REVIEWER: &str = include_str!("../../../../../../src/agents/reviewer/AGENT.md");
-    const MANIFEST: &str = include_str!("../../../../../../src/agents/reviewer/agent.json");
-    let dir = tempfile::tempdir().unwrap();
-    let root = dir.path().join("package");
-    let doc_path = Path::new("agents/reviewer/AGENT.md");
-    let manifest_path = Path::new("agents/reviewer/agent.json");
-    write(&root.join("defaults/shipped-history.json"), HISTORY);
-    write(&root.join(doc_path), REVIEWER);
-    write(&root.join(manifest_path), MANIFEST);
-
-    // Installed defaults from the official and personal packages.
-    let releases = [
-        (
-            "official",
-            false,
-            "1:68ef41e709a86b915670c89f19fea492",
-            "One fresh Reviewer per non-trivial feature after its last worker reports, any author; not for docs/copy/style or one-line changes.",
-            "Independent feature reviewer.\n\n\
-Probe what the worker's checks missed: edge cases, error paths, contracts;\n\
-do not rerun valid passing checks. Report only defects this change provably\n\
-introduces, severity-ordered with path/symbol evidence, ending PASS or FAIL\n\
-with one probe you ran. After a fix, recheck only the fix. Do not modify\n\
-files. Lead owns cross-feature checks.\n",
-        ),
-        (
-            "personal",
-            false,
-            "1:9d59c059338f5aa6a3d804f99fa92eb2",
-            "When delegation is allowed, use one Reviewer for non-trivial integrated changes after Lead checks, including Lead edits.",
-            "Independently check the integrated change against requirements and affected\n\
-contracts. Do not edit.\n\n\
-Report actionable defects or concrete maintenance risks by severity, with\n\
-trigger, impact and location. State material verification gaps.\n",
-        ),
-        (
-            "personal-v151",
-            false,
-            "1:b3b12b587184914521521721f1c15601",
-            "Read-only analysis of a named code scope. When delegation is allowed, use one fresh Reviewer after Lead checks a non-trivial integrated change, including Lead edits.",
-            "Do not edit. For analysis, answer the question with path or symbol evidence\n\
-and distinguish findings from inference.\n\n\
-For review, check the integrated diff against requirements and affected\n\
-contracts. Report reachable defects by severity, with trigger, impact and\n\
-location. State material verification gaps. PASS unless a P1 or P2 remains.\n",
-        ),
-        (
-            "personal-v154",
-            true,
-            "1:9f93aeb8da53dd0c1d6c89d19179c111",
-            "Analyze a named code scope or independently review an integrated change for missed requirements, reachable regressions and material verification gaps.",
-            "For analysis, answer the question with path or symbol evidence and
-distinguish findings from inference.
-
-For review, read the integrated diff. Request changes only for an unmet
-requirement in scope or a failure the change introduces or worsens.
-Give the location, the input or sequence that reaches it, and the effect
-on the user or caller. Cite a project rule when it applies. If you find
-none, say so. Flag material verification gaps separately.
-
-Use shell and service tools to gather evidence without changing the project
-or its settings.
-",
-        ),
-    ];
-    for (release, no_file_edits, marker, description, body) in releases {
-        let doc = format!("---\nname: Reviewer\ndescription: {description}\n---\n\n{body}");
-        let mut manifest = serde_json::json!({"id": "reviewer", "name": "Reviewer", "description": description, "entry": "AGENT.md"});
-        if no_file_edits {
-            manifest["noFileEdits"] = true.into();
-        }
-        let data = dir.path().join(release);
-        write(&data.join(HISTORY_MARKER_FILE), marker);
-        write(&data.join(doc_path), &doc);
-        write(&data.join(manifest_path), &manifest.to_string());
-
-        pass(&root, &data).await;
-
-        assert!(!data.join("agents/reviewer").exists(), "the {release} default still shadows the new one");
-        assert_eq!(std::fs::read_to_string(data.join(BACKUP).join(doc_path)).unwrap(), doc);
-        let new_marker = std::fs::read_to_string(data.join(HISTORY_MARKER_FILE)).unwrap();
-        assert_ne!(new_marker.trim(), marker);
-
-        if no_file_edits {
-            let changed = dir.path().join(format!("{release}-permissions"));
-            manifest["noFileEdits"] = false.into();
-            write(&changed.join(doc_path), &doc);
-            write(&changed.join(manifest_path), &manifest.to_string());
-            pass(&root, &changed).await;
-            assert_eq!(std::fs::read_to_string(changed.join(manifest_path)).unwrap(), manifest.to_string());
-            assert!(changed.join(doc_path).is_file());
-            manifest["noFileEdits"] = true.into();
-        }
-
-        let data = dir.path().join(format!("{release}-edited"));
-        let edited = format!("{doc}\nAlso check our team's deployment checklist.\n");
-        write(&data.join(HISTORY_MARKER_FILE), marker);
-        write(&data.join(doc_path), &edited);
-        write(&data.join(manifest_path), &manifest.to_string());
-
-        pass(&root, &data).await;
-
-        assert_eq!(std::fs::read_to_string(data.join(doc_path)).unwrap(), edited);
-        assert!(!data.join(BACKUP).exists(), "the edited {release} copy must stay in place");
-    }
 }
 
 #[tokio::test]

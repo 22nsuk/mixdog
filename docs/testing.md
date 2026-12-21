@@ -26,6 +26,30 @@ before calling `node --test`. The root default lane is sharded by
 `scripts/ci/node-shards.mjs`, which sizes the count from the files
 the lane discovers (one shard per 250 files, at most three; one today).
 
+## Writing fast tests
+
+Each rule below was a slow or intermittent test in this repository. The general method is the built-in
+`test-suite` skill.
+
+- Wait on what the code produces: its promise or message, the server's close, a reply read to its framing.
+  Never end a read on a silence window, a fixed frame count or a sleep. When time is the subject, use a
+  fake or paused clock (`t.mock.timers`, `tokio::time::pause`) or the code's own timestamps.
+- Dial the address the test server bound (`127.0.0.1` and the port it reported), never `localhost`:
+  Windows tries `::1` first and spends the test's budget there.
+- Start a browser, server or process once per file. Give each test a fresh context, page or data
+  directory instead of a fresh launch.
+- A page a test opens loads only what the test reaches. The session-switch rig leaves out the editor,
+  terminal, diagram, chart and PDF libraries, and a test that reaches one fails at once with its name.
+- In the Rust core, a test of public behaviour goes in the crate's replay `it` target
+  (`mixdog-core-session-replays`, `mixdog-core-replays`), not in a `#[cfg(test)]` module of a large
+  crate. A test-only edit then rebuilds the small target in seconds, not the crate's unit tests.
+  A test that needs private fixtures stays inline.
+- Independent slow stages, such as the PostgreSQL profiles, run beside the main test run, not after it.
+- Restore what a test changes in the process (environment, working directory, timers, mocks) in its
+  teardown. A test that starts a process ends the whole tree before it finishes.
+- A file over ~10s alone goes to the slow lane. A file that is slow only in a full run is contention:
+  find its cause, do not move it.
+
 ## Runner flags
 
 - `npm test -- src/runtime/office` narrows to a path substring; `--test-*`
@@ -76,6 +100,22 @@ eight workers; `MIXDOG_TEST_CONCURRENCY` sets the total. All lanes run, includin
 after one fails. Local file timings take precedence over CI weights when
 planning desktop shards. Shards share a renderer bundle cache for this gate
 only, removed when all shards finish. Each runner still has private test data.
+
+`npm run gate:local -- --changed-since <ref>` runs a partial changed-scope
+preflight using `scripts/test.mjs --changed-since <ref>` (pass `HEAD` to include
+uncommitted working-tree edits and untracked files, or a range such as
+`origin/main..HEAD` or `origin/main...HEAD` for commits only). Pre-checks,
+builds, and type checks still run; only matching fast and slow test files
+(including `@test-exclusive` files) execute, and timing history for unselected
+files is preserved. Output is labeled `partial; NOT a full pass`, skipped lanes
+are printed, and each lane's selector diagnostics (unaccounted paths and preload
+notices) are forwarded verbatim on stderr. A partial run **never touches**
+`.git/mixdog-gate-passes.json`—it neither writes a pass nor modifies or
+withdraws an existing one, even on failure. Reachability is limited to relative
+imports, literal file URLs, and `// @test-input` (`import type` is erased);
+`live`/`electron` lanes and CI-only jobs are not run. Run `npm run gate:local`
+or `npm run gate:local:clean` without `--changed-since` for a full local pass;
+CI remains the complete gate.
 
 ## The Rust core's committed suite
 
@@ -148,8 +188,8 @@ repository manifest `src/runtime/memory/data/runtime-manifest.json` names for th
 node scripts/ci/provision-pg-runtime.mjs <folder>                 # downloads, hash-checks and unpacks it; prints MIXDOG_PG_RUNTIME=<folder>
 export MIXDOG_PG_RUNTIME=<folder>
 cd native/core
-cargo nextest run --profile services-pg --run-ignored only -p mixdog-services
-cargo nextest run --profile pg --run-ignored only -p mixdog-app-server-daemon
+cargo nextest run --profile services-pg --run-ignored only -p mixdog-services --features assigned-pg-port,test-support
+cargo nextest run --profile pg --run-ignored only -p mixdog-app-server-daemon --features replay-controls,test-hooks
 ```
 
 The postmaster refuses to run as root or as an elevated user. Tests of both profiles share the `pg-cluster` group, so the tests
@@ -185,7 +225,7 @@ path. The handoff downloads the worker's manifest by artifact ID and stages the 
   existing tag at another commit fails the run. `publish`, `publish-npm`, `publish-mobile-android`, `publish-mobile-ios` and `submit-mobile-ios-review` need `push-release-refs`.
   `publish-npm`, `publish-mobile-android` and `publish-mobile-ios` also need `publish`: the npm package, Android APK (`mobile-vX.Y.Z`) and iOS archive (TestFlight) go out only once the desktop release is public.
   A failed `publish-npm` fails Deploy without blocking the mobile releases or `deploy-relay`, which serves the matching web client.
-  `recover-relay.yml` is restricted to the public v1.5.6 release while it is Latest. It gates the recovery commit and verifies the original tag and archive digest before restaging the web client. It never republishes desktop, npm or mobile artifacts.
+  `recover-relay.yml` is restricted to the public v1.5.8 release while it is Latest. It gates the recovery commit, builds its Linux x64 relay and verifies the original tag and staged-archive digest before deploying the released web client with that relay. It never republishes desktop, npm or mobile artifacts.
   A finished Deploy run's candidate refs are deleted seven days after it
   ended, with its staging artifacts (`candidate-refs-cleanup.yml`). Every artifact a gate
   call produces or consumes (manifest, evidence, listings, the core-tests archive, `mixdogd-dev`) is scoped to the run and named by
@@ -463,6 +503,12 @@ benchmark fixtures and the relay pages). They were found by a scan of the core's
 `#[path]`, the testkit's `fixture!` macros, the `..` joins and `ancestors()`/`parent()` climbs of `CARGO_MANIFEST_DIR`), and
 `release-gate-wiring.slow.test.mjs` runs the scan: a core source that reads a path outside the set fails it, and a reach to the
 repository root it cannot resolve fails it until `REVIEWED` says what that code reads.
+
+A push that changes only `native/core` runs the desktop and root lanes only when it touches a core path they read:
+`DESKTOP_CORE` and `RUNTIME_CORE` in the `changes` job of `release-gate.yml` list them, and the full gate runs every lane anyway.
+`scripts/ci/lane-core-reads.mjs`, a step of `changes`, follows the imports of every desktop and root lane test, the desktop
+sources and the build and test scripts the lanes run, and fails when one of them reads a `native/core` path neither list matches.
+A test that starts reading a new core path adds that path to the list of its lane.
 
 The `complete` job covers every other job: one whose own `if` selected it must have
 succeeded, so a selected job that ends skipped fails the gate; a job that was not selected may be skipped. Each job's `if` is
