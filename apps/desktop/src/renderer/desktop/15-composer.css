@@ -1514,13 +1514,17 @@ ul.composer-island-jobs > .composer-island-row {
   color: inherit;
   font-weight: inherit;
 }
+/* A settled row's model and end time take the room the name leaves: the model
+   is cut first, and both leave the line when the time does not fit whole (they
+   wrap under the one line shown; the empty first item lets the time wrap). */
 .composer-island-agents .agent-settled-meta {
   display: flex;
+  flex-flow: row-reverse wrap;
   align-items: baseline;
-  gap: 6px;
+  align-content: flex-start;
+  flex: 1 1 0;
   min-width: 0;
-  max-width: 65%;
-  margin-inline-start: auto;
+  block-size: 1lh;
   padding-inline-start: 6px;
   color: var(--mx-text-muted);
   font-size: var(--mx-font-supporting);
@@ -1528,8 +1532,22 @@ ul.composer-island-jobs > .composer-island-row {
   white-space: nowrap;
   overflow: hidden;
 }
+.composer-island-agents .agent-settled-meta::before {
+  content: "";
+  align-self: flex-start;
+  block-size: 1lh;
+}
+.composer-island-agents .agent-settled-meta > time {
+  order: 1;
+}
 .composer-island-agents .agent-settled-meta > span {
+  order: 2;
+  flex: 1 1 0;
+  width: 0;
+  min-width: 0;
+  margin-inline-end: 6px;
   overflow: hidden;
+  text-align: end;
   text-overflow: ellipsis;
 }
 .composer-island-agents .agent-activity-status {
