@@ -71,7 +71,7 @@ fn compaction_todo_lead(header: &Header, todo: &mixdog_tools::state::todo::TodoL
         age_parts.push(format!("{requests} {word}"));
     }
     let mut lead = "Context was compacted; your todo list:".to_owned();
-    let can_update = super::session_options::has_todo_tool(header);
+    let can_update = super::tool_access::has_todo_tool(header);
     if !age_parts.is_empty() {
         lead.push_str(&format!("\nLast changed {} ago", age_parts.join(" / ")));
         lead.push_str(if can_update { "; set it again if it no longer matches the summary." } else { "." });
@@ -137,7 +137,7 @@ fn finish(header: &Header, mut change: HeaderChange, revision: f64, goal: Option
         Some(pending) => text(pending.get("reason")),
         None => text(header.get("pendingGoalReminder").and_then(|pending| pending.get("reason"))),
     };
-    let goal_content = mixdog_core_goal::goal::text::goal_state_reminder(goal.as_ref(), &reason, super::session_options::has_todo_tool(header));
+    let goal_content = mixdog_core_goal::goal::text::goal_state_reminder(goal.as_ref(), &reason, super::tool_access::has_todo_tool(header));
     let todo = if todo_block.is_empty() { String::new() } else { format!("<system-reminder>\n{todo_block}\n</system-reminder>") };
     let content = [goal_content, todo].into_iter().filter(|part| !part.is_empty()).collect::<Vec<_>>().join("\n\n");
     if content.is_empty() {

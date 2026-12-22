@@ -28,6 +28,8 @@ use super::route_session::ContextStatusCache;
 use super::route_session::has_user_conversation;
 use super::thread_settings::has_conversation_messages;
 use super::thread_state::SessionThreads;
+use super::tool_access::can_delegate;
+use super::tool_access::permits_agent_guidance;
 
 const MODES: [&str; 4] = ["none", "focused", "balanced", "swarm"];
 const CONTEXT_SWITCH_REASON: &str = "desktop-context-switch";
@@ -494,22 +496,6 @@ async fn resolve_workflow(session: &Header, surface: &dyn WorkflowSurface, workf
         return Ok(Resolution::Gone(format!("workflow \"{workflow_id}\" not found")));
     }
     Ok(Resolution::Found(Resolved { target }))
-}
-
-/// Whether the caller and profile gates let the Lead delegate: the agent list and a workflow switch name agents only then.
-pub fn permits_agent_guidance(header: &Header) -> bool {
-    let agent = |entry: &Value| entry.as_str().is_some_and(|name| name.eq_ignore_ascii_case("agent"));
-    !super::session_options::readonly_session(header)
-        && super::session_options::header_profile_allowlist(header).is_none_or(|names| names.contains(&"agent"))
-        && header.get("schemaAllowedTools").and_then(Value::as_array).is_none_or(|names| names.iter().any(agent))
-        && !header.get("callerDisallowedTools").and_then(Value::as_array).is_some_and(|names| names.iter().any(agent))
-}
-
-/// Whether the Lead can call `agent` as its gates and its workflow stand.
-pub fn can_delegate(header: &Header) -> bool {
-    let overlay = |key: &str| header.get("workflowOverlay").and_then(|overlay| overlay.get(key));
-    let blocks = |list| strings(list).iter().any(|name| name.eq_ignore_ascii_case("agent"));
-    permits_agent_guidance(header) && ![header.get("disallowedTools"), overlay("deniedTools"), overlay("unavailableTools")].into_iter().any(blocks)
 }
 
 /// `workflowOverlay`: what the reminder tells the Lead and which calls are refused.

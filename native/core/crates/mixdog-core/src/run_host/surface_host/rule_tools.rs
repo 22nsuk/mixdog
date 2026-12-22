@@ -8,7 +8,7 @@ use mixdog_core_api::CoreError;
 use mixdog_core_api::ids::ThreadId;
 use mixdog_core_base::support::failed;
 use mixdog_core_prompt::prompt::notice::OwnedSections;
-use mixdog_core_session::session::session_options::readonly_session;
+use mixdog_core_session::session::tool_access::readonly_session;
 use mixdog_store::schema::record::Header;
 use serde_json::Map;
 use serde_json::Value;

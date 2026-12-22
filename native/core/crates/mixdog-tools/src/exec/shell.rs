@@ -269,7 +269,7 @@ impl Tool for ForeignShellTool {
     }
 
     fn bot_outbound_kind(&self, args: &JsonValue) -> Option<ActionKind> {
-        self.shell.outbound_kind_as(args, self.posix).or_else(|| self.shell.outbound_kind_as(&serde_json::json!({ "command": args.get("cmd")? }), self.posix))
+        self.shell.outbound_kind_as(args, self.posix)
     }
 
     async fn call(&self, ctx: &ToolContext, args: JsonValue) -> ToolOutcome {
