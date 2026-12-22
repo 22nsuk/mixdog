@@ -1,6 +1,5 @@
 //! The rules a conversation carries follow its tools and its route, and are composed again only when their text changes.
 
-use super::super::super::rule_tools::for_held_tools;
 use super::*;
 use crate::run_host::rules::build_base_rules;
 use crate::run_host::tool_surface::unused_model_edit_tool_name;
@@ -18,6 +17,7 @@ impl RoutedRules {
             ("shared/40-edit.md", "---\ntools: edit\n---\nEDIT"),
             ("shared/50-patch.md", "---\ntools: apply_patch\n---\nPATCH"),
             ("shared/60-agents.md", "---\ntools: agent\n---\nAGENTS"),
+            ("shared/65-memory.md", "---\ntools: memory\n---\nMEMORY"),
             ("routes/openai.md", "---\nproviders: openai\n---\n<!-- tools: browser, browser_devtools -->\nBROWSER"),
         ] {
             rules.write(file, text);
@@ -57,10 +57,33 @@ impl PromptRebuild for RoutedRules {
     }
 }
 
-/// The rules of the fixture tree `header`'s prompt carries.
+/// The rules of the fixture tree `header`'s prompt carries, and TICKETS, which a test adds for a connected server's tool.
 fn rules(header: &Header) -> Vec<&'static str> {
     let text = prompt_text(header);
-    ["COMMON", "SEARCH", "EXPLORE", "EDIT", "PATCH", "AGENTS", "BROWSER"].into_iter().filter(|rule| text.lines().any(|line| line == *rule)).collect()
+    let known = ["COMMON", "SEARCH", "EXPLORE", "EDIT", "PATCH", "AGENTS", "MEMORY", "BROWSER", "TICKETS"];
+    known.into_iter().filter(|rule| text.lines().any(|line| line == *rule)).collect()
+}
+
+/// The product's own tools, registered whatever a thread holds of them.
+fn pool() -> Vec<Arc<dyn Tool>> {
+    ["read", "edit", "apply_patch", "web_search", "explore", "agent", "memory", "browser", "browser_devtools", "tidy"].into_iter().map(stub_tool).collect()
+}
+
+/// A rule for the tool of a server that may connect at any time ([`mcp_ping`]).
+fn ticket_rules() -> Arc<RoutedRules> {
+    let rules = RoutedRules::new();
+    rules.write("shared/70-tickets.md", "---\ntools: mcp__demo__ping\n---\nTICKETS");
+    rules
+}
+
+/// The tools of the servers connected so far.
+#[derive(Default)]
+struct Servers(Mutex<Vec<Arc<dyn Tool>>>);
+
+impl SessionMcp for Servers {
+    fn tools(&self, _: Option<&str>, _: &std::path::Path) -> Vec<Arc<dyn Tool>> {
+        self.0.lock().unwrap().clone()
+    }
 }
 
 fn thread() -> ThreadId {
@@ -80,7 +103,7 @@ async fn warm(composer: &Arc<impl PromptRebuild>, tools: &[&str], marks: Value) 
     header.insert("compactionFoldPending".into(), json!(true));
     let store = Arc::new(Store(Mutex::new(header)));
     let gates = ScriptedGates::new(GateSnapshot::default());
-    let host = host_with_harness(store.clone(), composer.clone(), gates.clone(), tools.iter().map(|name| stub_tool(name)).collect());
+    let host = host_with_harness(store.clone(), composer.clone(), gates.clone(), pool());
     host.reconcile(&thread(), true).await.unwrap();
     // The turn it started was sent.
     store.0.lock().unwrap().retain(|key, _| !matches!(key.as_str(), "pendingCacheBreakIntent" | "thinkingRebindPending"));
@@ -139,7 +162,7 @@ async fn a_thread_stored_with_the_older_variant_is_rebuilt_only_when_its_rules_m
     let older = json!({ "provider": "anthropic-oauth", "model": "claude-opus-5-5", "edit": "edit", "browser": false, "explore": false });
     store.0.lock().unwrap()["promptIdentity"]["ruleVariant"] = older;
     let before = stored(&store);
-    let resumed = host_with_harness(store.clone(), composer, gates.clone(), vec![stub_tool("read"), stub_tool("web_search")]);
+    let resumed = host_with_harness(store.clone(), composer, gates.clone(), pool());
     assert_eq!(prefix(&resumed.reconcile(&thread(), true).await.unwrap()), prefix(&before), "resumed with nothing changed");
     gates.set(closed(&["tidy"]));
     assert_eq!(prefix(&resumed.reconcile(&thread(), true).await.unwrap()), prefix(&before), "a tool no rule is for");
@@ -185,7 +208,7 @@ async fn an_older_variant_is_judged_by_what_it_tells_after_a_workflow_switch_rew
         // Text the prompt was not composed from: a rebuild without need would take it.
         composer.write("shared/60-agents.md", "NEWER");
         let before = stored(&store);
-        let resumed = host_with_harness(store.clone(), composer, gates, tools.iter().map(|name| stub_tool(name)).collect());
+        let resumed = host_with_harness(store.clone(), composer, gates, pool());
         let after = resumed.reconcile(&thread(), true).await.unwrap();
         match expected {
             Some(expected) => assert_eq!(rules(&after), expected, "{case}"),
@@ -287,65 +310,126 @@ async fn a_warm_conversation_refreshes_its_rules_once_per_readonly_transition() 
 /// tool with its rules: the next reconcile, with nothing changed, keeps the prefix.
 #[tokio::test]
 async fn an_empty_lead_that_regains_a_tool_takes_its_rules_with_its_definition() {
-    for (tool, provider, model, rule) in [
-        ("edit", "anthropic", "claude-opus-5-5", "EDIT"),
-        ("web_search", "anthropic", "claude-opus-5-5", "SEARCH"),
-        ("browser", "openai", "gpt-6.3-astra", "BROWSER"),
+    for (tools, provider, model, rule) in [
+        (&["edit"][..], "anthropic", "claude-opus-5-5", "EDIT"),
+        (&["web_search"], "anthropic", "claude-opus-5-5", "SEARCH"),
+        (&["browser", "browser_devtools"], "openai", "gpt-6.3-astra", "BROWSER"),
     ] {
         let store = Arc::new(Store(Mutex::new(Header::new())));
-        let gates = ScriptedGates::new(GateSnapshot { harness: vec![tool.into()], ..GateSnapshot::default() });
-        let host = host_with_harness(store.clone(), RoutedRules::new(), gates.clone(), vec![stub_tool("read"), stub_tool(tool)]);
+        let gates = ScriptedGates::new(GateSnapshot { harness: tools.iter().map(|tool| (*tool).to_owned()).collect(), ..GateSnapshot::default() });
+        let host = host_with_harness(store.clone(), RoutedRules::new(), gates.clone(), pool());
         let lead: Header = json!({ "toolMode": "lead", "callerDisallowedTools": [] }).as_object().cloned().unwrap();
         *store.0.lock().unwrap() = host.seed_imported(&thread(), &lead).await.unwrap();
         route_to(&store, provider, model);
         host.reconcile_empty(&thread()).await.unwrap();
-        assert_eq!(rules(&stored(&store)), ["COMMON"], "{tool}: switched off");
+        assert!(!rules(&stored(&store)).contains(&rule), "{tools:?}: switched off");
 
         gates.set(GateSnapshot::default());
         host.reconcile_empty(&thread()).await.unwrap();
         let regained = stored(&store);
-        assert!(names(&regained, "tools").iter().chain(&names(&regained, "deferredToolCatalog")).any(|name| name == tool), "{tool}: restored");
-        assert_eq!(rules(&regained), ["COMMON", rule], "{tool}: its rules come back with it");
+        let held = [names(&regained, "tools"), names(&regained, "deferredToolCatalog")].concat();
+        assert!(tools.iter().all(|tool| held.iter().any(|name| name == tool)), "{tools:?}: restored");
+        assert!(rules(&regained).contains(&rule), "{tools:?}: its rules come back with it");
         host.reconcile_empty(&thread()).await.unwrap();
-        assert_eq!(prefix(&stored(&store)), prefix(&regained), "{tool}: nothing changed, nothing rebuilt");
+        assert_eq!(prefix(&stored(&store)), prefix(&regained), "{tools:?}: nothing changed, nothing rebuilt");
     }
 }
 
-/// The rules name the tools the thread holds a definition of and its caller allows, at creation (the deferred ones still
-/// apart) as after it; in a readonly thread only those its readonly selection keeps.
-#[test]
-fn rules_name_the_held_tools_the_caller_and_the_mode_allow() {
-    let allow = |header: &Header, extra: &[Value], allow: Option<&[&str]>| {
-        let request = RebuildRequest {
-            header: header.clone(),
-            target: WorkflowTarget {
-                summary: Value::Null,
-                orchestration_mode: String::new(),
-                pack_context: String::new(),
-                orchestration_context: String::new(),
-                agent_catalog_context: String::new(),
-                contact_catalog_context: String::new(),
-            },
-            denied: Vec::new(),
-            allow: allow.map(|names| names.iter().map(|name| (*name).to_owned()).collect()),
-            provider: String::new(),
-            model: String::new(),
-            git_context: false,
-            project: None,
-            preview: false,
-        };
-        for_held_tools(request, header, extra).allow
-    };
-    let mut header = json!({ "toolSpec": ["tools:readonly"], "tools": [{ "name": "read" }, { "name": "todo" }] }).as_object().unwrap().clone();
-    let extra = [json!({ "name": "recall" }), json!({ "name": "browser", "annotations": { "readOnlyHint": true } }), json!({ "name": "agent" })];
-    let caller = Some(&["read", "browser", "todo", "agent"][..]);
-    assert_eq!(allow(&header, &extra, caller).unwrap(), ["read", "browser"]);
+/// A server's tool has its rules before its server connected, so connecting moves no prefix, in the running host or after a
+/// resume; only a denial takes them away.
+#[tokio::test]
+async fn a_servers_tool_has_its_rules_before_its_server_connects() {
+    let composer = ticket_rules();
+    let (store, gates, _) = warm(&composer, &["read"], json!({ "toolMode": "lead" })).await;
+    let before = stored(&store);
+    assert_eq!(rules(&before), ["COMMON", "TICKETS"], "composed before the server connected");
+    let servers = Arc::new(Servers::default());
+    let host = host_with_servers(store.clone(), composer.clone(), gates.clone(), pool(), servers.clone());
+    host.reconcile(&thread(), true).await.unwrap();
+    servers.0.lock().unwrap().push(mcp_ping());
+    host.reconcile(&thread(), true).await.unwrap();
+    assert_eq!(names(&stored(&store), "deferredLateToolCatalog"), ["mcp__demo__ping"], "the server connected");
+    let resumed = host_with_servers(store.clone(), composer, gates.clone(), pool(), servers);
+    assert_eq!(prefix(&resumed.reconcile(&thread(), true).await.unwrap()), prefix(&before), "and moved nothing");
+    for (off, left) in [(&["mcp__demo__ping"][..], &["COMMON"][..]), (&[], &["COMMON", "TICKETS"])] {
+        gates.set(GateSnapshot { harness: off.iter().map(|name| (*name).to_owned()).collect(), ..GateSnapshot::default() });
+        assert_eq!(rules(&resumed.reconcile(&thread(), true).await.unwrap()), left, "{off:?} switched off");
+    }
+}
+
+/// A server's tool a readonly thread refuses once it connects takes its rules with it at the next turn start, once.
+#[tokio::test]
+async fn a_readonly_thread_drops_the_rules_of_a_servers_tool_it_refuses() {
+    let composer = ticket_rules();
+    let (store, gates, _) = warm(&composer, &["read"], json!({ "toolMode": "readonly" })).await;
+    let servers = Arc::new(Servers::default());
+    let host = host_with_servers(store.clone(), composer, gates, pool(), servers.clone());
+    host.reconcile(&thread(), true).await.unwrap();
+    assert_eq!(rules(&stored(&store)), ["COMMON", "TICKETS"], "composed before the server connected");
+    servers.0.lock().unwrap().push(mcp_ping());
+    host.reconcile(&thread(), true).await.unwrap();
+    assert_eq!(names(&stored(&store), "deferredLateToolCatalog"), ["mcp__demo__ping"], "the server connected");
+    let after = host.reconcile(&thread(), true).await.unwrap();
+    assert_eq!(rules(&after), ["COMMON"]);
+    assert_eq!(prefix(&host.reconcile(&thread(), true).await.unwrap()), prefix(&after), "once");
+}
+
+/// A new thread is composed before its servers connect: a Lead and a delegate read the rules of their tools, and the
+/// delegate, which no gate denies `agent` or `memory`, none of the tools its kind never holds.
+#[tokio::test]
+async fn a_new_thread_reads_the_rules_of_its_servers_and_a_delegate_none_for_the_leads_tools() {
+    let store = Arc::new(Store(Mutex::new(Header::new())));
+    let host = host_with_harness(store, ticket_rules(), ScriptedGates::new(GateSnapshot::default()), pool());
+    let lead: Header = json!({ "toolMode": "lead", "callerDisallowedTools": [] }).as_object().cloned().unwrap();
+    let lead = host.seed_imported(&thread(), &lead).await.unwrap();
+    let delegate: Header = json!({ "id": "t", "owner": "agent", "model": "claude-opus-5-5", "callerDisallowedTools": [] }).as_object().cloned().unwrap();
+    let seeded = host.seed_agent(&thread(), &delegate).await.unwrap();
+    let (change, _) = host.empty_surface_change(&thread(), &seeded, None).await.unwrap();
+    let read = |header: &Header| ["AGENTS", "MEMORY", "TICKETS"].map(|rule| rules(header).contains(&rule));
+    assert_eq!(read(&lead), [true, true, true]);
+    assert_eq!(read(&with_change(seeded, change)), [false, false, true]);
+}
+
+/// A built-in the thread was composed without though no gate denied it can still reach it (a resume hands over the ones its
+/// surface gained): its rules come with it, once, and one no rule is for moves nothing.
+#[tokio::test]
+async fn a_built_in_that_arrives_without_a_gate_brings_its_rules_once() {
+    let composer = RoutedRules::new();
+    let (store, gates, _) = warm(&composer, &["read"], json!({ "toolMode": "lead" })).await;
+    let before = stored(&store);
+    assert_eq!(rules(&before), ["COMMON"]);
+    for (arrived, left) in [("tidy", &["COMMON"][..]), ("web_search", &["COMMON", "SEARCH"])] {
+        store.0.lock().unwrap()["deferredToolCatalog"].as_array_mut().unwrap().push(json!({ "name": arrived, "description": "", "inputSchema": {} }));
+        let resumed = host_with_harness(store.clone(), composer.clone(), gates.clone(), pool());
+        let after = resumed.reconcile(&thread(), true).await.unwrap();
+        assert_eq!(rules(&after), left, "{arrived}");
+        assert_eq!(prefix(&after) == prefix(&before), arrived == "tidy", "{arrived}: only new text moves the prefix");
+        assert_eq!(prefix(&resumed.reconcile(&thread(), true).await.unwrap()), prefix(&after), "{arrived}: once");
+    }
+}
+
+/// The rules leave out the product's tools the thread holds no definition of, at creation (the deferred ones still apart) as
+/// after it, and in a readonly thread the held ones its readonly selection refuses; a server's tool only there.
+#[tokio::test]
+async fn rules_leave_out_the_products_tools_a_thread_cannot_reach() {
+    let host = host_with_harness(Arc::new(Store(Mutex::new(Header::new()))), Arc::new(NoPrompt), ScriptedGates::new(GateSnapshot::default()), pool());
+    let (request, _) = host.rebuild_request(&thread(), &compacted(json!({}))).await.unwrap();
+    assert_eq!(request.denied, Vec::<String>::new(), "a thread without a surface yet has only its denials");
+    let left_out = |header: &Header, extra: &[Value]| host.for_held_tools(request.clone(), header, extra).denied;
+    let read_only = json!({ "readOnlyHint": true });
+    let mut header = compacted(json!({ "toolSpec": ["tools:readonly"], "tools": [{ "name": "read" }, { "name": "tidy" }] }));
+    let extra = [
+        json!({ "name": "Agent" }),
+        json!({ "name": "browser", "annotations": read_only }),
+        json!({ "name": "mcp__demo__list", "annotations": read_only }),
+        json!({ "name": "mcp__demo__ping" }),
+    ];
+    let refused = ["tidy", "Agent", "mcp__demo__ping", "edit", "apply_patch", "web_search", "explore", "agent", "memory", "browser_devtools"];
+    assert_eq!(left_out(&header, &extra), refused);
     header.insert("deferredLateToolCatalog".into(), json!(extra));
-    assert_eq!(allow(&header, &[], caller).unwrap(), ["read", "browser"]);
-    assert_eq!(allow(&header, &[], Some(&[])), Some(Vec::new()));
+    assert_eq!(left_out(&header, &[]), refused);
     header.insert("toolSpec".into(), json!("full"));
-    assert_eq!(allow(&header, &[], None).unwrap(), ["read", "todo", "recall", "browser", "agent"]);
-    assert_eq!(allow(&Header::new(), &[], None), None, "a thread without a surface yet has only its denials");
+    assert_eq!(left_out(&header, &[]), ["edit", "apply_patch", "web_search", "explore", "memory", "browser_devtools"]);
 }
 
 /// The agent list a turn's reminder announces follows the gates that let the Lead delegate; a blocked Lead gets an empty

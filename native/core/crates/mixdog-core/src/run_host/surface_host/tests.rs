@@ -1092,11 +1092,22 @@ mod unloading {
         gates: Arc<dyn FeatureDenied>,
         pool: Vec<Arc<dyn Tool>>,
     ) -> Arc<LeadSurfaceHost> {
+        host_with_servers(store, prompt, gates, pool, Arc::new(NoMcp))
+    }
+
+    /// [`host_with_harness`] over the connected servers' tools `mcp`.
+    fn host_with_servers(
+        store: Arc<dyn ThreadState>,
+        prompt: Arc<dyn PromptRebuild>,
+        gates: Arc<dyn FeatureDenied>,
+        pool: Vec<Arc<dyn Tool>>,
+        mcp: Arc<dyn SessionMcp>,
+    ) -> Arc<LeadSurfaceHost> {
         let sources = SurfaceSources {
             mode: "lead".into(),
             pool,
             agent_tools: HashSet::new(),
-            mcp: Arc::new(NoMcp),
+            mcp,
             scopes: Arc::new(Scopes),
             cwd: PathBuf::new(),
             routes: Arc::new(Routes),

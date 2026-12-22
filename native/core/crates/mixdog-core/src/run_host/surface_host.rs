@@ -131,7 +131,6 @@ use mixdog_core_prompt::prompt::notice::stage_prompt_settings_notice;
 mod rule_tools;
 use rule_tools::RecordedRules;
 use rule_tools::expecting_rule_sources;
-use rule_tools::for_held_tools;
 
 type HiddenAgentLookup = dyn Fn(Option<&str>) -> bool + Send + Sync;
 /// A tool as the session layer holds it (Node's tool object): its definition, with `name`, `title`,
@@ -865,11 +864,11 @@ impl LeadSurfaceHost {
                 preview: preview.is_some(),
             };
             let held = session.as_object().expect("session object");
-            if let Some(sections) = s.prompt.sections(&for_held_tools(request.clone(), held, &standalone)).await? {
+            if let Some(sections) = s.prompt.sections(&self.for_held_tools(request.clone(), held, &standalone)).await? {
                 pending_request = Some(request);
                 sections.record().get("revision").and_then(Value::as_str).unwrap_or_default().to_owned()
             } else {
-                let composed = s.prompt.rebuild(for_held_tools(request, held, &standalone)).await?;
+                let composed = s.prompt.rebuild(self.for_held_tools(request, held, &standalone)).await?;
                 let revision = composed.prompt_settings.get("revision").and_then(Value::as_str).unwrap_or_default().to_owned();
                 prompt = Some(composed);
                 revision
@@ -898,7 +897,7 @@ impl LeadSurfaceHost {
             }
         }
         if let Some(request) = pending_request {
-            prompt = Some(s.prompt.rebuild(for_held_tools(request, session.as_object().expect("session object"), &standalone)).await?);
+            prompt = Some(s.prompt.rebuild(self.for_held_tools(request, session.as_object().expect("session object"), &standalone)).await?);
         }
         if let Some(composed) = &prompt {
             session["messages"] = Value::Array(composed.blocks.node_messages());
@@ -1029,7 +1028,7 @@ impl LeadSurfaceHost {
             project: None,
             preview: false,
         };
-        Ok((for_held_tools(request, header, &[]), denied))
+        Ok((self.for_held_tools(request, header, &[]), denied))
     }
 
     /// The prompt composition over the workflow and orchestration mode the thread's header pins, and the tools that
@@ -1205,8 +1204,9 @@ impl LeadSurfaceHost {
                 if moved.is_some() && sorted_lower_names(&before_harness) != sorted_lower_names(&after_harness) {
                     next.insert("harnessFoldPending".to_owned(), Value::Bool(true));
                 }
-                self.owe_moved_rules(thread, &header, &mut next).await?;
             }
+            // A server's tools join the catalog without moving a gate.
+            self.owe_moved_rules(thread, &header, &mut next).await?;
             let change = header_diff(&header, &next);
             if change.set.is_empty() && change.unset.is_empty() {
                 return Ok(Staged { moved, connectors, header });
@@ -1929,7 +1929,7 @@ impl LeadSurfaceHost {
             project: preview.and_then(|preview| preview.project).map(str::to_owned),
             preview: preview.is_some(),
         };
-        let composed = s.prompt.rebuild(for_held_tools(request, session.as_object().expect("session object"), &extra)).await?;
+        let composed = s.prompt.rebuild(self.for_held_tools(request, session.as_object().expect("session object"), &extra)).await?;
         session["messages"] = Value::Array(composed.blocks.node_messages());
         // `deferredSurfaceModeForLead(mode)` of the mode the spec was made from.
         let mode = if header.get("toolSpec") == Some(&tool_spec_for_mode("readonly")) { "readonly" } else { "lead" };
