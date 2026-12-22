@@ -14,6 +14,7 @@ use mixdog_core_api::domain::provider::ImageSource;
 use crate::env::CompactRequest;
 use crate::env::CompactTrigger;
 use crate::env::Compactor;
+use crate::env::RequestTail;
 use crate::message::AgentMessage;
 
 fn hash_json_ordered(value: &serde_json::Value, h: &mut impl Hasher) {
@@ -178,12 +179,18 @@ pub(crate) struct IrreducibleCompactKey {
     transcript: PreparedTranscriptKey,
     budget_tokens: u64,
     trigger: CompactTrigger,
-    tail_reminder: Option<String>,
+    tail_reminder: Option<RequestTail>,
 }
 
 impl IrreducibleCompactKey {
-    pub(super) fn of(compactor: &dyn Compactor, messages: &[AgentMessage], budget_tokens: u64, trigger: CompactTrigger, tail_reminder: Option<&str>) -> Self {
-        Self { transcript: PreparedTranscriptKey::of(compactor, messages), budget_tokens, trigger, tail_reminder: tail_reminder.map(str::to_owned) }
+    pub(super) fn of(
+        compactor: &dyn Compactor,
+        messages: &[AgentMessage],
+        budget_tokens: u64,
+        trigger: CompactTrigger,
+        tail_reminder: Option<&RequestTail>,
+    ) -> Self {
+        Self { transcript: PreparedTranscriptKey::of(compactor, messages), budget_tokens, trigger, tail_reminder: tail_reminder.cloned() }
     }
 }
 
@@ -194,7 +201,7 @@ pub(super) async fn eval_reduces_memo(
     messages: &[AgentMessage],
     budget_tokens: u64,
     trigger: CompactTrigger,
-    tail_reminder: Option<&str>,
+    tail_reminder: Option<&RequestTail>,
 ) -> bool {
     let key = compactor.can_memoize_irreducible().then(|| IrreducibleCompactKey::of(compactor, messages, budget_tokens, trigger.clone(), tail_reminder));
     if let Some(key) = &key

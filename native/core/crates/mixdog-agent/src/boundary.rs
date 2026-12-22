@@ -23,6 +23,7 @@ use crate::env::CompactTrigger;
 use crate::env::Compactor;
 use crate::env::Dropped;
 use crate::env::PassStage;
+use crate::env::RequestTail;
 use crate::env::Rewrite;
 use crate::env::RunEvent;
 use crate::env::SessionPressure;
@@ -465,23 +466,26 @@ impl Run {
         self.prepared_transcript = Some(key);
     }
 
-    pub(crate) fn pending_tail_reminder(&mut self) -> Option<String> {
+    pub(crate) fn pending_tail_reminder(&mut self) -> Option<RequestTail> {
         let notice = self.config.compact.as_ref().and_then(|settings| self.context_notice.render(self.context, settings));
         self.request_tail(notice)
     }
 
-    fn request_tail(&self, notice: Option<String>) -> Option<String> {
-        let ordinary = self.env.tail.as_deref().and_then(|tail| tail.route_text(self.route_provider.as_deref(), &self.model));
-        if self.config.hidden_agent || self.compaction_guard.is_stopped() {
-            return ordinary;
-        }
-        match (ordinary, notice) {
-            (Some(text), Some(notice)) => Some(format!("{text}\n{notice}")),
-            (ordinary, notice) => ordinary.or(notice),
-        }
+    /// The tail the request after a compaction to `messages` carries: its notice reports their estimate.
+    fn compacted_tail_reminder(&self, compactor: &dyn Compactor, policy: &CompactPolicy, messages: &[AgentMessage]) -> Option<RequestTail> {
+        // A changed history replaces any pre-pass reading with the estimate on the very first fresh replay.
+        let estimate = policy.estimate_with_reserve(compactor.estimate_tokens(messages));
+        let notice = self.config.compact.as_ref().and_then(|settings| ContextNotice::after_compaction(estimate).render(self.context, settings));
+        self.request_tail(notice)
     }
 
-    async fn compactor_reduces(&mut self, compactor: &dyn Compactor, budget_tokens: u64, trigger: CompactTrigger, tail_reminder: Option<&str>) -> bool {
+    fn request_tail(&self, notice: Option<String>) -> Option<RequestTail> {
+        let route = self.env.tail.as_deref().and_then(|tail| tail.route_text(self.route_provider.as_deref(), &self.model));
+        let notice = notice.filter(|_| !self.config.hidden_agent && !self.compaction_guard.is_stopped());
+        RequestTail::new(route, notice.as_deref())
+    }
+
+    async fn compactor_reduces(&mut self, compactor: &dyn Compactor, budget_tokens: u64, trigger: CompactTrigger, tail_reminder: Option<&RequestTail>) -> bool {
         eval_reduces_memo(&mut self.irreducible_compact, &mut self.prepared_transcript, compactor, &self.messages, budget_tokens, trigger, tail_reminder).await
     }
 
@@ -584,7 +588,7 @@ impl Run {
         let require_reduction = !reactive && !media_pressure;
         let tail_reminder = should.then(|| self.pending_tail_reminder()).flatten();
         if should && require_reduction {
-            should = self.compactor_reduces(compactor.as_ref(), budget, trigger_kind.clone(), tail_reminder.as_deref()).await;
+            should = self.compactor_reduces(compactor.as_ref(), budget, trigger_kind.clone(), tail_reminder.as_ref()).await;
         }
         let checked: std::sync::Arc<[AgentMessage]> = if should { std::sync::Arc::from(Vec::new()) } else { std::sync::Arc::from(self.messages.as_slice()) };
         self.checked_transcript = (!should).then(|| checked.clone());
@@ -625,7 +629,7 @@ impl Run {
                 reactive,
                 require_reduction,
                 true,
-                tail_reminder.as_deref(),
+                tail_reminder.as_ref(),
                 prepared,
             )
             .await;
@@ -638,7 +642,7 @@ impl Run {
         }
         let ran = result?;
         if ran == Ran::Unchanged && require_reduction && compactor.can_memoize_irreducible() {
-            self.irreducible_compact = Some(IrreducibleCompactKey::of(compactor.as_ref(), &self.messages, budget, trigger_kind, tail_reminder.as_deref()));
+            self.irreducible_compact = Some(IrreducibleCompactKey::of(compactor.as_ref(), &self.messages, budget, trigger_kind, tail_reminder.as_ref()));
         }
         Ok(if ran == Ran::Changed { BeforeSend::Rewritten } else { BeforeSend::Ready })
     }
@@ -690,7 +694,7 @@ impl Run {
         }
         let budget = policy.target_budget();
         let tail_reminder = self.pending_tail_reminder();
-        if !self.compactor_reduces(compactor.as_ref(), budget, CompactTrigger::CacheExpired, tail_reminder.as_deref()).await {
+        if !self.compactor_reduces(compactor.as_ref(), budget, CompactTrigger::CacheExpired, tail_reminder.as_ref()).await {
             return Ok(Resolution::Irreducible);
         }
         let counts_against_guard = self.ordinary_pressure_over_trigger(ordinary_pressure, trigger, &session);
@@ -707,7 +711,7 @@ impl Run {
                 false,
                 true,
                 counts_against_guard,
-                tail_reminder.as_deref(),
+                tail_reminder.as_ref(),
                 prepared,
             )
             .await?
@@ -733,7 +737,7 @@ impl Run {
         reactive: bool,
         require_reduction: bool,
         counts_against_guard: bool,
-        tail_reminder: Option<&str>,
+        tail_reminder: Option<&RequestTail>,
         prepared: Option<crate::compact::prep::PreparedSummary>,
     ) -> Result<Ran, AgentError> {
         let request_tools = self.tools.definitions();
@@ -791,7 +795,7 @@ impl Run {
             None => or_cancelled(&self.cancel, compactor.compact(request())).await,
         };
         self.summaries.extend(summary_spends(&spent, &outcome));
-        let output = match outcome.ok_or(AgentError::Aborted)? {
+        let mut output = match outcome.ok_or(AgentError::Aborted)? {
             Ok(output) => output,
             Err(CompactError::Aborted) => return Err(AgentError::Aborted),
             Err(error) => {
@@ -825,23 +829,63 @@ impl Run {
             }
             return Ok(Ran::Unchanged);
         }
-        let handoff_source = if output.summarized() { "session-local" } else { "rules" };
         let changed = output.messages != self.messages;
         if changed && let Some(limit) = acp_limit {
-            // A changed history replaces any pre-pass reading with the estimate on the very first fresh replay.
-            let estimate = policy.estimate_with_reserve(compactor.estimate_tokens(&output.messages));
-            let notice = self.config.compact.as_ref().and_then(|settings| ContextNotice::after_compaction(estimate).render(self.context, settings));
-            let bytes = projected_fresh_replay_bytes(&output.messages, self.request_tail(notice).as_deref());
+            let mut carried = self.compacted_tail_reminder(compactor.as_ref(), policy, &output.messages);
+            let mut bytes = projected_fresh_replay_bytes(&output.messages, carried.as_ref().map(|tail| tail.text.as_str()));
+            let mut refused = None;
             if bytes > limit {
-                let message = format!(
+                // The pass was sized with the tail of the request before it. Sized once more with the tail the request
+                // after it carries, a transcript that only just fitted gives up more instead of failing the turn.
+                let spent = SummarySpendLog::default();
+                let request = CompactRequest {
+                    messages: &self.messages,
+                    budget_tokens: budget,
+                    trigger: trigger_kind.clone(),
+                    require_reduction,
+                    reference_latest_attachments: reactive,
+                    active_turn: true,
+                    latest_user_prefix: "",
+                    tail_reminder: carried.as_ref(),
+                    spent: Some(&spent),
+                };
+                let resized = or_cancelled(&self.cancel, compactor.compact(request)).await;
+                self.summaries.extend(summary_spends(&spent, &resized));
+                match resized.unwrap_or(Err(CompactError::Aborted)) {
+                    Ok(resized) => {
+                        if let Some(usage) = &resized.usage {
+                            self.record_compact_usage(usage, resized.input_excludes_cache, resized.summary_ms);
+                        }
+                        if !resized.skipped && resized.messages != self.messages {
+                            output = resized;
+                            carried = self.compacted_tail_reminder(compactor.as_ref(), policy, &output.messages);
+                            bytes = projected_fresh_replay_bytes(&output.messages, carried.as_ref().map(|tail| tail.text.as_str()));
+                        }
+                    }
+                    // The second pass's own failure, or its cancel, is what the pass ends with.
+                    Err(error) => refused = Some(error),
+                }
+            }
+            if refused.is_none() && bytes > limit {
+                refused = Some(CompactError::Failed(format!(
                     "Antigravity CLI fresh replay requires {bytes} bytes (limit {limit}) with the active request reminder; refusing to commit an over-limit compaction."
-                );
+                )));
+            }
+            if let Some(error) = refused {
+                // Whatever ended the second pass, a summary already written did not fit: a retry needs more room than it had.
+                if let Some(room) = output.replay_room {
+                    compactor.refused(room);
+                }
+                let (CompactError::Overflow(message) | CompactError::Failed(message) | CompactError::RouteFailed(message, _)) = &error else {
+                    return Err(AgentError::Aborted);
+                };
                 let failed = make_pass(pre_pass, request_tools, PassStage::Failed { message: message.clone(), duration_ms: duration(&*self.env.clock) });
                 let compact = event(CompactStatus::Failed, before, pressure, duration(&*self.env.clock), 0, None);
                 self.report_failed_pass(failed, compact, counts_against_guard);
-                return Err(self.compact_error(CompactError::Failed(message), policy, budget, pressure));
+                return Err(self.compact_error(error, policy, budget, pressure));
             }
         }
+        let handoff_source = if output.summarized() { "session-local" } else { "rules" };
         let rewrite = Rewrite { dropped_count: output.dropped_count, dropped: output.dropped, compaction: true };
         // A fold that fails after the adoption fails the turn only once the compaction's own record is out: the session
         // counts the compaction, and the fold its write left owed is the next turn start's.

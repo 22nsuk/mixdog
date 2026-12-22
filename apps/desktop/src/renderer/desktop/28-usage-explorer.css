@@ -2214,11 +2214,10 @@ button.quota-chart-slot[aria-expanded="true"] {
   color: color-mix(in srgb, var(--seti-color, var(--mx-icon-muted)) 65%, #000);
 }
 
-.usage-quality .stats-ranges {
-  margin: 0;
-  padding: 0;
-  border: 0;
-  min-width: 0;
+.usage-quality .mx-segmented {
+  align-self: flex-start;
+  flex-wrap: wrap;
+  max-width: 100%;
 }
 .usage-quality .stats-cards {
   grid-template-columns: repeat(auto-fit, minmax(min(100%, 195px), 1fr));
