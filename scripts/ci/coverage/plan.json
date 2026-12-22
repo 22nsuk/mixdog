@@ -47,7 +47,7 @@
       ]
     },
     {
-      "id": "linux/desktop-fast/1of3",
+      "id": "linux/desktop-fast/1of4",
       "os": "linux",
       "workflow": "release-gate.yml",
       "job": "desktop-tests",
@@ -63,7 +63,7 @@
       ]
     },
     {
-      "id": "linux/desktop-fast/2of3",
+      "id": "linux/desktop-fast/2of4",
       "os": "linux",
       "workflow": "release-gate.yml",
       "job": "desktop-tests",
@@ -75,7 +75,7 @@
       ]
     },
     {
-      "id": "linux/desktop-fast/3of3",
+      "id": "linux/desktop-fast/3of4",
       "os": "linux",
       "workflow": "release-gate.yml",
       "job": "desktop-tests",
@@ -87,7 +87,19 @@
       ]
     },
     {
-      "id": "windows/desktop-computer/1of1",
+      "id": "linux/desktop-fast/4of4",
+      "os": "linux",
+      "workflow": "release-gate.yml",
+      "job": "desktop-tests",
+      "slots": [
+        {
+          "id": "root",
+          "producer": "node"
+        }
+      ]
+    },
+    {
+      "id": "windows/desktop-computer/1of2",
       "os": "windows",
       "workflow": "release-gate.yml",
       "job": "desktop-computer",
@@ -97,19 +109,23 @@
           "producer": "node"
         },
         {
+          "id": "computer-electron",
+          "producer": "node"
+        }
+      ]
+    },
+    {
+      "id": "windows/desktop-computer/2of2",
+      "os": "windows",
+      "workflow": "release-gate.yml",
+      "job": "desktop-computer",
+      "slots": [
+        {
           "id": "computer-slow",
           "producer": "node"
         },
         {
-          "id": "computer-electron",
-          "producer": "node"
-        },
-        {
-          "id": "computer-compact-chrome",
-          "producer": "node"
-        },
-        {
-          "id": "computer-live-activity",
+          "id": "windows-slow",
           "producer": "node"
         },
         {
@@ -117,11 +133,19 @@
           "producer": "node"
         },
         {
-          "id": "windows-only-slow",
-          "producer": "node"
-        },
-        {
           "id": "windows-only-root",
+          "producer": "node"
+        }
+      ]
+    },
+    {
+      "id": "windows/desktop-computer-boot/1of1",
+      "os": "windows",
+      "workflow": "release-gate.yml",
+      "job": "desktop-computer-boot",
+      "slots": [
+        {
+          "id": "app-start",
           "producer": "node"
         }
       ]
@@ -774,10 +798,7 @@
       "name": "ci-scripts",
       "family": "node",
       "owner": "release-engineering",
-      "include": [
-        "scripts/ci/**/*.test.mjs",
-        "scripts/ci/**/*-test.mjs"
-      ],
+      "include": ["scripts/ci/**/*.test.mjs", "scripts/ci/**/*-test.mjs"],
       "exclude": [
         "scripts/ci/**/*.slow.test.mjs",
         "scripts/ci/**/*.live.test.mjs",
@@ -859,7 +880,12 @@
       ],
       "requires": [
         {
-          "anyOf": ["linux/desktop-fast/1of3#root", "linux/desktop-fast/2of3#root", "linux/desktop-fast/3of3#root"]
+          "anyOf": [
+            "linux/desktop-fast/1of4#root",
+            "linux/desktop-fast/2of4#root",
+            "linux/desktop-fast/3of4#root",
+            "linux/desktop-fast/4of4#root"
+          ]
         }
       ]
     },
@@ -870,7 +896,7 @@
       "include": ["apps/desktop/src/main/protocol/event-loop-lag.test.mjs"],
       "requires": [
         {
-          "anyOf": ["linux/desktop-fast/1of3#desktop-fast-event-loop"]
+          "anyOf": ["linux/desktop-fast/1of4#desktop-fast-event-loop"]
         }
       ]
     },
@@ -886,7 +912,7 @@
       ],
       "requires": [
         {
-          "anyOf": ["windows/desktop-computer/1of1#computer-fast"]
+          "anyOf": ["windows/desktop-computer/1of2#computer-fast"]
         }
       ]
     },
@@ -945,7 +971,7 @@
       "include": ["apps/desktop/src/main/computer/**/*.slow.test.mjs"],
       "requires": [
         {
-          "anyOf": ["windows/desktop-computer/1of1#computer-slow"]
+          "anyOf": ["windows/desktop-computer/2of2#computer-slow"]
         }
       ]
     },
@@ -956,7 +982,7 @@
       "include": ["apps/desktop/src/renderer/compact-chrome-layout.slow.test.mjs"],
       "requires": [
         {
-          "anyOf": ["windows/desktop-computer/1of1#computer-compact-chrome"]
+          "anyOf": ["windows/desktop-computer/2of2#windows-slow"]
         }
       ]
     },
@@ -970,7 +996,7 @@
       ],
       "requires": [
         {
-          "anyOf": ["windows/desktop-computer/1of1#computer-live-activity"]
+          "anyOf": ["windows/desktop-computer/2of2#windows-slow"]
         }
       ]
     },
@@ -985,9 +1011,21 @@
         "apps/desktop/lib/**/*.electron.test.mjs",
         "apps/desktop/deploy/**/*.electron.test.mjs"
       ],
+      "exclude": ["apps/desktop/src/main/app-start.electron.test.mjs"],
       "requires": [
         {
-          "anyOf": ["windows/desktop-computer/1of1#computer-electron"]
+          "anyOf": ["windows/desktop-computer/1of2#computer-electron"]
+        }
+      ]
+    },
+    {
+      "name": "desktop-app-start",
+      "family": "node",
+      "owner": "release-engineering",
+      "include": ["apps/desktop/src/main/app-start.electron.test.mjs"],
+      "requires": [
+        {
+          "anyOf": ["windows/desktop-computer-boot/1of1#app-start"]
         }
       ]
     },
@@ -1156,10 +1194,13 @@
       "name": "windows-only",
       "family": "node",
       "owner": "release-engineering",
-      "include": ["apps/desktop/scripts/direct-e2e-isolation.test.mjs"],
+      "include": [
+        "apps/desktop/scripts/direct-e2e-isolation.test.mjs",
+        "apps/desktop/src/main/browser/profile-import-own-cookies.test.mjs"
+      ],
       "requires": [
         {
-          "anyOf": ["windows/desktop-computer/1of1#windows-only"]
+          "anyOf": ["windows/desktop-computer/2of2#windows-only"]
         }
       ]
     },
@@ -1175,7 +1216,7 @@
       ],
       "requires": [
         {
-          "anyOf": ["windows/desktop-computer/1of1#windows-only-slow"]
+          "anyOf": ["windows/desktop-computer/2of2#windows-slow"]
         }
       ]
     },
@@ -1186,7 +1227,7 @@
       "include": ["src/runtime/shared/file-permissions.test.mjs"],
       "requires": [
         {
-          "anyOf": ["windows/desktop-computer/1of1#windows-only-root"]
+          "anyOf": ["windows/desktop-computer/2of2#windows-only-root"]
         }
       ]
     },
@@ -1359,6 +1400,60 @@
       "glob": "native/core/crates/mixdog-mcp/mock/server.rs",
       "class": "helper",
       "reason": "the stdio MCP server binary ([[bin]] test = false) the integration suite starts; it defines no test",
+      "owner": "release-engineering"
+    },
+    {
+      "glob": "native/core/crates/mixdog-acp/fake/main.rs",
+      "class": "helper",
+      "reason": "the stdio fake agent binary ([[bin]] test = false) the integration suite starts; it defines no test",
+      "owner": "release-engineering"
+    },
+    {
+      "glob": "native/core/crates/mixdog-exthost/src/bin/ext_fake_*.rs",
+      "class": "helper",
+      "reason": "the stand-in worker and browser binaries ([[bin]] test = false) the pool's tests start; they define no test",
+      "owner": "release-engineering"
+    },
+    {
+      "glob": "native/core/crates/mixdog-exthost-worker/src/bin/ext_worker_dev.rs",
+      "class": "helper",
+      "reason": "the scripted worker binary ([[bin]] test = false) the pool's end-to-end tests start; it defines no test",
+      "owner": "release-engineering"
+    },
+    {
+      "glob": "native/core/crates/mixdog-graph-host/src/bin/graph_host_fixture.rs",
+      "class": "helper",
+      "reason": "the scripted helper binary ([[bin]] test = false) the supervisor's tests start; it defines no test",
+      "owner": "release-engineering"
+    },
+    {
+      "glob": "native/core/crates/mixdog-launch/src/bin/fake_core.rs",
+      "class": "helper",
+      "reason": "the stand-in core binary ([[bin]] test = false) the launch tests start; it defines no test",
+      "owner": "release-engineering"
+    },
+    {
+      "glob": "native/core/crates/mixdog-skill-scripts/src/bin/skill_run_probe.rs",
+      "class": "helper",
+      "reason": "the skill-run probe binary ([[bin]] test = false) the launcher tests start; it defines no test",
+      "owner": "release-engineering"
+    },
+    {
+      "glob": "native/core/crates/mixdog-office-com/tests/fake_host.rs",
+      "class": "helper",
+      "reason": "the stand-in host binary ([[bin]] test = false) the transport tests start; it defines no test",
+      "owner": "release-engineering"
+    },
+    {
+      "glob": "native/core/crates/mixdog-office-com/tests/bin/office_com_host_test.rs",
+      "class": "helper",
+      "reason": "the scenario host binary ([[bin]] test = false) the Office tests start; it defines no test",
+      "owner": "release-engineering"
+    },
+    {
+      "glob": "native/core/crates/mixdog-office-com/tests/support/scenario.rs",
+      "class": "helper",
+      "reason": "the scenario reader of the office-com-host-test binary ([[bin]] test = false); it defines no test",
       "owner": "release-engineering"
     },
     {
@@ -1817,7 +1912,7 @@
         "commands": [
           "node scripts/ci/coverage/cli.mjs reconcile --root . --manifest coverage/manifest.json --evidence evidence --rust-lists rust-lists --sha \"$EXPECTED_SHA\" --run-id \"$GITHUB_RUN_ID\" --attempt \"$GITHUB_RUN_ATTEMPT\" --repository \"$GITHUB_REPOSITORY\" --workflow \"$GITHUB_WORKFLOW_REF\""
         ],
-        "digest": "4d69b206cf3e3d4b3ace0c9fbde21ed3415cc1c3c27c647aac239376dc4be0e2"
+        "digest": "151af3de34c7e8e9b1871f9aef21de266b6b5502b6ac94e0244788b41610af18"
       },
       "release.yml#prepared-runtime-join": {
         "if": "",

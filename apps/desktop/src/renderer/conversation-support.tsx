@@ -22,6 +22,7 @@ import { requestOpenModelPicker } from './model-picker-event';
 import { quotaResetLabel } from './quota-continue';
 import { resumeFailedTurn } from './use-conversation-retry';
 import type { CommandSurface as CommandSurfaceName, SettingsSection } from './slash-commands';
+import type { LiveShellOutput } from './desktop-snapshot-store';
 import type { Snapshot, TranscriptItem } from './desktop-types';
 import { ImageRefusalActions } from './ImageRefusalActions';
 import { imageRefusalOf } from './image-refusal';
@@ -661,6 +662,7 @@ function toolActivityRowNode(
     settledTurnKeys,
     liveItems,
     snapshot,
+    liveOutput,
     questionCard,
     quietTools,
     turnCards,
@@ -670,6 +672,7 @@ function toolActivityRowNode(
     settledTurnKeys: readonly string[];
     liveItems: readonly TranscriptItem[];
     snapshot: Snapshot;
+    liveOutput?: LiveShellOutput;
     questionCard?: ReactNode;
     quietTools: boolean;
     turnCards?: TurnCardsSeat;
@@ -683,10 +686,6 @@ function toolActivityRowNode(
     : undefined;
   const parts = toolActivityParts(row.items, cardKey !== undefined, cardKey);
   const record = turnRecordOf(settledItems, settledTurnKeys, row.turnKey);
-  const liveShellOutput =
-    typeof snapshot.progressHint?.outputTail === 'string' && snapshot.progressHint.outputTail
-      ? snapshot.progressHint.outputTail
-      : undefined;
   // The row's questions as it shows them: a card coming, leaving or turning into its record (drawn from an accepted
   // answer or brought by the state) eases the row.
   const settled = isSettledQuestionCard(questionCard);
@@ -703,7 +702,7 @@ function toolActivityRowNode(
             items={kept ? row.items : only}
             disclosureScope={disclosureScope}
             turnKey={row.turnKey}
-            liveOutput={row.open === true ? liveShellOutput : undefined}
+            liveOutput={row.open === true ? liveOutput : undefined}
           />
         </HeightSeat>
       </ToolTurnProvider>
@@ -723,7 +722,7 @@ function toolActivityRowNode(
                 items={part.tools}
                 disclosureScope={disclosureScope}
                 turnKey={row.turnKey}
-                liveOutput={row.open === true && part === lastPart ? liveShellOutput : undefined}
+                liveOutput={row.open === true && part === lastPart ? liveOutput : undefined}
               />
             );
           }
@@ -784,6 +783,7 @@ function assistantRowNode(
     completionActivityKey: completionActivityKey(sessionId, turnIdentity),
     disclosureScope,
     ...(row.copyText !== undefined ? { responseCopyText: row.copyText } : {}),
+    ...(row.toolless ? { toolless: true } : {}),
     ...(dayDividerAt ? { dayDividerAt } : {}),
     // A chat times its own bubbles.
     showTime: !quietTools,
@@ -818,6 +818,7 @@ function assistantRowNode(
           completionActivityKey={assistantProps.completionActivityKey}
           backgroundWork={assistantProps.backgroundWork}
           copyText={row.copyText}
+          toolless={row.toolless}
           trailingAction={
             row.turnChanges ? <TurnChangesFooterPill checkpointId={row.turnChanges.checkpointId} /> : undefined
           }
@@ -844,6 +845,7 @@ export function transcriptRowNode(
     liveItems = settledItems,
     latestCompletion,
     snapshot,
+    liveOutput,
     onRetryTurn,
     onOpenSettings,
     questionCard,
@@ -873,6 +875,8 @@ export function transcriptRowNode(
     /** The live rows, when the rows shown are a history window: the pending question's call is among them. */
     liveItems?: readonly TranscriptItem[];
     snapshot: Snapshot;
+    /** What the running shell call prints, heard by its own row (desktop-snapshot-store.ts paneShellOutput). */
+    liveOutput?: LiveShellOutput;
     onRetryTurn(turnKey: string): void;
     onOpenSettings(section?: SettingsSection | null): void;
     /** The pending ask_user card, shown where its tool call sits. */
@@ -923,6 +927,7 @@ export function transcriptRowNode(
       settledTurnKeys,
       liveItems,
       snapshot,
+      liveOutput,
       questionCard,
       quietTools,
       turnCards,

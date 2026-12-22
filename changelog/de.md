@@ -4,6 +4,79 @@ Wichtige Änderungen, die neuesten zuerst. Die Deploy-Pipeline verweigert einen 
 
 ## Unreleased
 
+Diese Version ermöglicht es, sich während der Arbeit eines Agenten direkt in der App bei Websites anzumelden, hält Chats und Bereiche beim Eintreffen neuer Inhalte ruhig und öffnet große Seiten auf Smartphones in etwa einer Sekunde.
+
+### Neue Funktionen
+
+- **In der App anmelden** — Wenn ein Agent darum bittet, können Sie sich jetzt direkt im Browser-Bereich der App anmelden: Melden Sie sich auf der Seite an und klicken Sie auf „Fertig“, damit die Aufgabe weiterläuft. Sie können auch ein gespeichertes Konto wählen oder eines in der Karte eingeben und die Anmeldung vom Smartphone oder für einen entfernt verbundenen PC abschließen (#680).
+- **Nachrichtenliste** — Neben Desktop-Chats gibt es jetzt eine Liste Ihrer eigenen Nachrichten. Klicken Sie einen Eintrag an oder drücken Sie `Alt+Up`/`Alt+Down` (`Cmd+Option+Up`/`Cmd+Option+Down` unter macOS), um direkt dorthin zu springen (#600).
+- **Neue Aufgaben benennen** — Eine „Neue Aufgabe“ lässt sich jetzt schon vor der ersten Nachricht über das Tab-Menü oder die Kopfzeile auf Desktop und Smartphones benennen (#671, #674, thanks @Lahai-Roi).
+- **Harness-Bearbeitung über Mixy** — Sie können Mixy jetzt bitten, Anweisungen der Harness-Konfiguration sowie Mixys eigene Anweisungen und Persönlichkeit zu lesen und zu bearbeiten (#673).
+- **Automatische Modelllisten** — Modelllisten werden jetzt automatisch aktualisiert, sodass neue Modelle ohne Neustart in geöffneten Auswahlmenüs erscheinen.
+
+### Änderungen
+
+- Von einem Bot gestartete Aufgabensitzungen melden sich jetzt nur noch einmal zurück, sobald alle Hintergrundbefehle für diese Anfrage abgeschlossen sind (#640, #681).
+- Das Erstellen von Bildern, Videos, Sprache und Musik läuft weiter, wenn Sie eine weitere Nachricht senden; das Ergebnis erscheint im Chat, sobald es fertig ist.
+- Große Seiten und Visualisierungen zeigen auf Smartphones zuerst den Anfang an, während der Rest nachlädt (5 MB bei 4 Mbps: ~0.5 s statt 9 s).
+- Die Smartphone-App öffnet ihre gespeicherte Seite sofort und lädt weniger Dateien für den ersten Bildschirm.
+- Die Smartphone-App wechselt erst auf eine neue Version, wenn Sie auf „Aktualisieren“ tippen, statt sich selbstständig neu zu laden.
+- Die Ansicht des PC-Bildschirms oder des integrierten Browsers vom Smartphone aus bleibt auch bei langsamen Verbindungen aktuell und stoppt, sobald Sie die Ansicht verlassen.
+- Freigaben, Tippen und „Stopp“ bleiben auf Smartphones auch während der Übertragung großer Dateien reaktionsschnell.
+- Bei langen Antworten, beim Tippen, beim Wechseln von Chats und beim Ziehen von Trennlinien wird seltener neu gezeichnet, sodass die Anzeige flüssiger wirkt.
+- Multi-Agenten-Läufe beanspruchen weniger Prozessorzeit, wenn viele Agenten gleichzeitig arbeiten.
+- Nach 30 Sekunden ohne Ausgabe zeigt der Chat-Status jetzt „Denkt noch nach“ statt „Keine neue Antwort“.
+- Antworten ohne Tool-Nutzung zeigen nur noch die Zeit und „Kopieren“. Außerdem wurden Hintergrundrahmen von Symbolschaltflächen in Zielkarten, der Smartphone-Kopplung, den Server-Ports und im Studio entfernt.
+- Wenn „Automatische Anmeldung“ ausgeschaltet ist, fragen Agenten jetzt zuerst nach, statt gespeicherte Konten eigenständig zu verwenden.
+- Der automatische Chrome-Import überschreibt keine Anmeldungen mehr, die Sie direkt in der App vorgenommen haben.
+- „PC-Zugriff“, mit dem Administrator-Aufforderungen vom Smartphone aus bearbeitet werden, lässt sich nicht mehr neu aktivieren. Auf PCs, auf denen er bereits aktiv ist, funktioniert er weiterhin.
+- Im Bereich „Nutzung“ wird das aktuell verwendete Konto jetzt ganz oben aufgeführt (#686).
+
+### Fehlerbehebungen
+
+- Chats, Seitenleiste, Tab-Titel, Dateivorschauen, „Änderungen“ und Einstellungen sprangen, wenn Inhalte eintrafen oder Bereiche ihre Größe änderten.
+- Im Dateieditor wurden Dateien durch Rückgängigmachen und anschließendes Wiederherstellen beschädigt, nachdem sie mit anderen Zeilenenden neu vom Datenträger geladen worden waren.
+- Beim Eingeben von Koreanisch wackelte der Text im Eingabefeld auf und ab (#679).
+- Die OAuth-Nutzungsanzeige blieb beim Nachtragen fehlender Kosten hängen und zeigte veraltete Anbieterlimits. Bei Fehlern erscheint jetzt eine Meldung mit „Erneut versuchen“, statt dauerhaft im Ladezustand zu hängen.
+- Der PC wechselte trotz laufender Arbeit in den Energiesparmodus, und die Taskleiste blinkte nicht, wenn eine Antwort im Hintergrund abgeschlossen war.
+- Der integrierte Browser ließ die App auf Seiten mit endloser Konsolenausgabe einfrieren und beim Schließen eines Tabs oder Pop-ups abstürzen (#672, #676).
+- In der macOS-Titelleiste lag die Host-Auswahl hinter den Fensterschaltflächen (#677).
+- Aufgeklappte Faltgeräte blieben im Smartphone-Layout und verloren die gespeicherte Seitenleiste (#670).
+- Wenn eine Aufgabe eine Anfrage aus einer anderen Sitzung abschloss, erschienen doppelte Benachrichtigungen (#675).
+- Eine während laufender Arbeit von Mixdog gesendete Nachricht wurde manchmal nur im verborgenen Denkschritt beantwortet.
+- Externe (ACP-)Agenten blieben bei einer am Ende eines Durchgangs gesendeten Nachricht hängen und schlossen Tool-Karten, ohne sie zu speichern (#670).
+- `gh`-Befehle, die auf GitHub kommentieren, prüfen, zusammenführen oder löschen, umgingen die Freigabeprüfung – auch wenn sie in Anführungszeichen oder Escape-Sequenzen verpackt waren (#670).
+- Das Speichern und Durchsuchen von Erinnerungen lief in eine Zeitüberschreitung, während das lokale Speichermodell ausgelastet war.
+- Ein während der ersten Antwort vergebener Chat-Name wurde vom automatischen Titel überschrieben (#670).
+- Die Komprimierung wandte nach dem Beginn eines neuen Durchgangs eine veraltete Zusammenfassung an oder schlug bei einer sehr großen Nachricht fehl (#670).
+- Der Wechsel auf ein Ersatzmodell blieb hängen, wenn bei einem Konto das Kontingent erschöpft und ein anderes abgemeldet war (#670).
+- Der Abbruch eines Hintergrundbefehls wurde bereits als bestätigt angezeigt, bevor der Befehl tatsächlich beendet war (#670).
+- Auf einem stark ausgelasteten PC liefen MCP-Tool-Aufrufe in eine Zeitüberschreitung, obwohl die Antwort bereits eingetroffen war.
+- Ziele stoppten statt fortzufahren, wenn ein Hintergrundbefehl nach einem Rückgängigmachen abgeschlossen wurde.
+- Diagramme und Grafiken erschienen in „Visualisieren“-Tabs auf Smartphones leer, und in eine Seite eingebettete Seiten zeigten „Unauthorized.“ an.
+- Eine veraltete Smartphone-App blieb auf ihrem Ladebildschirm hängen.
+- Die Smartphone-App lud nach der Rückkehr zur App lange, wenn die Verbindung zuvor unbemerkt abgebrochen war.
+- Bei einem langsamen Datenträger fror die Desktop-App kurz ein.
+- „Wartet auf Agenten“ zählte Folgeanfragen als zusätzliche Agenten oder blieb nach einem Neustart stehen. Außerdem wurden umbrochene Agenten-Statusbeschriftungen und eine flackernde Bildlaufleiste in der Modellauswahl behoben.
+- Antigravity füllte den Datenträger bei jedem Auslesen der Modellliste mit einer neuen Sitzungsdatei; übrig gebliebene Dateien werden im Hintergrund bereinigt (#682).
+- Reguläre Modelle wie GPT-6-Luna und GPT-6.1-Terra fehlten in der Modellliste der OpenAI API, sobald ihre Healthcare-Versionen veröffentlicht wurden (#683).
+- Wenn der Datenträger voll war, beendete sich der Hintergrundprozess und unterbrach alle laufenden Aufgaben.
+- Das Fenster „Wiederherstellung erforderlich“ erschien trotz laufender App, wenn eine Seite in „Visualisieren“ langsam war.
+- Die Schaltflächen „Abbrechen“ und „Jetzt senden“ unter wartenden Nachrichten waren falsch ausgerichtet. Außerdem ruckelte die Seitenleiste auf Smartphones beim Schließen.
+- Eine Lücke wurde geschlossen, über die gespeicherte Passwörter von außerhalb der App ausgelesen werden konnten.
+- Google verweigerte die Anmeldung im integrierten Browser.
+- Beim Import aus Chrome wurden einzelne Anmeldungen ausgelassen. Klicken Sie nach dem Update einmal auf „Importieren“.
+- Gespeicherte Anmeldungen wurden für Adressen, die mit `www.` beginnen, nicht gefunden.
+- Symbole für Websites wie Google, Naver und Notion fehlten.
+- Vorschaubilder von Webseiten und Visualisierungen blieben leer.
+- Unter Android wurde das erste Tippen unmittelbar nach dem Öffnen einer Seitenleiste ignoriert.
+- Nach dem Abbrechen eines Agenten blieb „Abbruch unbestätigt“ stehen (#684).
+- Außerhalb des Fensters gedrückte Seitentasten der Maus wechselten den Chat.
+- Visualisierungsseiten, die gerade nicht sichtbar waren, verbrauchten PC-Ressourcen.
+- Beim Start eines neuen Chats kannte ein Agent geänderte Dateien im Repository unter Umständen nicht.
+- In der iPhone-App öffnete das Tippen auf eine Benachrichtigung nicht den zugehörigen Chat, und die Schaltflächen „Zulassen“ und „Ablehnen“ blieben ohne Wirkung.
+- Bei langen Aufgaben, die nur lesen und suchen, ohne Dateien zu bearbeiten, schaltete sich die automatische Komprimierung selbst ab.
+
 ## v1.5.8 - 2026-12-20
 
 Mit dem verbesserten Agenten-Harness von Mixdog lassen sich alle Harness-Prompts in den Einstellungen anpassen, und die stärkere Wiederverwendung gespeicherter Texte erhöht die Trefferquote im Prompt-Cache.

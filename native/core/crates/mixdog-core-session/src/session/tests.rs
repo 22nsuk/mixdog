@@ -1391,6 +1391,11 @@ fn assert_next_still_queued(frames: &[Value]) {
 /// The real thread store (log writer, codec, index) over the data dir `data`
 /// (`StoreThreads::over_data_dir`).
 pub async fn real_store(data: &std::path::Path) -> Arc<dyn super::ThreadStore> {
+    real_store_and_index(data).await.0
+}
+
+/// [`real_store`] with its index, for a test that closes it (`testing::DataDir`).
+pub async fn real_store_and_index(data: &std::path::Path) -> (Arc<dyn super::ThreadStore>, mixdog_store::sqlite::SqliteStore) {
     use mixdog_core_api::domain::mock::MockOwnership;
     use mixdog_store::sqlite::SqliteStore;
 
@@ -1404,7 +1409,8 @@ pub async fn real_store(data: &std::path::Path) -> Arc<dyn super::ThreadStore> {
     .expect("job ran")
     .expect("index");
     let ownership = Arc::new(MockOwnership::default());
-    Arc::new(super::StoreThreads::over_data_dir(data, index, ownership, tokens.maintenance_io).await.expect("the thread store"))
+    let store = super::StoreThreads::over_data_dir(data, index.clone(), ownership, tokens.maintenance_io).await.expect("the thread store");
+    (Arc::new(store), index)
 }
 
 struct LiveEvents {

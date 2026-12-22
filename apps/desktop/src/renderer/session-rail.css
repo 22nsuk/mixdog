@@ -926,12 +926,7 @@ button.session-rail-row:focus-visible {
   color: var(--mx-text-soft);
 }
 .session-rail-goal-actions .session-rail-icon[data-primary] {
-  margin-right: 3px;
   color: var(--mx-text-accent);
-  background: color-mix(in srgb, currentColor 10%, transparent);
-}
-.session-rail-goal-actions .session-rail-icon[data-primary]:not(:disabled):hover {
-  background: color-mix(in srgb, currentColor 17%, transparent);
 }
 .session-rail-goal-divider {
   width: 1px;
@@ -1159,7 +1154,7 @@ button.session-rail-row:focus-visible {
   height: 6px;
   border-radius: 50%;
   background: var(--mx-accent);
-  animation: composer-island-pulse 1.6s ease-in-out infinite;
+  animation: composer-island-pulse calc(40s / 24) steps(5, end) infinite;
 }
 .session-rail ul.composer-island-jobs > [data-finished="true"] .sidebar-resource-icon::before {
   background: var(--mx-text-faint);

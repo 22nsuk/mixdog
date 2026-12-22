@@ -399,18 +399,25 @@ test('move retries compare both the source and destination', () => {
   }
 });
 
-test('shell exit facts are distinct from tool responses, and output text cannot certify an outcome', () => {
+test('shell exit facts are distinct from tool responses, and only the header of a result certifies one', () => {
   const args = { command: 'private' };
   const pair = [call('a', 'shell', args), failed('a'), call('b', 'shell', { ...args, timeout_ms: 90 })];
-  for (const [meta, key] of [
-    [{ code: 'shell_exit', exitCode: 1 }, 'shellExitNonzero'],
-    [{ code: 'shell_exit', exitCode: 0 }, 'shellExitZero'],
-    [{ code: 'shell_queued' }, 'shellQueued'],
-    [{ code: 'shell_background' }, 'shellBackground'],
-    [{ code: 'shell_exit' }, 'followupUnknownResult'],
-    [undefined, 'followupUnknownResult'],
+  const exited = (code) => `[exit code: ${code}]\n\nprivate\n[exit code: 7]`;
+  for (const [toolMeta, content, key] of [
+    [undefined, exited(1), 'shellExitNonzero'],
+    [undefined, exited(-1073741510), 'shellExitNonzero'],
+    [undefined, exited(0), 'shellExitZero'],
+    [undefined, [{ type: 'text', text: exited(0) }], 'shellExitZero'],
+    [undefined, `[tool output offloaded: shell → /private (59 KB, 2 lines)]\n\n${exited(3)}`, 'shellExitNonzero'],
+    [{ code: 'shell_exit', exitCode: 0 }, exited(0), 'shellExitZero'],
+    [{ code: 'shell_queued' }, exited(0), 'shellQueued'],
+    [{ code: 'shell_background' }, exited(0), 'shellBackground'],
+    [{ code: 'shell-report', executionId: 'private' }, exited(0), 'shellBackground'],
+    [undefined, `private\n${exited(0)}`, 'followupUnknownResult'],
+    [undefined, [], 'followupUnknownResult'],
+    [undefined, undefined, 'followupUnknownResult'],
   ]) {
-    const out = sample([...pair, { ...result('b'), toolMeta: meta, content: '[exit code: 0] private' }]);
+    const out = sample([...pair, { ...result('b'), toolMeta, content }]);
     assert.equal(out.counts[key], 1);
     assert.equal(out.counts.changedPairNormal, 1);
     assert.equal(out.counts.sameTargetNormal, 1);

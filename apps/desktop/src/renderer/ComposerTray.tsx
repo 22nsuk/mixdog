@@ -40,7 +40,8 @@ export function useEasedHeight(
       motion = undefined;
       box.removeAttribute('data-motion');
     };
-    // The inset observer must never see the new natural height before the first frame of the transition.
+    // The inset observer must never see the new natural height before the first frame of the transition. Whole pixels,
+    // at rest and in motion alike, so the dock top lands on one and the end-pinned tail stays on its 24px.
     const hold = () => {
       if (following) window.cancelAnimationFrame(following);
       following = 0;
@@ -52,11 +53,14 @@ export function useEasedHeight(
       hold();
     }
     // Released before the change is laid out, so the dock and the transcript's inset take it in that same layout; held
-    // again once it has been (by the observer, or two frames on when the height did not change).
+    // again once it has been (by the observer, or two frames on when the height did not change). Released to its own
+    // height rounded as the hold rounds it, so a keystroke that keeps the line count moves nothing (#679).
     follow.current = () => {
       stop();
       if (following) window.cancelAnimationFrame(following);
+      // An engine without calc-size() drops the write and is left released to auto.
       box.style.removeProperty('height');
+      box.style.height = 'calc-size(auto, round(size, 1px))';
       following = window.requestAnimationFrame(() => {
         following = window.requestAnimationFrame(hold);
       });

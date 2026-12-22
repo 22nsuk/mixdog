@@ -59,8 +59,13 @@ async function serve(next: () => Promise<any>, send: (frame: unknown) => Promise
   assert.equal((await next()).method, 'initialized');
   const resume = await next();
   assert.equal(resume.method, 'thread/resume');
+  await sendResumed(resume.id, send);
+}
+
+/** The answer to a thread resume: its snapshot and two items. */
+async function sendResumed(id: unknown, send: (frame: unknown) => Promise<void> | void): Promise<void> {
   await send({
-    id: resume.id,
+    id,
     result: { thread, subscription: { id: 'sub', mode: 'snapshot', epoch: 'e1', startSeq: 11 } },
   });
   await send({ method: 'thread/snapshot', params: { thread, items: [], state: { title: 'T' } }, feed: feed(10) });
@@ -474,16 +479,18 @@ test('initialize refusal preserves which side is out of date without retrying', 
       true,
       'the phone is offered approvals of conversations it has not opened, as a desktop window is'
     );
+    assert.equal(init.params.capabilities.sectionPatches, true, 'the phone folds a list told as its changed rows');
+    const serverVersion = reason === 'clientOutdated' ? '3.0.0' : '1.0.0';
     await far.send({
       id: init.id,
       error: {
         code: -32600,
         message: 'Version refused',
-        data: { reason, clientVersion: '2.0.0', serverVersion: reason === 'clientOutdated' ? '3.0.0' : '1.0.0' },
+        data: { reason, clientVersion: '2.0.0', serverVersion },
       },
     });
     await rejected;
-    assert.deepEqual(states, [{ state: 'connecting' }, { state: 'update-required', reason }]);
+    assert.deepEqual(states, [{ state: 'connecting' }, { state: 'update-required', reason, serverVersion }]);
   }
 });
 
@@ -1541,6 +1548,9 @@ test('link.wake({ recycle }) is quiet only when no call is in flight, matching r
         } else if (frame.method === 'thread/list') {
           callSent();
           return;
+        } else if (frame.method === 'thread/resume') {
+          // Anything else would end the leg as a failed restore, at times before the recycle does.
+          await sendResumed(frame.id, legs[1].send);
         } else if (frame.id !== undefined && frame.method !== 'initialized') {
           await legs[1].send({ id: frame.id, result: {} });
         }

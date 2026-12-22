@@ -808,6 +808,33 @@ impl DirInner {
         lock(&self.queue_holds).remove(id).unwrap_or_default()
     }
 
+    /// `take`'s answer while no runtime of thread `id` is loaded, opening or closing down: one of those answers for the sends queued
+    /// on it.
+    pub(super) fn while_vacant<T>(&self, id: &ThreadId, take: impl FnOnce() -> T) -> Option<T> {
+        let shard = self.lock_shard(id);
+        let vacant = !shard.contains_key(id) && !lock(&self.teardowns).contains_key(id);
+        vacant.then(take)
+    }
+
+    /// The holds of the sends earlier runtimes queued on `worker` that `which` picks.
+    fn adopt_sends(
+        &self,
+        worker: &ThreadId,
+        which: &dyn Fn(&mixdog_core_api::work_provenance::LaunchProvenance) -> bool,
+    ) -> Vec<mixdog_core_api::work_provenance::WorkLease> {
+        let Some(provenance) = lock(&self.provenance).clone() else { return Vec::new() };
+        provenance.adopt(&|record| {
+            record.operation.as_deref() == Some("queued-send") && record.worker_session_id.as_deref() == Some(worker.as_str()) && which(record)
+        })
+    }
+
+    /// Loops let go of the sends earlier runtimes queued on `worker` that its stored queue, read as `queue`, no longer holds. Nothing
+    /// is let go of when the worker was opened since: it answers for them.
+    pub(super) fn let_go_of_gone_sends(&self, worker: &ThreadId, queue: &[String]) {
+        let gone = self.while_vacant(worker, || self.adopt_sends(worker, &|send| send.queued_id.as_ref().is_none_or(|qid| !queue.contains(qid))));
+        drop(gone);
+    }
+
     /// Whether `at` still ends the idle period of the agent thread `id` kept while unloaded; taken out where it does.
     pub(super) fn agent_idle_ends(&self, id: &ThreadId, at: tokio::time::Instant) -> bool {
         let mut due = lock(&self.agent_idle_due);
@@ -933,6 +960,18 @@ impl SessionDirectory {
 
     pub fn provenance(&self) -> Option<Arc<dyn mixdog_core_api::work_provenance::WorkProvenance>> {
         lock(&self.inner.provenance).clone()
+    }
+
+    /// The close of the thread `id`, which is not loaded: its stored queue keeps its messages, and the loops that wait on them let
+    /// go. `false` when an open took them over meanwhile: that thread is closed as loaded.
+    pub(super) async fn let_go_of_unloaded(&self, id: &ThreadId) -> bool {
+        let awaited = || self.provenance().is_some_and(|provenance| provenance.send_awaited(id.as_str()));
+        if !awaited() {
+            return true;
+        }
+        self.inner.settle_teardowns(id).await;
+        let released = self.inner.while_vacant(id, || (self.inner.take_queue_holds(id), self.inner.adopt_sends(id, &|_| true)));
+        released.is_some() || !awaited()
     }
 
     /// Attaches the turn-scoped undo work controller used by `thread/undo/preview` and `thread/undo`.
@@ -1445,7 +1484,7 @@ impl ThreadDirectory for SessionDirectory {
                 }
                 let handle = self.begin_thread(&req, &params, None, None).await?;
                 self.enter_draft_worktree(&handle, &req, &params).await?;
-                let mut result = json!({ "thread": handle.cell.view.load_full().summary });
+                let mut result = json!({ "thread": *handle.cell.view.load_full().summary });
                 if let Some(input) = params.initial_input
                     && let Some(turn) = self.first_turn(&handle, &req, input).await?
                 {
@@ -2008,16 +2047,22 @@ impl SessionDirectory {
     }
 
     /// What is known of a stored session (`storedSessionPresence`): `Some(true)` present, `Some(false)` known to be gone
-    /// (`threadNotFound`), `None` when its record could not be read or the read never ran — never proof it is gone.
+    /// (`threadNotFound`), `None` when its record could not be read, the read never ran or the session is still to arrive
+    /// ([`ArrivingThreads`]) — never proof it is gone.
     pub async fn stored_presence(&self, id: &ThreadId) -> Option<bool> {
+        self.try_stored_presence(id).await.ok()
+    }
+
+    /// [`stored_presence`](Self::stored_presence) with why nothing is known.
+    pub(super) async fn try_stored_presence(&self, id: &ThreadId) -> Result<bool, CoreError> {
         if self.inner.loaded(id).is_some() {
-            return Some(true);
+            return Ok(true);
         }
         let (store, thread) = (self.inner.deps.store.clone(), id.clone());
-        match mixdog_core_base::support::on_lane(self.inner.deps.lanes.io, &CancellationToken::new(), move |lane| store.read_header(lane, &thread)).await {
-            Ok(Ok(_)) => Some(true),
-            Ok(Err(CoreError::ThreadNotFound { .. })) => Some(false),
-            _ => None,
+        match mixdog_core_base::support::on_lane(self.inner.deps.lanes.io, &CancellationToken::new(), move |lane| store.read_header(lane, &thread)).await? {
+            Ok(_) => Ok(true),
+            Err(CoreError::ThreadNotFound { .. }) if self.inner.arriving.get().is_none_or(|arriving| arriving.arriving(id).is_none()) => Ok(false),
+            Err(error) => Err(error),
         }
     }
 
@@ -2640,6 +2685,19 @@ impl SessionDirectory {
     /// Opens (single-flight) and returns the concrete handle.
     pub async fn open_handle(&self, id: &ThreadId, ctx: &CallContext) -> Result<Arc<SessionHandle>, CoreError> {
         self.inner.open(id, ctx).await
+    }
+
+    /// The model messages session `id` holds in memory unsaved ([`SessionHandle::unsaved_rows`]), without loading it: an unload
+    /// stores all a session holds first, so one that is not loaded, or unloaded while it was asked, holds none.
+    pub(super) async fn unsaved_rows(&self, id: &ThreadId) -> Result<Vec<(String, Value, bool)>, CoreError> {
+        if let Some(handle) = self.inner.loaded(id) {
+            let held = handle.unsaved_rows().await;
+            if held.is_ok() || self.inner.loaded(id).is_some() {
+                return held;
+            }
+        }
+        // The shutdown lets go of sessions too, whatever they still hold.
+        self.inner.admitting(id).map(|()| Vec::new())
     }
 
     /// Opens a thread solely to read or update its record (not for use: no tool surface, no route, no image scan).

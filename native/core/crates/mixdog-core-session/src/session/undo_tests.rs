@@ -3512,6 +3512,9 @@ impl ThreadStore for FailingUndoStore {
     fn read_header(&self, lane: &mixdog_rt::InLane<mixdog_rt::InteractiveIo>, id: &ThreadId) -> Result<mixdog_store::schema::record::Header, CoreError> {
         self.inner.read_header(lane, id)
     }
+    fn queued_ids(&self, lane: &mixdog_rt::InLane<mixdog_rt::InteractiveIo>, id: &ThreadId) -> Result<Vec<String>, CoreError> {
+        self.inner.queued_ids(lane, id)
+    }
     fn read_header_fields(
         &self,
         lane: &mixdog_rt::InLane<mixdog_rt::InteractiveIo>,
@@ -3572,6 +3575,14 @@ impl ThreadStore for FailingUndoStore {
             return Err(CoreError::Internal { incident_id: "injected undo_history failure".into() });
         }
         self.inner.undo_history(lane, id, shown)
+    }
+    fn own_messages(
+        &self,
+        lane: &mixdog_rt::InLane<mixdog_rt::InteractiveIo>,
+        id: &ThreadId,
+        span: mixdog_store::sqlite::rewind::MessageSpan,
+    ) -> Result<super::seams::StoredMessages, CoreError> {
+        self.inner.own_messages(lane, id, span)
     }
     fn thread_op(&self, lane: &mixdog_rt::InLane<mixdog_rt::InteractiveIo>, id: &ThreadId, op: &str) -> Result<Option<super::seams::StoredOp>, CoreError> {
         self.inner.thread_op(lane, id, op)

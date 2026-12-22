@@ -45,7 +45,8 @@ type Message = {
   toolCallId?: string;
   toolKind?: string;
   meta?: { transcript?: Transcript };
-  toolMeta?: { code?: string; exitCode?: number };
+  toolMeta?: { code?: string };
+  content?: unknown;
 };
 type Page = { messages: Message[]; messageCount: number };
 type Thread = {
@@ -215,15 +216,24 @@ function followupResult(call: Attempt, message?: Message) {
     bump(call, message.toolKind === 'error' ? 'sameTargetErrors' : 'sameTargetNormal');
   }
   if (call.name === 'shell' && message.toolKind === 'normal') {
-    const meta = message.toolMeta;
-    if (meta?.code === 'shell_background' || meta?.code === 'shell_queued') {
-      bump(call, meta.code === 'shell_queued' ? 'shellQueued' : 'shellBackground');
-    } else if (meta?.code === 'shell_exit' && Number.isInteger(meta.exitCode)) {
-      bump(call, meta.exitCode === 0 ? 'shellExitZero' : 'shellExitNonzero');
+    const code = message.toolMeta?.code;
+    const exit = shellExit(message.content);
+    if (code === 'shell-report' || code === 'shell_background' || code === 'shell_queued') {
+      bump(call, code === 'shell_queued' ? 'shellQueued' : 'shellBackground');
+    } else if (exit !== undefined) {
+      bump(call, exit === 0 ? 'shellExitZero' : 'shellExitNonzero');
     } else {
       bump(call, 'followupUnknownResult');
     }
   }
+}
+
+// The shell tool opens the result of a command that exited with its exit code. The same text further down is the
+// command's own output.
+function shellExit(content: unknown) {
+  const text = typeof content === 'string' ? content : (content as { text?: string }[] | undefined)?.[0]?.text;
+  const exit = /^(?:\[tool output offloaded: shell\b[^\n]*\n\s*)?\[exit code: (-?\d+)\]/.exec(text ?? '');
+  return exit ? Number(exit[1]) : undefined;
 }
 
 // Match adjacent assistant batches, independent of result order. Reserve exact repeats

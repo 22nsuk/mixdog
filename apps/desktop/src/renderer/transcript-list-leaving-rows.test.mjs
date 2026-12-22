@@ -1,5 +1,5 @@
 // A queued or steering prompt taken out of the rows stays drawn where it stood, with the gap it stood under, until its
-// seat has eased shut; the rows around it already stand as without it.
+// seat has eased shut, as a withdrawn tool row does; the rows around it already stand as without it.
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { installTestDom } from './test-support/test-dom.mjs';
@@ -68,6 +68,53 @@ test('a queued prompt taken away stays with its gap until it has eased shut, the
     await act(async () => root.unmount());
     host.remove();
   }
+});
+
+/** The hook over the rows `show` gives it; `drawn()` is what it answered last. */
+function mountLeavingRows(t) {
+  const host = document.createElement('main');
+  document.body.append(host);
+  const root = createRoot(host);
+  t.after(async () => {
+    await act(async () => root.unmount());
+    host.remove();
+  });
+  let seen;
+  function Probe({ rows }) {
+    seen = useLeavingRows(rows, 's1');
+    return null;
+  }
+  return {
+    show: (rows) => act(async () => root.render(React.createElement(Probe, { rows }))),
+    drawn: () => seen,
+  };
+}
+
+test("the band's room no turn came for goes eased, a band whose turn ended at once", async (t) => {
+  const { show, drawn } = mountLeavingRows(t);
+  await show([reply, { ...band, active: true }]);
+  await show([reply]);
+  assert.deepEqual([...drawn().leaving], []);
+  await show([reply, { ...band, active: false }]);
+  await show([reply]);
+  assert.deepEqual([...drawn().leaving], [band.key]);
+});
+
+test('a tool row goes eased when its started calls are withdrawn, and at once when another row shows them', async (t) => {
+  const { show, drawn } = mountLeavingRows(t);
+  const call = (id, state = {}) => ({ kind: 'tool', id: `call:${id}`, name: 'read', ...state });
+  const round = (key, ...items) => ({ _tag: 'ToolActivity', key, turnKey: 't1', items });
+  const started = round('c2', call('c2', { provisional: true }));
+  await show([reply, started, band]);
+  await show([reply, band]);
+  assert.deepEqual([...drawn().leaving], ['c2'], 'the withdrawn call eases shut');
+  await act(async () => drawn().leave('c2'));
+  await show([round('c1', call('c1')), started, band]);
+  await show([round('c1', call('c1'), call('c2')), band]);
+  assert.deepEqual([...drawn().leaving], [], 'the call went on in the row above');
+  await show([reply, round('c3', call('c3')), band]);
+  await show([reply, band]);
+  assert.deepEqual([...drawn().leaving], [], 'a committed call was not withdrawn');
 });
 
 // A leaving prompt whose seat unmounts before it has eased shut (its row scrolled out of the window) is let go: it does
