@@ -409,7 +409,7 @@ test('shell exit facts are distinct from tool responses, and only the header of 
     [undefined, exited(0), 'shellExitZero'],
     [undefined, [{ type: 'text', text: exited(0) }], 'shellExitZero'],
     [undefined, `[tool output offloaded: shell → /private (59 KB, 2 lines)]\n\n${exited(3)}`, 'shellExitNonzero'],
-    [{ code: 'shell_exit', exitCode: 0 }, exited(0), 'shellExitZero'],
+    [{ code: 'shell_exit', exitCode: 0 }, 'replaced by a hook', 'shellExitZero'],
     [{ code: 'shell_queued' }, exited(0), 'shellQueued'],
     [{ code: 'shell_background' }, exited(0), 'shellBackground'],
     [{ code: 'shell-report', executionId: 'private' }, exited(0), 'shellBackground'],

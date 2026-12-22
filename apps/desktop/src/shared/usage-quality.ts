@@ -45,7 +45,7 @@ type Message = {
   toolCallId?: string;
   toolKind?: string;
   meta?: { transcript?: Transcript };
-  toolMeta?: { code?: string };
+  toolMeta?: { code?: string; exitCode?: number };
   content?: unknown;
 };
 type Page = { messages: Message[]; messageCount: number };
@@ -216,8 +216,9 @@ function followupResult(call: Attempt, message?: Message) {
     bump(call, message.toolKind === 'error' ? 'sameTargetErrors' : 'sameTargetNormal');
   }
   if (call.name === 'shell' && message.toolKind === 'normal') {
-    const code = message.toolMeta?.code;
-    const exit = shellExit(message.content);
+    const { code, exitCode } = message.toolMeta ?? {};
+    // Results stored by earlier builds name their exit code in the metadata.
+    const exit = code === 'shell_exit' ? exitCode : shellExit(message.content);
     if (code === 'shell-report' || code === 'shell_background' || code === 'shell_queued') {
       bump(call, code === 'shell_queued' ? 'shellQueued' : 'shellBackground');
     } else if (exit !== undefined) {
