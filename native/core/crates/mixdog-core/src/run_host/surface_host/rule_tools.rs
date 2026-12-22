@@ -67,9 +67,12 @@ impl PromptRebuild for RecordedRules {
     }
 }
 
+/// What a variant stored before it named the tools its rules leave out records instead: whether its rules have those of these.
+const OLDER_KEYS: [&str; 3] = ["edit", "browser", "explore"];
+
 /// What a variant stored before it named the tools its rules leave out was composed without: `left_out` of `header` as it
 /// stands and the denials a workflow switch lifted since, except where the variant itself says of a tool whether its rules are
-/// there (`edit`, `browser`, `explore`).
+/// there ([`OLDER_KEYS`]).
 fn older_denials(variant: &Value, header: &Header, left_out: Vec<String>) -> Vec<String> {
     let mut denied = [left_out, strings(header.get("workflowOpenedTools"))].concat();
     let edit = variant.get("edit").and_then(Value::as_str);
@@ -138,8 +141,10 @@ impl LeadSurfaceHost {
         // The workflow decides `agent`, and its own notice says so.
         let (agent, live): (Vec<String>, Vec<String>) = left_out(after).into_iter().partition(|name| name.eq_ignore_ascii_case("agent"));
         // A readonly prompt stored before its variant named what it leaves out has rules for the tools it held then, and which
-        // of the servers' those were is not recorded: they count as left out.
-        let own_only = (variant.get("denied").is_none() && readonly_session(before)).then(|| {
+        // of the servers' those were is not recorded: they count as left out. A build since may have named the denied tools in
+        // that variant without composing the prompt again.
+        let older = OLDER_KEYS.iter().any(|key| variant.get(*key).is_some());
+        let own_only = (older && readonly_session(before)).then(|| {
             let honored = self.honored_allowlist(before);
             let own = self.sources.pool.iter().map(|tool| tool.spec().name.clone());
             own.filter(|name| honored.as_ref().is_none_or(|list| list.iter().any(|entry| entry.eq_ignore_ascii_case(name)))).collect::<Vec<_>>()
@@ -159,7 +164,9 @@ impl LeadSurfaceHost {
         let same = composed == rules(after, &live, self.honored_allowlist(after)).await?;
         let identity = after.get_mut("promptIdentity").and_then(Value::as_object_mut).expect("the variant's identity");
         if same {
-            identity["ruleVariant"]["denied"] = json!(live);
+            let variant = identity["ruleVariant"].as_object_mut().expect("the variant");
+            variant.retain(|key, _| !OLDER_KEYS.contains(&key.as_str()));
+            variant.insert("denied".to_owned(), json!(live));
         } else {
             identity.shift_remove("ruleVariant");
         }

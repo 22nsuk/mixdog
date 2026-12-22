@@ -376,13 +376,16 @@ async fn a_readonly_thread_drops_the_rules_of_a_servers_tool_it_refuses() {
 
 /// A readonly thread stored before the variant named the denied tools was composed without the rules of a server's tool it did
 /// not hold: it gains them once after a resume, whether the server connects then or had connected under the older build, and
-/// one no such rule is for keeps its prefix.
+/// one no such rule is for keeps its prefix. A build in between that saw a tool no rule is for switched off named the denied
+/// tools in the older variant and composed nothing: the thread is judged as if it had not.
 #[tokio::test]
 async fn an_older_readonly_thread_gains_the_rules_of_its_servers_tools_once() {
-    for (connected_before, ruled) in [(false, true), (true, true), (true, false)] {
-        let case = format!("connected before: {connected_before}, a rule for it: {ruled}");
+    for (connected_before, named_between, ruled) in
+        [(false, false, true), (true, false, true), (false, true, true), (true, true, true), (true, false, false), (true, true, false)]
+    {
+        let case = format!("connected before: {connected_before}, denied named in between: {named_between}, a rule for it: {ruled}");
         let composer = RoutedRules::new();
-        let (store, gates, _) = warm(&composer, &["read", "web_search"], json!({ "toolMode": "readonly" })).await;
+        let (store, gates, _) = warm(&composer, &["read", "web_search", "web_fetch"], json!({ "toolMode": "readonly" })).await;
         let mut ping = mcp_ping().spec().clone();
         ping.annotations.read_only_hint = Some(true);
         let ping: Arc<dyn Tool> = Arc::new(McpPing(ping));
@@ -392,8 +395,14 @@ async fn an_older_readonly_thread_gains_the_rules_of_its_servers_tools_once() {
             host_with_servers(store.clone(), composer.clone(), gates.clone(), pool(), servers.clone()).reconcile(&thread(), true).await.unwrap();
             assert_eq!(names(&stored(&store), "deferredLateToolCatalog"), ["mcp__demo__ping"], "{case}");
         }
-        store.0.lock().unwrap()["promptIdentity"]["ruleVariant"] =
-            json!({ "provider": "anthropic-oauth", "model": "claude-opus-5-5", "edit": null, "browser": false, "explore": false });
+        let mut older = json!({ "provider": "anthropic-oauth", "model": "claude-opus-5-5", "edit": null, "browser": false, "explore": false });
+        if named_between {
+            gates.set(closed(&["web_fetch"]));
+            host_with_servers(store.clone(), composer.clone(), gates.clone(), pool(), servers.clone()).reconcile(&thread(), true).await.unwrap();
+            older["denied"] = stored(&store)["promptIdentity"]["ruleVariant"]["denied"].clone();
+            assert!(strings(older.get("denied")).contains(&"web_fetch".to_owned()), "{case}: {older}");
+        }
+        store.0.lock().unwrap()["promptIdentity"]["ruleVariant"] = older;
         let before = stored(&store);
         assert_eq!(rules(&before), ["COMMON", "SEARCH"], "{case}");
         if ruled {
@@ -413,6 +422,8 @@ async fn an_older_readonly_thread_gains_the_rules_of_its_servers_tools_once() {
         } else {
             assert_eq!(prefix(&next), prefix(&before), "{case}");
         }
+        let variant = next["promptIdentity"]["ruleVariant"].as_object().unwrap();
+        assert_eq!(variant.keys().collect::<Vec<_>>(), ["provider", "model", "denied"], "{case}: judged once");
     }
 }
 
