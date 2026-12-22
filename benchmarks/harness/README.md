@@ -15,10 +15,8 @@ Run separately on each host. Among the first 100 listed threads, select up to `-
 `--before`. Date-only values use local midnight. Use timestamps with an explicit offset for
 deployment comparisons. The cutoff selects threads. It cannot verify the build used for each call.
 
-The desktop Quality tab uses the current connection, a 10-thread limit and an optional local
-start date. Apply filters to load a fresh sample. SSH windows transfer model messages over that
-connection. The web client has no reader. The CLI prints aggregate values. The tab keeps the
-aggregate in memory while open. Neither writes messages to a new store.
+The CLI prints aggregate values and writes no messages to a new store. The app has no view of
+them.
 
 Each thread contributes **one** contiguous page of up to 100 available model messages.
 `--position first` is the default. `--position latest` reads the count with limit zero before
@@ -38,6 +36,9 @@ thread without printing a report.
   The lowercase final segment of the recorded model ID determines the group, including
   prefixed Astra IDs. Missing IDs are `unknown`, unlisted IDs are `other`. Matching across
   batches requires the same nonempty original provider and model ID, even within a group.
+- `rates` gives the shares to compare by, for all sampled calls, by model and under `legacy`:
+  `errors` (and `errors.<tool>`), `unchangedRetriesPerError`, `normalAfterArgumentChange`,
+  `repeatedSearches` and `todoShare`. One without a denominator is left out.
 - Tool errors divide errors by matched normal and error results. Calls include skipped and
   pending calls. Todo share divides todo calls by all calls in the selected group.
 - Compare adjacent assistant batches within one user turn on the same route and recognized
@@ -62,7 +63,7 @@ thread without printing a report.
 ## Check the sample and recovery metrics
 
 ```sh
-node --import tsx --test benchmarks/harness/recovery.test.mjs apps/desktop/src/shared/usage-quality.test.mjs
+node --import tsx --test benchmarks/harness/*.test.mjs
 ```
 
 The metrics CLI also reports `recovery.context` for recorded notices, counting identical

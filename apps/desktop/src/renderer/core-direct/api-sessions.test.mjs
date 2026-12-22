@@ -843,22 +843,3 @@ test('a favorite is sent for the trimmed session id with the boolean as given', 
   await api.setSessionFavorite(` ${S1} `, false);
   assert.deepEqual(sent(client), [['thread/metadata/update', { threadId: S1, favorite: false }]]);
 });
-
-test('quality forwards the creation cutoff and the latest-context selection to the current connection', async () => {
-  const { api, client } = await opened((method, params) => {
-    if (method === 'thread/list')
-      return {
-        data: [
-          { id: S1, createdAt: 2 },
-          { id: S2, createdAt: 1 },
-        ],
-      };
-    return { messages: params.limit ? Array(100).fill({ role: 'user' }) : [], messageCount: 112 };
-  });
-  await api.readUsageQuality(new AbortController().signal, { since: 2, position: 'latest' });
-  assert.deepEqual(sent(client), [
-    ['thread/list', { limit: 100 }],
-    ['thread/modelMessages/list', { threadId: S1, start: 0, limit: 0 }],
-    ['thread/modelMessages/list', { threadId: S1, start: 12, limit: 100 }],
-  ]);
-});

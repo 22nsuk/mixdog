@@ -191,6 +191,11 @@ function assertAvailableSample(report) {
   assert.equal(report.counts.messagesSampled, 4);
   assert.equal(report.counts.compactions, 4);
   assert.equal(report.byModel[astra]['calls.browser'], 2);
+  assert.deepEqual(report.rates, {
+    all: { errors: 0, todoShare: 0, 'errors.browser': 0 },
+    byModel: { [astra]: { errors: 0, todoShare: 0, 'errors.browser': 0 } },
+    legacy: { all: {}, byModel: {} },
+  });
   assert.equal(report.recovery.astraBrowser.calls, 2);
   assert.deepEqual(report.tokens, { system: 40, totalInputTokens: 80 });
 }

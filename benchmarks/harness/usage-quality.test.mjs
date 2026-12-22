@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { idleThreads, measurePage, qualitySample, readUsageQuality } from './usage-quality.ts';
+import { idleThreads, measurePage, qualityRates, qualitySample, readQualityPage } from './usage-quality.ts';
 
 const astra = 'gpt-6.3-astra';
 const sol = 'gpt-6.2-sol';
@@ -81,50 +81,23 @@ test('no private model, tool, paths, content, output or identifiers in the aggre
   assert.doesNotMatch(JSON.stringify(out), /private/);
 });
 
-test('the default sample reads only the first page of up to ten idle threads and honors cancellation', async () => {
+test('only idle threads created within the cutoffs are sampled, up to the limit', () => {
+  const since = Date.parse('2026-12-18T00:00:00+09:00');
   const data = [
     { working: true },
     { agentWorking: true },
     { leadWorking: true },
     { status: { type: 'active' } },
-    ...Array.from({ length: 12 }, (_, n) => ({ id: String(n), createdAt: n })),
+    { id: 'old', createdAt: since - 1 },
+    { id: 'undated' },
+    { id: 'first', createdAt: '2026-12-17T15:00:00Z' },
+    { id: 'last', createdAt: since + 1 },
   ];
-  assert.deepEqual(
-    idleThreads({ data }, 1, 10).map((t) => t.id),
-    ['10']
-  );
-  const controller = new AbortController();
-  const reads = [];
-  const history = Array(106).fill({ role: 'user' });
-  const read = async (method, params) => {
-    if (method === 'thread/list') {
-      assert.deepEqual(params, { limit: 100 });
-      return { data };
-    }
-    assert.equal(method, 'thread/modelMessages/list');
-    const { threadId, start, limit } = params;
-    reads.push([threadId, start, limit]);
-    if (threadId === '1') throw Error('private details');
-    if (threadId === '0') return { messages: history.slice(start, start + limit), messageCount: history.length };
-    return { messages: [], messageCount: 0 };
-  };
-  const out = await readUsageQuality(read, controller.signal);
-  assert.equal(out.sessions, 9);
-  assert.equal(out.unavailable, 1);
-  assert.equal(out.counts.messagesSampled, 100);
-  assert.equal(out.counts.messagesOutsideSample, 6);
-  assert.deepEqual(
-    reads,
-    Array.from({ length: 10 }, (_, n) => [String(n), 0, 100])
-  );
-  await assert.rejects(
-    readUsageQuality(async (method, params) => {
-      if (params.threadId === '0') controller.abort();
-      return read(method, params);
-    }, controller.signal),
-    { name: 'AbortError' }
-  );
-  assert.equal(reads.length, 11);
+  const picked = (...args) => idleThreads({ data }, ...args).map((t) => t.id);
+  assert.deepEqual(picked(10), ['old', 'undated', 'first', 'last']);
+  assert.deepEqual(picked(1), ['old']);
+  assert.deepEqual(picked(10, since), ['first', 'last']);
+  assert.deepEqual(picked(10, since, since + 1), ['first']);
 });
 
 function batch(...calls) {
@@ -228,79 +201,60 @@ test('a user, intervening batch, page boundary or unmatched result prevents infe
   assert.equal(out.counts.changedAfterError, undefined);
 });
 
-test('latest samples use a count-only probe, exclude older and undated threads and bound transfers', async () => {
-  const since = Date.parse('2026-12-18T00:00:00+09:00');
-  const data = [
-    { id: 'old', createdAt: since - 1 },
-    { id: 'undated' },
-    { id: 'first', createdAt: '2026-12-17T15:00:00Z' },
-    { id: 'last', createdAt: since + 1 },
-  ];
-  assert.deepEqual(
-    idleThreads({ data }, 10, since, since + 1).map((t) => t.id),
-    ['first']
-  );
-  const reads = [];
-  const out = await readUsageQuality(
-    async (method, p) => {
-      if (method === 'thread/list') return { data };
-      reads.push([p.threadId, p.start, p.limit]);
-      const history =
-        p.threadId === 'first'
-          ? [...Array(101).fill({ role: 'user' }), call('e', 'git', {}), failed('e')]
-          : [call('t', 'todo', {}), result('t')];
-      return { messages: history.slice(p.start, p.start + p.limit), messageCount: history.length };
-    },
-    new AbortController().signal,
-    { since, position: 'latest' }
-  );
-  assert.deepEqual(reads, [
-    ['first', 0, 0],
-    ['first', 3, 100],
-    ['last', 0, 0],
-    ['last', 0, 100],
-  ]);
-  assert.equal(out.sessions, 2);
-  assert.equal(out.counts.messagesSampled, 102);
-  assert.equal(out.counts.messagesOutsideSample, 3);
-  assert.equal(out.counts.calls, 1);
-  assert.equal(out.legacy.counts.errors, 1);
-  assert.equal(out.legacy.byModel[astra].calls, 1);
+test('a page is the first 100 messages, or the last 100 after a count-only probe', async () => {
+  for (const [length, position, expected] of [
+    [106, 'first', [[0, 100]]],
+    [106, 'latest', [[0, 0], [6, 100]]],
+    [2, 'latest', [[0, 0], [0, 100]]],
+    [0, 'latest', [[0, 0]]],
+  ]) {
+    const history = Array.from({ length }, (_, n) => ({ role: 'user', n }));
+    const reads = [];
+    const page = await readQualityPage(
+      async (method, { threadId, start, limit }) => {
+        assert.deepEqual([method, threadId], ['thread/modelMessages/list', 'a']);
+        reads.push([start, limit]);
+        return { messages: history.slice(start, start + limit), messageCount: length };
+      },
+      { id: 'a' },
+      position
+    );
+    assert.deepEqual(reads, expected);
+    assert.equal(page.messageCount, length);
+    assert.deepEqual(page.messages, position === 'first' ? history.slice(0, 100) : history.slice(-100));
+  }
 });
 
-test('changed or truncated contexts fail closed and cancellation stops the second request', async () => {
-  const controller = new AbortController();
-  for (const messageCount of [1, 2]) {
-    const out = await readUsageQuality(
-      async (method, p) =>
-        method === 'thread/list'
-          ? { data: [{ id: 'a' }] }
-          : {
-              messageCount: p.limit ? messageCount : 1,
-              messages: p.limit && messageCount === 2 ? [grep('x', 'q'), result('x')] : [],
-            },
-      controller.signal,
-      { position: 'latest' }
-    );
-    assert.equal(out.unavailable, 1);
-    assert.equal(out.sessions, 0);
-    assert.equal(out.counts.calls, undefined);
+test('a context that changed or came back short between the reads fails', async () => {
+  for (const [messageCount, messages, error] of [
+    [1, [], /Invalid model message page/],
+    [2, [grep('x', 'q'), result('x')], /Model context changed/],
+  ]) {
+    const read = async (_, p) => (p.limit ? { messageCount, messages } : { messageCount: 1, messages: [] });
+    await assert.rejects(readQualityPage(read, { id: 'a' }, 'latest'), error);
   }
-  const reads = [];
-  await assert.rejects(
-    readUsageQuality(
-      async (method, p) => {
-        if (method === 'thread/list') return { data: [{ id: 'a' }] };
-        reads.push(p.limit);
-        controller.abort();
-        return { messages: [], messageCount: 100 };
-      },
-      controller.signal,
-      { position: 'latest' }
-    ),
-    { name: 'AbortError' }
-  );
-  assert.deepEqual(reads, [0]);
+});
+
+test('rates compare the counts over their own denominators and leave out one without any', () => {
+  const { counts } = sample([
+    grep('a', 'x'),
+    failed('a'),
+    grep('b', 'x'),
+    result('b'),
+    grep('c', 'x'),
+    result('c'),
+    call('d', 'todo', {}),
+    result('d'),
+  ]);
+  assert.deepEqual(qualityRates(counts), {
+    errors: 0.25,
+    unchangedRetriesPerError: 1,
+    repeatedSearches: 0.3333,
+    todoShare: 0.25,
+    'errors.grep': 0.3333,
+    'errors.todo': 0,
+  });
+  assert.deepEqual(qualityRates({}), {});
 });
 
 test('an incomplete batch cannot imply a retry and mixed edits invalidate search history', () => {

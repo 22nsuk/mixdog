@@ -621,7 +621,7 @@ fn archived_ordinals(rows: &[HistoryRow]) -> Vec<u64> {
 }
 
 /// Context rows read per page.
-pub(super) const CONTEXT_PAGE_ROWS: usize = 200;
+const CONTEXT_PAGE_ROWS: usize = 200;
 
 /// A model-context read between its lane steps.
 struct ContextState {

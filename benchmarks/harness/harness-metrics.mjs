@@ -7,10 +7,11 @@ import {
   measurePage,
   mergeCounts,
   mergeQualitySample,
+  qualityRates,
   qualitySample,
   readQualityPage,
   toolBucket,
-} from '../../apps/desktop/src/shared/usage-quality.ts';
+} from './usage-quality.ts';
 import { measureRecovery, recoverySample } from './recovery.mjs';
 import { attachCore } from '../../scripts/rust-core/lib/core-session.mjs';
 
@@ -50,6 +51,10 @@ let tokenUnavailable = 0;
 function add(table, key, amount = 1) {
   table[key] = (table[key] ?? 0) + amount;
 }
+const rates = ({ counts, byModel }) => ({
+  all: qualityRates(counts),
+  byModel: Object.fromEntries(Object.entries(byModel).map(([model, own]) => [model, qualityRates(own)])),
+});
 const core = await attachCore({
   runtimeRoot: values.runtime,
   timeoutMs: 60000,
@@ -100,6 +105,7 @@ try {
         position,
         selected: sample.length,
         ...metrics,
+        rates: { ...rates(metrics), legacy: rates(metrics.legacy) },
         scope: `Up to 100 ${position} available model messages per idle thread after compaction. Standalone git/github are in legacy only. Recorded notices count newly saved text. Wire replays and per-notice charges are unknown. Context estimates and reported cache and usage totals cover the thread snapshot.`,
         recovery,
         tokenCoverage: {

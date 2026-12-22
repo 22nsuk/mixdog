@@ -27,7 +27,6 @@ function group() {
   return { counts: {} as Counts, byModel: {} as Record<string, Counts> };
 }
 type Group = ReturnType<typeof group>;
-export type QualityOptions = { since?: number; position?: 'first' | 'latest' };
 export function qualitySample() {
   return {
     sessions: 0,
@@ -361,12 +360,10 @@ export function measurePage(sample: QualitySample, page: Page, compactions = 0) 
 
 export async function readQualityPage(
   call: Reader,
-  thread: Thread,
-  position: QualityOptions['position'] = 'first',
-  signal?: AbortSignal
+  thread: Pick<Thread, 'id'>,
+  position: 'first' | 'latest' = 'first'
 ) {
   const read = async (start: number, limit: number) => {
-    signal?.throwIfAborted();
     const page = (await call('thread/modelMessages/list', { threadId: thread.id, start, limit })) as Page;
     const { messages, messageCount } = page;
     if (
@@ -406,27 +403,20 @@ export function mergeQualitySample(target: QualitySample, source: QualitySample)
   merge(target.legacy, source.legacy);
 }
 
-/** Direct desktop only. Read one bounded sample at a time, never request tool output separately. */
-export async function readUsageQuality(
-  call: Reader,
-  signal: AbortSignal,
-  options: QualityOptions = {}
-): Promise<QualitySample> {
-  const sample = qualitySample();
-  signal.throwIfAborted();
-  const threads = idleThreads(await call('thread/list', { limit: 100 }), 10, options.since);
-  for (const thread of threads) {
-    signal.throwIfAborted();
-    const page = qualitySample();
-    try {
-      measurePage(page, await readQualityPage(call, thread, options.position, signal), thread.compactCount);
-    } catch {
-      signal.throwIfAborted();
-      sample.unavailable++;
-      continue;
-    }
-    mergeQualitySample(sample, page);
+// The rates models and tools are compared by. One without a denominator is left out.
+export function qualityRates(counts: Counts) {
+  const rates: Counts = {};
+  const rate = (name: string, part = 0, total = 0) => {
+    if (total) rates[name] = Number((part / total).toFixed(4));
+  };
+  rate('errors', counts.errors, counts.completed);
+  rate('unchangedRetriesPerError', counts.unchangedAfterError, counts.errors);
+  rate('normalAfterArgumentChange', counts.changedPairNormal, counts.changedPairCompleted);
+  rate('repeatedSearches', counts.repeatedSearches, counts.searches);
+  rate('todoShare', counts['calls.todo'], counts.calls);
+  for (const [key, completed] of Object.entries(counts)) {
+    const tool = key.startsWith('completed.') && key.slice('completed.'.length);
+    if (tool) rate(`errors.${tool}`, counts[`errors.${tool}`], completed);
   }
-  signal.throwIfAborted();
-  return sample;
+  return rates;
 }

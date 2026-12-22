@@ -30,7 +30,6 @@ export const DIRECT_KEYS = {
     'setFast',
     'subscribeRelayPayloadRefused',
     'listSessions',
-    'readUsageQuality',
     'markSessionRead',
     'subscribeSessions',
     'subscribeSessionDeleted',
