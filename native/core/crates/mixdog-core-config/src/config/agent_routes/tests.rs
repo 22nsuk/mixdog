@@ -142,6 +142,37 @@ async fn a_separated_file_holds_the_roster_as_a_delta() {
     assert!(agent.get("enabledAgents").is_none() && agent.get("disabledAgents").is_none(), "the defaults alone are stored as nothing");
 }
 
+/// The fork's former workers are user agents that start off: a profile that kept them off stored nothing about them, and one
+/// that turned them on names them in `enabledAgents`, which every other save keeps.
+#[tokio::test]
+async fn the_former_workers_stay_as_their_user_left_them() {
+    let (advanced, senior) = ("advanced-worker-2", "senior-worker-2");
+    let dir = tempfile::tempdir().unwrap();
+    let kept_off = routes_of(&dir, json!({ "defaultsVersion": 2, "agent": {} })).await;
+    assert!(kept_off.is_disabled(advanced) && kept_off.is_disabled(senior), "nothing stored: off");
+
+    let dir = tempfile::tempdir().unwrap();
+    let routes = routes_of(&dir, json!({ "defaultsVersion": 2, "agent": { "enabledAgents": [advanced] } })).await;
+    let states = |routes: &AgentRoutes| (routes.is_disabled(advanced), routes.is_disabled(senior));
+    assert_eq!(states(&routes), (false, true));
+    let before = routes.config.agent();
+    let mut after = before.clone();
+    after.insert("reactions".into(), json!(false));
+    routes.config.save_agent_config(&before, &after, false).await.unwrap();
+    routes.save_route("reviewer", route("a"), false).await.unwrap();
+    assert_eq!(states(&routes), (false, true), "an unrelated save and another agent switched on");
+    routes.set_disabled("reviewer", true).await.unwrap();
+    assert_eq!(ids(&routes.config.agent()["enabledAgents"]), [advanced], "and off again");
+    for (id, off, expected) in
+        [(senior, false, (false, false)), (advanced, true, (true, false)), (senior, true, (true, true)), (advanced, false, (false, true))]
+    {
+        routes.set_disabled(id, off).await.unwrap();
+        let file = serde_json::from_slice(&std::fs::read(dir.path().join("mixdog-config.json")).unwrap()).unwrap();
+        let reopened = routes_of(&dir, file).await;
+        assert_eq!((states(&routes), states(&reopened)), (expected, expected), "{id} off={off}");
+    }
+}
+
 #[test]
 fn an_agent_name_becomes_its_editor_id_the_role_aliases_collapse_and_an_unusable_name_is_empty() {
     for (given, want) in [

@@ -21,6 +21,9 @@ export const DEFAULT_DISABLED_AGENT_ROSTER = Object.freeze([
   ...DEFAULT_DISABLED_AGENT_IDS,
   'maintainer',
   EXPLORE_AGENT_ID,
+  // User agents this fork once shipped switched off: a profile that kept them off stored nothing.
+  'advanced-worker-2',
+  'senior-worker-2',
 ]);
 
 /** The AGENT.md frontmatter `kind` the Workflows page writes when it creates
