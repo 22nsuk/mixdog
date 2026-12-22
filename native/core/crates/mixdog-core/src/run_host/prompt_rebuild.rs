@@ -32,6 +32,7 @@ use super::prompt_session::SessionPrompt;
 use super::prompt_session::SessionPromptInput;
 use super::prompt_session::compose_session_prompt;
 use super::prompt_session::compose_session_prompt_sections;
+use super::prompt_session::compose_session_rules;
 use super::prompt_session::read_session_prompt_files;
 use super::prompt_session::read_session_prompt_sections_files;
 use super::prompt_session::session_prompt_sections_wants;
@@ -72,6 +73,12 @@ pub trait PromptRebuild: Send + Sync + 'static {
     /// separate lightweight path (callers fall back to [`Self::rebuild`]).
     async fn sections(&self, _request: &RebuildRequest) -> Result<Option<OwnedSections>, String> {
         Ok(None)
+    }
+
+    /// The text `request`'s prompt takes from the rule files: `base`, and in a composition that has role files the part of
+    /// `core` they give, without the memory, project and instruction text beside it.
+    async fn rules(&self, request: RebuildRequest) -> Result<String, String> {
+        Ok(self.rebuild(request).await?.blocks.base.unwrap_or_default())
     }
 }
 
@@ -316,6 +323,19 @@ impl PromptRebuild for ComposedPrompt {
         sections.workflow_name = workflow_name;
         Ok(Some(sections))
     }
+
+    async fn rules(&self, request: RebuildRequest) -> Result<String, String> {
+        let (owned, _) = self.prepare_owned(request).await?;
+        let reads = {
+            let owned = owned.clone();
+            Arc::new(move |paths: PromptPaths<'_>| read_session_prompt_files(&owned.input(), &paths))
+        };
+        let wants = SourceWants { identity: session_prompt_wants(&owned.input()).identity, ..SourceWants::default() };
+        let assemble = Arc::new(move |paths: PromptPaths<'_>, sources: &RealSources<'_>| compose_session_rules(&owned.input(), &paths, sources));
+        let job: ComposeJob<String> = ComposeJob { wants, reads, assemble };
+        // Read, never sent: it leaves the shared observations and the probes a prompt waits on alone.
+        compose(&self.io, &self.probes, &Arc::new(self.observed.detached()), self.facts.clone(), &turn_cancel(), job).await
+    }
 }
 
 #[cfg(test)]
@@ -479,6 +499,24 @@ pub(crate) mod tests {
         assert!(composer.observed.take_requests().is_empty(), "a preview queues no probe on the shared observations");
         let own = composer.rebuild(request(lead, None)).await.unwrap().blocks.core.unwrap_or_default();
         assert!(own.contains("- prefers tabs") && !own.contains("alpha builds with make"), "{own}");
+    }
+
+    /// The rule text of a composition is the rule files', the role file's passage for a denied tool left out: the Core Memory
+    /// beside it in `core` is none of it.
+    #[tokio::test(flavor = "multi_thread")]
+    #[allow(clippy::disallowed_methods, reason = "the test writes its rules on the test thread")]
+    async fn the_rule_text_holds_the_role_file_and_no_memory() {
+        let data = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(data.path().join("rules/lead")).unwrap();
+        std::fs::write(data.path().join("rules/lead/LEAD.md"), "ROLE\n<!-- tools: tidy -->\nTIDY").unwrap();
+        let composer = composer(data.path());
+        let lead = request(serde_json::json!({ "id": "lead-1", "promptIdentity": { "agent": null } }).as_object().unwrap().clone(), None);
+        let core = composer.rebuild(lead.clone()).await.unwrap().blocks.core.unwrap_or_default();
+        assert!(core.contains("ROLE\nTIDY") && core.contains("prefers tabs"), "{core}");
+        let rules = composer.rules(lead.clone()).await.unwrap();
+        assert!(rules.contains("ROLE\nTIDY") && !rules.contains("prefers tabs"), "{rules}");
+        let denied = composer.rules(RebuildRequest { denied: vec!["tidy".to_owned()], ..lead }).await.unwrap();
+        assert!(denied.contains("ROLE") && !denied.contains("TIDY"), "{denied}");
     }
 
     /// A delegated worker's prompt carries the project's Core Memory as the Lead's does; a tool-free role still carries none.

@@ -7,22 +7,9 @@ import { StatCard } from './UsageStatsSurface';
 
 type Read = NonNullable<DesktopApi['readUsageQuality']>;
 
-function Rate({
-  label,
-  part = 0,
-  total = 0,
-  unknown = 0,
-}: {
-  label: string;
-  part?: number;
-  total?: number;
-  /** Cases the sample could not settle either way; they stay in the total and only bound the rate. */
-  unknown?: number;
-}) {
-  const fraction = `${statsCount(part)} / ${statsCount(total)}`;
-  const note = unknown ? `${fraction} · ${t('Unknown results')} ${statsCount(unknown)}` : fraction;
-  const least = statsPercent(part / total);
-  const value = !total ? '—' : unknown ? `${least}–${statsPercent((part + unknown) / total)}` : least;
+function Rate({ label, part = 0, total = 0 }: { label: string; part?: number; total?: number }) {
+  const note = `${statsCount(part)} / ${statsCount(total)}`;
+  const value = total ? statsPercent(part / total) : '—';
   return <StatCard label={label} value={value} note={note} detail={label} />;
 }
 
@@ -80,12 +67,6 @@ function Results({ sample }: { sample: QualitySample }) {
       </div>
       <div className="stats-cards">
         <Rate label={t('Tool error rate')} part={counts.errors} total={counts.completed} />
-        <Rate
-          label={t('Rereads after edits')}
-          part={counts.immediateRereads}
-          total={(counts.successfulPathEdits ?? 0) - (counts.rereadUnobserved ?? 0)}
-          unknown={counts.rereadUnknownResult}
-        />
         <Rate label={t('Unchanged retries per error')} part={counts.unchangedAfterError} total={counts.errors} />
         <Rate
           label={t('Normal tool responses after argument changes')}

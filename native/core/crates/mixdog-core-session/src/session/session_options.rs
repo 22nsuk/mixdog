@@ -94,20 +94,9 @@ pub fn model_tool_allowlist(profile: ToolProfile) -> Option<&'static [&'static s
     }
 }
 
-pub fn readonly_tool_spec(spec: Option<&Value>) -> bool {
-    match spec {
-        Some(Value::String(spec)) => spec == "readonly",
-        Some(Value::Array(items)) => {
-            let has = |tag: &str| items.iter().any(|i| i.as_str() == Some(tag));
-            !has("full") && has("tools:readonly")
-        }
-        _ => false,
-    }
-}
-
 pub fn readonly_session(header: &Header) -> bool {
     header.get("toolMode").and_then(Value::as_str).is_some_and(|mode| super::thread_settings::normalize_tool_mode(mode) == "readonly")
-        || readonly_tool_spec(header.get("toolSpec"))
+        || mixdog_tools::policy::surface::readonly_tool_spec(header.get("toolSpec"))
 }
 
 /// A stored list can outlive access to the tool. Both catalogs can supply it on demand.

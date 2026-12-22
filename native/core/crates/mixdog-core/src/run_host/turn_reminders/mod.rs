@@ -8,6 +8,7 @@ use mixdog_core_prompt::prompt::notice;
 use mixdog_core_session::session::prompt_notice::Revisions;
 use mixdog_core_session::session::reminders;
 use mixdog_core_session::session::session_options::has_todo_tool;
+use mixdog_core_session::session::thread_switches::can_delegate;
 use mixdog_core_session::session::thread_switches::mode_notice_text;
 use mixdog_store::schema::record::Header;
 use serde_json::Value;
@@ -76,6 +77,37 @@ fn a_delegated_brief_can_nudge_a_loadable_todo_but_not_a_denied_one() {
     }
 }
 
+/// A pending mode notice gives a Lead that cannot delegate no delegation instructions, whether its text was written at the
+/// switch, before a gate closed, or is the prompt's own mode taken up again.
+#[test]
+fn a_mode_notice_instructs_only_a_lead_that_can_delegate() {
+    use serde_json::json;
+    for overlay in [Some("MODE-TEXT"), None] {
+        for (denied, delegates) in [(json!([]), true), (json!(["agent"]), false)] {
+            let mut header = json!({ "orchestrationMode": "swarm", "orchestrationModeSwitch": { "revision": 2, "from": "none", "to": "swarm" } });
+            if let Some(content) = overlay {
+                header["orchestrationModeOverlay"] = json!({ "prompt": "none", "mode": "swarm", "content": content });
+            }
+            header["disallowedTools"] = denied;
+            let facts = Facts {
+                header: header.as_object().unwrap(),
+                prior: &[],
+                prompt_text: "",
+                genuine: true,
+                current_agents: None,
+                mode_instructions: Some("MODE-TEXT"),
+                goal: None,
+                hidden_agent: false,
+                now_ms: 0.0,
+            };
+            let built = build(&facts).unwrap();
+            assert_eq!(built.revisions.orchestration, Some(2));
+            assert_eq!(built.block.contains("MODE-TEXT"), delegates, "{overlay:?}: {}", built.block);
+            assert_eq!(built.block.contains("no agents to delegate to"), !delegates, "{overlay:?}: {}", built.block);
+        }
+    }
+}
+
 impl Reminders {
     /// `withRuntimeUserContext(message, { suffix: suffixUserTurnReminders('', block) })` over the reminders' meta;
     /// `None` for content that is neither text nor blocks.
@@ -105,12 +137,13 @@ pub fn build(facts: &Facts<'_>) -> Result<Reminders, String> {
     }
     if let Some(mode) = reminders::orchestration_notice(header) {
         revisions.orchestration = mode.revision;
+        let delegates = can_delegate(header);
         match mode.overlay {
-            Some(content) => push(content),
-            None => {
-                let instructions =
-                    facts.mode_instructions.ok_or_else(|| format!("the {} orchestration mode notice has no instructions to carry", mode.mode))?;
-                push(mode_notice_text(&mode.mode, true, &[], instructions));
+            Some(content) if delegates => push(content),
+            overlay => {
+                let missing = || format!("the {} orchestration mode notice has no instructions to carry", mode.mode);
+                let instructions = if delegates { Some(facts.mode_instructions.ok_or_else(missing)?) } else { None };
+                push(mode_notice_text(&mode.mode, overlay.is_none(), &[], instructions));
             }
         }
     }

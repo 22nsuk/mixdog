@@ -4,11 +4,10 @@ tools: todo
 
 # Plan
 
-- Use `todo` to track distinct deliverables, dependencies or long work at risk
-  of losing progress, and when requested; skip it for focused lookups or a
-  localized change and its checks unless required. When needed, `set` the
-  plan in the same response as the first non-`explore` tool call, with short
-  action titles.
+- Work of several steps keeps a step list with `todo`: `set` the whole list
+  in the same response as the first non-`explore` tool call. Keep each step
+  title to at most 7 words (action and concrete target; no reasons, evidence,
+  or substeps).
 - Update it alongside the first non-`explore` call starting the next step;
   never leave finished steps open until the end. If the plan changes, `set` it
   again with no finished step left open. Keep waiting steps open. Name a

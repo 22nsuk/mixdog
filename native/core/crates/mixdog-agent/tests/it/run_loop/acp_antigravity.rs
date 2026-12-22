@@ -340,6 +340,25 @@ async fn acp_antigravity_reactive_overflow_compacts_multibyte_fresh_replay_to_fi
     assert!(!archive.written().is_empty(), "omitted execution must be archived losslessly");
 }
 
+/// An earlier exchange, then a latest request padded by `pad` bytes and the `records` tool results of its turn.
+fn acp_padded_transcript(pad: usize, records: usize) -> Vec<AgentMessage> {
+    let mut messages = vec![
+        system_message("Session rules."),
+        AgentMessage::user(format!("earlier question {}", "q".repeat(2_000))),
+        AgentMessage::assistant(format!("earlier answer {}", "a".repeat(2_000)), Vec::new()),
+        AgentMessage::user(format!("latest request {}", "x".repeat(pad))),
+    ];
+    for i in 1..=records {
+        let id = format!("c{i}");
+        messages.push(AgentMessage::assistant(
+            String::new(),
+            vec![ToolCall { id: id.clone(), name: "read".into(), arguments: json!({ "path": format!("src/{id}.rs") }), native_type: None }],
+        ));
+        messages.push(AgentMessage::tool_text(&id, format!("record-{i}: {}", "r".repeat(13_000)), ToolKind::Normal));
+    }
+    messages
+}
+
 /// A compaction that fits the replay limit only without the notice the request after it carries is sized once more with
 /// that notice instead of failing the turn, at the price of writing its summary again. No other pass pays that, and the
 /// notice takes nothing from the room a transcript with nothing left to cut has.
@@ -351,20 +370,7 @@ async fn acp_antigravity_compaction_leaves_room_for_the_notice_the_next_request_
     /// The bytes of the request sent after the compaction and the summaries written for it, for a latest request padded
     /// by `pad` bytes; the failed pass's message when the turn fails.
     async fn compacted_send(pad: usize, fail_from: Option<usize>) -> Result<(usize, usize), String> {
-        let mut messages = vec![
-            system_message("Session rules."),
-            AgentMessage::user(format!("earlier question {}", "q".repeat(2_000))),
-            AgentMessage::assistant(format!("earlier answer {}", "a".repeat(2_000)), Vec::new()),
-            AgentMessage::user(format!("latest request {}", "x".repeat(pad))),
-        ];
-        for i in 1..=14 {
-            let id = format!("c{i}");
-            messages.push(AgentMessage::assistant(
-                String::new(),
-                vec![ToolCall { id: id.clone(), name: "read".into(), arguments: json!({ "path": format!("src/{id}.rs") }), native_type: None }],
-            ));
-            messages.push(AgentMessage::tool_text(&id, format!("record-{i}: {}", "r".repeat(13_000)), ToolKind::Normal));
-        }
+        let messages = acp_padded_transcript(pad, 14);
         let provider = AcpByteCheckingProvider::new();
         let mut h = Harness::with_adapter(provider.clone());
         let summary = Arc::new(AcpCountingSummarySender { response: acp_valid_summary("- earlier exchange"), prompts: Mutex::new(Vec::new()), fail_from });
@@ -489,20 +495,7 @@ async fn acp_antigravity_retry_pays_for_no_summary_until_the_request_leaves_more
     /// The bytes sent after the compaction (`None` when the turn fails) and the summaries the turn asked for, over a latest
     /// request of `pad` bytes followed by `records` tool results.
     async fn attempt_with(handoff: &Arc<AcpRoomKeepingHandoff>, pad: usize, reminder: usize, records: usize) -> (Option<usize>, usize) {
-        let mut messages = vec![
-            system_message("Session rules."),
-            AgentMessage::user(format!("earlier question {}", "q".repeat(2_000))),
-            AgentMessage::assistant(format!("earlier answer {}", "a".repeat(2_000)), Vec::new()),
-            AgentMessage::user(format!("latest request {}", "x".repeat(pad))),
-        ];
-        for i in 1..=records {
-            let id = format!("c{i}");
-            messages.push(AgentMessage::assistant(
-                String::new(),
-                vec![ToolCall { id: id.clone(), name: "read".into(), arguments: json!({ "path": format!("src/{id}.rs") }), native_type: None }],
-            ));
-            messages.push(AgentMessage::tool_text(&id, format!("record-{i}: {}", "r".repeat(13_000)), ToolKind::Normal));
-        }
+        let messages = acp_padded_transcript(pad, records);
         let paid = handoff.calls.load(std::sync::atomic::Ordering::SeqCst);
         let provider = AcpByteCheckingProvider::new();
         let mut h = Harness::with_adapter(provider.clone());

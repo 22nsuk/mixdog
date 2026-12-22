@@ -50,13 +50,15 @@ test('quality shows normal responses and separates state checks and queued shell
   assert.doesNotMatch(text, /private|vendor/);
 });
 
-test('quality marks the chosen tool set and model on the segmented switch the app styles', async (context) => {
+test('quality marks the chosen tool set and model and shows their own tool rates', async (context) => {
   const sample = qualitySample();
   const messages = [];
-  for (const [name, modelId] of [
-    ['read', 'vendor/GPT-6.3-Astra'],
-    ['read', 'vendor/Claude-Opus-5-5'],
-    ['git', 'vendor/GPT-6.3-Astra'],
+  for (const [name, modelId, toolKind] of [
+    ['shell', 'vendor/GPT-6.3-Astra', 'error'],
+    ['shell', 'vendor/GPT-6.3-Astra', 'normal'],
+    ['shell', 'vendor/Claude-Opus-5-5', 'normal'],
+    ['shell', 'vendor/Claude-Opus-5-5', 'normal'],
+    ['git', 'vendor/GPT-6.3-Astra', 'error'],
   ]) {
     const id = String(messages.length);
     messages.push(
@@ -65,7 +67,7 @@ test('quality marks the chosen tool set and model on the segmented switch the ap
         toolCalls: [{ id, name, arguments: {} }],
         meta: { transcript: { modelId, provider: 'private' } },
       },
-      { role: 'tool', toolCallId: id, toolKind: 'normal' }
+      { role: 'tool', toolCallId: id, toolKind }
     );
   }
   measurePage(sample, { messages, messageCount: messages.length });
@@ -79,70 +81,130 @@ test('quality marks the chosen tool set and model on the segmented switch the ap
     act(async () =>
       [...document.querySelectorAll('.mx-segmented button')].find((node) => node.textContent === text).click()
     );
+  const errorRate = document.querySelector(`.usage-quality .stats-card > b[title="${t('Tool error rate')}"]`);
   assert.deepEqual(pressed(), [
-    [t('Tools'), [`${t('Current')} · 2`]],
+    [t('Tools'), [`${t('Current')} · 4`]],
     [t('Model'), [t('All')]],
   ]);
-  await press('claude-opus-5-5');
-  assert.deepEqual(pressed()[1], [t('Model'), ['claude-opus-5-5']]);
+  assert.equal(errorRate.textContent, '25.0%');
+  assert.equal(errorRate.nextElementSibling.textContent, '1 / 4');
+  assert.ok(qualityBody().textContent.includes('—'));
+  await press('gpt-6.3-astra');
+  assert.deepEqual(pressed()[1], [t('Model'), ['gpt-6.3-astra']]);
+  assert.equal(errorRate.textContent, '50.0%');
   await press(`${t('Legacy git / github')} · 1`);
   assert.deepEqual(pressed(), [
     [t('Tools'), [`${t('Legacy git / github')} · 1`]],
     [t('Model'), [t('All')]],
   ]);
+  assert.equal(errorRate.textContent, '100.0%');
+  assert.doesNotMatch(qualityBody().textContent, /shell/);
   assert.equal(document.querySelector('.usage-quality button[type="submit"]').className, 'mx-button is-sm');
   assert.equal(document.querySelector('.usage-quality .stats-range'), null);
 });
 
-const qualityRoute = { modelId: 'vendor/GPT-6.3-Astra', provider: 'private' };
-const qualityCall = (id, name, path) => ({
-  role: 'assistant',
-  toolCalls: [{ id, name, arguments: { file_path: path } }],
-  meta: { transcript: qualityRoute },
-});
-const rereadCard = () =>
-  [...document.querySelectorAll('.stats-card')].find((node) => node.textContent.includes(t('Rereads after edits')));
+const qualityTab = () =>
+  [...document.querySelectorAll('[role="tab"]')].find((node) => node.textContent === t('Quality'));
+const openQuality = () => act(async () => qualityTab().click());
+const qualityBody = () => document.querySelector('.usage-quality');
+const statsApi = () => ({ invokeCapability: async () => ({ value: snapshot() }) });
 
-for (const [recorded, settled, unknown, range] of [
-  [['a'], 1, 2, '33.3%–100.0%'],
-  [[], 0, 3, '0.0%–100.0%'],
-]) {
-  test(`quality bounds the reread rate when ${unknown} of 3 rereads are unknown and ${settled} settled`, async (context) => {
-    const sample = qualitySample();
-    const messages = [];
-    for (const [name, path] of ['a', 'b', 'c'].flatMap((path) => [
-      ['edit', path],
-      ['read', path],
-    ])) {
-      const id = String(messages.length);
-      const toolMeta =
-        name === 'read' && recorded.includes(path) ? { code: 'read_targets', delivered: [path] } : undefined;
-      messages.push(qualityCall(id, name, path), { role: 'tool', toolCallId: id, toolKind: 'normal', toolMeta });
-    }
-    measurePage(sample, { messages, messageCount: messages.length });
-    await harness(context, UsageQuality)({ read: async () => sample });
-    const cards = [...document.querySelectorAll('.stats-card')].filter((node) =>
-      node.textContent.includes(t('Unknown results'))
-    );
-    assert.deepEqual(cards, [rereadCard()]);
-    assert.ok(cards[0].textContent.includes(range), cards[0].textContent);
-    assert.ok(cards[0].textContent.includes(`${settled} / 3 · ${t('Unknown results')} ${unknown}`));
-  });
-}
-
-test('quality shows no reread rate when the sample stopped before the only reread answered', async (context) => {
+test('quality is opt-in, applies filters only on submit and never restores on opening', async (context) => {
+  const render = harness(context, CommandSurface);
+  const props = { surface: 'stats', open: true, onClose() {}, api: statsApi() };
+  await render(props);
+  assert.equal(qualityTab(), undefined);
+  const reads = [];
   const sample = qualitySample();
-  const messages = [
-    qualityCall('a', 'edit', 'p'),
-    { role: 'tool', toolCallId: 'a', toolKind: 'normal' },
-    qualityCall('b', 'read', 'p'),
-  ];
-  measurePage(sample, { messages, messageCount: messages.length + 1 });
-  assert.deepEqual([sample.counts.successfulPathEdits, sample.counts.rereadUnobserved], [1, 1]);
-  await harness(context, UsageQuality)({ read: async () => sample });
-  const text = rereadCard().textContent;
-  assert.ok(text.includes('—') && text.includes('0 / 0'), text);
-  assert.doesNotMatch(text, /%/);
+  sample.sessions = 1;
+  sample.unavailable = 1;
+  sample.counts = {
+    calls: 1,
+    'calls.shell': 1,
+    completed: 1,
+    'completed.shell': 1,
+    messagesSampled: 7,
+    messagesOutsideSample: 3,
+    compactions: 0,
+  };
+  const api = {
+    ...props.api,
+    readUsageQuality: async (signal, options) => {
+      reads.push({ signal, options });
+      return sample;
+    },
+  };
+  await render({ ...props, api });
+  assert.equal(reads.length, 0);
+  await openQuality();
+  assert.equal(reads.length, 1);
+  assert.ok(qualityBody().textContent.startsWith(t('Local')));
+  assert.match(qualityBody().textContent, /7 \/ 10/);
+  assert.ok(qualityBody().textContent.includes(t('Sessions unavailable')));
+  const date = qualityBody().querySelector('input[type=date]');
+  const position = qualityBody().querySelector('select');
+  await act(async () => {
+    Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value').set.call(date, '2026-12-18');
+    date.dispatchEvent(new window.Event('input', { bubbles: true }));
+  });
+  await act(async () => {
+    position.value = 'latest';
+    position.dispatchEvent(new window.Event('change', { bubbles: true }));
+  });
+  assert.equal(qualityBody().querySelector('table'), null);
+  assert.equal(reads.length, 1);
+  await act(async () => qualityBody().querySelector('button[type=submit]').click());
+  assert.equal(reads.length, 2);
+  assert.deepEqual(reads[1].options, { since: new Date(2026, 11, 18).getTime(), position: 'latest' });
+  await render({ ...props, api, open: false });
+  assert.ok(reads.every(({ signal }) => signal.aborted));
+  await render({ ...props, api });
+  assert.equal(qualityBody(), null);
+  assert.equal(reads.length, 2);
+});
+
+test('quality opens after a ledger failure and does not start a ledger read on a new host', async (context) => {
+  const render = harness(context, CommandSurface);
+  const ledgerReads = [];
+  const api = {
+    invokeCapability: async ({ capability }) => {
+      ledgerReads.push(capability);
+      throw Error('ledger offline');
+    },
+    readUsageQuality: async () => qualitySample(),
+  };
+  const props = { surface: 'stats', open: true, onClose() {}, api };
+  await render(props);
+  assert.ok(document.querySelector('.stats-error'));
+  await openQuality();
+  assert.equal(document.querySelector('.stats-error'), null);
+  assert.ok(qualityBody().textContent.includes(t('No results')));
+  await render({ ...props, api: { ...api, connection: { kind: 'ssh' } } });
+  assert.deepEqual(ledgerReads, ['getUsageStats']);
+  assert.equal(document.querySelector('[role="dialog"]').getAttribute('aria-busy'), 'false');
+});
+
+test('quality does not show stale results, raw errors or a misleading zero after a host failure', async (context) => {
+  const render = harness(context, CommandSurface);
+  const api = statsApi();
+  const props = { surface: 'stats', open: true, onClose() {} };
+  const { promise, resolve } = Promise.withResolvers();
+  await render({ ...props, api: { ...api, readUsageQuality: () => promise } });
+  await openQuality();
+  await render({
+    ...props,
+    api: {
+      ...api,
+      connection: { kind: 'ssh' },
+      readUsageQuality: async () => {
+        throw Error('private');
+      },
+    },
+  });
+  await act(async () => resolve(qualitySample()));
+  assert.ok(qualityBody().textContent.startsWith(t('Remote')));
+  assert.ok(qualityBody().textContent.includes(t("Couldn't load usage.")));
+  assert.doesNotMatch(qualityBody().textContent, /private|0%/);
 });
 
 test('statistics open before the response and repaint cached figures immediately on reopen', async (context) => {

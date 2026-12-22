@@ -4,8 +4,6 @@
   only for an unmet requirement or demonstrated defect. Unrequested cleanup
   is out of scope; named cleanup is required. Reuse existing functions; no
   heuristics, generalization, or duplicate logic.
-- Change behavior at the boundary that owns it; for shared formats and
-  interfaces, check affected consumers and supported version combinations.
 - Preserve what existing callers and stored data rely on; keep state
   consistent when a step fails, retries, or runs twice.
 - Add requirements or precautions only when the request or evidence calls for

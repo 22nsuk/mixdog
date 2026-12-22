@@ -17,7 +17,6 @@
   "Legacy git / github": "旧版 git / github",
   "Ambiguous retries": "再試行か不明",
   "Repeated searches": "同じ検索の繰り返し率",
-  "Rereads after edits": "編集直後の再読み込み率",
   "Sessions unavailable": "読み込めないセッション",
   "Normal tool responses after argument changes": "引数変更後のツール正常応答率",
   "Same action and target": "同じ操作と対象",

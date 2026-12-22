@@ -65,6 +65,8 @@ use super::env::ShellEnv;
 use super::env::env_flag;
 use super::env::session_scratch_dir;
 use super::env::shell_env;
+use super::foreign_args::adapted_args;
+use super::foreign_args::not_started;
 use super::guard::Guarded;
 use super::guard::guard_call;
 use super::hoist::plan_hoist;
@@ -159,6 +161,9 @@ pub(super) struct Args {
     background: Option<bool>,
 }
 
+/// The keys of [`Args`].
+pub(super) const ARG_KEYS: [&str; 5] = ["command", "cwd", "timeout_ms", "wait_ms", "background"];
+
 /// `validateBuiltinArgs('shell', args)` (`arg-guard.mjs`): the null drops and list normalisation that come first, then
 /// `guardShell`. The arguments the tool then runs with (an over-long `wait_ms` cut to the maximum), or the refusal
 /// text Node answers with.
@@ -172,7 +177,7 @@ pub(super) fn guard_shell_args(args: JsonValue) -> Result<JsonValue, String> {
     };
     a.retain(|_, v| !v.is_null());
     normalize_string_list_args(&mut a);
-    if let Some(key) = a.keys().find(|k| !matches!(k.as_str(), "command" | "cwd" | "timeout_ms" | "wait_ms" | "background")) {
+    if let Some(key) = a.keys().find(|k| !ARG_KEYS.contains(&k.as_str())) {
         return Err(format!("Error: shell arg \"{key}\" is unsupported; use only command, cwd, timeout_ms, wait_ms, and background"));
     }
     if let Some(cwd) = a.get("cwd")
@@ -245,19 +250,6 @@ impl ForeignShellTool {
         vec![tool("bash", &[], true), tool("run", &["runcommand", "terminal", "run_terminal_cmd"], false)]
     }
 
-    /// Hooks, approval cards and execution must all see the same command. Leave conflicts for the adapter to refuse.
-    pub(crate) fn normalize_command(tool: &dyn Tool, args: &mut JsonValue) {
-        let spec = tool.spec();
-        if !spec.public
-            && matches!(spec.name.as_str(), "bash" | "run")
-            && let Some(fields) = args.as_object_mut()
-            && (!fields.contains_key("command") || fields.get("command") == fields.get("cmd"))
-            && let Some(cmd) = fields.shift_remove("cmd")
-        {
-            fields.insert("command".into(), cmd);
-        }
-    }
-
     /// The refusal of a call that is not a command: worded by the name the model called, as Node's fallback is.
     fn refusal(&self, ctx: &ToolContext) -> String {
         crate::foreign::refusal(ctx.options.called_as.as_deref().unwrap_or(&self.spec.name))
@@ -274,37 +266,9 @@ impl Tool for ForeignShellTool {
         self.shell.outbound_kind_as(args, self.posix).or_else(|| self.shell.outbound_kind_as(&serde_json::json!({ "command": args.get("cmd")? }), self.posix))
     }
 
-    /// `adaptBash`: only the command is required and a description is dropped. `workdir` reaches the shell's guard so it is
-    /// refused rather than silently running in the session directory; any other key `shell` does not take is refused here.
-    async fn call(&self, ctx: &ToolContext, mut args: JsonValue) -> ToolOutcome {
-        Self::normalize_command(self, &mut args);
-        let missing = || failed(ToolErrorCode::InvalidArgs { field: "command".into(), reason: "required".into() }, self.refusal(ctx));
-        let JsonValue::Object(mut given) = args else { return Err(missing()) };
-        let invalid = |key: &str, reason: &str| {
-            failed(
-                ToolErrorCode::InvalidArgs { field: key.into(), reason: reason.into() },
-                format!("Error: invalid shell argument {key:?}. {reason} The command was not started."),
-            )
-        };
-        given.shift_remove("description");
-        if given.contains_key("cmd") {
-            return Err(invalid("cmd", "Conflicting command and cmd. Pass only command."));
-        }
-        if !given.get("command").and_then(JsonValue::as_str).is_some_and(|command| !command.is_empty()) {
-            return Err(missing());
-        }
-        if let Some(key) = given.keys().find(|key| !matches!(key.as_str(), "command" | "cwd" | "workdir" | "timeout_ms" | "wait_ms" | "background")) {
-            return Err(invalid(
-                key,
-                "Use command, cwd, timeout_ms (hard limit in milliseconds), wait_ms (milliseconds before backgrounding) or background (boolean).",
-            ));
-        }
-        self.shell.call_as(ctx, JsonValue::Object(given), self.posix).await.map_err(|mut error| {
-            if matches!(error.code, ToolErrorCode::InvalidArgs { .. }) {
-                error.message_for_model.push_str(" The command was not started.");
-            }
-            error
-        })
+    async fn call(&self, ctx: &ToolContext, args: JsonValue) -> ToolOutcome {
+        let given = adapted_args(self, args, || self.refusal(ctx))?;
+        self.shell.call_as(ctx, given, self.posix).await.map_err(not_started)
     }
 }
 

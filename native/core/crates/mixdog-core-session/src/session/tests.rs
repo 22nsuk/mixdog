@@ -100,6 +100,54 @@ async fn model_pages_count_without_bodies_and_read_only_the_requested_tail() {
     }
 }
 
+/// The model context alone answers, a running thread's too: the display history is not read, and an unknown thread is refused.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn model_pages_leave_the_display_history_unread() {
+    let data = tempfile::tempdir().unwrap();
+    let rig = Rig::new();
+    let (answered, release) = (Arc::new(tokio::sync::Notify::new()), Arc::new(tokio::sync::Notify::new()));
+    rig.set_script({
+        let (answered, release) = (answered.clone(), release.clone());
+        Arc::new(move |run| {
+            let (answered, release) = (answered.clone(), release.clone());
+            Box::pin(async move {
+                run.port.input_durable().await.expect("input durable");
+                let item = ItemCommit {
+                    iid: ItemId::from("a-1"),
+                    role: Some("assistant".into()),
+                    model: true,
+                    visible: true,
+                    body: json!({ "role": "assistant", "content": "so far" }),
+                    prompt: None,
+                };
+                run.port.commit_item(item).await.expect("commit");
+                answered.notify_one();
+                release.notified().await;
+                RunOutcome::Completed(Default::default())
+            })
+        })
+    });
+    let store = super::testing::CallCounted::new(real_store(data.path()).await);
+    let directory = SessionDirectory::new(rig.deps_on(store.clone()));
+    let handle = start_thread(&directory).await;
+    turn(&handle, "hello", "op-running").await;
+    answered.notified().await;
+    let before = store.calls().len();
+    let page = model_page(&directory, &handle.id, 0, 10).await;
+    let calls = store.calls();
+    assert!(!idle(&handle), "the turn still runs");
+    assert!(!calls[before..].iter().any(|name| name.starts_with("history")), "{:?}", &calls[before..]);
+    assert_eq!(page["messageCount"], 2);
+    assert_eq!(page["messages"][0]["role"], "user");
+    assert_eq!(page["messages"][1]["content"], "so far");
+    release.notify_one();
+    for (start, limit) in [(0, 0), (0, 1), (5, 1)] {
+        let params = json!({ "threadId": "missing", "start": start, "limit": limit });
+        let read = CoreRequest { method: Method("thread/modelMessages/list"), params, op: None, ctx: CallContext::internal("test") };
+        assert!(matches!(directory.request(read).await, Err(CoreError::ThreadNotFound { .. })), "{start} {limit}");
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_model_page_uses_the_new_count_when_a_clear_erases_its_suffix() {
     use mixdog_store::schema::record::Record;
