@@ -401,18 +401,30 @@ async fn acp_antigravity_compaction_leaves_room_for_the_notice_the_next_request_
     assert_eq!(compacted_send(147_000 + LIMIT - bare, None).await, Ok((LIMIT, summaries)));
 }
 
+/// How the second summary call a handoff is asked for ends; every other one is answered.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum SecondCall {
+    Answered,
+    Fails,
+    /// The summary itself ends as aborted.
+    Aborts,
+    /// The turn is cancelled while the summary is being written.
+    TurnCancelled,
+}
+
 /// Writes one fixed summary and keeps the room a failed one had across runs, as the session's store does.
 struct AcpRoomKeepingHandoff {
     text: String,
     calls: std::sync::atomic::AtomicUsize,
-    /// The one call that fails, counted from one.
-    failing_call: Option<usize>,
+    second: SecondCall,
+    /// The token of the turn under way.
+    turn: Mutex<CancellationToken>,
     failed_room: Mutex<Option<usize>>,
 }
 
 impl AcpRoomKeepingHandoff {
-    fn new(text: String, failing_call: Option<usize>) -> Arc<Self> {
-        Arc::new(Self { text, calls: Default::default(), failing_call, failed_room: Mutex::new(None) })
+    fn new(text: String, second: SecondCall) -> Arc<Self> {
+        Arc::new(Self { text, calls: Default::default(), second, turn: Mutex::new(CancellationToken::new()), failed_room: Mutex::new(None) })
     }
 }
 
@@ -441,8 +453,16 @@ impl mixdog_agent::compact::compactor::HandoffSource for AcpRoomKeepingHandoff {
         _: Option<&mixdog_agent::env::SummarySpendLog>,
     ) -> Result<mixdog_agent::compact::compactor::Handoff, CompactError> {
         let call = self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
-        if self.failing_call == Some(call) {
-            return Err(CompactError::Failed("summary route down".into()));
+        if call == 2 {
+            match self.second {
+                SecondCall::Answered => {}
+                SecondCall::Fails => return Err(CompactError::Failed("summary route down".into())),
+                SecondCall::Aborts => return Err(CompactError::Aborted),
+                SecondCall::TurnCancelled => {
+                    self.turn.lock().unwrap().cancel();
+                    std::future::pending::<()>().await;
+                }
+            }
         }
         Ok(mixdog_agent::compact::compactor::Handoff { text: self.text.clone(), usage: None, input_excludes_cache: false, summary_ms: 1.0, route: None })
     }
@@ -464,6 +484,7 @@ impl TailReminder for AcpRouteReminder {
 async fn acp_antigravity_retry_pays_for_no_summary_until_the_request_leaves_more_room() {
     const LIMIT: usize = mixdog_ai::providers::antigravity_cli::host::PROMPT_TEXT_LIMIT;
     const NEON_WINDOW: u64 = 1_048_576;
+    const UNANSWERED: [SecondCall; 3] = [SecondCall::Fails, SecondCall::Aborts, SecondCall::TurnCancelled];
 
     /// The bytes sent after the compaction (`None` when the turn fails) and the summaries the turn asked for, over a latest
     /// request of `pad` bytes followed by `records` tool results.
@@ -487,10 +508,18 @@ async fn acp_antigravity_retry_pays_for_no_summary_until_the_request_leaves_more
         let mut h = Harness::with_adapter(provider.clone());
         h.tail = Some(Arc::new(AcpRouteReminder(reminder)));
         h.real_compactor = Some(acp_compactor(acp_parts(Arc::new(AcpMemoryArchive::new())), handoff.clone(), NEON_WINDOW));
+        *handoff.turn.lock().unwrap() = h.cancel.clone();
         let mut cfg = RunConfig::new(ThreadId::from("t"), TurnId::from("r"), "gemini-4-neon");
         cfg.compact = Some(CompactSettings { auto: true, context_window: Some(NEON_WINDOW), token_calibration: 1.0, ..CompactSettings::default() });
-        let sent = h.run(cfg, vec![], messages).run().await.is_ok().then(|| acp_wire_replay_bytes(&provider.requests().last().unwrap().messages));
-        (sent, handoff.calls.load(std::sync::atomic::Ordering::SeqCst) - paid)
+        let ended = h.run(cfg, vec![], messages).run().await;
+        let calls = handoff.calls.load(std::sync::atomic::Ordering::SeqCst);
+        if let Err(failure) = &ended {
+            let cancelled = (paid + 1..=calls).contains(&2) && matches!(handoff.second, SecondCall::Aborts | SecondCall::TurnCancelled);
+            let failed_pass =
+                h.observer.events().iter().any(|event| matches!(event, RunEvent::CompactPass(pass) if matches!(pass.stage, PassStage::Failed { .. })));
+            assert_eq!((matches!(failure.error, AgentError::Aborted), failed_pass), (cancelled, !cancelled), "a cancelled pass is not reported as failed");
+        }
+        (ended.is_ok().then(|| acp_wire_replay_bytes(&provider.requests().last().unwrap().messages)), calls - paid)
     }
     async fn attempt(handoff: &Arc<AcpRoomKeepingHandoff>, pad: usize, reminder: usize) -> (Option<usize>, usize) {
         attempt_with(handoff, pad, reminder, 0).await
@@ -502,20 +531,20 @@ async fn acp_antigravity_retry_pays_for_no_summary_until_the_request_leaves_more
     for (text, first) in [(&long, 2), (&shortest, 1)] {
         for reminder in [0, 400] {
             let probe = 147_000;
-            let (sent, _) = attempt(&AcpRoomKeepingHandoff::new(text.clone(), None), probe, reminder).await;
+            let (sent, _) = attempt(&AcpRoomKeepingHandoff::new(text.clone(), SecondCall::Answered), probe, reminder).await;
             let full = probe + LIMIT - sent.expect("the probe fits");
 
-            let kept = AcpRoomKeepingHandoff::new(text.clone(), None);
+            let kept = AcpRoomKeepingHandoff::new(text.clone(), SecondCall::Answered);
             assert_eq!(attempt(&kept, full + 1, reminder).await, (None, first));
             for _ in 0..2 {
                 assert_eq!(attempt(&kept, full + 1, reminder).await, (None, 0), "first {first}, reminder {reminder}: the same request has no more room");
             }
             assert_eq!(attempt(&kept, full, reminder).await, (Some(LIMIT), 1), "a byte less of the message is room gained");
 
-            if first == 2 {
-                let kept = AcpRoomKeepingHandoff::new(text.clone(), Some(2));
-                assert_eq!(attempt(&kept, full + 1, reminder).await, (None, 2), "the second summary fails on its route");
-                assert_eq!(attempt(&kept, full + 1, reminder).await, (None, 0), "the first one had not fitted, and nothing is left to cut");
+            for second in UNANSWERED.into_iter().filter(|_| first == 2) {
+                let kept = AcpRoomKeepingHandoff::new(text.clone(), second);
+                assert_eq!(attempt(&kept, full + 1, reminder).await, (None, 2), "{second:?}");
+                assert_eq!(attempt(&kept, full + 1, reminder).await, (None, 0), "{second:?}: the first summary had not fitted, and nothing is left to cut");
             }
 
             if reminder > 0 {
@@ -525,13 +554,15 @@ async fn acp_antigravity_retry_pays_for_no_summary_until_the_request_leaves_more
         }
     }
 
-    // The summary of the second pass fails on its route: the records it would have cut are still there for the retry.
-    let (sent, _) = attempt_with(&AcpRoomKeepingHandoff::new(long.clone(), None), 0, 0, 14).await;
+    // The second pass ends without its summary: the records it would have cut are still there for the retry.
+    let (sent, _) = attempt_with(&AcpRoomKeepingHandoff::new(long.clone(), SecondCall::Answered), 0, 0, 14).await;
     let over = LIMIT - sent.expect("the probe fits") + 1;
-    let kept = AcpRoomKeepingHandoff::new(long, Some(2));
-    assert_eq!(attempt_with(&kept, over, 0, 14).await, (None, 2));
-    let (sent, asked) = attempt_with(&kept, over, 0, 14).await;
-    assert!(sent.is_some_and(|bytes| bytes <= LIMIT) && asked == 2, "{sent:?} after {asked}");
+    for second in UNANSWERED {
+        let kept = AcpRoomKeepingHandoff::new(long.clone(), second);
+        assert_eq!(attempt_with(&kept, over, 0, 14).await, (None, 2), "{second:?}");
+        let (sent, asked) = attempt_with(&kept, over, 0, 14).await;
+        assert!(sent.is_some_and(|bytes| bytes <= LIMIT) && asked == 2, "{second:?}: {sent:?} after {asked}");
+    }
 }
 
 #[tokio::test]

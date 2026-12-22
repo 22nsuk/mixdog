@@ -851,8 +851,7 @@ impl Run {
                 };
                 let resized = or_cancelled(&self.cancel, compactor.compact(request)).await;
                 self.summaries.extend(summary_spends(&spent, &resized));
-                match resized.ok_or(AgentError::Aborted)? {
-                    Err(CompactError::Aborted) => return Err(AgentError::Aborted),
+                match resized.unwrap_or(Err(CompactError::Aborted)) {
                     Ok(resized) => {
                         if let Some(usage) = &resized.usage {
                             self.record_compact_usage(usage, resized.input_excludes_cache, resized.summary_ms);
@@ -863,7 +862,7 @@ impl Run {
                             bytes = projected_fresh_replay_bytes(&output.messages, carried.as_ref().map(|tail| tail.text.as_str()));
                         }
                     }
-                    // The second pass's own failure is what the pass fails with.
+                    // The second pass's own failure, or its cancel, is what the pass ends with.
                     Err(error) => refused = Some(error),
                 }
             }
