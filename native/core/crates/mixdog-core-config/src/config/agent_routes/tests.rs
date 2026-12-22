@@ -142,34 +142,104 @@ async fn a_separated_file_holds_the_roster_as_a_delta() {
     assert!(agent.get("enabledAgents").is_none() && agent.get("disabledAgents").is_none(), "the defaults alone are stored as nothing");
 }
 
-/// The fork's former workers are user agents that start off: a profile that kept them off stored nothing about them, and one
-/// that turned them on names them in `enabledAgents`, which every other save keeps.
-#[tokio::test]
-async fn the_former_workers_stay_as_their_user_left_them() {
-    let (advanced, senior) = ("advanced-worker-2", "senior-worker-2");
-    let dir = tempfile::tempdir().unwrap();
-    let kept_off = routes_of(&dir, json!({ "defaultsVersion": 2, "agent": {} })).await;
-    assert!(kept_off.is_disabled(advanced) && kept_off.is_disabled(senior), "nothing stored: off");
+const WORKERS: [&str; 2] = ["advanced-worker-2", "senior-worker-2"];
 
+fn stored(dir: &tempfile::TempDir) -> Value {
+    serde_json::from_slice(&std::fs::read(dir.path().join("mixdog-config.json")).unwrap()).unwrap()
+}
+
+fn workers_on(routes: &AgentRoutes) -> Vec<&'static str> {
+    WORKERS.into_iter().filter(|id| !routes.is_disabled(id)).collect()
+}
+
+/// What this fork's builds stored for the workers `on`: the mark, and the on ones twice.
+fn fork_file(on: &[&str]) -> Value {
+    let enabled = [on, &["reviewer"]].concat();
+    let agents = json!({ WORKERS[0]: route("a"), WORKERS[1]: route("b") });
+    let mut file = json!({ "defaultsVersion": 3, "personalWorkerRosterAdopted": true, "agent": { "agents": agents, "enabledAgents": enabled } });
+    if !on.is_empty() {
+        file["personalWorkerOptIns"] = json!(on);
+    }
+    file
+}
+
+/// A save of the agent list by an official build, which runs no pass over the fork's record.
+async fn official_save(dir: &tempfile::TempDir, file: Value, toggled: &str, off: bool) -> Value {
+    routes_of(dir, file).await.set_disabled(toggled, off).await.unwrap();
+    stored(dir)
+}
+
+async fn booted(dir: &tempfile::TempDir, file: Value) -> AgentRoutes {
+    let routes = routes_of(dir, file).await;
+    routes.config.separate_defaults(1_710_000_000_000).await.unwrap();
+    routes
+}
+
+/// The workers a build of this fork has on after its boot pass over `file`, with no file or route of theirs to go by.
+fn on_in_a_fork_build(file: &Value) -> Vec<&'static str> {
+    assert_eq!(file["personalWorkerRosterAdopted"], true);
+    let [enabled, off] = ["enabledAgents", "disabledAgents"].map(|key| id_list(file["agent"].get(key)));
+    let saved = id_list(file.get("personalWorkerOptIns"));
+    let named = |list: &[String], id: &str| list.iter().any(|entry| entry == id);
+    let rewritten = !WORKERS.iter().any(|id| named(&enabled, id));
+    WORKERS.into_iter().filter(|id| named(&enabled, id) || rewritten && named(&saved, id) && !named(&off, id)).collect()
+}
+
+/// Each worker stays on or off as its user left it: from a build of this fork, straight or by way of an official build that
+/// rewrote the list, and from here to an official build, to one of this fork, and back.
+#[tokio::test]
+async fn the_former_workers_keep_both_choices_across_builds() {
+    for on in [&[][..], &WORKERS[..1], &WORKERS[1..], &WORKERS[..]] {
+        for by_way_of_official in [false, true] {
+            let case = format!("{on:?}, official in between: {by_way_of_official}");
+            let dir = tempfile::tempdir().unwrap();
+            let mut file = fork_file(on);
+            if by_way_of_official {
+                file = official_save(&dir, file, "security", false).await;
+                assert_eq!(ids(&file["agent"]["enabledAgents"]), ["reviewer", "security"], "{case}: rewritten without the workers");
+            }
+            let routes = booted(&dir, file).await;
+            assert_eq!(workers_on(&routes), on, "{case}");
+            assert!(!routes.is_disabled("reviewer") && routes.is_disabled("advisor"), "{case}: the others are as they were");
+            let settled = stored(&dir);
+            assert_eq!(on_in_a_fork_build(&settled), on, "{case}: back to a build of this fork");
+            let off: Vec<&str> = WORKERS.into_iter().filter(|id| !on.contains(id)).collect();
+            assert_eq!(id_list(settled["agent"].get("disabledAgents")), off, "{case}");
+            assert_eq!(settled["agent"]["agents"], fork_file(on)["agent"]["agents"], "{case}: their models stay");
+            let bytes = std::fs::read(dir.path().join("mixdog-config.json")).unwrap();
+            routes.config.separate_defaults(1_710_000_000_001).await.unwrap();
+            assert_eq!(std::fs::read(dir.path().join("mixdog-config.json")).unwrap(), bytes, "{case}: settled once");
+
+            let returned = booted(&dir, official_save(&dir, settled, "explore", false).await).await;
+            assert_eq!(workers_on(&returned), on, "{case}: to an official build and back");
+            for id in WORKERS {
+                let was_on = on.contains(&id);
+                returned.set_disabled(id, was_on).await.unwrap();
+                assert_eq!(on_in_a_fork_build(&stored(&dir)).contains(&id), !was_on, "{case}: {id} switched here, then a build of this fork");
+                let reopened = booted(&dir, official_save(&dir, stored(&dir), "writer", was_on).await).await;
+                assert_eq!(reopened.is_disabled(id), was_on, "{case}: {id} switched here");
+            }
+        }
+    }
+}
+
+/// A worker switched off in an official build is off on return, though the fork's record still names it.
+#[tokio::test]
+async fn a_former_worker_switched_off_in_an_official_build_stays_off() {
     let dir = tempfile::tempdir().unwrap();
-    let routes = routes_of(&dir, json!({ "defaultsVersion": 2, "agent": { "enabledAgents": [advanced] } })).await;
-    let states = |routes: &AgentRoutes| (routes.is_disabled(advanced), routes.is_disabled(senior));
-    assert_eq!(states(&routes), (false, true));
-    let before = routes.config.agent();
-    let mut after = before.clone();
-    after.insert("reactions".into(), json!(false));
-    routes.config.save_agent_config(&before, &after, false).await.unwrap();
-    routes.save_route("reviewer", route("a"), false).await.unwrap();
-    assert_eq!(states(&routes), (false, true), "an unrelated save and another agent switched on");
-    routes.set_disabled("reviewer", true).await.unwrap();
-    assert_eq!(ids(&routes.config.agent()["enabledAgents"]), [advanced], "and off again");
-    for (id, off, expected) in
-        [(senior, false, (false, false)), (advanced, true, (true, false)), (senior, true, (true, true)), (advanced, false, (false, true))]
-    {
-        routes.set_disabled(id, off).await.unwrap();
-        let file = serde_json::from_slice(&std::fs::read(dir.path().join("mixdog-config.json")).unwrap()).unwrap();
-        let reopened = routes_of(&dir, file).await;
-        assert_eq!((states(&routes), states(&reopened)), (expected, expected), "{id} off={off}");
+    let file = official_save(&dir, fork_file(&WORKERS), WORKERS[0], true).await;
+    assert_eq!(workers_on(&booted(&dir, file).await), WORKERS[1..]);
+}
+
+/// Without the fork's mark the two ids are any user agent's: nothing is written about them.
+#[tokio::test]
+async fn a_file_without_the_forks_mark_keeps_its_agents_as_stored() {
+    for (disabled, on) in [(json!([]), &WORKERS[..]), (json!([WORKERS[1]]), &WORKERS[..1])] {
+        let dir = tempfile::tempdir().unwrap();
+        let file = json!({ "defaultsVersion": 3, "agent": { "agents": {}, "disabledAgents": disabled } });
+        let routes = booted(&dir, file.clone()).await;
+        assert_eq!(workers_on(&routes), on);
+        assert_eq!(id_list(stored(&dir)["agent"].get("disabledAgents")), id_list(file["agent"].get("disabledAgents")));
     }
 }
 

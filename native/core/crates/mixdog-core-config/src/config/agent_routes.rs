@@ -333,6 +333,33 @@ fn with_disabled(agent: &mut Map<String, Value>, key: &str, disabled: bool) {
     store_roster(agent, &ids);
 }
 
+/// The workers this fork's builds shipped switched off, before they became user agents.
+const FORK_WORKERS: [&str; 2] = ["advanced-worker-2", "senior-worker-2"];
+const FORK_WORKERS_ADOPTED: &str = "personalWorkerRosterAdopted";
+const FORK_WORKERS_ON: &str = "personalWorkerOptIns";
+
+/// Stores the choice those builds kept of [`FORK_WORKERS`] as any user agent's: an off one is named in `disabledAgents`, an on
+/// one nowhere. They named only the on ones in `enabledAgents`, with a copy beside it for when an official build rewrote that
+/// list without them. The copy names both from here on, which those builds read as on unless `disabledAgents` says off.
+pub(super) fn settle_fork_workers(base: &super::Doc, next: &mut super::Doc) {
+    if base.get(FORK_WORKERS_ADOPTED) != Some(&Value::Bool(true)) {
+        return;
+    }
+    let agent = base.get("agent");
+    let list = |key: &str| id_list(agent.and_then(|agent| agent.get(key)));
+    let (mut on, off) = (list("enabledAgents"), list("disabledAgents"));
+    if !FORK_WORKERS.iter().any(|id| on.iter().any(|entry| entry == id)) {
+        on = id_list(base.get(FORK_WORKERS_ON));
+        on.retain(|id| !off.contains(id));
+    }
+    next.insert(FORK_WORKERS_ON.into(), json!(FORK_WORKERS));
+    super::ensure_section(next, "agent");
+    let agent = next["agent"].as_object_mut().expect("ensured agent section");
+    for id in FORK_WORKERS {
+        with_disabled(agent, id, !on.iter().any(|entry| entry == id));
+    }
+}
+
 /// The config file that holds `agent`, an in-memory agent config whose `disabledAgents` is the whole
 /// effective roster (what Node's tests and recordings build configs from): the roster stored as the
 /// delta (`withStoredDisabledAgents`), under the current marker. For tests that open such a config as a file.

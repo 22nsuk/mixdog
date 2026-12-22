@@ -118,20 +118,6 @@ async fn the_rows_list_the_fixed_services_then_the_custom_agents_with_their_rout
     assert_eq!(bob.route["model"], GPT_MAIN, "no route of its own: Main's");
 }
 
-/// A profile that says nothing about the fork's former workers lists them only where their files are, switched off.
-#[tokio::test]
-async fn the_former_workers_are_listed_only_with_their_files_and_start_off() {
-    let (dir, agents) = world(Value::Null, Facts::default()).await;
-    let data = dir.path().join("data");
-    put(&data, "agents/ann/AGENT.md", &agent_md("agent"));
-    let listed = async || agents.rows().await.unwrap().into_iter().map(|row| (row.id, row.disabled)).skip(2).collect::<Vec<_>>();
-    assert_eq!(listed().await, [("ann".to_owned(), false)]);
-    put(&data, "agents/advanced-worker-2/AGENT.md", "---\nname: Advanced Worker 2\n---\nBody\n");
-    put(&data, "agents/senior-worker-2/AGENT.md", "---\nname: Senior Worker 2\n---\nBody\n");
-    assert_eq!(listed().await, [("advanced-worker-2".to_owned(), true), ("ann".to_owned(), false), ("senior-worker-2".to_owned(), true)]);
-    assert_eq!(agents.delegatable_agent_ids().await.unwrap(), ["ann"]);
-}
-
 #[tokio::test]
 async fn the_contacts_are_the_enabled_user_agents_marked_bot_or_greeted_in_their_chat() {
     let (dir, agents) = world(

@@ -514,6 +514,7 @@ impl Shared {
                 }
                 next.insert(DEFAULTS_VERSION_KEY.into(), Value::from(DEFAULTS_VERSION_INT));
             }
+            super::agent_routes::settle_fork_workers(&base, &mut next);
             if let Some(Value::Object(agent)) = next.get("agent") {
                 let catalog = super::storage::saved_catalog(data_dir).unwrap_or_default();
                 if let Some(canonical) = super::storage::migrated_agent(agent, &catalog, now_ms) {
