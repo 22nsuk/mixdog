@@ -6,9 +6,10 @@ import { type AgentActivityNode, agentRoleLabel } from './agent-activity-model';
 import { useAgentRouteText } from './agent-row-parts';
 import { AgentTodoRing, type StepGlyph, agentTodoFigure, agentTodoLabel } from './AgentTodoMark';
 import { formatCompactTokens, tokensReadoutItem } from './composer-usage-readout';
-import { t } from './i18n';
+import { t, uiFormatLocale } from './i18n';
 import { pinnedAccountProblemText, usePinnedAccount } from './route-account';
 import { formatCompactElapsed, formatElapsed } from './text-format';
+import { clockText } from './time-format-preference';
 import { timeMs } from './transcript-primitives';
 import { plainFloorNote } from './usage-stats-model';
 
@@ -31,10 +32,9 @@ function settledTime(agent: DesktopAgentPoolRow, id: string) {
   if (ms <= 0) return null;
   const date = new Date(ms);
   if (!Number.isFinite(date.getTime())) return null;
-  const clock = [date.getHours(), date.getMinutes()].map((part) => String(part).padStart(2, '0')).join(':');
   return (
     <time id={id} dateTime={date.toISOString()}>
-      {clock}
+      {clockText(date, uiFormatLocale())}
     </time>
   );
 }

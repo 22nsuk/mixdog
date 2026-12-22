@@ -28,6 +28,7 @@ const HARNESS = `
   import { bindScrollProgress } from './scroll-progress';
   import { AGENT_ROW_STATES, agentStateWords } from './agent-row-meta';
   import { shellStateWords } from './ComposerIsland';
+  import { setTimeFormat } from './time-format-preference';
   import i18next from './i18n.ts';
   import ko from './locales/ko.json';
   import de from './locales/de.json';
@@ -47,6 +48,7 @@ const HARNESS = `
     if (language !== 'en') i18next.addResourceBundle(language, 'translation', CATALOGS[language], true, true);
     await i18next.changeLanguage(language);
   };
+  window.setTimeFormat = setTimeFormat;
 
   const SESSION = 'busy-session';
   const PROJECT = 'C:/work/an-extremely-long-project-folder-name-that-never-ends';
@@ -1446,8 +1448,10 @@ test("the Agents' name column keeps one width in every state; the Shells' state 
   }
 });
 
-test("an agent row is one line at the panel's narrowest in every language, its total in its tooltip; a kind's fold moves nothing sideways", async () => {
+test("an agent row is one line at the panel's narrowest in every language, its total in its tooltip; a kind's fold moves nothing sideways", async (t) => {
   const { page, errors } = await openFixture();
+  await page.evaluate(() => window.setTimeFormat('12h'));
+  t.after(() => page.evaluate(() => window.setTimeFormat('system')));
   const found = [];
   for (const language of ['en', 'ko', 'de', 'ru', 'es', 'fr', 'it', 'ja', 'pt-BR', 'vi', 'zh-CN', 'zh-TW']) {
     await page.evaluate((next) => window.setLanguage(next), language);
@@ -1482,7 +1486,11 @@ test("an agent row is one line at the panel's narrowest in every language, its t
             const meta = time.parentElement;
             const room = meta.clientWidth - Number.parseFloat(getComputedStyle(meta).paddingInlineStart);
             if (box(time).top >= box(meta).bottom) return room < box(time).width - 0.5 ? 'off' : 'dropped with room';
-            const inside = box(time).bottom <= box(meta).bottom + 0.5 && box(time).left >= box(meta).left - 0.5;
+            const inside =
+              box(time).bottom <= box(meta).bottom + 0.5 &&
+              box(time).left >= box(meta).left - 0.5 &&
+              box(time).right <= box(meta).right + 0.5 &&
+              time.scrollWidth <= time.clientWidth;
             const between = box(time).right <= box(state).left && box(time).left >= box(name).right;
             return inside && between && box(time).width > 0 ? 'whole' : 'cut';
           };

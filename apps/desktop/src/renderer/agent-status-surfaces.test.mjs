@@ -3,6 +3,7 @@ import { readFileSync } from 'node:fs';
 import test, { after } from 'node:test';
 import React, { act } from 'react';
 import { installTestDom } from './test-support/test-dom.mjs';
+import { getTimeFormat, setTimeFormat } from './time-format-preference.ts';
 
 // react-dom's one-time event-support detection needs a DOM at import time.
 const { restore: restoreBootstrapDom } = installTestDom(null);
@@ -167,6 +168,10 @@ test('the Agents pane shows the failure with its reason, and Clear finished remo
 
 test("the composer island's head reads as its segment, a failure is its row's state, and its foot has no Clean up", async (t) => {
   const { root, document, publishPool } = mount(t);
+  const previousFormat = getTimeFormat();
+  t.after(() => setTimeFormat(previousFormat));
+  setTimeFormat('12h');
+  const settledAt = new Date(2026, 9, 19, 14, 30).toISOString();
   await act(async () =>
     root.render(
       React.createElement(
@@ -193,6 +198,7 @@ test("the composer island's head reads as its segment, a failure is its row's st
       failureReason: 'stalled',
       provider: 'openai',
       model: 'gpt-6.3-astra',
+      settledAt,
     }),
     worker('stopped', { status: 'cancelled', stage: 'cancelled', settledAt: null }),
     worker('rested'),
@@ -211,7 +217,9 @@ test("the composer island's head reads as its segment, a failure is its row's st
   assert.equal(glyph('busy'), 'active');
   const meta = (tag) => row(tag).closest('.agent-pool-row').querySelector('.agent-settled-meta');
   assert.match(meta('stalled').querySelector('span').textContent, /astra/i);
-  assert.equal(meta('stalled').querySelector('time').dateTime, iso(NOW - 10_000));
+  const end = meta('stalled').querySelector('time');
+  assert.equal(end.dateTime, settledAt);
+  assert.match(end.textContent, /^0?2:30\sPM$/u);
   assert.equal(meta('stopped'), null, 'idleSince alone does not prove the finish time');
   assert.equal(meta('busy'), null, 'a running worker must not show an old settle time');
   // "Agents 1 ●": the name, how many are in progress (the failed and the rested one are not), the mark; no state
