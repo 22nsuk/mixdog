@@ -45,10 +45,9 @@ type Message = {
   toolCallId?: string;
   toolKind?: string;
   meta?: { transcript?: Transcript };
-  toolMeta?: { code?: string; exitCode?: number; delivered?: unknown };
+  toolMeta?: { code?: string; exitCode?: number };
 };
-// start is the index of the first message; a page without it starts the context.
-type Page = { messages: Message[]; messageCount: number; start?: number };
+type Page = { messages: Message[]; messageCount: number };
 type Thread = {
   id: string;
   createdAt?: string | number;
@@ -101,12 +100,9 @@ type Attempt = {
   id: string;
   name: string;
   key: string;
-  path: unknown;
   model: string;
   group: Group;
   failed?: boolean;
-  edited?: string;
-  rereadUnknown?: boolean;
   args?: Call['arguments'];
   followup?: Relation;
 };
@@ -183,7 +179,7 @@ function relation(before: Attempt, after: Attempt): Relation {
   }
   if (name === 'edit' || name === 'read') {
     if (a.op !== b.op) return 'differentAction';
-    return compare(a.file_path, b.file_path);
+    return name === 'edit' ? compare(editPath(a), editPath(b)) : compare(a.file_path, b.file_path);
   }
   if (name === 'shell') {
     if (a.cwd !== b.cwd) return 'differentTarget';
@@ -198,28 +194,6 @@ function editPath(args: Call['arguments']) {
     const value = args?.[key];
     if (typeof value === 'string' && value) return value;
   }
-}
-
-// Public read batches can mix paths and ranges. Legacy path batches also
-// accept a path key inside each range. Never infer a path from other fields.
-function readPaths({ name, args }: Attempt): string[] {
-  if (name !== 'read' || !args || typeof args !== 'object' || ('file_path' in args && 'path' in args)) return [];
-  const legacy = 'path' in args;
-  const targets = legacy ? args.path : args.file_path;
-  if (typeof targets === 'string') return [targets];
-  if (!Array.isArray(targets)) return [];
-  return targets.flatMap((entry) => {
-    if (typeof entry === 'string') return [entry];
-    const path = legacy ? (entry?.path ?? entry?.file_path) : entry?.file_path;
-    return typeof path === 'string' ? [path] : [];
-  });
-}
-
-// A normal read says the call returned, not which targets it delivered: the tool skips files
-// over its per-call limit and answers a missing path normally. Only its own record of the
-// requested literals it delivered shows that a path was read.
-function deliveredPaths({ toolMeta }: Message) {
-  if (toolMeta?.code === 'read_targets' && Array.isArray(toolMeta.delivered)) return toolMeta.delivered as unknown[];
 }
 
 function followupResult(call: Attempt, message?: Message) {
@@ -289,25 +263,15 @@ export function measurePage(sample: QualitySample, page: Page, compactions = 0) 
   const { counts } = sample;
   const pending = new Map<string, Attempt>();
   let previous: Attempt[] = [];
-  let editsToReread: Attempt[] = [];
   let previousId: string | undefined;
   const seen = new Set<string>();
   let searchableBatch = false;
-  // A sample can stop before the context does. An edit whose next batch lies beyond it, or
-  // whose matching read has no result in it, was observed neither as reread nor as left alone.
-  const finishBatch = (cut = false) => {
-    const unseen = cut ? [...pending.values()].flatMap(readPaths) : [];
+  const finishBatch = () => {
     for (const call of pending.values()) {
       bump(call, 'unmatchedCalls');
       followupResult(call);
     }
     pending.clear();
-    for (const edit of editsToReread) {
-      if (edit.edited && unseen.includes(edit.edited)) bump(edit, 'rereadUnobserved');
-      else if (edit.rereadUnknown) bump(edit, 'rereadUnknownResult');
-    }
-    if (cut) for (const edit of previous) if (edit.edited) bump(edit, 'rereadUnobserved');
-    editsToReread = [];
   };
   for (const message of page.messages) {
     if (message.role === 'user') {
@@ -328,17 +292,12 @@ export function measurePage(sample: QualitySample, page: Page, compactions = 0) 
           name,
           key: signature([call.name, call.arguments]),
           args: call.arguments,
-          path: editPath(call.arguments),
           model,
           group,
         };
       });
-      if (id && id === previousId) {
-        matchRetries(previous, current);
-        editsToReread = previous.filter((call) => call.edited);
-      } else {
-        seen.clear();
-      }
+      if (id && id === previousId) matchRetries(previous, current);
+      else seen.clear();
       for (const call of current) {
         bump(call, `calls.${call.name}`);
         bump(call, 'calls');
@@ -362,7 +321,7 @@ export function measurePage(sample: QualitySample, page: Page, compactions = 0) 
       continue;
     }
     pending.delete(id);
-    const { name, path } = call;
+    const { name } = call;
     call.failed = message.toolKind === 'error';
     followupResult(call, message);
     const success = message.toolKind === 'normal';
@@ -376,30 +335,8 @@ export function measurePage(sample: QualitySample, page: Page, compactions = 0) 
     }
     if (message.toolKind === 'skipped') bump(call, 'skipped');
     if (success && searches.has(name) && searchableBatch) seen.add(call.key);
-    if (success && name === 'read' && editsToReread.length) {
-      const paths = readPaths(call);
-      const delivered = deliveredPaths(message);
-      editsToReread = editsToReread.filter((edit) => {
-        if (!edit.edited || !paths.includes(edit.edited)) return true;
-        if (delivered?.includes(edit.edited)) {
-          bump(edit, 'immediateRereads');
-          return false;
-        }
-        if (!delivered) edit.rereadUnknown = true;
-        return true;
-      });
-    }
-    if (success && name === 'edit' && typeof path === 'string' && path) {
-      const op = call.args?.op;
-      if (op === 'move') bump(call, 'successfulPathMoves');
-      else if (op === 'delete') bump(call, 'successfulPathDeletes');
-      else if (op == null || op === 'overwrite') {
-        call.edited = path;
-        bump(call, 'successfulPathEdits');
-      }
-    }
   }
-  finishBatch((page.start ?? 0) + page.messages.length < page.messageCount);
+  finishBatch();
   add(counts, 'messagesSampled', page.messages.length);
   add(counts, 'messagesOutsideSample', page.messageCount - page.messages.length);
   add(counts, 'compactions', compactions);
@@ -423,7 +360,7 @@ export async function readQualityPage(
       messages.length !== Math.min(limit, messageCount - start)
     )
       throw Error('Invalid model message page');
-    return { messages, messageCount, start };
+    return { messages, messageCount };
   };
   if (position === 'first') return read(0, 100);
   // thread/list includes display items. Only the model-message endpoint has the right count.

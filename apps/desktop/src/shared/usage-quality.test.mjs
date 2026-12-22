@@ -10,11 +10,6 @@ const call = (id, name, args, modelId = astra) => ({
   toolCalls: [{ id, name, arguments: args }],
 });
 const result = (toolCallId, toolKind = 'normal') => ({ role: 'tool', toolCallId, toolKind });
-// A read result carrying the tool's record of the requested literals it delivered.
-const delivered = (toolCallId, ...paths) => ({
-  ...result(toolCallId),
-  toolMeta: { code: 'read_targets', delivered: paths },
-});
 function sample(messages) {
   const out = qualitySample();
   measurePage(out, { messages, messageCount: messages.length + 3 }, 2);
@@ -56,215 +51,24 @@ test('a changed retry needs a known result, and a route change cannot claim a re
   assert.equal(scope.compactions, 2);
 });
 
-test('same path after a successful edit, exact repeat after a successful search, no carry across mutations', () => {
+test('repeat searches survive reads but not edits or a new turn', () => {
   const { counts } = sample([
-    call('a', 'edit', { file_path: 'p', old_string: 'old', new_string: 'new' }),
-    result('a'),
-    call('b', 'read', { file_path: ['q', 'p'] }),
-    delivered('b', 'q', 'p'),
-    call('c', 'grep', { pattern: 'x' }),
-    result('c'),
-    call('d', 'grep', { pattern: 'x' }),
-    result('d'),
-    call('e', 'edit', { file_path: 'p' }),
-    result('e', 'error'),
-    call('f', 'read', { file_path: 'p' }),
-    result('f'),
-    call('g', 'grep', { pattern: 'x' }),
-    result('g'),
-    { role: 'user' },
-    call('h', 'grep', { pattern: 'x' }),
-    result('h'),
-  ]);
-  assert.equal(counts.immediateRereads, 1);
-  assert.equal(counts.successfulPathEdits, 1);
-  assert.equal(counts.repeatedSearches, 1);
-  assert.equal(counts.searches, 4);
-});
-
-test('an unsuccessful or unfinished read does not count as an immediate reread', () => {
-  for (const kind of ['error', 'skipped', undefined]) {
-    const { counts } = sample([
-      call('a', 'edit', { file_path: 'p', op: null, old_string: 'old', new_string: 'new' }),
-      result('a'),
-      call('b', 'read', { file_path: 'p' }),
-      ...(kind ? [result('b', kind)] : []),
-    ]);
-    assert.equal(counts.successfulPathEdits, 1);
-    assert.equal(counts.immediateRereads ?? 0, 0, kind ?? 'missing result');
-    assert.equal(counts.rereadUnknownResult ?? 0, 0, kind ?? 'missing result');
-  }
-});
-
-test('an overwrite is a content edit and can be reread', () => {
-  const { counts } = sample([
-    call('a', 'edit', { file_path: 'p', op: 'overwrite', new_string: 'new' }),
+    grep('a', 'x'),
     result('a'),
     call('b', 'read', { file_path: 'p' }),
-    delivered('b', 'p'),
-  ]);
-  assert.equal(counts.successfulPathEdits, 1);
-  assert.equal(counts.immediateRereads, 1);
-});
-
-test('a move is counted separately even when its destination is read', () => {
-  const { counts } = sample([
-    call('a', 'edit', { file_path: 'from', op: 'move', to: 'to' }),
-    result('a'),
-    call('b', 'read', { file_path: 'to' }),
-    delivered('b', 'to'),
-  ]);
-  assert.equal(counts.successfulPathEdits ?? 0, 0);
-  assert.equal(counts.immediateRereads ?? 0, 0);
-  assert.equal(counts.successfulPathMoves, 1);
-});
-
-test('a delete is counted separately, with or without a failed read of the original', () => {
-  for (const next of [[], [call('b', 'read', { file_path: 'p' }), result('b', 'error')]]) {
-    const { counts } = sample([call('a', 'edit', { file_path: 'p', op: 'delete' }), result('a'), ...next]);
-    assert.deepEqual([counts.successfulPathEdits ?? 0, counts.immediateRereads ?? 0], [0, 0]);
-    assert.equal(counts.successfulPathDeletes, 1);
-  }
-});
-
-test('an edit targets file_path, or path when file_path is missing or empty', () => {
-  for (const target of [
-    { file_path: 'p' },
-    { path: 'p' },
-    { file_path: '', path: 'p' },
-    { file_path: 'p', path: 'q' },
-  ]) {
-    const context = JSON.stringify(target);
-    const moved = sample([call('a', 'edit', { ...target, op: 'move', to: 'to' }), result('a')]).counts;
-    assert.equal(moved.successfulPathMoves, 1, context);
-    const deleted = sample([call('a', 'edit', { ...target, op: 'delete' }), result('a')]).counts;
-    assert.equal(deleted.successfulPathDeletes, 1, context);
-    const edited = sample([
-      call('a', 'edit', { ...target, old_string: 'old', new_string: 'new' }),
-      result('a'),
-      call('b', 'read', { file_path: 'p' }),
-      delivered('b', 'p'),
-    ]).counts;
-    assert.deepEqual([edited.successfulPathEdits, edited.immediateRereads], [1, 1], context);
-  }
-});
-
-test('a normal read is a reread only of the targets it records as delivered', () => {
-  const eleven = [...Array.from({ length: 10 }, (_, n) => `f${n}`), 'p'];
-  const record = (toolMeta) => ({ ...result('b'), toolMeta });
-  for (const [context, targets, read, expected] of [
-    ['delivered', 'p', delivered('b', 'p'), [1, 0]],
-    ['skipped over the per-call limit', eleven, delivered('b', ...eleven.slice(0, 10)), [0, 0]],
-    ['a missing path answered normally', 'p', delivered('b'), [0, 0]],
-    ['no record', 'p', result('b'), [0, 1]],
-    ['a record that is not a list', 'p', record({ code: 'read_targets', delivered: 'p' }), [0, 1]],
-    ['a record of another kind', 'p', record({ code: 'shell_exit', delivered: ['p'] }), [0, 1]],
-  ]) {
-    for (const next of [[], [{ role: 'user' }], [call('c', 'list', {}), result('c')]]) {
-      const { counts, byModel } = sample([
-        call('a', 'edit', { file_path: 'p', old_string: 'old', new_string: 'new' }),
-        result('a'),
-        call('b', 'read', { file_path: targets }),
-        read,
-        ...next,
-      ]);
-      for (const group of [counts, byModel[astra]]) {
-        assert.deepEqual([group.immediateRereads ?? 0, group.rereadUnknownResult ?? 0], expected, context);
-        assert.equal(group.successfulPathEdits, 1, context);
-      }
-    }
-  }
-});
-
-test('an unknown reread counts once per edit and a recorded delivery in the same batch settles it', () => {
-  const edits = [
-    batch(
-      call('a', 'edit', { file_path: 'p' }),
-      call('b', 'edit', { file_path: 'p' }),
-      call('c', 'edit', { file_path: 'q' })
-    ),
-    result('a'),
     result('b'),
+    grep('c', 'x'),
     result('c'),
-    batch(call('d', 'read', { file_path: 'p' }), call('e', 'read', { file_path: ['p'] })),
-  ];
-  for (const [context, reads, expected] of [
-    ['two reads without a record', [result('d'), result('e')], [0, 2]],
-    ['a record after a read without one', [result('d'), delivered('e', 'p')], [2, 0]],
-    ['a record before a read without one', [delivered('d', 'p'), result('e')], [2, 0]],
-    ['a record that leaves the path out', [delivered('d'), result('e')], [0, 2]],
-    ['records that leave the path out', [delivered('d'), delivered('e', 'q')], [0, 0]],
-  ]) {
-    const { counts } = sample([...edits, ...reads]);
-    assert.deepEqual([counts.immediateRereads ?? 0, counts.rereadUnknownResult ?? 0], expected, context);
-    assert.equal(counts.successfulPathEdits, 3, context);
-  }
-});
-
-test('an edit the sample stops before settling is unobserved, neither reread nor unknown', () => {
-  const edit = [call('a', 'edit', { file_path: 'p', old_string: 'old', new_string: 'new' }), result('a')];
-  const reads = batch(call('b', 'read', { file_path: 'p' }), call('c', 'read', { file_path: ['p'] }));
-  const measure = (messages, outside, start) => {
-    const out = qualitySample();
-    measurePage(out, { messages, messageCount: (start ?? 0) + messages.length + outside, start });
-    const { counts } = out;
-    assert.equal(counts.successfulPathEdits, 1);
-    return [counts.immediateRereads ?? 0, counts.rereadUnknownResult ?? 0, counts.rereadUnobserved ?? 0];
-  };
-  for (const [context, messages, cut, whole] of [
-    ['the reread has no result in the sample', [...edit, call('b', 'read', { file_path: 'p' })], [0, 0, 1], [0, 0, 0]],
-    ['the next batch is outside the sample', edit, [0, 0, 1], [0, 0, 0]],
-    ['a read without a record beside an unseen one', [...edit, reads, result('b')], [0, 0, 1], [0, 1, 0]],
-    ['the unseen read names another path', [...edit, call('b', 'read', { file_path: 'q' })], [0, 0, 0], [0, 0, 0]],
-    ['a user message ended the turn', [...edit, { role: 'user' }], [0, 0, 0], [0, 0, 0]],
-    ['the reread settled', [...edit, call('b', 'read', { file_path: 'p' }), delivered('b', 'p')], [1, 0, 0], [1, 0, 0]],
-  ]) {
-    assert.deepEqual(measure(messages, 1), cut, `${context}, cut short`);
-    assert.deepEqual(measure(messages, 0), whole, `${context}, whole context`);
-    assert.deepEqual(measure(messages, 0, 7), whole, `${context}, latest page`);
-  }
-});
-
-test('a first page cut before the reread result leaves the edit unobserved and the latest page settles it', async () => {
-  const users = (length) => Array.from({ length }, () => ({ role: 'user' }));
-  const edit = [call('a', 'edit', { file_path: 'p' }), result('a')];
-  const sampled = async (all, position) => {
-    const read = async (method, { start, limit }) =>
-      method === 'thread/list'
-        ? { data: [{ id: 't' }] }
-        : { messages: all.slice(start, start + limit), messageCount: all.length };
-    const { counts } = await readUsageQuality(read, new AbortController().signal, { position });
-    return [counts.successfulPathEdits ?? 0, counts.immediateRereads ?? 0, counts.rereadUnobserved ?? 0];
-  };
-  const reread = [...users(97), ...edit, call('b', 'read', { file_path: 'p' }), delivered('b', 'p')];
-  assert.deepEqual(await sampled(reread, 'first'), [1, 0, 1]);
-  assert.deepEqual(await sampled(reread, 'latest'), [1, 1, 0]);
-  // The latest page starts past the first message and still reaches the end of the context.
-  const ending = [...users(99), ...edit];
-  assert.deepEqual(await sampled(ending, 'first'), [0, 0, 0]);
-  assert.deepEqual(await sampled(ending, 'latest'), [1, 0, 0]);
-});
-
-test('rereads match literal paths in ranged batches and legacy reads once per edit', () => {
-  for (const [args, expected] of [
-    [{ file_path: ['q', { file_path: 'p', offset: 5, limit: 2 }] }, 1],
-    [{ file_path: [{ file_path: 'p' }, 'p'] }, 1],
-    [{ path: 'p' }, 1],
-    ['p', 0],
-    [{ path: [{ path: 'p', limit: 2 }] }, 1],
-    [{ path: [{ file_path: 'p' }] }, 1],
-    [{ file_path: [{ path: 'p' }, null, ['p'], { file_path: 'P' }] }, 0],
-    [{ file_path: 'p', path: 'q' }, 0],
-    [{ file_path: [{ file_path: 'q', text: 'p' }] }, 0],
-  ]) {
-    const { counts } = sample([
-      call('a', 'edit', { file_path: 'p' }),
-      result('a'),
-      call('b', 'read', args),
-      delivered('b', 'p'),
-    ]);
-    assert.equal(counts.immediateRereads ?? 0, expected, JSON.stringify(args));
-  }
+    call('d', 'edit', { file_path: 'p' }),
+    result('d', 'error'),
+    grep('e', 'x'),
+    result('e'),
+    { role: 'user' },
+    grep('f', 'x'),
+    result('f'),
+  ]);
+  assert.equal(counts.repeatedSearches, 1);
+  assert.equal(counts.searches, 4);
 });
 
 test('no private model, tool, paths, content, output or identifiers in the aggregate', () => {
@@ -277,7 +81,7 @@ test('no private model, tool, paths, content, output or identifiers in the aggre
   assert.doesNotMatch(JSON.stringify(out), /private/);
 });
 
-test('sample skips active and older threads, handles missing pages and honors cancellation', async () => {
+test('the default sample reads only the first page of up to ten idle threads and honors cancellation', async () => {
   const data = [
     { working: true },
     { agentWorking: true },
@@ -291,18 +95,27 @@ test('sample skips active and older threads, handles missing pages and honors ca
   );
   const controller = new AbortController();
   const reads = [];
+  const history = Array(106).fill({ role: 'user' });
   const read = async (method, params) => {
-    if (method === 'thread/list') return { data };
-    reads.push(params.threadId);
-    if (params.threadId === '1') throw Error('private details');
+    if (method === 'thread/list') {
+      assert.deepEqual(params, { limit: 100 });
+      return { data };
+    }
+    assert.equal(method, 'thread/modelMessages/list');
+    const { threadId, start, limit } = params;
+    reads.push([threadId, start, limit]);
+    if (threadId === '1') throw Error('private details');
+    if (threadId === '0') return { messages: history.slice(start, start + limit), messageCount: history.length };
     return { messages: [], messageCount: 0 };
   };
   const out = await readUsageQuality(read, controller.signal);
   assert.equal(out.sessions, 9);
   assert.equal(out.unavailable, 1);
+  assert.equal(out.counts.messagesSampled, 100);
+  assert.equal(out.counts.messagesOutsideSample, 6);
   assert.deepEqual(
     reads,
-    Array.from({ length: 10 }, (_, n) => String(n))
+    Array.from({ length: 10 }, (_, n) => [String(n), 0, 100])
   );
   await assert.rejects(
     readUsageQuality(async (method, params) => {
@@ -322,25 +135,18 @@ const failed = (id) => result(id, 'error');
 
 test('the failed sibling can be anywhere in the batch and results can arrive out of order', () => {
   for (const reverse of [false, true]) {
-    const results = [failed('a'), result('b'), result('c'), result('e')];
+    const results = [failed('a'), result('b'), result('c')];
     const counts = sample([
-      batch(grep('a', 'a'), grep('b', 'b'), grep('c', 'c'), call('e', 'edit', { file_path: 'p' })),
+      batch(grep('a', 'a'), grep('b', 'b'), grep('c', 'c')),
       ...(reverse ? results.reverse() : results),
-      batch(
-        call('x', 'list', {}),
-        grep('r', 'fixed'),
-        call('y', 'read', { file_path: ['p', 'q'] }),
-        call('z', 'read', { file_path: 'p' })
-      ),
-      delivered('z', 'p'),
+      batch(call('x', 'list', {}), grep('r', 'fixed'), call('y', 'read', { file_path: 'q' })),
+      result('y'),
       result('r'),
-      delivered('y', 'p', 'q'),
       result('x'),
     ]).counts;
     assert.equal(counts.changedPairNormal, 1);
     assert.equal(counts.changedPairCompleted, 1);
-    assert.equal(counts.immediateRereads, 1);
-    assert.equal(counts.calls, 8);
+    assert.equal(counts.calls, 6);
   }
 });
 
@@ -497,13 +303,11 @@ test('changed or truncated contexts fail closed and cancellation stops the secon
   assert.deepEqual(reads, [0]);
 });
 
-test('an incomplete batch cannot imply a retry or a reread and mixed edits invalidate search history', () => {
+test('an incomplete batch cannot imply a retry and mixed edits invalidate search history', () => {
   const { counts } = sample([
-    batch(grep('a', 'x'), call('b', 'edit', { file_path: 'p' }), grep('missing', 'z')),
-    result('b'),
+    batch(grep('a', 'x'), grep('missing', 'z')),
     failed('a'),
-    batch(call('c', 'read', { file_path: 'p' }), grep('d', 'x'), call('e', 'edit', { file_path: 'q' })),
-    delivered('c', 'p'),
+    batch(grep('d', 'x'), call('e', 'edit', { file_path: 'q' })),
     result('d'),
     result('e'),
     grep('f', 'x'),
@@ -511,47 +315,7 @@ test('an incomplete batch cannot imply a retry or a reread and mixed edits inval
   ]);
   assert.equal(counts.unmatchedCalls, 1);
   assert.equal(counts.unchangedAfterError, undefined);
-  assert.equal(counts.immediateRereads, undefined);
-  assert.equal(counts.rereadUnknownResult, undefined);
   assert.equal(counts.repeatedSearches, undefined);
-});
-
-test('distinct path edits in one response can both be reread in a single read', () => {
-  const { counts } = sample([
-    batch(call('a', 'edit', { file_path: 'p' }), call('b', 'edit', { file_path: 'q' })),
-    result('b'),
-    result('a'),
-    call('c', 'read', { file_path: ['p', 'p', 'q'] }),
-    delivered('c', 'p', 'q'),
-  ]);
-  assert.equal(counts.successfulPathEdits, 2);
-  assert.equal(counts.immediateRereads, 2);
-});
-
-test('rereads count per edit when multiple edits change the same path', () => {
-  for (const [kind, rereads] of [
-    ['normal', 2],
-    ['error', 0],
-  ]) {
-    const { counts, byModel } = sample([
-      batch(
-        call('a', 'edit', { file_path: 'p', old_string: 'old first', new_string: 'new first' }),
-        call('b', 'edit', { file_path: 'p', old_string: 'old second', new_string: 'new second' })
-      ),
-      result('a'),
-      result('b'),
-      call('c', 'read', { file_path: 'p' }),
-      kind === 'normal' ? delivered('c', 'p') : result('c', kind),
-    ]);
-    for (const [bucket, group] of [
-      ['aggregate', counts],
-      [astra, byModel[astra]],
-    ]) {
-      const context = `${bucket} with ${kind} read`;
-      assert.equal(group.successfulPathEdits, 2, context);
-      assert.equal(group.immediateRereads ?? 0, rereads, context);
-    }
-  }
 });
 
 test('group by known leaf but require the same original provider and model for retries', () => {
@@ -608,6 +372,8 @@ test('separate state checks, other operations, changed targets and missing targe
       { action: 'click', input: { tab: 'a', ref: 'private', timeoutMs: 10 } },
       'sameTarget',
     ],
+    ['edit', { path: 'private' }, { file_path: 'private', path: 'other' }, 'sameTarget'],
+    ['edit', { file_path: 'private' }, { file_path: '', path: 'private' }, 'sameTarget'],
     ['shell', { command: 'echo private' }, { command: 'echo other' }, 'differentTarget'],
   ];
   for (const [name, a, b, relation] of pairs) {
@@ -645,7 +411,7 @@ test('shell exit facts are distinct from tool responses, and output text cannot 
   assert.equal(sample([...pair, failed('b')]).counts.sameTargetErrors, 1);
 });
 
-test('rereads and repeated searches require a continuous known raw route', () => {
+test('repeated searches require a continuous known raw route', () => {
   for (const [transcript, expected] of [
     [{ modelId: astra, provider: 'private' }, 1],
     [{ modelId: sol, provider: 'private' }, 0],
@@ -657,10 +423,6 @@ test('rereads and repeated searches require a continuous known raw route', () =>
     const atRoute = (message) => ({ ...message, meta: { transcript } });
     const grep = (id) => call(id, 'grep', { pattern: 'x' });
     const { counts } = sample([
-      call('a', 'edit', { file_path: 'p' }),
-      result('a'),
-      atRoute(call('b', 'read', { file_path: 'p' })),
-      delivered('b', 'p'),
       grep('c'),
       result('c'),
       atRoute(call('d', 'list', {})),
@@ -668,17 +430,10 @@ test('rereads and repeated searches require a continuous known raw route', () =>
       grep('e'),
       result('e'),
     ]);
-    assert.equal(counts.immediateRereads ?? 0, expected);
     assert.equal(counts.repeatedSearches ?? 0, expected);
-    assert.equal(counts.successfulPathEdits, 1);
     assert.equal(counts.searches, 2);
   }
-  const unknown = (id, name) => ({ ...call(id, name, { file_path: 'p' }), meta: {} });
-  const { counts } = sample(
-    ['edit', 'read', 'grep', 'grep'].flatMap((name, i) => [unknown(String(i), name), result(String(i))])
-  );
-  assert.equal(counts.immediateRereads, undefined);
-  assert.equal(counts.rereadUnknownResult, undefined);
+  const { counts } = sample(['a', 'b'].flatMap((id) => [{ ...grep(id, 'x'), meta: {} }, result(id)]));
   assert.equal(counts.repeatedSearches, undefined);
 });
 

@@ -774,7 +774,10 @@
       "name": "ci-scripts",
       "family": "node",
       "owner": "release-engineering",
-      "include": ["scripts/ci/**/*.test.mjs", "scripts/ci/**/*-test.mjs"],
+      "include": [
+        "scripts/ci/**/*.test.mjs",
+        "scripts/ci/**/*-test.mjs"
+      ],
       "exclude": [
         "scripts/ci/**/*.slow.test.mjs",
         "scripts/ci/**/*.live.test.mjs",
