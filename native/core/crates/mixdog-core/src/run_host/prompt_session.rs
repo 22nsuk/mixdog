@@ -502,9 +502,8 @@ pub fn compose_session_prompt_sections(input: &SessionPromptInput, paths: &Promp
     sections_of(input, &plan, paths, sources, &instruction_files(input, &plan, sources))
 }
 
-/// `composeSessionSystem` + `seedSessionMessages` (without the reference-files messages, which
-/// are conversation rows): the four blocks and the prompt's header fields.
-pub fn compose_session_prompt(input: &SessionPromptInput, paths: &PromptPaths, sources: &dyn PromptSources) -> SessionPrompt {
+/// The base rules and the role's slices of `input`'s prompt, less the tool routes it may not call.
+fn rule_slices(input: &SessionPromptInput, plan: &Plan<'_>, paths: &PromptPaths, sources: &dyn PromptSources) -> (String, RoleFields) {
     // A workflow without delegation leaves out `agent`'s rules as a denial of the tool would.
     let omit: Vec<String>;
     let mut effective = *input;
@@ -513,7 +512,6 @@ pub fn compose_session_prompt(input: &SessionPromptInput, paths: &PromptPaths, s
         effective.rule_omit_tools = &omit;
     }
     let input = &effective;
-    let plan = Plan::of(input);
     let injected_rules = if plan.skip_rules {
         String::new()
     } else {
@@ -529,7 +527,20 @@ pub fn compose_session_prompt(input: &SessionPromptInput, paths: &PromptPaths, s
             plan.agent_mode,
         )
     };
-    let role = role_fields(input, &plan, paths, sources);
+    (injected_rules, role_fields(input, plan, paths, sources))
+}
+
+/// The text [`compose_session_prompt`]'s prompt takes from the rule files, role files included, and nothing else of it.
+pub fn compose_session_rules(input: &SessionPromptInput, paths: &PromptPaths, sources: &dyn PromptSources) -> String {
+    let (base, role) = rule_slices(input, &Plan::of(input), paths, sources);
+    [base, role.role_rules, role.mixy_rules, role.identity_context].join(PART_SEPARATOR)
+}
+
+/// `composeSessionSystem` + `seedSessionMessages` (without the reference-files messages, which
+/// are conversation rows): the four blocks and the prompt's header fields.
+pub fn compose_session_prompt(input: &SessionPromptInput, paths: &PromptPaths, sources: &dyn PromptSources) -> SessionPrompt {
+    let plan = Plan::of(input);
+    let (injected_rules, role) = rule_slices(input, &plan, paths, sources);
     let instruction_files = instruction_files(input, &plan, sources);
     let project_instructions = if plan.include_project_instructions {
         let meta = read_harness_meta_files(paths.files, paths.data_dir);
@@ -1045,5 +1056,62 @@ mod tests {
         let nested_core = nested_prompt.blocks.core.as_deref().unwrap();
         assert!(nested_core.contains("Common rule."), "{nested_core}");
         assert!(!nested_core.contains("Acme rule."), "unreadable child marker must not inherit parent: {nested_core}");
+    }
+
+    /// A Lead reads the rules, the orchestration text and the agent catalog of the tools it may call: a denial, an allowlist
+    /// or a workflow without delegation leaves theirs out. A delegate reads its own role and none of the Lead's text.
+    #[test]
+    #[allow(clippy::disallowed_methods, reason = "test setup writes temporary fixture files")]
+    fn a_session_reads_the_sections_of_the_tools_it_may_call() {
+        let dir = tempfile::tempdir().unwrap();
+        for (file, text) in [
+            ("shared/10-common.md", "COMMON"),
+            ("shared/20-agents.md", "---\ntools: agent\n---\nAGENTS"),
+            ("shared/30-editing.md", "---\ntools: edit, apply_patch\n---\nEDITING"),
+            ("shared/40-worktrees.md", "---\ntools: worktree\n---\nWORKTREES"),
+            ("lead/LEAD.md", "LEAD\n<!-- tools: agent -->\nDELEGATION"),
+            ("agent/AGENT.md", "DELEGATE"),
+        ] {
+            let path = dir.path().join("rules").join(file);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        }
+        let paths = PromptPaths { plugin_root: dir.path(), data_dir: &dir.path().join("data"), files: &mixdog_core_prompt::prompt::source_files::LiveFiles };
+        let names = |list: &[&str]| list.iter().map(|name| (*name).to_owned()).collect::<Vec<_>>();
+        let delegation = ["AGENTS", "DELEGATION", "ORCHESTRATION", "CATALOG"];
+        for (case, denied, allowed, delegation_free, owner_is_agent, delegates, others) in [
+            ("a Lead", names(&[]), None, false, false, true, &["COMMON", "LEAD", "EDITING", "WORKTREES"][..]),
+            ("a denied tool", names(&["worktree"]), Some(names(&["AGENT", "read", "worktree"])), false, false, true, &["COMMON", "LEAD"]),
+            ("agent denied", names(&["agent"]), Some(names(&["AGENT", "read", "worktree"])), false, false, false, &["COMMON", "LEAD", "WORKTREES"]),
+            ("no tool", names(&[]), Some(names(&[])), false, false, false, &["COMMON", "LEAD"]),
+            ("a workflow without agents", names(&[]), None, true, false, false, &["COMMON", "LEAD", "EDITING", "WORKTREES"]),
+            ("a delegate", names(&["agent", "edit", "apply_patch"]), None, false, true, false, &["COMMON", "DELEGATE", "WORKTREES"]),
+        ] {
+            let prompt = compose_session_prompt(
+                &SessionPromptInput {
+                    session_id: "s1",
+                    provider: "openai",
+                    model: "m",
+                    rule_omit_tools: &denied,
+                    allow_tools: allowed.as_deref(),
+                    delegation_free,
+                    owner_is_agent,
+                    orchestration_context: "ORCHESTRATION",
+                    agent_catalog_context: "CATALOG",
+                    ..SessionPromptInput::default()
+                },
+                &paths,
+                &Sources,
+            );
+            let text = [&prompt.blocks.base, &prompt.blocks.stable, &prompt.blocks.core].map(|block| block.as_deref().unwrap_or_default()).join("\n");
+            let read: Vec<&str> = ["COMMON", "LEAD", "DELEGATE", "EDITING", "WORKTREES"]
+                .into_iter()
+                .chain(delegation)
+                .filter(|section| text.lines().any(|line| line == *section))
+                .collect();
+            let expected: Vec<&str> = others.iter().copied().chain(delegation.into_iter().filter(|_| delegates)).collect();
+            assert_eq!(read, expected, "{case}: {text}");
+            assert_eq!(prompt.sections.orchestration, if delegates { "ORCHESTRATION" } else { "" }, "{case}");
+        }
     }
 }

@@ -324,7 +324,7 @@ const BRIDGE_EXPOSURE: &str = "bridge-v1";
 
 /// `resolveDeferredSelectMode(session) === 'readonly'`: the `readonly` spec, or a list naming
 /// `tools:readonly` without `full`.
-fn readonly_tool_spec(spec: Option<&Value>) -> bool {
+pub fn readonly_tool_spec(spec: Option<&Value>) -> bool {
     match spec {
         Some(Value::String(spec)) => spec == "readonly",
         Some(Value::Array(items)) => {

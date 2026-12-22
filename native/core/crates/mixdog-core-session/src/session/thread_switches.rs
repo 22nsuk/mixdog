@@ -258,8 +258,9 @@ fn workflow_overlay_content(
 }
 
 /// `orchestrationModeNoticeContent({ mode, carried, loadableTools })` over the mode's `instructions`
-/// (`orchestrationInstructions(mode)`). `carried`: the system prompt carries this mode itself.
-pub fn mode_notice_text(mode: &str, carried: bool, loadable: &[String], instructions: &str) -> String {
+/// (`orchestrationInstructions(mode)`; `None`: the session [cannot delegate](can_delegate)). `carried`: the system prompt
+/// carries this mode itself.
+pub fn mode_notice_text(mode: &str, carried: bool, loadable: &[String], instructions: Option<&str>) -> String {
     let name = mode_name(mode);
     let lead = if carried {
         format!("This conversation now uses the {name} orchestration mode, the one the system prompt carries.")
@@ -277,16 +278,22 @@ pub fn mode_notice_text(mode: &str, carried: bool, loadable: &[String], instruct
         let pronoun = if loadable.len() == 1 { "it" } else { "them" };
         lines.push(format!("{}: not among your directly defined tools yet; load {pronoun} with `load_tool` before the first call.", listed(loadable)));
     }
-    lines.push(format!("Agents already started keep running with their own instructions; new delegation follows {name}."));
+    if instructions.is_some() {
+        lines.push(format!("Agents already started keep running with their own instructions; new delegation follows {name}."));
+    }
     lines.push(String::new());
-    lines.push(instructions.to_owned());
+    lines.push(instructions.unwrap_or("# Delegation\n\nThis session has no agents to delegate to: do the work yourself.").to_owned());
     lines.push("</system-reminder>".to_owned());
     lines.join("\n")
 }
 
-/// `orchestrationModeNoticeContent({ mode, loadableTools })` for a switch made while the prompt keeps the old mode.
-async fn mode_notice_content(surface: &dyn WorkflowSurface, mode: &str, loadable: &[String]) -> Result<String, SurfaceFailure> {
-    Ok(mode_notice_text(mode, false, loadable, &surface.orchestration_instructions(mode).await?))
+/// `orchestrationModeOverlay` for a switch made while the prompt keeps the mode `prompt`, over the surface `session` has now.
+async fn mode_overlay(session: &Header, surface: &dyn WorkflowSurface, prompt: &str, mode: &str) -> Result<Value, SurfaceFailure> {
+    let delegate = can_delegate(session);
+    let loadable = if delegate { mode_loadable_tools(session, mode) } else { Vec::new() };
+    let instructions = if delegate { Some(surface.orchestration_instructions(mode).await?) } else { None };
+    let content = mode_notice_text(mode, false, &loadable, instructions.as_deref());
+    Ok(json!({ "prompt": prompt, "mode": mode, "loadableTools": loadable, "content": content }))
 }
 
 // ---- the pending deferred-tool delta ------------------------------------------------------------
@@ -498,6 +505,13 @@ pub fn permits_agent_guidance(header: &Header) -> bool {
         && !header.get("callerDisallowedTools").and_then(Value::as_array).is_some_and(|names| names.iter().any(agent))
 }
 
+/// Whether the Lead can call `agent` as its gates and its workflow stand.
+pub fn can_delegate(header: &Header) -> bool {
+    let overlay = |key: &str| header.get("workflowOverlay").and_then(|overlay| overlay.get(key));
+    let blocks = |list| strings(list).iter().any(|name| name.eq_ignore_ascii_case("agent"));
+    permits_agent_guidance(header) && ![header.get("disallowedTools"), overlay("deniedTools"), overlay("unavailableTools")].into_iter().any(blocks)
+}
+
 /// `workflowOverlay`: what the reminder tells the Lead and which calls are refused.
 async fn workflow_overlay(
     session: &Header,
@@ -513,9 +527,11 @@ async fn workflow_overlay(
     let denied_tools = unique(
         schema.iter().map(tool_name).filter(|name| !name.is_empty() && denied.contains(&name.to_lowercase()) && !disallowed.contains(&name.to_lowercase())),
     );
+    // Opening `agent` to a thread whose own gates keep it out would announce a tool it cannot load.
+    let permitted = permits_agent_guidance(session);
     let reopened: Vec<String> = unique(strings(session.get("disallowedTools")).into_iter().chain(strings(session.get("workflowOpenedTools"))))
         .into_iter()
-        .filter(|name| !denied.contains(&name.to_lowercase()))
+        .filter(|name| !denied.contains(&name.to_lowercase()) && (permitted || !name.eq_ignore_ascii_case("agent")))
         .collect();
     let mut known: HashSet<String> = schema.iter().map(tool_name).collect();
     let mut fresh = Vec::new();
@@ -537,9 +553,13 @@ async fn workflow_overlay(
     };
     let default_orchestration = format!("# Delegation\n\n{name} has no agents to delegate to: do the work yourself.");
     // The new workflow's denials decide here, not the surface the old one left.
-    let delegate = permits_agent_guidance(session) && !denied.contains("agent") && !unavailable.iter().any(|name| name.eq_ignore_ascii_case("agent"));
-    let orchestration = if !delegate || target.orchestration_context.is_empty() { &default_orchestration } else { &target.orchestration_context };
+    let delegate = permitted
+        && !denied.contains("agent")
+        && !unavailable.iter().any(|name| name.eq_ignore_ascii_case("agent"))
+        && !(target.orchestration_context.is_empty() && target.agent_catalog_context.is_empty());
+    let orchestration = if delegate { &target.orchestration_context } else { &default_orchestration };
     let catalog = if delegate { target.agent_catalog_context.as_str() } else { "" };
+    let told: Vec<String> = loadable.iter().filter(|name| delegate || !name.eq_ignore_ascii_case("agent")).cloned().collect();
     let instructions = [target.pack_context.as_str(), orchestration.as_str(), catalog]
         .iter()
         .map(|part| mixdog_js::js_trim(part))
@@ -559,7 +579,7 @@ async fn workflow_overlay(
         "deniedTools": denied_tools,
         "loadableTools": loadable,
         "unavailableTools": unavailable,
-        "content": workflow_overlay_content(&prompt_name, &name, &instructions, &denied_tools, &loadable, &unavailable),
+        "content": workflow_overlay_content(&prompt_name, &name, &instructions, &denied_tools, &told, &unavailable),
     });
     Ok((overlay, fresh, loadable))
 }
@@ -615,6 +635,13 @@ async fn apply_workflow_switch(session: &mut Header, surface: &dyn WorkflowSurfa
         open_loadable_tools(session, &loadable, fresh, now);
         session.insert("workflowOverlay".into(), overlay);
     }
+    // A mode notice still to be sent was written for the workflow left here.
+    if truthy(session.get("orchestrationModeSwitch"))
+        && let Some(stale) = session.get("orchestrationModeOverlay")
+    {
+        let overlay = mode_overlay(session, surface, &js_string(stale.get("prompt")), &js_string(stale.get("mode"))).await?;
+        session.insert("orchestrationModeOverlay".into(), overlay);
+    }
     session.insert("updatedAt".into(), json!(now));
     stage_workflow_notice(session, &from, &meta);
     let mut workflow_switch = Value::Null;
@@ -655,8 +682,7 @@ async fn apply_mode_switch(session: &mut Header, surface: &dyn WorkflowSurface, 
     session.insert("orchestrationMode".into(), json!(mode));
     session.shift_remove("orchestrationModeOverlay");
     if mode != prompt {
-        let loadable = mode_loadable_tools(session, mode);
-        let overlay = json!({ "prompt": prompt, "mode": mode, "loadableTools": loadable, "content": mode_notice_content(surface, mode, &loadable).await? });
+        let overlay = mode_overlay(session, surface, &prompt, mode).await?;
         session.insert("orchestrationModeOverlay".into(), overlay);
     }
     session.insert("updatedAt".into(), json!(now));

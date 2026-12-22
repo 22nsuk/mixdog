@@ -269,9 +269,20 @@ fn disallowed_of(session: &Value) -> Vec<String> {
     clean_list(session, "disallowedTools")
 }
 
+/// `resolveDeferredSelectMode(session) === 'readonly'`.
+fn readonly_tool_spec(session: &Value) -> bool {
+    match session.get("toolSpec") {
+        Some(Value::String(spec)) => spec == "readonly",
+        Some(Value::Array(items)) => {
+            let has = |tag: &str| items.iter().any(|i| i.as_str() == Some(tag));
+            !has("full") && has("tools:readonly")
+        }
+        _ => false,
+    }
+}
+
 pub(super) fn bridge_readonly_session(session: &Value) -> bool {
-    session.get("deferredSurfaceMode").and_then(Value::as_str) == Some("readonly")
-        || mixdog_core_session::session::session_options::readonly_tool_spec(session.get("toolSpec"))
+    session.get("deferredSurfaceMode").and_then(Value::as_str) == Some("readonly") || readonly_tool_spec(session)
 }
 
 /// `isReadonlySelectable`.
@@ -312,7 +323,7 @@ fn gpt_family_model(model: &str) -> bool {
     rest.strip_prefix("gpt").is_some_and(|after| after.chars().next().is_none_or(|c| matches!(c, '-' | '_' | '.') || c.is_ascii_digit()))
 }
 
-pub(super) fn model_edit_tool_name(model: &str) -> &'static str {
+fn model_edit_tool_name(model: &str) -> &'static str {
     if gpt_family_model(model) { "apply_patch" } else { "edit" }
 }
 

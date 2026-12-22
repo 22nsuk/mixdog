@@ -371,22 +371,15 @@ mod unloading {
         Arc::new(LeadSurfaceHost::new(sources).expect("an empty pool is accepted"))
     }
 
-    /// A readonly conversation's rules name only the tools its readonly selection keeps: `worktree` (a destructive tool
-    /// `load_tool` refuses there), `todo` and `edit` drop with their rules while `read` and `recall` stay; the same
-    /// conversation in full or Lead mode keeps them all.
+    /// A readonly conversation cannot load `worktree` (`load_tool` refuses a destructive tool in that mode), so the prompt
+    /// it is composed with carries no worktree rule; the same conversation in full or Lead mode, which can load it, does.
+    /// Every other rule stays as it was: a readonly prompt still has the Plan section and the memory line.
     #[tokio::test]
-    async fn a_readonly_conversations_rules_leave_out_the_tools_it_cannot_load() {
+    async fn a_readonly_conversations_rules_leave_out_the_worktree_tool_it_cannot_load() {
         let plugin_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../../src");
         let rule = "Separate-branch work goes into a managed worktree";
         for (mode, kept) in [("readonly", false), ("full", true), ("lead", true)] {
-            let header = json!({
-                "toolMode": mode, "provider": "anthropic", "model": "m",
-                "tools": [{"name":"read"}, {"name":"todo"}, {"name":"edit"}, {"name":"memory"}],
-                "deferredToolCatalog": [{"name":"recall"}, {"name":"agent"}, {"name":"worktree", "annotations":{"destructiveHint":true}}]
-            })
-            .as_object()
-            .expect("header")
-            .clone();
+            let header = json!({ "toolMode": mode, "provider": "anthropic", "model": "m" }).as_object().expect("header").clone();
             let host = host_with(Arc::new(Store(Mutex::new(header.clone()))), Arc::new(NoPrompt), Arc::new(PlainWorkflow));
             let (request, _) = host.rebuild_request(&ThreadId::from("t"), &header).await.expect("the rebuild request");
             let rules = crate::run_host::rules::build_shared_tool_content(
@@ -399,11 +392,9 @@ mod unloading {
                 false,
             );
             assert_eq!(rules.contains(rule), kept, "{mode}: {:?}", request.denied);
-            for other in ["# Plan", "Use `todo` to track distinct deliverables", "# Editing", "# Agents"] {
-                assert_eq!(rules.contains(other), kept, "{mode}: {other}");
+            for other in ["# Plan", "Work of several steps keeps a step list with `todo`", "`memory` holds durable user preferences"] {
+                assert!(rules.contains(other), "{mode}: {other}");
             }
-            assert!(rules.contains("# Recall"), "{mode}");
-            assert_eq!(request.allow.is_some(), !kept, "{mode}");
         }
     }
 
@@ -910,7 +901,8 @@ mod unloading {
     /// instant under an hour's lifetime).
     fn compacted(marks: Value) -> Header {
         let mut header = json!({
-            "id": "t", "provider": "anthropic-oauth", "model": "claude-opus-5-5", "tools": [], "promptIdentity": {},
+            "id": "t", "provider": "anthropic-oauth", "model": "claude-opus-5-5", "tools": [],
+            "promptIdentity": { "ruleVariant": { "provider": "anthropic-oauth", "model": "claude-opus-5-5" } },
             "bp3EnvSplit": true, "promptBase": "base", "promptStable": "stable", "bp3CoreContext": "old core", "promptEnv": "env",
             "promptSettings": OwnedSections::default().record(),
             "lastProviderSendAt": 1, "providerCacheOpts": { "cacheStrategy": { "messages": "1h" } },
@@ -919,199 +911,7 @@ mod unloading {
         .expect("header")
         .clone();
         header.extend(marks.as_object().expect("marks").clone());
-        // The rules were composed for the thread as it stands.
-        let variant = rule_variant(&header, &[], &clean(header.get("provider")), &clean(header.get("model")));
-        if let Some(identity) = header.get_mut("promptIdentity").and_then(Value::as_object_mut) {
-            identity.insert("ruleVariant".into(), variant);
-            if readonly_session(&header_of_mode(&marks)) {
-                identity.insert("readonlyTools".into(), json!(true));
-            }
-        }
         header
-    }
-
-    fn header_of_mode(marks: &Value) -> Header {
-        marks.as_object().cloned().unwrap_or_default()
-    }
-
-    /// Composes the shipped base rules for the request's route and tools, keeping the identity the header holds.
-    struct RoutedRules;
-    #[async_trait]
-    impl PromptRebuild for RoutedRules {
-        async fn rebuild(&self, mut request: RebuildRequest) -> Result<SessionPrompt, String> {
-            let mut prompt = Composed("core").rebuild(request.clone()).await?;
-            request.denied.push(crate::run_host::tool_surface::unused_model_edit_tool_name(&request.model).into());
-            prompt.blocks.base = Some(crate::run_host::rules::build_base_rules(
-                &mixdog_core_prompt::prompt::source_files::LiveFiles,
-                &std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../../src"),
-                None,
-                &request.provider,
-                &request.model,
-                &request.denied,
-                request.allow.as_deref(),
-                false,
-                false,
-            ));
-            prompt.prompt_identity = request.header.get("promptIdentity").cloned().unwrap_or_else(|| json!({}));
-            Ok(prompt)
-        }
-    }
-
-    fn route_to(store: &Store, provider: &str, model: &str) {
-        let mut header = store.0.lock().unwrap();
-        header.insert("provider".into(), json!(provider));
-        header.insert("model".into(), json!(model));
-    }
-
-    /// A warm conversation moved to a model of the other edit dialect is refolded at its turn start with that dialect's
-    /// rules, once: the next turn start keeps the prefix.
-    #[tokio::test]
-    async fn a_route_change_refolds_the_rules_once_for_the_new_edit_dialect() {
-        let thread = ThreadId::from("t");
-        let store = Arc::new(Store(Mutex::new(compacted(json!({"tools":[{"name":"edit"},{"name":"apply_patch"},{"name":"read"}]})))));
-        let host = host_with(store.clone(), Arc::new(RoutedRules), Arc::new(PlainWorkflow));
-        for (provider, model, edit) in [("openai", "gpt-6.2-sol", "apply_patch"), ("anthropic-oauth", "claude-opus-5-5", "edit")] {
-            route_to(&store, provider, model);
-            let next = host.reconcile(&thread, true).await.unwrap();
-            let text = prompt_text(&next);
-            assert!(text.contains(&format!("Author files with `{edit}`.")), "{model}: {text}");
-            assert_eq!(text.matches("Author files with").count(), 1, "{model}");
-            assert_eq!(next["promptIdentity"]["ruleVariant"]["provider"], provider);
-            let resumed = host_with(store.clone(), Arc::new(Composed("unexpected refresh")), Arc::new(PlainWorkflow));
-            assert_eq!(prefix(&next), prefix(&resumed.reconcile(&thread, true).await.unwrap()), "{model}");
-        }
-    }
-
-    /// A same-route recompose whose text is unchanged moves no prefix: the cached prefix is rewritten only for new text.
-    #[tokio::test]
-    async fn a_provider_change_with_the_same_rules_keeps_the_prefix() {
-        let thread = ThreadId::from("t");
-        let store = Arc::new(Store(Mutex::new(compacted(json!({"tools":[{"name":"edit"}]})))));
-        let host = host_with(store.clone(), Arc::new(RoutedRules), Arc::new(PlainWorkflow));
-        route_to(&store, "anthropic", "claude-opus-5-5");
-        let first = host.reconcile(&thread, true).await.unwrap();
-        route_to(&store, "anthropic-oauth", "claude-opus-5-5");
-        let second = host.reconcile(&thread, true).await.unwrap();
-        assert_eq!(second["promptIdentity"]["ruleVariant"]["provider"], "anthropic-oauth");
-        assert_eq!(prefix(&first), prefix(&second));
-    }
-
-    /// A fallback inside a turn leaves the prefix while tool calls are unanswered; the next request takes its route's
-    /// rules once and tags its own send.
-    #[tokio::test]
-    async fn a_fallback_request_takes_its_routes_rules_once_its_calls_are_answered() {
-        let thread = ThreadId::from("t");
-        let store = Arc::new(Store(Mutex::new(compacted(json!({"tools":[{"name":"edit"},{"name":"apply_patch"},{"name":"read"}]})))));
-        let host = host_with(store.clone(), Arc::new(RoutedRules), Arc::new(PlainWorkflow));
-        route_to(&store, "openai", "gpt-6.2-sol");
-        assert!(host.migrate_exposure_with_pending(&thread, true).await.unwrap().is_none(), "unanswered calls keep the prefix");
-        let next = host.migrate_exposure_with_pending(&thread, false).await.unwrap().expect("the fallback adopts its route's rules");
-        assert!(prompt_text(&next).contains("Author files with `apply_patch`."));
-        assert!(next.get("pendingCacheBreakIntent").is_none(), "the fallback's own send carries the break");
-        assert!(host.migrate_exposure_with_pending(&thread, false).await.unwrap().is_none());
-    }
-
-    /// Entering and leaving readonly refreshes a warm conversation's rules once each way.
-    #[tokio::test]
-    async fn a_warm_conversation_refreshes_its_rules_once_per_readonly_transition() {
-        let thread = ThreadId::from("t");
-        let store = Arc::new(Store(Mutex::new(compacted(json!({"toolSpec":"full", "tools":[{"name":"read"}]})))));
-        for (mode, content) in [("readonly", "restricted core"), ("full", "unrestricted core")] {
-            store.0.lock().unwrap().insert("toolMode".into(), json!(mode));
-            let host = host_with(store.clone(), Arc::new(Composed(content)), Arc::new(PlainWorkflow));
-            let refreshed = host.reconcile(&thread, true).await.unwrap();
-            assert_eq!(refreshed["bp3CoreContext"], content);
-            assert_eq!(refreshed["promptIdentity"].get("readonlyTools").is_some(), mode == "readonly");
-            let resumed = host_with(store.clone(), Arc::new(Composed("unexpected refresh")), Arc::new(PlainWorkflow));
-            assert_eq!(prefix(&refreshed), prefix(&resumed.reconcile(&thread, true).await.unwrap()), "{mode}");
-        }
-    }
-
-    /// Explore's visibility decides its rules: a gate that hides or reopens it refolds a warm conversation once.
-    #[tokio::test]
-    async fn warm_rules_follow_explore_availability_once_per_change() {
-        let thread = ThreadId::from("t");
-        let store = Arc::new(Store(Mutex::new(compacted(json!({"toolMode":"full", "toolSpec":"full", "tools":[{"name":"explore"},{"name":"todo"}]})))));
-        let host = host_with(store.clone(), Arc::new(RoutedRules), Arc::new(PlainWorkflow));
-        let start = FoldPoint::TurnStart { core_memory_empty: false, harness_changed: false };
-        // A variant stored before Explore joined it is refreshed once.
-        store.0.lock().unwrap().get_mut("promptIdentity").unwrap()["ruleVariant"].as_object_mut().unwrap().shift_remove("explore");
-        host.fold_prompt(&thread, start).await.unwrap().expect("the older variant refolds");
-        // Another tool joining moves nothing; `explore` leaving the thread's definitions and coming back each refold once.
-        let tools = |names: &[&str]| json!(names.iter().map(|name| json!({ "name": name })).collect::<Vec<_>>());
-        for (gates, folds, explore) in
-            [(tools(&["explore", "todo", "tidy"]), false, true), (tools(&["todo"]), true, false), (tools(&["explore", "todo"]), true, true)]
-        {
-            store.0.lock().unwrap().insert("tools".into(), gates.clone());
-            let before = prefix(&store.0.lock().unwrap());
-            assert_eq!(host.fold_prompt(&thread, start).await.unwrap().is_some(), folds, "{gates:?}");
-            let next = store.0.lock().unwrap().clone();
-            assert_eq!(before != prefix(&next), folds, "{gates:?}");
-            let text = prompt_text(&next);
-            assert_eq!(text.contains("# Explore Scope"), explore, "{gates:?}");
-            assert!(text.contains("Use `todo` to track distinct deliverables"));
-            assert!(host.fold_prompt(&thread, start).await.unwrap().is_none(), "{gates:?}");
-        }
-    }
-
-    /// The agent list a turn's reminder announces follows the gates that let the Lead delegate; a blocked Lead gets an
-    /// empty list, which withdraws an earlier announcement.
-    #[tokio::test]
-    async fn agent_listing_follows_delegation_policy() {
-        struct Catalog;
-        #[async_trait]
-        impl WorkflowSurface for Catalog {
-            async fn target(&self, header: &Header, _: &str, _: Option<&str>) -> Result<WorkflowTarget, SurfaceFailure> {
-                Ok(WorkflowTarget {
-                    summary: header.get("workflow").cloned().unwrap_or_default(),
-                    orchestration_mode: String::new(),
-                    pack_context: String::new(),
-                    orchestration_context: String::new(),
-                    agent_catalog_context: "# Available Agents\n\n- Reviewer (reviewer): Review.".into(),
-                    contact_catalog_context: String::new(),
-                })
-            }
-            async fn live_denied_tools(&self, _: &Header, _: &Value) -> Result<Vec<String>, SurfaceFailure> {
-                Ok(Vec::new())
-            }
-            async fn internal_tools(&self, _: &Header) -> Result<Vec<Value>, SurfaceFailure> {
-                Ok(Vec::new())
-            }
-            async fn orchestration_instructions(&self, _: &str) -> Result<String, SurfaceFailure> {
-                Ok(String::new())
-            }
-        }
-        for (marks, listed) in [
-            (json!({"schemaAllowedTools":["agent"]}), true),
-            (json!({"toolProfile":"headless","headlessDelegation":true}), true),
-            (json!({"toolProfile":"headless"}), false),
-            (json!({"toolMode":"readonly"}), false),
-            (json!({"workflowOverlay":{"deniedTools":["agent"]}}), false),
-            (json!({"workflowOverlay":{"unavailableTools":["agent"]}}), false),
-            (json!({"callerDisallowedTools":["agent"]}), false),
-            (json!({"disallowedTools":["agent"]}), false),
-            (json!({"schemaAllowedTools":["read"]}), false),
-            (json!({"workflow":{"agentsConfigured":true,"agents":[]}}), false),
-        ] {
-            let header = compacted(marks.clone());
-            let host = host_with(Arc::new(Store(Mutex::new(header.clone()))), Arc::new(NoPrompt), Arc::new(Catalog));
-            let agents = host.current_agents(&ThreadId::from("t"), &header).await.unwrap().expect("a coding Lead lists agents");
-            assert_eq!(!agents.is_empty(), listed, "{marks}");
-        }
-    }
-
-    #[test]
-    fn readonly_selection_at_creation_and_after_loading_respects_the_callers_allowlist() {
-        let mut header = json!({"toolSpec":["tools:readonly"], "tools":[{"name":"read"},{"name":"todo"}]}).as_object().unwrap().clone();
-        let extra = vec![json!({"name":"recall"}), json!({"name":"browser","annotations":{"readOnlyHint":true}}), json!({"name":"agent"})];
-        let allowed = Some(vec!["read".into(), "browser".into(), "todo".into(), "agent".into()]);
-        let seeded = rule_allowlist(&header, &extra, allowed.clone());
-        assert_eq!(seeded.as_deref().unwrap(), ["read", "browser"]);
-        header.insert("deferredLateToolCatalog".into(), json!(extra));
-        assert_eq!(rule_allowlist(&header, &[], allowed), seeded);
-        assert_eq!(rule_allowlist(&header, &[], Some(vec![])), Some(vec![]));
-        header.insert("toolSpec".into(), json!("full"));
-        assert_eq!(rule_allowlist(&header, &[], None), None, "a full thread keeps the caller's allowlist");
     }
 
     fn prefix(header: &Header) -> (Vec<Value>, Option<Value>, Option<Value>) {
@@ -1379,39 +1179,6 @@ mod unloading {
         let current = store.0.lock().unwrap().clone();
         let (req, _) = host.rebuild_request(&thread, &current).await.unwrap();
         assert!(req.git_context);
-    }
-
-    /// An empty Lead started with a route-dependent tool switched off in the harness and switched on again before its first
-    /// message regains that tool with its rules, and stores the variant of the rules it holds: the next reconcile, with
-    /// nothing changed, keeps the prefix.
-    #[tokio::test]
-    async fn an_empty_lead_that_regains_a_rule_tool_takes_its_rules_with_its_definition() {
-        for (tool, provider, model, rule, key, off, on) in [
-            ("edit", "anthropic", "claude-opus-5-5", "Author files with `edit`.", "edit", Value::Null, json!("edit")),
-            ("explore", "anthropic", "claude-opus-5-5", "# Explore Scope", "explore", json!(false), json!(true)),
-            ("browser", "openai", "gpt-6.3-astra", "check the latest page state before retrying", "browser", json!(false), json!(true)),
-        ] {
-            let store = Arc::new(Store(Mutex::new(Header::new())));
-            let gates = ScriptedGates::new(GateSnapshot { harness: vec![tool.into()], ..GateSnapshot::default() });
-            let host = host_with_harness(store.clone(), Arc::new(RoutedRules), gates.clone(), vec![stub_tool("read"), stub_tool(tool)]);
-            let thread = ThreadId::from("t-regained");
-            let lead: Header = json!({ "toolMode": "lead", "callerDisallowedTools": [] }).as_object().cloned().unwrap();
-            let mut seeded = host.seed_imported(&thread, &lead).await.unwrap();
-            seeded.insert("provider".into(), json!(provider));
-            seeded.insert("model".into(), json!(model));
-            *store.0.lock().unwrap() = seeded;
-            let rules = |header: &Header| (prompt_text(header).contains(rule), header["promptIdentity"]["ruleVariant"][key].clone());
-            host.reconcile_empty(&thread).await.unwrap();
-            assert_eq!(rules(&store.0.lock().unwrap()), (false, off), "{tool}: switched off");
-
-            gates.set(GateSnapshot::default());
-            host.reconcile_empty(&thread).await.unwrap();
-            let regained = store.0.lock().unwrap().clone();
-            assert!(names(&regained, "tools").iter().chain(&names(&regained, "deferredToolCatalog")).any(|name| name == tool), "{tool}: restored");
-            assert_eq!(rules(&regained), (true, on), "{tool}: its rules come back with it");
-            host.reconcile_empty(&thread).await.unwrap();
-            assert_eq!(prefix(&store.0.lock().unwrap()), prefix(&regained), "{tool}: nothing changed, nothing rebuilt");
-        }
     }
 
     #[tokio::test]
@@ -2199,8 +1966,7 @@ mod unloading {
         let config = json!({ "agent": { "profile": { "language": "ko" } } });
         let sources = SurfaceSources {
             mode: "lead".to_owned(),
-            // A Lead's pool holds `explore`, whose rules follow it.
-            pool: vec![super::mcp_startup::builtin_tool("explore")],
+            pool: Vec::new(),
             agent_tools: HashSet::new(),
             mcp: mcp.clone(),
             scopes: mcp,
@@ -2360,6 +2126,8 @@ mod unloading {
         assert!(env.contains("- Scratch:"), "{env}");
         assert!(host.preview_harness("agent", "anthropic", "", None).await.is_err(), "a worker route without a model is refused");
     }
+
+    mod rule_tools;
 }
 
 mod mcp_startup {
@@ -2656,7 +2424,7 @@ mod mcp_startup {
         }
     }
 
-    pub(super) fn builtin_tool(name: &str) -> Arc<dyn Tool> {
+    fn builtin_tool(name: &str) -> Arc<dyn Tool> {
         Arc::new(DummyTool(ToolSpec {
             name: name.to_owned(),
             title: None,

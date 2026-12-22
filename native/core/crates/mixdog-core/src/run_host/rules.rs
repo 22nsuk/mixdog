@@ -1052,7 +1052,8 @@ mod tests {
     #[test]
     fn the_astra_route_keeps_its_browser_passage_only_with_a_browser_tool() {
         let plugin_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../../src");
-        let passage = "- After navigation or stale targets, check the latest page state before retrying.";
+        let shipped = std::fs::read_to_string(plugin_root.join("rules/routes/astra.md")).unwrap();
+        let (_, passage) = shipped.trim_end().split_once("-->\n").expect("the passage under its marker");
         let route = |model: &str, omit: &[&str], allow: Option<&[&str]>| {
             let omit: Vec<String> = omit.iter().map(|name| (*name).to_owned()).collect();
             let allow: Option<Vec<String>> = allow.map(|names| names.iter().map(|name| (*name).to_owned()).collect());

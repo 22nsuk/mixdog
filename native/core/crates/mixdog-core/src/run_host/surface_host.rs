@@ -27,16 +27,15 @@ use mixdog_core_session::session::EmptyToolSurface;
 use mixdog_core_session::session::NewThreadTools;
 use mixdog_core_session::session::agent_registry::LiveSessions;
 use mixdog_core_session::session::session_options::LEAD_DISALLOWED_TOOLS;
-use mixdog_core_session::session::session_options::readonly_session;
 use mixdog_core_session::session::session_options::write_lead_record;
 use mixdog_core_session::session::thread_settings::has_conversation_messages;
 use mixdog_core_session::session::thread_settings::normalize_tool_mode;
 use mixdog_core_session::session::thread_settings::tool_spec_for_mode;
 use mixdog_core_session::session::thread_switches::WorkflowSurface;
 use mixdog_core_session::session::thread_switches::WorkflowTarget;
+use mixdog_core_session::session::thread_switches::can_delegate;
 use mixdog_core_session::session::thread_switches::coding_lead;
 use mixdog_core_session::session::thread_switches::current_mode;
-use mixdog_core_session::session::thread_switches::permits_agent_guidance;
 use mixdog_core_session::session::thread_switches::workflow_meta;
 use mixdog_js::js_trim;
 use mixdog_mcp::McpHub;
@@ -128,6 +127,11 @@ use mixdog_ai::service::routes::tail_cache_lifetime_ms;
 use mixdog_core_prompt::prompt::notice::OwnedSections;
 use mixdog_core_prompt::prompt::notice::note_presented;
 use mixdog_core_prompt::prompt::notice::stage_prompt_settings_notice;
+
+mod rule_tools;
+use rule_tools::RecordedRules;
+use rule_tools::expecting_rule_sources;
+use rule_tools::for_held_tools;
 
 type HiddenAgentLookup = dyn Fn(Option<&str>) -> bool + Send + Sync;
 /// A tool as the session layer holds it (Node's tool object): its definition, with `name`, `title`,
@@ -565,62 +569,12 @@ fn preview_header(role: &str, (provider, model): (&str, &str), mode: &str, runti
     Ok(header)
 }
 
-/// What a thread's rules may name: the caller's allowlist, and in a readonly thread only the tools its readonly selection
-/// keeps (`load_tool` refuses the rest there). At creation the deferred definitions are still `extra`.
-fn rule_allowlist(header: &Header, extra: &[Value], allowed: Option<Vec<String>>) -> Option<Vec<String>> {
-    if !readonly_session(header) {
-        return allowed;
+fn rule_omissions(header: &Header, denied: &[String]) -> Vec<String> {
+    let mut omit = denied.to_vec();
+    if thread_mode(header) == "readonly" {
+        push_unique(&mut omit, [mixdog_tools::git::WORKTREE_TOOL.to_owned()]);
     }
-    let definitions = super::tool_surface::ENTRY_KEYS.iter().filter_map(|key| header.get(*key).and_then(Value::as_array)).flatten();
-    let names = definitions
-        .chain(extra)
-        .filter(|tool| super::tool_surface::readonly_selectable(tool))
-        .map(tool_name)
-        .filter(|name| allowed.as_ref().is_none_or(|list| list.iter().any(|entry| entry.eq_ignore_ascii_case(name))));
-    Some(super::tool_surface::unique(names))
-}
-
-/// The route-dependent tools a thread holds no definition of, deferred ones included, which its rules leave out without
-/// denying them.
-fn missing_rule_tools(header: &Header, extra: &[Value]) -> Vec<String> {
-    let mut missing = vec!["edit", "apply_patch", "browser", "browser_devtools", "explore"];
-    let readonly = readonly_session(header);
-    for tool in super::tool_surface::ENTRY_KEYS.iter().filter_map(|key| header.get(*key)?.as_array()).flatten().chain(extra) {
-        if readonly && !super::tool_surface::readonly_selectable(tool) {
-            continue;
-        }
-        if let Some(name) = tool.as_str().or_else(|| tool.get("name").and_then(Value::as_str)) {
-            missing.retain(|item| !item.eq_ignore_ascii_case(name));
-        }
-    }
-    missing.into_iter().map(str::to_owned).collect()
-}
-
-/// The route and route-dependent tools a thread's rules were composed for (`promptIdentity.ruleVariant`): those of its
-/// definitions and of `extra`, as [`missing_rule_tools`] reads them.
-fn rule_variant(header: &Header, extra: &[Value], provider: &str, model: &str) -> Value {
-    let mut omitted = missing_rule_tools(header, extra);
-    omitted.extend(strings(header.get("disallowedTools")));
-    let allowed = header.get("schemaAllowedTools").and_then(Value::as_array);
-    let visible = |name: &str| {
-        !omitted.iter().any(|item| item.eq_ignore_ascii_case(name))
-            && allowed.is_none_or(|names| names.iter().any(|item| item.as_str().is_some_and(|item| item.eq_ignore_ascii_case(name))))
-    };
-    let edit = super::tool_surface::model_edit_tool_name(model);
-    json!({
-        "provider": provider,
-        "model": model,
-        "edit": visible(edit).then_some(edit),
-        "browser": visible("browser") || visible("browser_devtools"),
-        "explore": visible("explore"),
-    })
-}
-
-/// Whether the stored rules were composed for the thread's mode, route and route-dependent tools as they stand.
-fn current_rules(header: &Header, provider: &str, model: &str) -> bool {
-    let Some(identity) = header.get("promptIdentity").filter(|identity| identity.is_object()) else { return true };
-    (identity.get("readonlyTools") == Some(&Value::Bool(true))) == readonly_session(header)
-        && identity.get("ruleVariant") == Some(&rule_variant(header, &[], provider, model))
+    omit
 }
 
 fn omitted_names(denied: &[String], restricted: bool, routing: &[Arc<dyn Tool>], resolved: &[Arc<dyn Tool>]) -> Vec<String> {
@@ -646,6 +600,7 @@ impl LeadSurfaceHost {
     /// without them is refused here with a typed error.
     pub fn new(sources: SurfaceSources) -> Result<Self, VariantError> {
         check_pool(&sources.pool)?;
+        let sources = SurfaceSources { prompt: Arc::new(RecordedRules(sources.prompt)), ..sources };
         let agent_defs = agent_definitions(&sources.pool);
         let file_write = mixdog_tools::policy::surface::file_write_tool_names(&sources.pool);
         Ok(Self {
@@ -748,9 +703,9 @@ impl LeadSurfaceHost {
             apply_change(&mut seeded, change);
             seeded
         } else {
-            let SeededSurface { mut session, composed, variant, .. } =
+            let SeededSurface { mut session, composed, .. } =
                 self.seeded_surface(&thread, &header, Some(runtime_scope.as_str()), (provider, model.clone()), preview).await?;
-            land_prompt(&mut session, composed, variant, &model)?;
+            land_prompt(&mut session, composed, &model)?;
             let mut seeded = session.as_object().cloned().ok_or_else(|| "the previewed session is not an object".to_owned())?;
             seeded.shift_remove("messages");
             seeded
@@ -890,8 +845,45 @@ impl LeadSurfaceHost {
             let kept = finalize_docs(items.clone(), allowed.as_deref(), &denied, owner_is_agent.then_some(&self.agent_defs));
             session["tools"] = Value::Array(kept);
         }
-        // Check against the unmodified header before `deny_tools` overwrote `disallowedTools` so re-enabled eager built-ins
-        // (excluded from `internal_tools`) are restored before the rules are composed for the surface `apply` builds.
+        // The prompt is composed first so the deferred surface's own manifest step finds its blocks.
+        let surface = self.surface();
+        let gates = self.gates(&snap);
+        let recheck = truthy(header.get("promptSettingsRecheck"));
+        let mut prompt = None;
+        let mut pending_request = None;
+        let settings = if identity.is_some() {
+            let git_context = git_feature_on(&snap.feature_only);
+            let request = RebuildRequest {
+                header: header.clone(),
+                target: target.clone(),
+                denied: rule_omissions(header, &denied),
+                allow: allowed.clone(),
+                provider: provider.clone(),
+                model: model.clone(),
+                git_context,
+                project: preview.and_then(|preview| preview.project).map(str::to_owned),
+                preview: preview.is_some(),
+            };
+            let held = session.as_object().expect("session object");
+            if let Some(sections) = s.prompt.sections(&for_held_tools(request.clone(), held, &standalone)).await? {
+                pending_request = Some(request);
+                sections.record().get("revision").and_then(Value::as_str).unwrap_or_default().to_owned()
+            } else {
+                let composed = s.prompt.rebuild(for_held_tools(request, held, &standalone)).await?;
+                let revision = composed.prompt_settings.get("revision").and_then(Value::as_str).unwrap_or_default().to_owned();
+                prompt = Some(composed);
+                revision
+            }
+        } else {
+            String::new()
+        };
+        // `reconcileSession`: a surface already brought to these gates and these prompt settings stays.
+        let key = Applied { gates, settings };
+        if self.applied_to(thread).as_ref() == Some(&key) && !recheck && !truthy(header.get("harnessFoldPending")) && self.holds_rules(thread, header) {
+            return Ok((connectors_only, None));
+        }
+        // Check against the unmodified header before `deny_tools` overwrote `disallowedTools` so
+        // re-enabled eager built-ins (excluded from `internal_tools`) are restored before `apply`.
         let missing = missing_definitions_with_harness(header, &snap.feature_only, &self.file_write, &snap.harness);
         if !missing.is_empty() {
             let reopened =
@@ -905,46 +897,8 @@ impl LeadSurfaceHost {
                 }
             }
         }
-        // The prompt is composed first so the deferred surface's own manifest step finds its blocks.
-        let surface = self.surface();
-        let gates = self.gates(&snap);
-        let recheck = truthy(header.get("promptSettingsRecheck"));
-        let mut prompt = None;
-        let mut pending_request = None;
-        let held = session.as_object().expect("session object");
-        let variant = rule_variant(held, &standalone, &provider, &model);
-        let settings = if identity.is_some() {
-            let git_context = git_feature_on(&snap.feature_only);
-            let request = RebuildRequest {
-                header: header.clone(),
-                target: target.clone(),
-                denied: denied.iter().cloned().chain(missing_rule_tools(held, &standalone)).collect(),
-                allow: rule_allowlist(held, &standalone, allowed.clone()),
-                provider: provider.clone(),
-                model: model.clone(),
-                git_context,
-                project: preview.and_then(|preview| preview.project).map(str::to_owned),
-                preview: preview.is_some(),
-            };
-            if let Some(sections) = s.prompt.sections(&request).await? {
-                pending_request = Some(request);
-                sections.record().get("revision").and_then(Value::as_str).unwrap_or_default().to_owned()
-            } else {
-                let composed = s.prompt.rebuild(request).await?;
-                let revision = composed.prompt_settings.get("revision").and_then(Value::as_str).unwrap_or_default().to_owned();
-                prompt = Some(composed);
-                revision
-            }
-        } else {
-            String::new()
-        };
-        // `reconcileSession`: a surface already brought to these gates and these prompt settings stays.
-        let key = Applied { gates, settings };
-        if self.applied_to(thread).as_ref() == Some(&key) && !recheck && !truthy(header.get("harnessFoldPending")) && current_rules(header, &provider, &model) {
-            return Ok((connectors_only, None));
-        }
         if let Some(request) = pending_request {
-            prompt = Some(s.prompt.rebuild(request).await?);
+            prompt = Some(s.prompt.rebuild(for_held_tools(request, session.as_object().expect("session object"), &standalone)).await?);
         }
         if let Some(composed) = &prompt {
             session["messages"] = Value::Array(composed.blocks.node_messages());
@@ -961,7 +915,7 @@ impl LeadSurfaceHost {
             apply_initial_manifest(&mut session, &pool, true, s.clock.as_ref());
             // The first-turn MCP fold may rebuild the prompt in place too (an empty thread reopened from disk was never marked).
             session["deferredInitialRefreshPending"] = json!(true);
-            land_prompt(&mut session, composed, variant, &model)?;
+            land_prompt(&mut session, composed, &model)?;
         }
         let map = session.as_object_mut().expect("session object");
         map.shift_remove("messages");
@@ -1067,15 +1021,15 @@ impl LeadSurfaceHost {
         let request = RebuildRequest {
             header: header.clone(),
             target,
-            denied: denied.iter().cloned().chain(missing_rule_tools(header, &[])).collect(),
-            allow: rule_allowlist(header, &[], allowed),
+            denied: rule_omissions(header, &denied),
+            allow: allowed,
             provider,
             model,
             git_context,
             project: None,
             preview: false,
         };
-        Ok((request, denied))
+        Ok((for_held_tools(request, header, &[]), denied))
     }
 
     /// The prompt composition over the workflow and orchestration mode the thread's header pins, and the tools that
@@ -1110,9 +1064,8 @@ impl LeadSurfaceHost {
                     .and_then(|settings| settings.pointer("/texts/coreMemory"))
                     .and_then(Value::as_str)
                     .is_some_and(|text| !text.is_empty());
-                let (provider, model) = self.seated_route(thread, &header);
                 if !harness_pending
-                    && current_rules(&header, &provider, &model)
+                    && self.holds_rules(thread, &header)
                     && !(core_memory_empty && had_core_memory)
                     && !compaction_unsent(&header)
                     && !tail_expired(&header, s.clock.now_ms())
@@ -1132,22 +1085,7 @@ impl LeadSurfaceHost {
             if change.set.is_empty() && change.unset.is_empty() {
                 return Ok(Some(header));
             }
-            // The rules were composed from these keys: a writer that moved one meanwhile has the fold decided again.
-            let mut expect = expected(&header, &change);
-            for key in [
-                "toolMode",
-                "toolSpec",
-                "provider",
-                "model",
-                "promptIdentity",
-                "disallowedTools",
-                "schemaAllowedTools",
-                "tools",
-                "deferredToolCatalog",
-                "deferredLateToolCatalog",
-            ] {
-                expect.insert(key.into(), header.get(key).cloned().unwrap_or(Value::Null));
-            }
+            let expect = expecting_rule_sources(expected(&header, &change), &header);
             if s.threads.patch_header_if(thread, expect, change.set, change.unset).await.map_err(|error| port(thread, error))?.is_none() {
                 return Ok(Some(next));
             }
@@ -1188,7 +1126,6 @@ impl LeadSurfaceHost {
         let surface = self.surface();
         let mut session = Value::Object(header.clone());
         deny_tools(&mut session, denied);
-        let variant = rule_variant(session.as_object().expect("session object"), &[], &provider, &model);
         if matches!(point, FoldPoint::TurnStart { harness_changed: true, .. }) || truthy(header.get("harnessFoldPending")) {
             let options = ApplyOptions { provider: Some(provider), model: Some(model.clone()), disallowed: denied.to_vec() };
             let mode = reapplied_mode(header, is_agent_owner(&session));
@@ -1200,7 +1137,7 @@ impl LeadSurfaceHost {
         let pool = surface.pool_tool_names(&session);
         apply_initial_manifest(&mut session, &pool, true, s.clock.as_ref());
         surface.fold_late_deferred_tools(&mut session);
-        land_prompt(&mut session, composed.clone(), variant, &model)?;
+        land_prompt(&mut session, composed.clone(), &model)?;
         let mut next = session.as_object().cloned().ok_or_else(|| "the folded session is not an object".to_owned())?;
         next.shift_remove("messages");
         for key in POLICY_OVERLAY_KEYS {
@@ -1226,8 +1163,8 @@ impl LeadSurfaceHost {
                 FoldPoint::TurnStart { .. } => {
                     next.insert("thinkingRebindPending".into(), Value::Bool(true));
                 }
-                // The running turn takes the moved prefix with the transcript its compaction or fallback just rebound and
-                // tags its own send: nothing is left for a later turn to pay.
+                // The running turn takes the moved prefix with the transcript its compaction just rebound and tags its
+                // own send: nothing is left for a later turn to pay.
                 FoldPoint::Compacted | FoldPoint::RouteChange => {
                     marked.set.shift_remove("pendingCacheBreakIntent");
                 }
@@ -1268,6 +1205,7 @@ impl LeadSurfaceHost {
                 if moved.is_some() && sorted_lower_names(&before_harness) != sorted_lower_names(&after_harness) {
                     next.insert("harnessFoldPending".to_owned(), Value::Bool(true));
                 }
+                self.owe_moved_rules(thread, &header, &mut next).await?;
             }
             let change = header_diff(&header, &next);
             if change.set.is_empty() && change.unset.is_empty() {
@@ -1413,20 +1351,11 @@ impl TurnSettings for LeadSurfaceHost {
         if !coding_lead(header) {
             return Ok(None);
         }
-        let overlay = header.get("workflowOverlay");
-        let blocks_agent = |list| strings(list).iter().any(|name| name.eq_ignore_ascii_case("agent"));
-        if !permits_agent_guidance(header)
-            || blocks_agent(header.get("disallowedTools"))
-            || blocks_agent(overlay.and_then(|value| value.get("deniedTools")))
-            || blocks_agent(overlay.and_then(|value| value.get("unavailableTools")))
-        {
-            // An empty catalog also withdraws what an earlier turn announced.
-            return Ok(Some(Vec::new()));
-        }
         let workflow_id = header.get("workflow").and_then(|workflow| workflow.get("id")).and_then(Value::as_str).unwrap_or_default();
         let mode = current_mode(header);
         let target = self.sources.workflow.target(header, workflow_id, Some(mode.as_str())).await.map_err(String::from)?;
-        if workflow_disallows_agent_tool(&target.summary, false) {
+        // An empty catalog also withdraws what an earlier turn announced.
+        if !can_delegate(header) || workflow_disallows_agent_tool(&target.summary, false) {
             return Ok(Some(Vec::new()));
         }
         Ok(Some(agent_list_entries(&target.agent_catalog_context).unwrap_or_default()))
@@ -1459,10 +1388,10 @@ impl TurnSettings for LeadSurfaceHost {
             return Ok(None);
         }
         let s = &self.sources;
-        let (header, migrated) = loop {
+        loop {
             let header = s.threads.header(thread).await.map_err(|error| port(thread, error)).map_err(|error| format!("{error:?}"))?;
             let Some(next) = self.migrate_exposure_of(&header, false)? else {
-                break (header, false);
+                return self.fold_route_rules(thread, &header).await;
             };
             let change = header_diff(&header, &next);
             let expect = expected(&header, &change);
@@ -1473,15 +1402,9 @@ impl TurnSettings for LeadSurfaceHost {
                 .map_err(|error| format!("{error:?}"))?
                 .is_none()
             {
-                break (next, true);
+                return Ok(Some(self.fold_route_rules(thread, &next).await?.unwrap_or(next)));
             }
-        };
-        // A fallback inside the turn lands after the turn start's reconcile: its request takes the rules of its route.
-        let (provider, model) = self.seated_route(thread, &header);
-        if header.get("promptIdentity").is_some_and(Value::is_object) && !current_rules(&header, &provider, &model) {
-            return self.fold_prompt(thread, FoldPoint::RouteChange).await.map_err(|error| format!("{error:?}"));
         }
-        Ok(migrated.then_some(header))
     }
 }
 
@@ -1878,12 +1801,10 @@ impl NewThreadTools for LeadSurfaceHost {
 }
 
 /// A new Lead thread's surface and prompt before the prompt lands: the session with its prompt's system messages, the
-/// composed prompt and the rule variant it was composed for, the settings gates it was composed under and the bot roster it
-/// lists.
+/// composed prompt, the settings gates it was composed under and the bot roster it lists.
 struct SeededSurface {
     session: Value,
     composed: SessionPrompt,
-    variant: Value,
     snap: GateSnapshot,
     roster: String,
 }
@@ -1898,8 +1819,7 @@ impl LeadSurfaceHost {
         s.surface_generation.bump();
         let route = s.routes.route(thread);
         let (provider, model) = (clean(route.get("provider")), clean(route.get("model")));
-        let SeededSurface { mut session, composed, variant, snap, roster } =
-            self.seeded_surface(thread, header, scope, (provider, model.clone()), None).await?;
+        let SeededSurface { mut session, composed, snap, roster } = self.seeded_surface(thread, header, scope, (provider, model.clone()), None).await?;
         let profile_revision = composed.profile_revision.clone();
         // `noteToolAvailability`: built from the settings as they stand, its first turn need not rebuild it.
         let settings = composed.prompt_settings.get("revision").and_then(Value::as_str).unwrap_or_default().to_owned();
@@ -1908,7 +1828,7 @@ impl LeadSurfaceHost {
         let gates = created_against.map_or_else(|| self.gates(&snap), |revision| self.gates_at(revision, &snap));
         // The seed's key, before the thread exists: no reconcile of it is under way.
         self.applied.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(thread.as_str().to_owned(), Applied { gates, settings });
-        land_prompt(&mut session, composed, variant, &model)?;
+        land_prompt(&mut session, composed, &model)?;
         let mut seeded = session.as_object().cloned().ok_or_else(|| "the seeded session is not an object".to_owned())?;
         seeded.shift_remove("messages");
         // `buildSessionRecord`'s remaining fields, and the stamps of the profile and bot roster the prompt was composed from.
@@ -1965,7 +1885,7 @@ impl LeadSurfaceHost {
                 disallowed: &denied,
             },
         );
-        let omit = omitted_names(&denied, allowed.is_some(), &routing, &resolved);
+        let omit = rule_omissions(&identified, &omitted_names(&denied, allowed.is_some(), &routing, &resolved));
         let mut session = Value::Object(identified.clone());
         session["tools"] = Value::Array(resolved.iter().map(|tool| session_doc(&s.pool, tool)).collect());
         session["disallowedTools"] = json!(denied);
@@ -1998,20 +1918,18 @@ impl LeadSurfaceHost {
         let agent = Some(clean(header.get("agent"))).filter(|agent| !agent.is_empty()).unwrap_or_else(|| MIXY_AGENT_ID.to_owned());
         identified.insert("promptIdentity".to_owned(), json!({ "systemPrompt": "", "skipAgentRules": false, "profileSkip": {}, "agent": agent }));
         let roster = roster_revision(&target);
-        let held = session.as_object().expect("session object");
-        let variant = rule_variant(held, &extra, &provider, &model);
         let request = RebuildRequest {
             header: identified,
             target,
-            denied: omit.into_iter().chain(missing_rule_tools(held, &extra)).collect(),
-            allow: rule_allowlist(held, &extra, allowed),
+            denied: omit,
+            allow: allowed,
             provider: provider.clone(),
             model: model.clone(),
             git_context: git_feature_on(&snap.feature_only),
             project: preview.and_then(|preview| preview.project).map(str::to_owned),
             preview: preview.is_some(),
         };
-        let composed = s.prompt.rebuild(request).await?;
+        let composed = s.prompt.rebuild(for_held_tools(request, session.as_object().expect("session object"), &extra)).await?;
         session["messages"] = Value::Array(composed.blocks.node_messages());
         // `deferredSurfaceModeForLead(mode)` of the mode the spec was made from.
         let mode = if header.get("toolSpec") == Some(&tool_spec_for_mode("readonly")) { "readonly" } else { "lead" };
@@ -2020,7 +1938,7 @@ impl LeadSurfaceHost {
         // `seedToolSurface`: a fresh session (never a resumed one) is eligible for the first turn's MCP fold, which
         // re-folds a server that finished its handshake between creation and that turn.
         session["deferredInitialRefreshPending"] = json!(true);
-        Ok(SeededSurface { session, composed, variant, snap, roster })
+        Ok(SeededSurface { session, composed, snap, roster })
     }
 }
 
@@ -2118,7 +2036,7 @@ enum FoldPoint {
     TurnStart { core_memory_empty: bool, harness_changed: bool },
     /// The request that follows a compaction of the running turn.
     Compacted,
-    /// The request that follows a fallback of the running turn to another route.
+    /// The request that follows a fallback of the running turn to another route, which tags its own send as a compaction's does.
     RouteChange,
 }
 
@@ -2147,20 +2065,10 @@ fn roster_revision(target: &WorkflowTarget) -> String {
     hash.finalize().iter().take(12).map(|byte| format!("{byte:02x}")).collect()
 }
 
-/// Writes `composed` into `session`. `variant` is the [`rule_variant`] of the definitions its rules were composed for, not of
-/// the surface it lands on: a surface that holds others is then not [`current_rules`].
-fn land_prompt(session: &mut Value, mut composed: SessionPrompt, variant: Value, model: &str) -> Result<(), String> {
+fn land_prompt(session: &mut Value, mut composed: SessionPrompt, model: &str) -> Result<(), String> {
     let messages = session.get("messages").and_then(Value::as_array).cloned().unwrap_or_default();
     composed.blocks = SystemBlocks::from_node_messages(&messages).map_err(|error| format!("{error:?}"))?;
     let header = session.as_object_mut().ok_or_else(|| "the session is not an object".to_owned())?;
-    if let Some(identity) = composed.prompt_identity.as_object_mut() {
-        identity.insert("ruleVariant".into(), variant);
-        if readonly_session(header) {
-            identity.insert("readonlyTools".into(), Value::Bool(true));
-        } else {
-            identity.shift_remove("readonlyTools");
-        }
-    }
     composed.write(header);
     let mut routed = header.clone();
     routed.insert("model".to_owned(), json!(model));

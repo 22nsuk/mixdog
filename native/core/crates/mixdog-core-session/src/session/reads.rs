@@ -1788,6 +1788,10 @@ impl DirInner {
         if req.method.as_str() == "thread/turns/list" {
             return self.read_turns(id, params(req, "ThreadTurnsListParams")?, &req.ctx.cancel).await;
         }
+        // Answered by the model context alone.
+        if req.method.as_str() == "thread/modelMessages/list" {
+            return self.model_messages_list(id, params(req, "ThreadModelMessagesListParams")?).await;
+        }
         let History { rows, stored_ids } = history(&self.deps, id).await?;
         let mut items: Vec<ThreadItem> = rows.iter().map(|(item, _)| item.clone()).collect();
         self.open_running(id, items.iter_mut());
@@ -1798,7 +1802,6 @@ impl DirInner {
                 items_read(id, &items, &stored_ids, live_shown, params(req, "ThreadItemsReadParams")?)
             }
             "thread/attachment/list" => attachment_list(&items, params(req, "ThreadPageParams")?),
-            "thread/modelMessages/list" => self.model_messages_list(id, params(req, "ThreadModelMessagesListParams")?).await,
             _ => unreachable!("`serves` admits only these methods"),
         }
     }

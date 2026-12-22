@@ -168,6 +168,60 @@ async fn workflow_switch_only_lists_agents_the_new_surface_permits() {
         assert_eq!(text.contains("AGENTS alpha"), allowed, "{marks}");
         assert_eq!(text.contains("ORCH alpha"), allowed, "{marks}");
         assert_eq!(text.contains("Alpha has no agents to delegate to"), !allowed, "{marks}");
+        // The same thread told of a mode change: the mode's text goes with the agents.
+        let mut session = header_of(&json!({ "tools": [{ "name": "agent" }], "workflow": { "id": "beta", "name": "Beta" } }));
+        session.extend(header_of(&marks));
+        session.extend(header_of(&json!({ "orchestrationMode": "none", "pendingWorkflowId": "alpha", "pendingOrchestrationMode": "swarm" })));
+        apply_pending(&mut session, &surface, 1).await.unwrap();
+        let text = session["orchestrationModeOverlay"]["content"].as_str().unwrap();
+        assert!(text.contains("now uses the Swarm orchestration mode"), "{marks}: {text}");
+        assert_eq!(text.contains("# Orchestration Mode: Swarm"), allowed, "{marks}: {text}");
+        assert_eq!(text.contains("new delegation follows Swarm"), allowed, "{marks}: {text}");
+        assert_eq!(text.contains("This session has no agents to delegate to"), !allowed, "{marks}: {text}");
+    }
+}
+
+/// A thread that cannot delegate is told so by a mode switch, with neither the mode's text nor a load of `agent`.
+#[tokio::test]
+async fn a_mode_switch_gives_no_delegation_text_to_a_thread_that_cannot_delegate() {
+    let facts = Facts { now: 1, in_flight: false, conversation: true };
+    for (marks, allowed) in [
+        (json!({}), true),
+        (json!({"toolMode":"readonly"}), false),
+        (json!({"schemaAllowedTools":["read"]}), false),
+        (json!({"callerDisallowedTools":["agent"]}), false),
+        (json!({"disallowedTools":["Agent"]}), false),
+        (json!({"workflowOverlay":{"deniedTools":["agent"]}}), false),
+        (json!({"workflowOverlay":{"unavailableTools":["agent"]}}), false),
+    ] {
+        let mut session = header_of(&json!({ "promptIdentity": {}, "orchestrationMode": "none", "deferredToolCatalog": [{ "name": "agent" }] }));
+        session.extend(header_of(&marks));
+        switch_mode(&mut session, &facts, &Table::of(&inline_golden()), "swarm").await.unwrap().expect("a conversation switches");
+        let overlay = &session["orchestrationModeOverlay"];
+        let text = overlay["content"].as_str().unwrap();
+        assert_eq!(text.contains("# Orchestration Mode: Swarm") && text.contains("`agent`: not among"), allowed, "{marks}: {text}");
+        assert_eq!(text.contains("This session has no agents to delegate to: do the work yourself."), !allowed, "{marks}: {text}");
+        assert_eq!(overlay["loadableTools"], if allowed { json!(["agent"]) } else { json!([]) }, "{marks}");
+    }
+}
+
+/// One workflow notice never offers `agent` to load and says there are no agents: not to a thread whose own gates keep the
+/// tool out, nor under a workflow with nobody to delegate to.
+#[tokio::test]
+async fn a_workflow_notice_does_not_offer_agent_where_it_names_no_agents() {
+    for (marks, target, offered) in [
+        (json!({}), "alpha", true),
+        (json!({}), "beta", false),
+        (json!({"toolMode":"readonly"}), "alpha", false),
+        (json!({"schemaAllowedTools":["read"]}), "alpha", false),
+        (json!({"toolProfile":"headless"}), "alpha", false),
+    ] {
+        let mut session = header_of(&json!({ "disallowedTools": ["agent"], "deferredToolCatalog": [{ "name": "agent" }], "pendingWorkflowId": target }));
+        session.extend(header_of(&marks));
+        apply_pending(&mut session, &Table::of(&inline_golden()), 1).await.unwrap();
+        let text = session["workflowOverlay"]["content"].as_str().unwrap();
+        assert_eq!(text.contains("adds `agent`"), offered, "{marks} {target}: {text}");
+        assert_eq!(text.contains("has no agents to delegate to"), !offered, "{marks} {target}: {text}");
     }
 }
 

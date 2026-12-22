@@ -14,6 +14,7 @@ mod direct;
 mod env;
 pub use env::session_scratch_dir;
 mod fold;
+mod foreign_args;
 mod guard;
 mod hoist;
 mod hygiene;
