@@ -711,30 +711,6 @@ pub trait TranscriptSink: Send + Sync {
 /// Why a held summary was not swapped in: the compactor, or the route's replay, cannot lay one out.
 pub const SWAP_UNSUPPORTED: &str = "swap_unsupported";
 
-/// The tail reminder of one request: its route's own, then the context notice on a line after it.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct RequestTail {
-    pub text: String,
-    route_len: usize,
-}
-
-impl RequestTail {
-    /// `None` when the request carries neither.
-    pub fn new(route: Option<String>, notice: Option<&str>) -> Option<Self> {
-        let route_len = route.as_ref().map_or(0, String::len);
-        let text = match (route, notice) {
-            (Some(route), Some(notice)) => format!("{route}\n{notice}"),
-            (route, notice) => route.or_else(|| notice.map(str::to_owned))?,
-        };
-        Some(Self { text, route_len })
-    }
-
-    /// The text without the context notice; empty when the notice is all of it.
-    pub fn without_notice(&self) -> &str {
-        &self.text[..self.route_len]
-    }
-}
-
 pub struct CompactRequest<'a> {
     pub messages: &'a [AgentMessage],
     pub budget_tokens: u64,
@@ -754,7 +730,7 @@ pub struct CompactRequest<'a> {
     pub latest_user_prefix: &'a str,
     /// Ephemeral per-request tail reminder (`send.rs` `TailReminder`) appended on the next send,
     /// when known (`None` for manual/between-turns compaction).
-    pub tail_reminder: Option<&'a RequestTail>,
+    pub tail_reminder: Option<&'a str>,
     /// Where each billed summary request of the pass is entered as it is answered; `None` keeps none.
     pub spent: Option<&'a SummarySpendLog>,
 }
@@ -781,9 +757,6 @@ pub struct CompactOutput {
     pub summary_ms: Option<f64>,
     /// The route that wrote the summary; `None` when no summary was written.
     pub summary_route: Option<SummaryRouteUsed>,
-    /// The bytes the replay limit of the Antigravity CLI left for the summary written, the context notice left out;
-    /// `None` when none was written or the route has no such limit.
-    pub replay_room: Option<usize>,
 }
 
 /// The route a pass's summary was written on (`pipeline.summaryRoute`, `freshContextResult.summaryProvider` and
@@ -927,10 +900,6 @@ pub trait Compactor: Send + Sync {
 
     /// Effects of adopting a compacted transcript, never of proposing one.
     async fn adopted(&self, _messages: &[AgentMessage]) {}
-
-    /// The summary of an output was turned down: the request after it does not fit, and its replay left the summary
-    /// `replay_room` ([`CompactOutput::replay_room`]).
-    fn refused(&self, _replay_room: usize) {}
 
     /// `preflightAttachments`: the transcript with the attachments that would crowd the model
     /// window carried by reference from this send on; `None` when nothing must be. Asked before

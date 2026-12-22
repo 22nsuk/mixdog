@@ -118,13 +118,11 @@ impl mixdog_agent::compact::summary_run::ForkSource for AcpColdFork {
 struct AcpCountingSummarySender {
     response: String,
     prompts: Mutex<Vec<String>>,
-    /// The call from which the sender fails, counted from one.
-    fail_from: Option<usize>,
 }
 
 impl AcpCountingSummarySender {
     fn new(response: String) -> Arc<Self> {
-        Arc::new(Self { response, prompts: Mutex::new(Vec::new()), fail_from: None })
+        Arc::new(Self { response, prompts: Mutex::new(Vec::new()) })
     }
     fn prompts(&self) -> Vec<String> {
         self.prompts.lock().unwrap().clone()
@@ -139,14 +137,7 @@ impl mixdog_agent::compact::summary_run::SummarySender for AcpCountingSummarySen
         prompt: &str,
         _: &mixdog_agent::compact::summary_run::SummaryCall,
     ) -> Result<mixdog_agent::compact::summary_run::SummaryResponse, mixdog_agent::compact::summary_run::SummaryFailure> {
-        let calls = {
-            let mut prompts = self.prompts.lock().unwrap();
-            prompts.push(prompt.to_owned());
-            prompts.len()
-        };
-        if self.fail_from.is_some_and(|from| calls >= from) {
-            return Err(mixdog_agent::compact::summary_run::SummaryFailure::Failed("summary route down".into()));
-        }
+        self.prompts.lock().unwrap().push(prompt.to_owned());
         Ok(mixdog_agent::compact::summary_run::SummaryResponse {
             text: self.response.clone(),
             tool_call: false,
@@ -190,10 +181,20 @@ fn acp_valid_summary(critical_context: &str) -> String {
 }
 
 fn acp_real_compactor(sender: Arc<AcpCountingSummarySender>, archive: Arc<AcpMemoryArchive>, context_window: u64) -> Arc<dyn Compactor> {
-    use mixdog_agent::compact::compactor::{PlannedHandoff, SummaryConfig};
+    use mixdog_agent::compact::compactor::{CompactorConfig, FreshCompactor, FreshParts, PlannedHandoff, SummaryConfig};
     use mixdog_agent::compact::summary_run::SummaryMode;
 
-    let parts = acp_parts(archive);
+    let parts = Arc::new(FreshParts {
+        media: Arc::new(AcpTextOnly),
+        replay_owner: ProviderId::from(mixdog_ai::providers::antigravity_cli::PROVIDER_ID),
+        rows: Arc::new(crate::compact_support::Rows),
+        archive,
+        attachments: Arc::new(crate::compact_support::NoAttachments),
+        redactor: Arc::new(crate::compact_support::NoRedaction),
+        blobs: Arc::new(crate::compact_support::NoBlobs),
+        skills: None,
+        file_restore: None,
+    });
     let handoff = PlannedHandoff {
         parts: parts.clone(),
         fork: Arc::new(AcpColdFork),
@@ -207,71 +208,12 @@ fn acp_real_compactor(sender: Arc<AcpCountingSummarySender>, archive: Arc<AcpMem
             timeout_ms: None,
         },
     };
-    acp_compactor(parts, Arc::new(handoff), context_window)
-}
-
-fn acp_parts(archive: Arc<AcpMemoryArchive>) -> Arc<mixdog_agent::compact::compactor::FreshParts> {
-    Arc::new(mixdog_agent::compact::compactor::FreshParts {
-        media: Arc::new(AcpTextOnly),
-        replay_owner: ProviderId::from(mixdog_ai::providers::antigravity_cli::PROVIDER_ID),
-        rows: Arc::new(crate::compact_support::Rows),
-        archive,
-        attachments: Arc::new(crate::compact_support::NoAttachments),
-        redactor: Arc::new(crate::compact_support::NoRedaction),
-        blobs: Arc::new(crate::compact_support::NoBlobs),
-        skills: None,
-        file_restore: None,
-    })
-}
-
-fn acp_compactor(
-    parts: Arc<mixdog_agent::compact::compactor::FreshParts>,
-    summary: Arc<dyn mixdog_agent::compact::compactor::HandoffSource>,
-    context_window: u64,
-) -> Arc<dyn Compactor> {
-    use mixdog_agent::compact::compactor::{CompactorConfig, FreshCompactor};
-
     Arc::new(FreshCompactor {
         parts,
         triggers: None,
-        summary: Some(summary),
+        summary: Some(Arc::new(handoff)),
         config: CompactorConfig { context_window, max_budget_tokens: context_window, ..CompactorConfig::default() },
     })
-}
-
-#[tokio::test]
-async fn explicit_compaction_leaves_a_handoff_but_no_context_notice_for_the_next_run() {
-    let sender = AcpCountingSummarySender::new(acp_valid_summary("- explicit handoff"));
-    let compactor = acp_real_compactor(sender, Arc::new(AcpMemoryArchive::new()), 500_000);
-    let messages = vec![AgentMessage::user("previous question"), AgentMessage::assistant("previous answer", Vec::new())];
-    let output = compactor
-        .compact(CompactRequest {
-            messages: &messages,
-            budget_tokens: 10_000,
-            trigger: CompactTrigger::Auto,
-            require_reduction: false,
-            reference_latest_attachments: false,
-            active_turn: false,
-            latest_user_prefix: "",
-            tail_reminder: None,
-            spent: None,
-        })
-        .await
-        .unwrap();
-    let mut history = output.messages;
-    assert!(history.iter().any(|m| m.text().contains("explicit handoff")));
-    assert!(history.iter().all(|m| !m.text().contains("[mixdog-runtime] Context")));
-    let provider = AcpByteCheckingProvider::new();
-    let mut h = Harness::with_adapter(provider.clone());
-    h.real_compactor = Some(compactor);
-    let mut cfg = config();
-    cfg.compact = Some(CompactSettings { context_window: Some(500_000), ..compact_settings() });
-    history.push(AgentMessage::user("continue"));
-    finish(h.run(cfg, vec![], history)).await;
-    let sent = provider.requests();
-    assert_eq!(sent.len(), 1);
-    assert!(wire_dump(&sent[0]).iter().any(|line| line.contains("explicit handoff")));
-    assert!(sent[0].messages.iter().all(|m| m.source != Some(MessageSource::TailReminder)));
 }
 
 // ---- Antigravity CLI (#599) reactive fresh-replay byte fit & no-progress across attempts ------------------
@@ -322,7 +264,6 @@ async fn acp_antigravity_reactive_overflow_compacts_multibyte_fresh_replay_to_fi
 
     let requests = provider.requests();
     assert_eq!(requests.len(), 2, "expected initial over-limit fresh refusal then compacted fit send");
-    assert_eq!(requests[1].messages.last().unwrap().source, Some(MessageSource::TailReminder));
     assert!(acp_wire_replay_bytes(&requests[0].messages) > PROMPT_TEXT_LIMIT);
     assert!(
         acp_wire_replay_bytes(&requests[1].messages) <= PROMPT_TEXT_LIMIT,
@@ -338,224 +279,6 @@ async fn acp_antigravity_reactive_overflow_compacts_multibyte_fresh_replay_to_fi
     );
     assert!(output.transcript.iter().any(|m| m.source == Some(Source::CompactExecutionRecovery)), "omitted execution must leave a recovery reference");
     assert!(!archive.written().is_empty(), "omitted execution must be archived losslessly");
-}
-
-/// An earlier exchange, then a latest request padded by `pad` bytes and the `records` tool results of its turn.
-fn acp_padded_transcript(pad: usize, records: usize) -> Vec<AgentMessage> {
-    let mut messages = vec![
-        system_message("Session rules."),
-        AgentMessage::user(format!("earlier question {}", "q".repeat(2_000))),
-        AgentMessage::assistant(format!("earlier answer {}", "a".repeat(2_000)), Vec::new()),
-        AgentMessage::user(format!("latest request {}", "x".repeat(pad))),
-    ];
-    for i in 1..=records {
-        let id = format!("c{i}");
-        messages.push(AgentMessage::assistant(
-            String::new(),
-            vec![ToolCall { id: id.clone(), name: "read".into(), arguments: json!({ "path": format!("src/{id}.rs") }), native_type: None }],
-        ));
-        messages.push(AgentMessage::tool_text(&id, format!("record-{i}: {}", "r".repeat(13_000)), ToolKind::Normal));
-    }
-    messages
-}
-
-/// A compaction that fits the replay limit only without the notice the request after it carries is sized once more with
-/// that notice instead of failing the turn, at the price of writing its summary again. No other pass pays that, and the
-/// notice takes nothing from the room a transcript with nothing left to cut has.
-#[tokio::test]
-async fn acp_antigravity_compaction_leaves_room_for_the_notice_the_next_request_carries() {
-    const LIMIT: usize = mixdog_ai::providers::antigravity_cli::host::PROMPT_TEXT_LIMIT;
-    const NEON_WINDOW: u64 = 1_048_576;
-
-    /// The bytes of the request sent after the compaction and the summaries written for it, for a latest request padded
-    /// by `pad` bytes; the failed pass's message when the turn fails.
-    async fn compacted_send(pad: usize, fail_from: Option<usize>) -> Result<(usize, usize), String> {
-        let messages = acp_padded_transcript(pad, 14);
-        let provider = AcpByteCheckingProvider::new();
-        let mut h = Harness::with_adapter(provider.clone());
-        let summary = Arc::new(AcpCountingSummarySender { response: acp_valid_summary("- earlier exchange"), prompts: Mutex::new(Vec::new()), fail_from });
-        h.real_compactor = Some(acp_real_compactor(summary.clone(), Arc::new(AcpMemoryArchive::new()), NEON_WINDOW));
-        let mut cfg = RunConfig::new(ThreadId::from("t"), TurnId::from("r"), "gemini-4-neon");
-        cfg.compact = Some(CompactSettings { auto: true, context_window: Some(NEON_WINDOW), token_calibration: 1.0, ..CompactSettings::default() });
-        if h.run(cfg, vec![], messages).run().await.is_err() {
-            let failed = h.observer.events().into_iter().find_map(|event| match event {
-                RunEvent::CompactPass(pass) => match pass.stage {
-                    PassStage::Failed { message, .. } => Some(message),
-                    _ => None,
-                },
-                _ => None,
-            });
-            return Err(failed.unwrap_or_default());
-        }
-        let requests = provider.requests();
-        assert_eq!(requests.len(), 2, "the over-limit refusal, then the compacted send");
-        assert_eq!(requests[1].messages.last().unwrap().source, Some(MessageSource::TailReminder));
-        Ok((acp_wire_replay_bytes(&requests[1].messages), summary.prompts().len()))
-    }
-
-    let (roomy, summaries) = compacted_send(0, None).await.unwrap();
-    assert!(roomy <= LIMIT);
-    // One byte past the room the same cut left, the notice no longer fits beside it.
-    let (bytes, resized) = compacted_send(LIMIT - roomy + 1, None).await.unwrap();
-    assert!(bytes <= LIMIT, "{bytes} bytes");
-    assert_eq!(resized, summaries + 1);
-    // A second pass that fails is what the pass reports, not the size of the first.
-    let failed = compacted_send(LIMIT - roomy + 1, Some(summaries + 1)).await.unwrap_err();
-    assert!(failed.contains("summary route down") && !failed.contains("refusing to commit"), "{failed}");
-    // With nothing left to cut, the latest request may fill the limit to the byte beside the notice.
-    let (bare, _) = compacted_send(147_000, None).await.unwrap();
-    assert_eq!(compacted_send(147_000 + LIMIT - bare, None).await, Ok((LIMIT, summaries)));
-}
-
-/// How the second summary call a handoff is asked for ends; every other one is answered.
-#[derive(Clone, Copy, PartialEq, Debug)]
-enum SecondCall {
-    Answered,
-    Fails,
-    /// The summary itself ends as aborted.
-    Aborts,
-    /// The turn is cancelled while the summary is being written.
-    TurnCancelled,
-}
-
-/// Writes one fixed summary and keeps the room a failed one had across runs, as the session's store does.
-struct AcpRoomKeepingHandoff {
-    text: String,
-    calls: std::sync::atomic::AtomicUsize,
-    second: SecondCall,
-    /// The token of the turn under way.
-    turn: Mutex<CancellationToken>,
-    failed_room: Mutex<Option<usize>>,
-}
-
-impl AcpRoomKeepingHandoff {
-    fn new(text: String, second: SecondCall) -> Arc<Self> {
-        Arc::new(Self { text, calls: Default::default(), second, turn: Mutex::new(CancellationToken::new()), failed_room: Mutex::new(None) })
-    }
-}
-
-#[async_trait]
-impl mixdog_agent::compact::compactor::HandoffSource for AcpRoomKeepingHandoff {
-    fn minimum_handoff_text(&self) -> Option<String> {
-        Some(mixdog_agent::compact::summary_schema::minimum_valid_schema_summary())
-    }
-    fn acp_handoff_room_floor(&self) -> Option<usize> {
-        self.failed_room.lock().unwrap().map(|room| room + 1)
-    }
-    fn record_acp_handoff_overflow(&self, available_room_bytes: usize) {
-        let mut slot = self.failed_room.lock().unwrap();
-        *slot = Some(slot.map_or(available_room_bytes, |room| room.max(available_room_bytes)));
-    }
-    fn clear_acp_handoff_overflow(&self) {
-        *self.failed_room.lock().unwrap() = None;
-    }
-    async fn triggered(&self, _: &[AgentMessage]) -> bool {
-        true
-    }
-    async fn handoff(
-        &self,
-        _: &[AgentMessage],
-        _: u64,
-        _: Option<&mixdog_agent::env::SummarySpendLog>,
-    ) -> Result<mixdog_agent::compact::compactor::Handoff, CompactError> {
-        let call = self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
-        if call == 2 {
-            match self.second {
-                SecondCall::Answered => {}
-                SecondCall::Fails => return Err(CompactError::Failed("summary route down".into())),
-                SecondCall::Aborts => return Err(CompactError::Aborted),
-                SecondCall::TurnCancelled => {
-                    self.turn.lock().unwrap().cancel();
-                    std::future::pending::<()>().await;
-                }
-            }
-        }
-        Ok(mixdog_agent::compact::compactor::Handoff { text: self.text.clone(), usage: None, input_excludes_cache: false, summary_ms: 1.0, route: None })
-    }
-}
-
-struct AcpRouteReminder(usize);
-
-impl TailReminder for AcpRouteReminder {
-    fn route_text(&self, _: Option<&str>, _: &str) -> Option<String> {
-        (self.0 > 0).then(|| "r".repeat(self.0))
-    }
-}
-
-/// A conversation whose summary fits only without the notice of the next request pays in its first attempt alone, whether
-/// the pass sized with the notice writes a summary too or finds no room for the shortest valid one: the notice the retry's
-/// first pass goes without is no room gained. A byte the request itself gives up, in its message or its route's reminder,
-/// is, and so are records of the turn that can still be cut.
-#[tokio::test]
-async fn acp_antigravity_retry_pays_for_no_summary_until_the_request_leaves_more_room() {
-    const LIMIT: usize = mixdog_ai::providers::antigravity_cli::host::PROMPT_TEXT_LIMIT;
-    const NEON_WINDOW: u64 = 1_048_576;
-    const UNANSWERED: [SecondCall; 3] = [SecondCall::Fails, SecondCall::Aborts, SecondCall::TurnCancelled];
-
-    /// The bytes sent after the compaction (`None` when the turn fails) and the summaries the turn asked for, over a latest
-    /// request of `pad` bytes followed by `records` tool results.
-    async fn attempt_with(handoff: &Arc<AcpRoomKeepingHandoff>, pad: usize, reminder: usize, records: usize) -> (Option<usize>, usize) {
-        let messages = acp_padded_transcript(pad, records);
-        let paid = handoff.calls.load(std::sync::atomic::Ordering::SeqCst);
-        let provider = AcpByteCheckingProvider::new();
-        let mut h = Harness::with_adapter(provider.clone());
-        h.tail = Some(Arc::new(AcpRouteReminder(reminder)));
-        h.real_compactor = Some(acp_compactor(acp_parts(Arc::new(AcpMemoryArchive::new())), handoff.clone(), NEON_WINDOW));
-        *handoff.turn.lock().unwrap() = h.cancel.clone();
-        let mut cfg = RunConfig::new(ThreadId::from("t"), TurnId::from("r"), "gemini-4-neon");
-        cfg.compact = Some(CompactSettings { auto: true, context_window: Some(NEON_WINDOW), token_calibration: 1.0, ..CompactSettings::default() });
-        let ended = h.run(cfg, vec![], messages).run().await;
-        let calls = handoff.calls.load(std::sync::atomic::Ordering::SeqCst);
-        if let Err(failure) = &ended {
-            let cancelled = (paid + 1..=calls).contains(&2) && matches!(handoff.second, SecondCall::Aborts | SecondCall::TurnCancelled);
-            let failed_pass =
-                h.observer.events().iter().any(|event| matches!(event, RunEvent::CompactPass(pass) if matches!(pass.stage, PassStage::Failed { .. })));
-            assert_eq!((matches!(failure.error, AgentError::Aborted), failed_pass), (cancelled, !cancelled), "a cancelled pass is not reported as failed");
-        }
-        (ended.is_ok().then(|| acp_wire_replay_bytes(&provider.requests().last().unwrap().messages)), calls - paid)
-    }
-    async fn attempt(handoff: &Arc<AcpRoomKeepingHandoff>, pad: usize, reminder: usize) -> (Option<usize>, usize) {
-        attempt_with(handoff, pad, reminder, 0).await
-    }
-
-    let long = acp_valid_summary(&format!("- earlier exchange {}", "s".repeat(600)));
-    let shortest = mixdog_agent::compact::summary_schema::minimum_valid_schema_summary();
-    // The second pass writes a long summary before it is refused; without room for the shortest it is refused unwritten.
-    for (text, first) in [(&long, 2), (&shortest, 1)] {
-        for reminder in [0, 400] {
-            let probe = 147_000;
-            let (sent, _) = attempt(&AcpRoomKeepingHandoff::new(text.clone(), SecondCall::Answered), probe, reminder).await;
-            let full = probe + LIMIT - sent.expect("the probe fits");
-
-            let kept = AcpRoomKeepingHandoff::new(text.clone(), SecondCall::Answered);
-            assert_eq!(attempt(&kept, full + 1, reminder).await, (None, first));
-            for _ in 0..2 {
-                assert_eq!(attempt(&kept, full + 1, reminder).await, (None, 0), "first {first}, reminder {reminder}: the same request has no more room");
-            }
-            assert_eq!(attempt(&kept, full, reminder).await, (Some(LIMIT), 1), "a byte less of the message is room gained");
-
-            for second in UNANSWERED.into_iter().filter(|_| first == 2) {
-                let kept = AcpRoomKeepingHandoff::new(text.clone(), second);
-                assert_eq!(attempt(&kept, full + 1, reminder).await, (None, 2), "{second:?}");
-                assert_eq!(attempt(&kept, full + 1, reminder).await, (None, 0), "{second:?}: the first summary had not fitted, and nothing is left to cut");
-            }
-
-            if reminder > 0 {
-                assert_eq!(attempt(&kept, full + 1, reminder).await, (None, first));
-                assert_eq!(attempt(&kept, full + 1, reminder - 1).await, (Some(LIMIT), 1), "a byte less of the route's reminder is room gained");
-            }
-        }
-    }
-
-    // The second pass ends without its summary: the records it would have cut are still there for the retry.
-    let (sent, _) = attempt_with(&AcpRoomKeepingHandoff::new(long.clone(), SecondCall::Answered), 0, 0, 14).await;
-    let over = LIMIT - sent.expect("the probe fits") + 1;
-    for second in UNANSWERED {
-        let kept = AcpRoomKeepingHandoff::new(long.clone(), second);
-        assert_eq!(attempt_with(&kept, over, 0, 14).await, (None, 2), "{second:?}");
-        let (sent, asked) = attempt_with(&kept, over, 0, 14).await;
-        assert!(sent.is_some_and(|bytes| bytes <= LIMIT) && asked == 2, "{second:?}: {sent:?} after {asked}");
-    }
 }
 
 #[tokio::test]
@@ -665,7 +388,6 @@ async fn acp_antigravity_irreducible_and_no_progress_overflow_stops_across_attem
                 pipeline_ms: 0.0,
                 summary_ms: None,
                 summary_route: None,
-                replay_room: None,
             })
         }
     }

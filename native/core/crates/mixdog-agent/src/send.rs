@@ -426,7 +426,7 @@ impl Run {
         let messages = self.with_image_choices(messages);
         // The tail reminder rides on this request only; the assistant turn it
         // produces keeps its text.
-        self.last_reminder = self.pending_tail_reminder().map(|tail| tail.text);
+        self.last_reminder = self.request_reminder();
         wire_request(&self.model, options, messages, self.last_reminder.as_deref(), self.request_tools())
     }
 

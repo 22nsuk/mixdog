@@ -2,6 +2,11 @@
 
 use super::*;
 
+mod context_notice;
+
+use context_notice::AFTER_THREE;
+use context_notice::AFTER_TWO;
+
 /// Counts the new read epochs the loop announces to the tool-result cache (`resetReadStateAfterCompaction`).
 #[derive(Default)]
 struct Epochs(std::sync::atomic::AtomicUsize);
@@ -155,9 +160,6 @@ async fn a_compaction_that_replaces_the_transcript_starts_a_new_read_epoch_and_o
     }
 }
 
-const AFTER_TWO: &str = "User:[mixdog-runtime] Context after compaction (estimated): 200/1000 tokens (20%). Automatic compaction: trigger 1000 tokens.";
-const AFTER_THREE: &str = "User:[mixdog-runtime] Context after compaction (estimated): 300/1000 tokens (30%). Automatic compaction: trigger 1000 tokens.";
-
 #[tokio::test]
 async fn compaction_runs_at_the_request_boundary_and_resets_the_epoch() {
     let mut h = Harness::new(vec![turn(vec![text("ok"), done(StopReason::EndTurn)])]);
@@ -250,40 +252,6 @@ async fn the_compacting_stage_shows_while_the_pass_waits_on_a_background_summary
     let (_, shown) = tokio::join!(finish(h.run(cfg, vec![], messages)), shown_while_writing);
     assert!(shown, "the compacting stage is shown before the background summary is written");
     assert_eq!(wire_dump(&h.provider.requests()[0]), ["User:HELD SUMMARY", "User:latest", AFTER_TWO]);
-}
-
-#[tokio::test]
-async fn the_estimate_survives_retry_until_a_recovered_tool_turn_answers() {
-    let mut h = Harness::new(vec![
-        Attempt::Reject(ProviderError::new(ErrorKind::Transient, DeliveryState::NotSent)),
-        turn(vec![call("c1", "echo", json!({})), Step::Fail(truncated())]),
-        turn(vec![text("done"), done(StopReason::EndTurn)]),
-    ]);
-    h.compactor = Some(Arc::new(Compactor100::default()));
-    let mut cfg = config();
-    cfg.compact = Some(compact_settings());
-    finish(h.run(cfg, vec![Echo::tool()], eleven_messages())).await;
-    let requests = h.provider.requests();
-    assert_eq!(requests.len(), 3);
-    for sent in &requests[..2] {
-        assert_eq!(wire_dump(sent), ["User:[summary]", "User:latest", AFTER_TWO]);
-    }
-    assert!(!wire_dump(&requests[2]).iter().any(|s| s.contains("Context after compaction")));
-}
-
-#[tokio::test]
-async fn hidden_or_stopped_runs_omit_the_estimate_even_when_history_changed() {
-    for hidden in [false, true] {
-        let mut h = Harness::new(vec![turn(vec![text("ok"), done(StopReason::EndTurn)])]);
-        h.compactor = Some(Arc::new(Compactor100::default()));
-        let mut cfg = config();
-        cfg.hidden_agent = hidden;
-        cfg.compact = Some(compact_settings());
-        let run = h.run(cfg, vec![], eleven_messages());
-        finish(if hidden { run } else { run.with_compaction_limit(1) }).await;
-        assert_eq!(compact_marker(&h)[0].status, CompactStatus::Compacted);
-        assert!(h.provider.requests()[0].messages.iter().all(|m| m.source != Some(MessageSource::TailReminder)));
-    }
 }
 
 #[tokio::test]
@@ -863,22 +831,6 @@ async fn a_reloaded_history_is_sent_folded_with_the_thinking_of_its_appended_row
     assert_eq!(replaced.len(), 1, "the unbound rows are stored");
     assert!(!replaced[0].1.compaction, "as a silent rewrite: the compaction is the other actor's");
     assert!(replaced[0].0.iter().all(|message| message.message.thinking_blocks.is_none()));
-}
-
-#[tokio::test]
-async fn a_stale_rewrite_retires_the_unanswered_estimate_too() {
-    use mixdog_core_api::domain::cache_tail::{TailGateHandle, TailRefusal};
-    let mut h = Harness::new(vec![Attempt::Reject(ProviderError::tail_refused(TailRefusal::Stale)), turn(vec![text("ok"), done(StopReason::EndTurn)])]);
-    h.compactor = Some(Arc::new(Compactor100::default()));
-    let mut cfg = config();
-    cfg.compact = Some(compact_settings());
-    cfg.options.tail_gate = Some(TailGateHandle(Arc::new(OwnsRewrite)));
-    cfg.options.tail_generation = Some(1);
-    cfg.history = Some(Arc::new(AppendedSince));
-    finish(h.run(cfg, vec![], eleven_messages())).await;
-    let sent = h.provider.requests();
-    assert_eq!(wire_dump(&sent[0]).last().unwrap(), AFTER_TWO);
-    assert_eq!(wire_dump(&sent[1]), ["User:compacted: go", "Assistant:step", "User:more"]);
 }
 
 /// The rewrite of an expired history is made inside the send loop for a delegated agent session: its fold lands in the

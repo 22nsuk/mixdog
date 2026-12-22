@@ -128,10 +128,6 @@ impl Compactor for GoalReminderCompactor {
         self.inner.adopted(messages).await;
     }
 
-    fn refused(&self, replay_room: usize) {
-        self.inner.refused(replay_room);
-    }
-
     async fn preflight_attachments(&self, messages: &[AgentMessage]) -> Option<mixdog_agent::compact::fresh::Preflight> {
         self.inner.preflight_attachments(messages).await
     }

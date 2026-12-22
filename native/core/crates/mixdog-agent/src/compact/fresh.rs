@@ -396,8 +396,6 @@ pub struct FreshResult {
 pub(super) struct PlannedFresh {
     pub(super) result: FreshResult,
     pub(super) summary_body_tokens: u64,
-    /// The bytes the Antigravity CLI replay limit leaves the summary beside the tail; `None` on a route without one.
-    pub(super) replay_room: Option<usize>,
 }
 
 /// The budget less the request reserve, floored so a huge tool surface cannot
@@ -1018,13 +1016,11 @@ pub(super) async fn fresh_context_compact_anchored(
     Ok(FreshResult { messages: finalize_assembled(messages, messages, &assembled, round_end(opts)), fresh_context: head.fresh_context })
 }
 
-/// The room the handoff's fresh replay leaves its summary within the Antigravity CLI byte `limit`, which must be what the
-/// summary needs.
-fn check_replay_room(layout: &Layout, tail_reminder: Option<&str>, limit: usize, opts: &FreshOptions) -> Result<usize, FreshError> {
+/// The handoff's fresh replay must leave the room its summary needs within the Antigravity CLI byte `limit`.
+fn check_replay_room(layout: &Layout, tail_reminder: Option<&str>, limit: usize, opts: &FreshOptions) -> Result<(), FreshError> {
     let bytes = projected_fresh_replay_bytes(&layout.finalized, tail_reminder);
-    let available_room = limit.saturating_sub(bytes.saturating_sub(layout.summary_body_bytes));
     if bytes.saturating_add(layout.extra_room_bytes) <= limit {
-        return Ok(available_room);
+        return Ok(());
     }
     let cannot_fit = || {
         format!(
@@ -1035,13 +1031,15 @@ fn check_replay_room(layout: &Layout, tail_reminder: Option<&str>, limit: usize,
         let text = if bytes > limit {
             cannot_fit()
         } else {
+            let available_room = limit.saturating_sub(bytes.saturating_sub(layout.summary_body_bytes));
             format!(
                 "Antigravity CLI fresh replay leaves {available_room} bytes for compaction summary (limit {limit}), which did not improve after a previous summary overflowed; skipping automatic retry. Shorten the message, move large text into a file, or run /compact manually."
             )
         };
         return Err(FreshError::LatestTurnExceeds(text));
     }
-    Err(FreshError::HandoffReplayOverflow { message: cannot_fit(), available_room_bytes: available_room })
+    let mandatory_bytes = bytes.saturating_sub(layout.summary_body_bytes);
+    Err(FreshError::HandoffReplayOverflow { message: cannot_fit(), available_room_bytes: limit.saturating_sub(mandatory_bytes) })
 }
 
 pub(super) async fn fresh_context_compact_messages_with_skills_and_room(
@@ -1060,7 +1058,7 @@ pub(super) async fn fresh_context_compact_messages_with_skills_and_room(
     let before_tokens = ctx.tail.meter.compact_messages(&base);
     let before_bytes_exceed = max_replay_bytes.is_some_and(|limit| projected_fresh_replay_bytes(&base, tail_reminder) > limit);
     if !opts.force && before_tokens <= target && !before_bytes_exceed {
-        return Ok(PlannedFresh { result: FreshResult { messages: base, fresh_context: false }, summary_body_tokens: 0, replay_room: None });
+        return Ok(PlannedFresh { result: FreshResult { messages: base, fresh_context: false }, summary_body_tokens: 0 });
     }
     let mut source = split_fresh_source(ctx, &base).await;
     let mut skills = SkillState::read(&source.live, resolver, source.skill_window_start, opts.preview).await.map_err(FreshError::Failed)?;
@@ -1084,7 +1082,9 @@ pub(super) async fn fresh_context_compact_messages_with_skills_and_room(
         budget = fresh_budget(target, budget_tokens, &layout, opts)?;
     }
     assert_mandatory_fits(ctx, budget, layout.mandatory_cost, &layout.summary, opts.context_window, &layout.tail.latest_user)?;
-    let replay_room = max_replay_bytes.map(|limit| check_replay_room(&layout, tail_reminder, limit, opts)).transpose()?;
+    if let Some(limit) = max_replay_bytes {
+        check_replay_room(&layout, tail_reminder, limit, opts)?;
+    }
     let room_uncapped = budget as i64 - layout.mandatory_cost as i64;
     let room = match opts.handoff_token_cap.filter(|cap| *cap > 0) {
         Some(cap) => room_uncapped.min(cap as i64),
@@ -1203,5 +1203,5 @@ pub(super) async fn fresh_context_compact_messages_with_skills_and_room(
             )));
         }
     }
-    Ok(PlannedFresh { result: FreshResult { messages: result, fresh_context: true }, summary_body_tokens: layout.summary_body_tokens, replay_room })
+    Ok(PlannedFresh { result: FreshResult { messages: result, fresh_context: true }, summary_body_tokens: layout.summary_body_tokens })
 }

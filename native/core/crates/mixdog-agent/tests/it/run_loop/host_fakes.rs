@@ -297,7 +297,6 @@ impl Compactor for Compactor100 {
             pipeline_ms: 0.0,
             summary_ms: self.summary_ms,
             summary_route: self.summary_route.clone(),
-            replay_room: None,
         })
     }
     fn summary_prep(&self) -> Option<Arc<mixdog_agent::compact::prep::SummaryPrep>> {
@@ -320,7 +319,6 @@ impl Compactor for Compactor100 {
             pipeline_ms: 0.0,
             summary_ms: Some(prepared.summary_ms),
             summary_route: None,
-            replay_room: None,
         })
     }
 }
