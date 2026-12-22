@@ -3,7 +3,7 @@ use std::sync::Arc;
 use std::sync::LazyLock;
 
 use mixdog_tools::policy::Withdrawal;
-use mixdog_tools::policy::surface::{SessionClass, ToolLoading, header_session_class, header_tool_loading};
+use mixdog_tools::policy::surface::{SessionClass, ToolLoading, header_session_class, header_tool_loading, readonly_tool_spec};
 
 use mixdog_agent::env::Clock;
 use mixdog_core_api::domain::tool::StoredTool;
@@ -269,20 +269,8 @@ fn disallowed_of(session: &Value) -> Vec<String> {
     clean_list(session, "disallowedTools")
 }
 
-/// `resolveDeferredSelectMode(session) === 'readonly'`.
-fn readonly_tool_spec(session: &Value) -> bool {
-    match session.get("toolSpec") {
-        Some(Value::String(spec)) => spec == "readonly",
-        Some(Value::Array(items)) => {
-            let has = |tag: &str| items.iter().any(|i| i.as_str() == Some(tag));
-            !has("full") && has("tools:readonly")
-        }
-        _ => false,
-    }
-}
-
 pub(super) fn bridge_readonly_session(session: &Value) -> bool {
-    session.get("deferredSurfaceMode").and_then(Value::as_str) == Some("readonly") || readonly_tool_spec(session)
+    session.get("deferredSurfaceMode").and_then(Value::as_str) == Some("readonly") || readonly_tool_spec(session.get("toolSpec"))
 }
 
 /// `isReadonlySelectable`.
