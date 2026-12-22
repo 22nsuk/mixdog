@@ -139,9 +139,9 @@ impl LeadSurfaceHost {
             return Ok(());
         }
         let older_readonly = identity.get("readonlyTools") == Some(&Value::Bool(true)) && OLDER_KEYS.iter().any(|key| variant.get(*key).is_some());
-        // A build since named the denied tools in such a variant without composing the prompt again: which rules it has is not
-        // known.
-        if older_readonly && variant.get("denied").is_some() {
+        // Not compared: a build since named the denied tools in such a variant without composing the prompt again, so which
+        // rules it has is not known, and one of a thread that left readonly is composed again anyway.
+        if older_readonly && (variant.get("denied").is_some() || !readonly_session(before)) {
             after["promptIdentity"].as_object_mut().expect("the variant's identity").shift_remove("ruleVariant");
             return Ok(());
         }
