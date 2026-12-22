@@ -132,19 +132,25 @@ impl LeadSurfaceHost {
     /// composed again ([`Self::holds_rules`]); where no rule depends on what moved it keeps its prompt and records what is
     /// left out now. Both sides are composed from the rule files as they are now: an edited rule file rebuilds no prompt.
     pub(super) async fn owe_moved_rules(&self, thread: &ThreadId, before: &Header, after: &mut Header) -> Result<(), CoreError> {
-        let Some(variant) = after.get("promptIdentity").and_then(|identity| identity.get("ruleVariant")) else { return Ok(()) };
+        let Some(identity) = after.get("promptIdentity") else { return Ok(()) };
+        let Some(variant) = identity.get("ruleVariant") else { return Ok(()) };
         // A harness change composes the rules again itself.
         if truthy(after.get("harnessFoldPending")) {
+            return Ok(());
+        }
+        let older_readonly = identity.get("readonlyTools") == Some(&Value::Bool(true)) && OLDER_KEYS.iter().any(|key| variant.get(*key).is_some());
+        // A build since named the denied tools in such a variant without composing the prompt again: which rules it has is not
+        // known.
+        if older_readonly && variant.get("denied").is_some() {
+            after["promptIdentity"].as_object_mut().expect("the variant's identity").shift_remove("ruleVariant");
             return Ok(());
         }
         let left_out = |header: &Header| rule_omissions(header, &[strings(header.get("disallowedTools")), self.out_of_reach(header, &[])].concat());
         // The workflow decides `agent`, and its own notice says so.
         let (agent, live): (Vec<String>, Vec<String>) = left_out(after).into_iter().partition(|name| name.eq_ignore_ascii_case("agent"));
         // A readonly prompt stored before its variant named what it leaves out has rules for the tools it held then, and which
-        // of the servers' those were is not recorded: they count as left out. A build since may have named the denied tools in
-        // that variant without composing the prompt again.
-        let older = OLDER_KEYS.iter().any(|key| variant.get(*key).is_some());
-        let own_only = (older && readonly_session(before)).then(|| {
+        // of the servers' those were is not recorded: they count as left out.
+        let own_only = older_readonly.then(|| {
             let honored = self.honored_allowlist(before);
             let own = self.sources.pool.iter().map(|tool| tool.spec().name.clone());
             own.filter(|name| honored.as_ref().is_none_or(|list| list.iter().any(|entry| entry.eq_ignore_ascii_case(name)))).collect::<Vec<_>>()

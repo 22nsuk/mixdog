@@ -374,10 +374,23 @@ async fn a_readonly_thread_drops_the_rules_of_a_servers_tool_it_refuses() {
     assert_eq!(prefix(&host.reconcile(&thread(), true).await.unwrap()), prefix(&after), "once");
 }
 
+/// A tool of a server that a readonly thread may call.
+fn readonly_ping() -> Arc<dyn Tool> {
+    let mut ping = mcp_ping().spec().clone();
+    ping.annotations.read_only_hint = Some(true);
+    Arc::new(McpPing(ping))
+}
+
+/// The variant builds stored before it named the denied tools.
+fn older_variant() -> Value {
+    json!({ "provider": "anthropic-oauth", "model": "claude-opus-5-5", "edit": null, "browser": false, "explore": false })
+}
+
 /// A readonly thread stored before the variant named the denied tools was composed without the rules of a server's tool it did
 /// not hold: it gains them once after a resume, whether the server connects then or had connected under the older build, and
-/// one no such rule is for keeps its prefix. A build in between that saw a tool no rule is for switched off named the denied
-/// tools in the older variant and composed nothing: the thread is judged as if it had not.
+/// one no such rule is for keeps its prefix. The build in between (#94) named the denied tools in the older variant, composing
+/// nothing, when a workflow switch had opened a tool no rule is for: which rules such a prompt has is not known, so it is
+/// composed again once.
 #[tokio::test]
 async fn an_older_readonly_thread_gains_the_rules_of_its_servers_tools_once() {
     for (connected_before, named_between, ruled) in
@@ -386,32 +399,34 @@ async fn an_older_readonly_thread_gains_the_rules_of_its_servers_tools_once() {
         let case = format!("connected before: {connected_before}, denied named in between: {named_between}, a rule for it: {ruled}");
         let composer = RoutedRules::new();
         let (store, gates, _) = warm(&composer, &["read", "web_search", "web_fetch"], json!({ "toolMode": "readonly" })).await;
-        let mut ping = mcp_ping().spec().clone();
-        ping.annotations.read_only_hint = Some(true);
-        let ping: Arc<dyn Tool> = Arc::new(McpPing(ping));
         let servers = Arc::new(Servers::default());
         if connected_before {
-            servers.0.lock().unwrap().push(ping.clone());
+            servers.0.lock().unwrap().push(readonly_ping());
             host_with_servers(store.clone(), composer.clone(), gates.clone(), pool(), servers.clone()).reconcile(&thread(), true).await.unwrap();
             assert_eq!(names(&stored(&store), "deferredLateToolCatalog"), ["mcp__demo__ping"], "{case}");
         }
-        let mut older = json!({ "provider": "anthropic-oauth", "model": "claude-opus-5-5", "edit": null, "browser": false, "explore": false });
+        store.0.lock().unwrap()["promptIdentity"]["ruleVariant"] = older_variant();
         if named_between {
-            gates.set(closed(&["web_fetch"]));
+            store.0.lock().unwrap().insert("workflowOpenedTools".into(), json!(["web_fetch"]));
             host_with_servers(store.clone(), composer.clone(), gates.clone(), pool(), servers.clone()).reconcile(&thread(), true).await.unwrap();
-            older["denied"] = stored(&store)["promptIdentity"]["ruleVariant"]["denied"].clone();
-            assert!(strings(older.get("denied")).contains(&"web_fetch".to_owned()), "{case}: {older}");
+            // That build left the older fields beside the list.
+            let mut mixed = older_variant();
+            mixed["denied"] = stored(&store)["promptIdentity"]["ruleVariant"]["denied"].clone();
+            assert!(mixed["denied"].is_array(), "{case}: {mixed}");
+            store.0.lock().unwrap()["promptIdentity"]["ruleVariant"] = mixed;
         }
-        store.0.lock().unwrap()["promptIdentity"]["ruleVariant"] = older;
         let before = stored(&store);
         assert_eq!(rules(&before), ["COMMON", "SEARCH"], "{case}");
         if ruled {
             composer.write("shared/70-tickets.md", "---\ntools: mcp__demo__ping\n---\nTICKETS");
+        } else {
+            // Text only a prompt composed again takes.
+            composer.write("shared/10-common.md", "COMMON\nNEWER");
         }
         let resumed = host_with_servers(store.clone(), composer, gates, pool(), servers.clone());
         let first = resumed.reconcile(&thread(), true).await.unwrap();
         if !connected_before {
-            servers.0.lock().unwrap().push(ping);
+            servers.0.lock().unwrap().push(readonly_ping());
             resumed.reconcile(&thread(), true).await.unwrap();
         }
         let next = resumed.reconcile(&thread(), true).await.unwrap();
@@ -420,11 +435,29 @@ async fn an_older_readonly_thread_gains_the_rules_of_its_servers_tools_once() {
         if ruled {
             assert_eq!(rules(&next), ["COMMON", "SEARCH", "TICKETS"], "{case}");
         } else {
-            assert_eq!(prefix(&next), prefix(&before), "{case}");
+            assert_eq!(prompt_text(&next).contains("NEWER"), named_between, "{case}");
+            assert_eq!(prefix(&next) == prefix(&before), !named_between, "{case}");
         }
         let variant = next["promptIdentity"]["ruleVariant"].as_object().unwrap();
         assert_eq!(variant.keys().collect::<Vec<_>>(), ["provider", "model", "denied"], "{case}: judged once");
     }
+}
+
+/// The prompt says which mode it was composed for: a switch out of readonly that is taken back before its fold lands leaves
+/// an older readonly prompt owing the rules it lacks.
+#[tokio::test]
+async fn an_older_readonly_prompt_still_owes_its_rules_when_a_mode_switch_is_taken_back() {
+    let composer = RoutedRules::new();
+    let (store, gates, _) = warm(&composer, &["read", "web_search", "web_fetch"], json!({ "toolMode": "readonly" })).await;
+    let mode = |mode: &str| store.0.lock().unwrap().insert("toolMode".into(), json!(mode));
+    store.0.lock().unwrap()["promptIdentity"]["ruleVariant"] = older_variant();
+    store.0.lock().unwrap().insert("workflowOpenedTools".into(), json!(["web_fetch"]));
+    composer.write("shared/70-tickets.md", "---\ntools: mcp__demo__ping\n---\nTICKETS");
+    let host = host_with_servers(store.clone(), composer, gates, pool(), Arc::new(Servers::default()));
+    mode("lead");
+    host.stage(&thread(), true, None).await.unwrap();
+    mode("readonly");
+    assert_eq!(rules(&host.reconcile(&thread(), true).await.unwrap()), ["COMMON", "SEARCH", "TICKETS"]);
 }
 
 /// A new thread is composed before its servers connect: a Lead and a delegate read the rules of their tools, and the
