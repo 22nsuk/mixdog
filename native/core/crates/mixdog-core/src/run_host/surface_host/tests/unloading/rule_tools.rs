@@ -444,20 +444,22 @@ async fn an_older_readonly_thread_gains_the_rules_of_its_servers_tools_once() {
 }
 
 /// The prompt says which mode it was composed for: a switch out of readonly that is taken back before its fold lands leaves
-/// an older readonly prompt owing the rules it lacks.
+/// an older readonly prompt owing the rules it lacks, also a rule a tool readonly refuses (`tidy`) shares.
 #[tokio::test]
 async fn an_older_readonly_prompt_still_owes_its_rules_when_a_mode_switch_is_taken_back() {
-    let composer = RoutedRules::new();
-    let (store, gates, _) = warm(&composer, &["read", "web_search", "web_fetch"], json!({ "toolMode": "readonly" })).await;
-    let mode = |mode: &str| store.0.lock().unwrap().insert("toolMode".into(), json!(mode));
-    store.0.lock().unwrap()["promptIdentity"]["ruleVariant"] = older_variant();
-    store.0.lock().unwrap().insert("workflowOpenedTools".into(), json!(["web_fetch"]));
-    composer.write("shared/70-tickets.md", "---\ntools: mcp__demo__ping\n---\nTICKETS");
-    let host = host_with_servers(store.clone(), composer, gates, pool(), Arc::new(Servers::default()));
-    mode("lead");
-    host.stage(&thread(), true, None).await.unwrap();
-    mode("readonly");
-    assert_eq!(rules(&host.reconcile(&thread(), true).await.unwrap()), ["COMMON", "SEARCH", "TICKETS"]);
+    for tools in ["mcp__demo__ping", "tidy, mcp__demo__ping"] {
+        let composer = RoutedRules::new();
+        let (store, gates, _) = warm(&composer, &["read", "web_search", "web_fetch", "tidy"], json!({ "toolMode": "readonly" })).await;
+        let mode = |mode: &str| store.0.lock().unwrap().insert("toolMode".into(), json!(mode));
+        store.0.lock().unwrap()["promptIdentity"]["ruleVariant"] = older_variant();
+        store.0.lock().unwrap().insert("workflowOpenedTools".into(), json!(["web_fetch"]));
+        composer.write("shared/70-tickets.md", &format!("---\ntools: {tools}\n---\nTICKETS"));
+        let host = host_with_servers(store.clone(), composer, gates, pool(), Arc::new(Servers::default()));
+        mode("lead");
+        host.stage(&thread(), true, None).await.unwrap();
+        mode("readonly");
+        assert_eq!(rules(&host.reconcile(&thread(), true).await.unwrap()), ["COMMON", "SEARCH", "TICKETS"], "{tools}");
+    }
 }
 
 /// A new thread is composed before its servers connect: a Lead and a delegate read the rules of their tools, and the
