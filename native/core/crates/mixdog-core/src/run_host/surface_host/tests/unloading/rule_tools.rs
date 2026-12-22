@@ -374,6 +374,48 @@ async fn a_readonly_thread_drops_the_rules_of_a_servers_tool_it_refuses() {
     assert_eq!(prefix(&host.reconcile(&thread(), true).await.unwrap()), prefix(&after), "once");
 }
 
+/// A readonly thread stored before the variant named the denied tools was composed without the rules of a server's tool it did
+/// not hold: it gains them once after a resume, whether the server connects then or had connected under the older build, and
+/// one no such rule is for keeps its prefix.
+#[tokio::test]
+async fn an_older_readonly_thread_gains_the_rules_of_its_servers_tools_once() {
+    for (connected_before, ruled) in [(false, true), (true, true), (true, false)] {
+        let case = format!("connected before: {connected_before}, a rule for it: {ruled}");
+        let composer = RoutedRules::new();
+        let (store, gates, _) = warm(&composer, &["read", "web_search"], json!({ "toolMode": "readonly" })).await;
+        let mut ping = mcp_ping().spec().clone();
+        ping.annotations.read_only_hint = Some(true);
+        let ping: Arc<dyn Tool> = Arc::new(McpPing(ping));
+        let servers = Arc::new(Servers::default());
+        if connected_before {
+            servers.0.lock().unwrap().push(ping.clone());
+            host_with_servers(store.clone(), composer.clone(), gates.clone(), pool(), servers.clone()).reconcile(&thread(), true).await.unwrap();
+            assert_eq!(names(&stored(&store), "deferredLateToolCatalog"), ["mcp__demo__ping"], "{case}");
+        }
+        store.0.lock().unwrap()["promptIdentity"]["ruleVariant"] =
+            json!({ "provider": "anthropic-oauth", "model": "claude-opus-5-5", "edit": null, "browser": false, "explore": false });
+        let before = stored(&store);
+        assert_eq!(rules(&before), ["COMMON", "SEARCH"], "{case}");
+        if ruled {
+            composer.write("shared/70-tickets.md", "---\ntools: mcp__demo__ping\n---\nTICKETS");
+        }
+        let resumed = host_with_servers(store.clone(), composer, gates, pool(), servers.clone());
+        let first = resumed.reconcile(&thread(), true).await.unwrap();
+        if !connected_before {
+            servers.0.lock().unwrap().push(ping);
+            resumed.reconcile(&thread(), true).await.unwrap();
+        }
+        let next = resumed.reconcile(&thread(), true).await.unwrap();
+        assert_eq!(names(&next, "deferredLateToolCatalog"), ["mcp__demo__ping"], "{case}");
+        assert_eq!(prefix(&next), prefix(&first), "{case}: composed at most once");
+        if ruled {
+            assert_eq!(rules(&next), ["COMMON", "SEARCH", "TICKETS"], "{case}");
+        } else {
+            assert_eq!(prefix(&next), prefix(&before), "{case}");
+        }
+    }
+}
+
 /// A new thread is composed before its servers connect: a Lead and a delegate read the rules of their tools, and the
 /// delegate, which no gate denies `agent` or `memory`, none of the tools its kind never holds.
 #[tokio::test]

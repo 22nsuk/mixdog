@@ -137,19 +137,26 @@ impl LeadSurfaceHost {
         let left_out = |header: &Header| rule_omissions(header, &[strings(header.get("disallowedTools")), self.out_of_reach(header, &[])].concat());
         // The workflow decides `agent`, and its own notice says so.
         let (agent, live): (Vec<String>, Vec<String>) = left_out(after).into_iter().partition(|name| name.eq_ignore_ascii_case("agent"));
+        // A readonly prompt stored before its variant named what it leaves out has rules for the tools it held then, and which
+        // of the servers' those were is not recorded: they count as left out.
+        let own_only = (variant.get("denied").is_none() && readonly_session(before)).then(|| {
+            let honored = self.honored_allowlist(before);
+            let own = self.sources.pool.iter().map(|tool| tool.spec().name.clone());
+            own.filter(|name| honored.as_ref().is_none_or(|list| list.iter().any(|entry| entry.eq_ignore_ascii_case(name)))).collect::<Vec<_>>()
+        });
         let mut composed_without = variant.get("denied").map_or_else(|| older_denials(variant, before, left_out(before)), |denied| strings(Some(denied)));
         composed_without.retain(|name| !name.eq_ignore_ascii_case("agent"));
-        if sorted_lower_names(&composed_without) == sorted_lower_names(&live) {
+        if own_only.is_none() && sorted_lower_names(&composed_without) == sorted_lower_names(&live) {
             return Ok(());
         }
         let failed = |message| failed("tools", message);
         let (request, _) = self.rebuild_request(thread, after).await.map_err(failed)?;
-        let rules = async |header: &Header, left_out: &[String]| {
-            let request =
-                RebuildRequest { header: header.clone(), denied: [left_out, &agent].concat(), allow: self.honored_allowlist(header), ..request.clone() };
+        let rules = async |header: &Header, left_out: &[String], allow: Option<Vec<String>>| {
+            let request = RebuildRequest { header: header.clone(), denied: [left_out, &agent].concat(), allow, ..request.clone() };
             self.sources.prompt.rules(request).await.map_err(failed)
         };
-        let same = rules(before, &composed_without).await? == rules(after, &live).await?;
+        let composed = rules(before, &composed_without, own_only.or_else(|| self.honored_allowlist(before))).await?;
+        let same = composed == rules(after, &live, self.honored_allowlist(after)).await?;
         let identity = after.get_mut("promptIdentity").and_then(Value::as_object_mut).expect("the variant's identity");
         if same {
             identity["ruleVariant"]["denied"] = json!(live);
