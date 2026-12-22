@@ -179,7 +179,12 @@ function relation(before: Attempt, after: Attempt): Relation {
   }
   if (name === 'edit' || name === 'read') {
     if (a.op !== b.op) return 'differentAction';
-    return name === 'edit' ? compare(editPath(a), editPath(b)) : compare(a.file_path, b.file_path);
+    if (name === 'read') return compare(a.file_path, b.file_path);
+    const source = compare(editPath(a), editPath(b));
+    if (a.op !== 'move') return source;
+    const destination = compare(a.to, b.to);
+    if (source === 'unknownTarget' || destination === 'unknownTarget') return 'unknownTarget';
+    return source === 'sameTarget' ? destination : source;
   }
   if (name === 'shell') {
     if (a.cwd !== b.cwd) return 'differentTarget';

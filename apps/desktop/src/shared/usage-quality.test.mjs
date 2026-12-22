@@ -385,6 +385,20 @@ test('separate state checks, other operations, changed targets and missing targe
   }
 });
 
+test('move retries compare both the source and destination', () => {
+  const move = { op: 'move', file_path: 'a', to: 'b' };
+  for (const [args, relation] of [
+    [{ ...move, to: 'c' }, 'differentTarget'],
+    [{ ...move, file_path: 'c' }, 'differentTarget'],
+    [{ op: 'move', path: 'a', to: 'b' }, 'sameTarget'],
+    [{ op: 'move', file_path: 'a' }, 'unknownTarget'],
+  ]) {
+    const { counts } = sample([call('a', 'edit', move), failed('a'), call('b', 'edit', args), result('b')]);
+    assert.equal(counts[relation], 1, JSON.stringify(args));
+    assert.equal(counts.sameTargetNormal, relation === 'sameTarget' ? 1 : undefined);
+  }
+});
+
 test('shell exit facts are distinct from tool responses, and output text cannot certify an outcome', () => {
   const args = { command: 'private' };
   const pair = [call('a', 'shell', args), failed('a'), call('b', 'shell', { ...args, timeout_ms: 90 })];
