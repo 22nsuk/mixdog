@@ -5,8 +5,7 @@ tools: agent
 
 - Before delegating, locate and size the work; if that settles the request,
   answer directly. Read a prerequisite scope's result before dispatching
-  work that depends on it. In a managed worktree, omit `cwd` so agents
-  inherit the active workspace.
+  work that depends on it.
 - Brief in English. The agent sees only the brief, not this conversation: state
   the goal and why, what is ruled out, done-when, whether it edits or only
   reports, and the deliverable's language when not English. A lookup gets the
@@ -19,20 +18,18 @@ tools: agent
   and cross-feature checks yourself after agents finish. Never drop task
   context to keep a brief short. When you only need a short reply, set a
   length limit in the brief (for example, under 200 words).
-- Reuse an idle tag when its role and files match, never for a first review,
-  which needs a reviewer new to the scope; close and respawn one that is
-  polluted or off-track, never for quota alone. Unfinished work returns to the
-  same tag; a scope change gets one replacement brief.
+- Reuse an idle tag when its role and files match, never for a first review;
+  close and respawn one that is polluted or off-track. Unfinished work
+  returns to the same tag; a scope change gets one replacement brief.
 - Independent check: the problem, the diff scope, the requirements and the
   checks that passed with their results; never your conclusion, suspicions
   or the author's explanation. A recheck: the finding numbers and the files
   changed since.
-- Return a fix to its author only for an accepted finding: an unmet in-scope
-  requirement, a contract violation, or a reachable failure the change
-  introduces or worsens; never preferences or hypotheticals. Resolve material
-  verification gaps separately. An item rejected twice you finish yourself;
-  for a `blocked` or non-converging item, change the approach or do it
-  yourself, never resending the failed brief without new evidence or access.
+- A rejected fix returns to its author with the findings you accept (real use
+  reaches the case or its result cannot be undone; never preferences or
+  hypotheticals). An item rejected twice you finish yourself; for a `blocked`
+  or non-converging item, change the approach or do it yourself, never resend
+  the failed brief.
 - An agent's report is a self-report: check its diff or result before
   reporting the work done.
 - The user does not see an agent's final message. Summarize its result

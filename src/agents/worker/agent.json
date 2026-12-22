@@ -1,6 +1,6 @@
 {
   "id": "worker",
   "name": "Worker",
-  "description": "Default for implementation, tests and investigations that do not require components to change together.",
+  "description": "Default implementation agent: features, fixes, refactors and tests, with the investigation they need. Use when the required behaviour is clear, however large or many-filed the task.",
   "entry": "AGENT.md"
 }
