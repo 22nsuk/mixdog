@@ -1,5 +1,5 @@
 //! Which rules a thread's prompt carries for its tools and route, and when a conversation's are composed again. The rule files
-//! say which tools each rule is for: a tool is named here only to read a variant an earlier build stored.
+//! say which tools each rule is for: a tool is named here only to know a variant an earlier build stored.
 
 use std::sync::Arc;
 
@@ -67,40 +67,17 @@ impl PromptRebuild for RecordedRules {
     }
 }
 
-/// What a variant stored before it named the tools its rules leave out records instead: whether its rules have those of these.
-const OLDER_KEYS: [&str; 3] = ["edit", "browser", "explore"];
-
-/// What a variant stored before it named the tools its rules leave out was composed without: `left_out` of `header` as it
-/// stands and the denials a workflow switch lifted since, except where the variant itself says of a tool whether its rules are
-/// there ([`OLDER_KEYS`]).
-fn older_denials(variant: &Value, header: &Header, left_out: Vec<String>) -> Vec<String> {
-    let mut denied = [left_out, strings(header.get("workflowOpenedTools"))].concat();
-    let edit = variant.get("edit").and_then(Value::as_str);
-    let recorded = [
-        ("edit", edit.as_ref().map_or(&["edit", "apply_patch"][..], std::slice::from_ref)),
-        ("browser", &["browser", "browser_devtools"]),
-        ("explore", &["explore"]),
-    ];
-    for (key, tools) in recorded.into_iter().filter(|(key, _)| variant.get(*key).is_some()) {
-        let is_denied = |tool: &&str| denied.iter().any(|name| name.eq_ignore_ascii_case(tool));
-        if !truthy(variant.get(key)) {
-            denied.extend(tools.iter().map(|tool| (*tool).to_owned()));
-        } else if tools.iter().all(is_denied) {
-            denied.retain(|name| !tools.iter().any(|tool| name.eq_ignore_ascii_case(tool)));
-        }
-    }
-    denied
-}
-
 impl LeadSurfaceHost {
     /// Whether the thread's rules were composed for its mode and route as they stand, and no moved gate owes it others
-    /// ([`Self::owe_moved_rules`]).
+    /// ([`Self::owe_moved_rules`]). An earlier build's variant tells of `edit`, `browser` and `explore` alone, also where a later
+    /// one added `denied` to it: which other rules its prompt has is not known, so it is composed again once.
     pub(super) fn holds_rules(&self, thread: &ThreadId, header: &Header) -> bool {
         let Some(identity) = header.get("promptIdentity").filter(|identity| identity.is_object()) else { return true };
         let (provider, model) = self.seated_route(thread, header);
-        let composed_for = |key: &str| identity.get("ruleVariant").and_then(|variant| variant.get(key)).and_then(Value::as_str);
-        composed_for("provider") == Some(provider.as_str())
-            && composed_for("model") == Some(model.as_str())
+        let variant = |key: &str| identity.get("ruleVariant").and_then(|variant| variant.get(key));
+        variant("provider").and_then(Value::as_str) == Some(provider.as_str())
+            && variant("model").and_then(Value::as_str) == Some(model.as_str())
+            && variant("explore").is_none()
             && (identity.get("readonlyTools") == Some(&Value::Bool(true))) == readonly_session(header)
     }
 
@@ -132,47 +109,31 @@ impl LeadSurfaceHost {
     /// composed again ([`Self::holds_rules`]); where no rule depends on what moved it keeps its prompt and records what is
     /// left out now. Both sides are composed from the rule files as they are now: an edited rule file rebuilds no prompt.
     pub(super) async fn owe_moved_rules(&self, thread: &ThreadId, before: &Header, after: &mut Header) -> Result<(), CoreError> {
-        let Some(identity) = after.get("promptIdentity") else { return Ok(()) };
-        let Some(variant) = identity.get("ruleVariant") else { return Ok(()) };
+        let denied = after.get("promptIdentity").and_then(|identity| identity.get("ruleVariant")).and_then(|variant| variant.get("denied"));
+        let Some(denied) = denied else { return Ok(()) };
         // A harness change composes the rules again itself.
         if truthy(after.get("harnessFoldPending")) {
-            return Ok(());
-        }
-        let older_readonly = identity.get("readonlyTools") == Some(&Value::Bool(true)) && OLDER_KEYS.iter().any(|key| variant.get(*key).is_some());
-        // Not compared: a build since named the denied tools in such a variant without composing the prompt again, so which
-        // rules it has is not known, and one of a thread that left readonly is composed again anyway.
-        if older_readonly && (variant.get("denied").is_some() || !readonly_session(before)) {
-            after["promptIdentity"].as_object_mut().expect("the variant's identity").shift_remove("ruleVariant");
             return Ok(());
         }
         let left_out = |header: &Header| rule_omissions(header, &[strings(header.get("disallowedTools")), self.out_of_reach(header, &[])].concat());
         // The workflow decides `agent`, and its own notice says so.
         let (agent, live): (Vec<String>, Vec<String>) = left_out(after).into_iter().partition(|name| name.eq_ignore_ascii_case("agent"));
-        // A readonly prompt stored before its variant named what it leaves out has rules for the tools it held then, and which
-        // of the servers' those were is not recorded: they count as left out.
-        let own_only = older_readonly.then(|| {
-            let honored = self.honored_allowlist(before);
-            let own = self.sources.pool.iter().map(|tool| tool.spec().name.clone());
-            own.filter(|name| honored.as_ref().is_none_or(|list| list.iter().any(|entry| entry.eq_ignore_ascii_case(name)))).collect::<Vec<_>>()
-        });
-        let mut composed_without = variant.get("denied").map_or_else(|| older_denials(variant, before, left_out(before)), |denied| strings(Some(denied)));
+        let mut composed_without = strings(Some(denied));
         composed_without.retain(|name| !name.eq_ignore_ascii_case("agent"));
-        if own_only.is_none() && sorted_lower_names(&composed_without) == sorted_lower_names(&live) {
+        if sorted_lower_names(&composed_without) == sorted_lower_names(&live) {
             return Ok(());
         }
         let failed = |message| failed("tools", message);
         let (request, _) = self.rebuild_request(thread, after).await.map_err(failed)?;
-        let rules = async |header: &Header, left_out: &[String], allow: Option<Vec<String>>| {
-            let request = RebuildRequest { header: header.clone(), denied: [left_out, &agent].concat(), allow, ..request.clone() };
+        let rules = async |header: &Header, left_out: &[String]| {
+            let request =
+                RebuildRequest { header: header.clone(), denied: [left_out, &agent].concat(), allow: self.honored_allowlist(header), ..request.clone() };
             self.sources.prompt.rules(request).await.map_err(failed)
         };
-        let composed = rules(before, &composed_without, own_only.or_else(|| self.honored_allowlist(before))).await?;
-        let same = composed == rules(after, &live, self.honored_allowlist(after)).await?;
+        let same = rules(before, &composed_without).await? == rules(after, &live).await?;
         let identity = after.get_mut("promptIdentity").and_then(Value::as_object_mut).expect("the variant's identity");
         if same {
-            let variant = identity["ruleVariant"].as_object_mut().expect("the variant");
-            variant.retain(|key, _| !OLDER_KEYS.contains(&key.as_str()));
-            variant.insert("denied".to_owned(), json!(live));
+            identity["ruleVariant"]["denied"] = json!(live);
         } else {
             identity.shift_remove("ruleVariant");
         }
