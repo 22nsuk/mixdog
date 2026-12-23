@@ -1,0 +1,13 @@
+{
+  "id": "senior-worker-2",
+  "name": "Senior Worker",
+  "description": "Implement changes requiring a material design choice within the existing architecture. Resolve trade-offs and verify affected callers.",
+  "entry": "AGENT.md",
+  "avatar": {
+    "kind": "mascot",
+    "species": "labrador",
+    "accessory": "none",
+    "expression": "calm",
+    "color": "#e6e6e6"
+  }
+}

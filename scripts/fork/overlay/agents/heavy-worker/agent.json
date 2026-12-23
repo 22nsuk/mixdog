@@ -1,0 +1,6 @@
+{
+  "id": "heavy-worker",
+  "name": "Heavy Worker",
+  "description": "Implement changes involving interacting invariants, concurrency, lifetimes, conflicting compatibility needs or cross-cutting architecture. Diagnose and fix causes ordinary debugging could not isolate.",
+  "entry": "AGENT.md"
+}

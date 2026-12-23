@@ -1,0 +1,7 @@
+{
+  "id": "reviewer",
+  "name": "Reviewer",
+  "description": "Analyze a named code scope or independently review an integrated change for missed requirements, reachable regressions and material verification gaps.",
+  "entry": "AGENT.md",
+  "noFileEdits": true
+}

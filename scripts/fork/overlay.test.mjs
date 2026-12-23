@@ -1,0 +1,145 @@
+// @test-input ../../src/rules/
+// @test-input ../../src/agents/
+// @test-input ../../src/orchestration/
+// @test-input ../../src/workflows/
+// @test-input ../../src/defaults/skills/
+// @test-input ./overlay/
+// @test-input ./overlay-base.json
+import assert from 'node:assert/strict';
+import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
+import test from 'node:test';
+
+import { tempDirFor } from '../lib/scoped-temp.mjs';
+import { accept, apply, DEFAULT_PATHS, drift, main, otherRules, plan, RECORD } from './overlay.mjs';
+
+const put = (root, files) => {
+  for (const [path, content] of Object.entries(files)) {
+    mkdirSync(dirname(join(root, path)), { recursive: true });
+    writeFileSync(join(root, path), content);
+  }
+};
+const read = (...path) => readFileSync(join(...path), 'utf8');
+const states = (units) => Object.fromEntries(units.map(({ unit, state }) => [unit, state]));
+
+function rig(t) {
+  const root = tempDirFor(t, 'fork-overlay');
+  const paths = { overlay: join(root, 'overlay'), base: join(root, 'base.json'), shipped: join(root, 'src') };
+  put(paths.shipped, {
+    'rules/lead/LEAD.md': 'upstream lead',
+    'defaults/skills/suite/SKILL.md': 'upstream skill',
+    'defaults/skills/suite/references/more.md': 'upstream reference',
+    'defaults/skills/suite/scripts/x.test.mjs': 'a test',
+  });
+  put(paths.overlay, {
+    'rules/lead/LEAD.md': 'my lead',
+    'agents/mine/AGENT.md': 'my agent',
+    'agents/mine/agent.json': '{}',
+    'skills/suite/SKILL.md': 'my skill',
+  });
+  accept(paths);
+  const data = join(root, 'data');
+  mkdirSync(data);
+  return { paths, data };
+}
+
+test('every shipped file under the overlay is the one the overlay was last compared with', () => {
+  assert.deepEqual(
+    drift(),
+    [],
+    'compare these with scripts/fork/overlay, then run `node scripts/fork/overlay.mjs accept`'
+  );
+});
+
+test('a shared rule of the overlay is its text alone: the app takes the condition from the shipped file', () => {
+  const dir = join(DEFAULT_PATHS.overlay, 'rules/shared');
+  for (const name of readdirSync(dir)) assert.doesNotMatch(read(dir, name), /^---/, name);
+});
+
+test('an upstream change, removal or addition under the overlay is reported until it is accepted', (t) => {
+  const { paths } = rig(t);
+  assert.deepEqual(drift(paths), []);
+  put(paths.shipped, { 'rules/lead/LEAD.md': 'upstream lead 2', 'agents/mine/AGENT.md': 'upstream has one too' });
+  assert.deepEqual(
+    drift(paths).map(({ path, why }) => `${path} ${why}`),
+    ['agents/mine/AGENT.md was added upstream', 'rules/lead/LEAD.md changed upstream']
+  );
+  accept(paths);
+  assert.deepEqual(drift(paths), []);
+  put(paths.shipped, { 'rules/lead/LEAD.md': 'my lead' });
+  accept(paths);
+  assert.deepEqual(drift(paths), [{ path: 'rules/lead/LEAD.md', why: 'equals the shipped file' }]);
+});
+
+test('install writes the overlay, completes a changed skill from the shipped one, and follows later changes', (t) => {
+  const { paths, data } = rig(t);
+  apply(data, { paths });
+  assert.equal(read(data, 'rules/lead/LEAD.md'), 'my lead');
+  assert.equal(read(data, 'skills/suite/SKILL.md'), 'my skill');
+  assert.equal(read(data, 'skills/suite/references/more.md'), 'upstream reference');
+  assert.equal(existsSync(join(data, 'skills/suite/scripts/x.test.mjs')), false);
+  assert.deepEqual(new Set(plan(data, paths).map(({ state }) => state)), new Set(['same']));
+
+  put(paths.shipped, { 'defaults/skills/suite/references/more.md': 'upstream reference 2' });
+  put(paths.overlay, { 'rules/lead/LEAD.md': 'my lead 2' });
+  assert.deepEqual(states(plan(data, paths)), {
+    'agents/mine': 'same',
+    'rules/lead/LEAD.md': 'write',
+    'skills/suite': 'write',
+  });
+  apply(data, { paths });
+  assert.equal(read(data, 'rules/lead/LEAD.md'), 'my lead 2');
+  assert.equal(read(data, 'skills/suite/references/more.md'), 'upstream reference 2');
+});
+
+test('a folder with an edited file is left whole; --replace backs it up first', (t) => {
+  const { paths, data } = rig(t);
+  put(data, { 'agents/mine/AGENT.md': 'edited in the app' });
+  assert.equal(main(['install', '--data-dir', data], { log() {}, paths }), 1);
+  assert.equal(read(data, 'agents/mine/AGENT.md'), 'edited in the app');
+  assert.equal(existsSync(join(data, 'agents/mine/agent.json')), false);
+  assert.equal(read(data, 'rules/lead/LEAD.md'), 'my lead');
+
+  const { backup } = apply(data, { paths, replace: true });
+  assert.equal(read(data, 'agents/mine/AGENT.md'), 'my agent');
+  assert.equal(read(backup, 'agents/mine/AGENT.md'), 'edited in the app');
+});
+
+test('an agent archived in the app is not brought back', (t) => {
+  const { paths, data } = rig(t);
+  put(data, { 'agents/mine/.deleted': '' });
+  apply(data, { paths });
+  assert.deepEqual(readdirSync(join(data, 'agents/mine')), ['.deleted']);
+});
+
+test('uninstall takes out what install wrote and keeps edits and other files', (t) => {
+  const { paths, data } = rig(t);
+  put(data, { 'rules/shared/05-old.md': 'an old copy', 'rules/shared/user-mine.md': 'a rule of the user' });
+  apply(data, { paths });
+  put(data, { 'rules/lead/LEAD.md': 'edited later' });
+  assert.deepEqual(otherRules(data, paths), ['rules/shared/05-old.md']);
+
+  main(['uninstall', '--data-dir', data], { log() {}, paths });
+  assert.equal(existsSync(join(data, 'agents')), false);
+  assert.equal(existsSync(join(data, 'skills')), false);
+  assert.equal(read(data, 'rules/lead/LEAD.md'), 'edited later');
+  assert.equal(read(data, 'rules/shared/05-old.md'), 'an old copy');
+  assert.deepEqual(Object.keys(JSON.parse(read(data, RECORD))), ['rules/lead/LEAD.md']);
+});
+
+test('a file dropped from the overlay is removed by the next install', (t) => {
+  const { paths, data } = rig(t);
+  apply(data, { paths });
+  const files = new Map([['rules/lead/LEAD.md', 'my lead']]);
+  assert.equal(states(plan(data, paths, files))['agents/mine'], 'remove');
+  apply(data, { paths, files });
+  assert.equal(existsSync(join(data, 'agents')), false);
+  assert.equal(read(data, 'rules/lead/LEAD.md'), 'my lead');
+});
+
+test('a missing data directory is an error, not a new one', (t) => {
+  const { paths, data } = rig(t);
+  const absent = join(data, 'typo');
+  assert.equal(main(['install', '--data-dir', absent], { log() {}, paths }), 1);
+  assert.equal(existsSync(absent), false);
+});

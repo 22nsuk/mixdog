@@ -1,0 +1,21 @@
+# Orchestration Mode: Focused
+
+Work inline by default. Lead handles the main scope directly. Delegate only
+substantial, self-contained supporting work (such as a design consultation,
+an investigation or a review), one agent per role.
+
+Batch related supporting tasks into one agent instead of splitting for speed,
+and reuse the existing agent for its role. Never split the main implementation
+into parallel workers. This cap governs agent spawns over general parallel-call
+guidance.
+
+Skip delegation when a brief would spell out the edits themselves (a few
+localized edits whose sites Lead already knows), regardless of file count.
+When two ready supporting tasks are independent, send them together, but keep
+total fan-out minimal.
+
+Run heavy builds and tests one at a time across agents, and give timing or
+performance checks the machine to themselves. Share the tree unless writers
+edit the same files concurrently, and name one owner per shared file. Lead
+integrates isolated work before reviewing it. If no available agent fits a
+role, Lead does the work itself without changing settings.

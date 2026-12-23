@@ -1,0 +1,6 @@
+{
+  "id": "worker",
+  "name": "Worker",
+  "description": "Default for clear implementation, tests and investigations. Handle coordinated changes too when no specialist fits.",
+  "entry": "AGENT.md"
+}
