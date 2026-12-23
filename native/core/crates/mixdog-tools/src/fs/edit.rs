@@ -352,21 +352,23 @@ fn op_arg(args: &JsonValue) -> Result<Option<Op>, ToolError> {
     Ok(Some(op))
 }
 
+/// The original bytes needed to commit a replacement against the observed file.
+#[allow(clippy::result_large_err, reason = "preserve the canonical ToolError/FsError payload and exact filesystem-tool error contract without API boxing")]
+async fn original_bytes(ctx: &ToolContext, abs: &AbsPath, full: &str) -> Result<Vec<u8>, ToolError> {
+    match guarded(ctx, "edit", ctx.files.read(ctx.io.interactive, abs.clone(), ReadRange::default())).await? {
+        Ok(b) => Ok(b.bytes),
+        Err(e) if e.kind == FsErrorKind::NotFound => Err(missing_file(full)),
+        Err(e) if e.kind == FsErrorKind::IsADirectory => Err(unreadable(full, "EISDIR: illegal operation on a directory, read")),
+        // Node `readEditTarget`: the failed read's own message (a file held open without sharing is EBUSY;
+        // a denied read is EPERM on Windows, as libuv names ERROR_ACCESS_DENIED, and EACCES elsewhere).
+        Err(e) => Err(unreadable(full, &read_message(&e, abs.as_path()))),
+    }
+}
+
 /// The whole of an existing file and its text, refused as `edit` refuses it.
 #[allow(clippy::result_large_err, reason = "preserve the canonical ToolError/FsError payload and exact filesystem-tool error contract without API boxing")]
 async fn read_text(ctx: &ToolContext, abs: &AbsPath, full: &str) -> Result<(Vec<u8>, String, Codec), ToolError> {
-    let bytes = match guarded(ctx, "edit", ctx.files.read(ctx.io.interactive, abs.clone(), ReadRange::default())).await? {
-        Ok(b) => b.bytes,
-        Err(e) if e.kind == FsErrorKind::NotFound => {
-            return Err(missing_file(full));
-        }
-        Err(e) if e.kind == FsErrorKind::IsADirectory => {
-            return Err(unreadable(full, "EISDIR: illegal operation on a directory, read"));
-        }
-        // Node `readEditTarget`: the failed read's own message (a file held open without sharing is EBUSY;
-        // a denied read is EPERM on Windows, as libuv names ERROR_ACCESS_DENIED, and EACCES elsewhere).
-        Err(e) => return Err(unreadable(full, &read_message(&e, abs.as_path()))),
-    };
+    let bytes = original_bytes(ctx, abs, full).await?;
     let (content, codec) = decode_text(&bytes).map_err(|reason| {
         fail(
             ToolErrorCode::NotText { reason },
@@ -750,7 +752,9 @@ impl WriteTool {
         given.sort_unstable();
         let mut write = serde_json::json!({ "path": edit_path(args)?, "contents": arg_str(args, "new_string")? });
         match given.as_slice() {
-            ["file_path", "new_string", "op"] | ["new_string", "op", "path"] if arg_str(args, "op") == Some("overwrite") => {}
+            ["file_path", "new_string", "op"] | ["new_string", "op", "path"] if arg_str(args, "op") == Some("overwrite") => {
+                write["overwrite_only"] = JsonValue::Bool(true);
+            }
             ["file_path", "new_string"] | ["new_string", "path"] | ["file_path", "new_string", "old_string"] | ["new_string", "old_string", "path"]
                 if string_args(args).ok()?.0.is_empty() =>
             {
@@ -781,6 +785,17 @@ impl Tool for WriteTool {
         let abs = resolve_write_target(ctx, raw).await?;
         let full = abs.as_path().display().to_string();
         let _locked = lock_edit_target(ctx, &abs).await?;
+        if args["overwrite_only"] == true {
+            if args["create_only"] == true {
+                return Err(invalid("overwrite_only", "conflict", "Error: write cannot both create and overwrite the same file"));
+            }
+            // Use edit's checked commit, but preserve the exact bytes write was asked to save.
+            let stat = existing_file(ctx, &abs, &full).await?;
+            let pre = self.state.as_ref().and_then(|_| FileVersion::of(&stat));
+            let bytes = original_bytes(ctx, &abs, &full).await?;
+            let output = text_output(format!("Updated {full} ({} lines) ({} bytes)", contents.lines().count(), contents.len()));
+            return commit_replacement(ctx, self.state.as_deref(), &abs, &full, Observed { stat, bytes, pre }, contents.as_bytes().to_vec(), output).await;
+        }
         let stat = ctx.files.stat(ctx.io.interactive, abs.clone()).await.ok();
         // Node tests existence (existsSync), not readability: a target that cannot be read is still "Updated".
         let existed = stat.is_some();

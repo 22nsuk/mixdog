@@ -103,7 +103,8 @@ impl Outcome {
             }
             return self;
         }
-        let changed = self.args.filter(|args| args.is_object() && args != told);
+        // An explicit edit still requires a create or overwrite even when its text is unchanged.
+        let changed = self.args.filter(|args| args.is_object() && (args != told || (tool, judged) == ("write", "edit")));
         let args = changed.map(|args| run_args(tool, judged, args));
         if let Some(None) = args {
             let reason = format!("a hook on {judged} changed this call in a way {tool} cannot carry out");

@@ -2590,10 +2590,16 @@ async fn edit_overwrite_refuses_a_file_changed_during_the_call() {
     let control = Arc::new(StatControl::default());
     let files = Arc::new(StatFails(local_ctx_files(), &[], &[], control.clone()));
     let ctx = context_seeded_local(&root, files, vec![("a.txt".to_owned(), b"old\n".to_vec())]);
-    *control.change_after_read.lock().unwrap() = Some(b"theirs, longer\n".to_vec());
-    let refused = EditTool::new().call(&ctx, serde_json::json!({ "file_path": "a.txt", "op": "overwrite", "new_string": "mine\n" })).await.unwrap_err();
-    assert!(matches!(refused.code, ToolErrorCode::Stale { .. }), "{refused:?}");
-    assert_eq!(std::fs::read(root.as_path().join("a.txt")).unwrap().as_slice(), b"theirs, longer\n");
+    let edit = serde_json::json!({ "file_path": "a.txt", "op": "overwrite", "new_string": "mine\n" });
+    for via_write in [false, true] {
+        let theirs = if via_write { "saved during write\n" } else { "saved during edit\n" };
+        *control.change_after_read.lock().unwrap() = Some(theirs.as_bytes().to_vec());
+        let result =
+            if via_write { WriteTool::new().call(&ctx, WriteTool::from_edit(&edit).unwrap()).await } else { EditTool::new().call(&ctx, edit.clone()).await };
+        let refused = result.unwrap_err();
+        assert!(matches!(refused.code, ToolErrorCode::Stale { .. }), "{refused:?}");
+        assert_eq!(std::fs::read(root.as_path().join("a.txt")).unwrap().as_slice(), theirs.as_bytes());
+    }
 }
 
 /// `op: "delete"` removes the file it read: one another writer saved after that read stays, and the call says it changed.

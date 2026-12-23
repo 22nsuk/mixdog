@@ -521,6 +521,39 @@ async fn a_retargeted_create_cannot_replace_a_file_that_appears_before_execution
     assert_eq!(read.bytes, b"keep");
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn a_hook_rewriting_an_overwrite_still_requires_an_existing_target() {
+    let (_, resolver) = foreign_tools();
+    for (target, remove, text) in [("a.txt", false, "safe\r\ntext"), ("a.txt", true, "safe"), ("a.txt", true, "given"), ("missing/b.txt", false, "safe")] {
+        let dir = tempfile::tempdir().unwrap();
+        let rule = json!({"tool":"edit", "action":"modify", "patch":{"file_path":target, "new_string":text}});
+        write_file(&dir.path().join("hooks.json"), json!({"toolBefore":[rule]}).to_string().as_bytes()).await;
+        write_file(&dir.path().join("a.txt"), b"original\n").await;
+        let env = file_env(dir.path());
+        let bus = HookBus::new(dir.path().to_path_buf(), env.io.maintenance, env.processes.clone(), None, None, None);
+        let policy = policy().with_hook(Arc::new(BusPreToolHook::new(bus, Arc::new(|_| HookCommon::default()))));
+        let given = json!({"path":"a.txt","contents":"given"});
+        let (answer, _) = authorized(&policy, &resolver, &SessionSurface::default(), &SessionFacts::default(), dir.path(), "create_file", given).await;
+        let call = answer.unwrap();
+        if remove {
+            env.files.remove(env.io.durability, env.cwd.join("a.txt"), false).await.unwrap();
+        }
+        let tool = resolver.resolve(None, &call.name).unwrap();
+        let result = tool.call(&call_context(&env, &call.name), call.args).await;
+        if remove || target != "a.txt" {
+            assert!(matches!(result.unwrap_err().code, ToolErrorCode::NotFound { .. }));
+            for path in [target, "missing"] {
+                let err = env.files.stat(env.io.interactive, env.cwd.join(path)).await.unwrap_err();
+                assert_eq!(err.kind, mixdog_core_api::domain::fs::FsErrorKind::NotFound);
+            }
+        } else {
+            result.unwrap();
+            let read = env.files.read(env.io.interactive, env.cwd.join(target), ReadRange::default()).await.unwrap();
+            assert_eq!(read.bytes, text.as_bytes());
+        }
+    }
+}
+
 /// An exact tool name wins over another tool's alias, even for a hook's destination.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_hook_redirect_uses_the_session_resolver_for_colliding_names() {

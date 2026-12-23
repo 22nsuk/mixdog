@@ -238,7 +238,7 @@ pub fn decision_from_rule(rule: &Value, subject: &Subject<'_>) -> RuleDecision {
                 .map(str::to_owned);
             RuleDecision {
                 action: "modify",
-                args: args.or_else(|| name.is_none().then(|| subject.args.clone())),
+                args,
                 name,
                 reason: Some(reason_of(rule).unwrap_or_else(|| format!("modified by hook rule for {}", subject.name))),
             }
