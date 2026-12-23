@@ -280,9 +280,9 @@ mod tests {
             let (_root, dir) = skill("sample", &[("SKILL.md", &text)]);
             validate_skill_directory(&Unlaned, Some(&dir))
         };
-        let within = validate(&"B".repeat(100));
+        let within = validate(&"B".repeat(160));
         assert!(within.ok && within.warnings.is_empty());
-        let over = validate(&"B".repeat(101));
+        let over = validate(&"B".repeat(161));
         assert!(over.ok);
         assert_eq!(over.warnings.len(), 1);
         let missing = validate("''");

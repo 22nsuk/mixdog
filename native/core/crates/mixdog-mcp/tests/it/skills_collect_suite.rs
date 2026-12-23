@@ -32,6 +32,21 @@ async fn collected(data: PathBuf, roots: Vec<SkillRoot>) -> Vec<mixdog_mcp::skil
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn skill_selection_preserves_160_utf16_units_and_clips_longer_text() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("skills");
+    let exact = format!("{}🎮", "가".repeat(158));
+    let prefix = "나".repeat(156);
+    write(&root, "fallback/SKILL.md", &document("fallback", &exact, ""));
+    write(&root, "specific/SKILL.md", &document("specific", "UI", &format!("when_to_use: {exact}\n")));
+    write(&root, "long/SKILL.md", &document("long", &format!("{prefix}🎮abc"), ""));
+    let skills = collected(dir.path().to_path_buf(), vec![SkillRoot { dir: root, source: SkillSource::Global, plugin: None }]).await;
+    let manifest = build_manifest(&skills.iter().collect::<Vec<_>>());
+    let entries: Vec<_> = manifest.lines().filter(|line| line.starts_with("- ")).collect();
+    assert_eq!(entries, [format!("- fallback: {exact}"), format!("- long: {prefix}..."), format!("- specific: {exact}")]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn the_model_sees_the_standard_description_unless_a_trigger_overrides_it() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().join("skills");

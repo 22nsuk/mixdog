@@ -25,10 +25,10 @@ test('UI summaries and model triggers have independent budgets', () => {
     return validateSkillDirectory(dir);
   };
   try {
-    const withinBudget = validate('B'.repeat(100));
+    const withinBudget = validate('B'.repeat(160));
     assert.equal(withinBudget.ok, true);
     assert.deepEqual(withinBudget.warnings, []);
-    const overBudget = validate('B'.repeat(101));
+    const overBudget = validate('B'.repeat(161));
     assert.equal(overBudget.ok, true);
     assert.equal(overBudget.warnings.length, 1);
     const missingTrigger = validate('');

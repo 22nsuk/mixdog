@@ -9,6 +9,7 @@ use std::collections::HashSet;
 use std::path::Path;
 use std::path::PathBuf;
 
+use mixdog_js::cut_utf16;
 use mixdog_js::is_js_space;
 use mixdog_js::js_trim;
 use mixdog_js::js_words;
@@ -25,8 +26,8 @@ use crate::skill_deps::read_skill_tool_dependencies;
 pub const NAME_MAX: usize = 64;
 pub const DESCRIPTION_MAX: usize = 1024;
 pub const WHEN_TO_USE_MAX: usize = 1024;
-/// A skill's selection text is cut at this many characters in the model's listing.
-pub const TRIGGER_LISTING_MAX: usize = 100;
+/// UTF-16 units per skill trigger in the model's listing, including the ellipsis.
+pub const TRIGGER_LISTING_MAX: usize = 160;
 /// The feature name of the bundled script runtime.
 pub const FEATURE_JS_RUNTIME: &str = "jsRuntime";
 
@@ -501,12 +502,21 @@ impl SkillGate {
 
 /// One line of prompt text: whitespace folded, cut at a word boundary with `...`.
 pub fn compact_manifest_text(value: &str, max: usize) -> String {
-    let text = js_words(value).collect::<Vec<_>>().join(" ");
     let limit = max.max(1);
+    compact_line(value, limit, |text| slice_utf16(text, (limit - 1).max(1)))
+}
+
+fn skill_trigger(value: &str) -> String {
+    // Reserve the full ellipsis and keep the last scalar intact. Deferred tools use JS slicing.
+    compact_line(value, TRIGGER_LISTING_MAX, |text| cut_utf16(text, TRIGGER_LISTING_MAX - "...".len()).head.to_owned())
+}
+
+fn compact_line(value: &str, limit: usize, shorten: impl FnOnce(&str) -> String) -> String {
+    let text = js_words(value).collect::<Vec<_>>().join(" ");
     if utf16_len(&text) <= limit {
         return text;
     }
-    let head = slice_utf16(&text, (limit - 1).max(1));
+    let head = shorten(&text);
     let cut = match head.rfind(' ') {
         Some(at) if utf16_len(&head[..at]) >= limit * 6 / 10 => &head[..at],
         _ => head.as_str(),
@@ -540,7 +550,7 @@ pub fn build_manifest(skills: &[&Skill]) -> String {
     ];
     for skill in list {
         let selection = if skill.when_to_use.is_empty() { &skill.description } else { &skill.when_to_use };
-        let trigger = compact_manifest_text(selection, TRIGGER_LISTING_MAX);
+        let trigger = skill_trigger(selection);
         let name = js_trim(&skill.name);
         let head = if trigger.is_empty() { format!("- {name}") } else { format!("- {name}: {trigger}") };
         lines.push(format!("{head}{}", suffix(skill)));

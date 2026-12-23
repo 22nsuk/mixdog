@@ -1,7 +1,7 @@
 import { parseDocument } from 'yaml';
 
-// The model's skill listing cuts each trigger at MAX characters.
-export const SKILL_TRIGGER_LISTING_MAX = 100;
+// UTF-16 units per skill trigger, matching mixdog_mcp::skills::TRIGGER_LISTING_MAX.
+export const SKILL_TRIGGER_LISTING_MAX = 160;
 
 const SKILL_FRONTMATTER_RE = /^(?:\uFEFF)?---[ \t]*\r?\n([\s\S]*?)\r?\n---[ \t]*(?:\r?\n|$)/;
 
