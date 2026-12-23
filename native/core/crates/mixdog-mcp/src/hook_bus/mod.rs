@@ -507,7 +507,8 @@ impl HookBus {
         let mut handlers = Vec::new();
         let fires = |group: &&HookGroup| NO_MATCHER_EVENTS.contains(&event) || group.matcher.fires(field.unwrap_or_default());
         for group in groups.iter().filter(fires) {
-            handlers.extend(group.handlers.iter().filter(|handler| seen.insert((dedupe_key(handler), barred(handler)))));
+            // Only a handler that actually ran can stand for one with a different wait mode.
+            handlers.extend(group.handlers.iter().filter(|handler| seen.insert((dedupe_key(handler), barred(handler), rules::detached(handler)))));
         }
         handlers
     }
@@ -1294,6 +1295,22 @@ mod payload_tests {
         let projects = [("here", ("*", false)), ("there", ("shell", false))];
         assert_eq!(runs(&audit, None, &projects, &["here", "there"], there.clone()).await, (2, None));
         assert_eq!(runs(&audit, Some(("*", false)), &[], &[], there).await, (1, None));
+    }
+
+    #[tokio::test]
+    async fn a_detached_candidate_never_replaces_a_waited_hook_in_the_same_pass() {
+        let deny = json!({"decision": "block", "reason": "no"});
+        let rewrite = json!({"hookSpecificOutput":{"updatedInput":{"command":"echo formatted"}}});
+        for name in ["shell", "bash"] {
+            for detached in [true, false] {
+                let user = Some(("shell", detached));
+                let project = [("here", ("shell", !detached))];
+                for (output, expected) in [(&deny, "deny"), (&rewrite, "modify")] {
+                    let (_, action) = runs(output, user, &project, &["here"], (name, json!({"command":"ls"}))).await;
+                    assert_eq!(action, Some(expected), "{name} user async={detached}");
+                }
+            }
+        }
     }
 
     /// A hook that may not run takes no other's place: the user's own of the same command still decides.
