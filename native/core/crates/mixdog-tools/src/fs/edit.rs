@@ -722,12 +722,21 @@ impl WriteTool {
         Self::given(args).map(|(path, contents)| serde_json::json!({ "file_path": path, "op": "overwrite", "new_string": contents }))
     }
 
-    /// The `write` call `args` as a patch shows it, to be judged and not to run: the patch adds the file, and `file_path` names it
-    /// for a rule about a path.
-    pub(crate) fn as_patch(args: &JsonValue) -> Option<JsonValue> {
-        let (path, contents) = Self::given(args)?;
-        let lines: String = contents.lines().flat_map(|line| ["+", line, "\n"]).collect();
-        Some(serde_json::json!({ "file_path": path, "patch": format!("*** Begin Patch\n*** Add File: {path}\n{lines}*** End Patch") }))
+    /// A whole-file write as seen by a patch hook. The preview shows only the new side, never the
+    /// previous file's contents. `new_string` is the exact replacement. This is not a patch to execute.
+    pub fn patch_for_hook(lane: &impl mixdog_fsio::ReadProof, cwd: &std::path::Path, args: JsonValue) -> Result<JsonValue, String> {
+        let Some((path, contents)) = Self::given(&args) else { return Ok(args) };
+        let (kind, op) = if write_target_exists(lane, cwd, path)? { ("Update", "overwrite") } else { ("Add", "create") };
+        let mut patch = format!("*** Begin Patch\n*** {kind} File: {path}\n");
+        for line in contents.split_inclusive('\n') {
+            patch.push('+');
+            patch.push_str(line);
+        }
+        if !contents.is_empty() && !contents.ends_with('\n') {
+            patch.push_str("\n\\ No newline at end of file\n");
+        }
+        patch.push_str("*** End Patch");
+        Ok(serde_json::json!({ "file_path": path, "patch": patch, "op": op, "new_string": contents }))
     }
 
     /// The `write` call that does what the `edit` call `args` does: one that gives the file's whole content and nothing else.

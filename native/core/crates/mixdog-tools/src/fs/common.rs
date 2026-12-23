@@ -283,12 +283,9 @@ fn guard_real_target(roots: &[String], full: &Path) -> Option<String> {
     })
 }
 
-/// The one entry of every file tool's path: `raw`, resolved against `base` (the root the call runs in), is judged before
-/// the OS sees it. The spelling given and its resolution are judged as strings against the root, every link on the way
-/// is read with `lstat` (nothing is opened or stat'ed through one), and a write target then proves reachable and meets
-/// Node's `guardRealTarget`. `Ok(Err(text))` is the refusal.
-#[allow(clippy::result_large_err, reason = "preserve the canonical ToolError/FsError payload and exact filesystem-tool error contract without API boxing")]
-pub(crate) async fn admit(ctx: &ToolContext, base: &AbsPath, raw: &str, access: Access) -> Result<Result<AbsPath, String>, ToolError> {
+/// Check the spelling both before and after resolving it, before any filesystem probe.
+#[allow(clippy::result_large_err, reason = "preserve the file tools' structured errors")]
+fn checked_path(base: &AbsPath, raw: &str, access: Access) -> Result<Result<AbsPath, String>, ToolError> {
     let roots = super::path_admit::roots_of(base.as_path());
     let spelled = if access == Access::Write { super::normalize_input_path(raw) } else { raw.to_owned() };
     if let Some(text) = super::path_admit::string_refusal(&roots, &spelled, access) {
@@ -298,6 +295,30 @@ pub(crate) async fn admit(ctx: &ToolContext, base: &AbsPath, raw: &str, access: 
     if let Some(text) = super::path_admit::string_refusal(&roots, &abs.as_path().to_string_lossy(), access) {
         return Ok(Err(text));
     }
+    Ok(Ok(abs))
+}
+
+/// Metadata only. Execution still admits and locks the target afresh.
+pub(super) fn write_target_exists(lane: &impl mixdog_fsio::ReadProof, cwd: &Path, raw: &str) -> Result<bool, String> {
+    let base = AbsPath::new(std::path::absolute(cwd).map_err(|e| e.to_string())?).ok_or("invalid write directory")?;
+    let abs = checked_path(&base, raw, Access::Write).map_err(|err| err.message_for_model)??;
+    let roots = super::path_admit::lane_roots(base.as_path());
+    if let Some(reason) = symlink_target_refusal(&roots, abs.as_path(), raw).or_else(|| guard_real_target(&roots, abs.as_path())) {
+        return Err(reason);
+    }
+    mixdog_fsio::exists(lane, abs.as_path()).map_err(|error| format!("cannot check write target {raw}: {error}"))
+}
+
+/// The one entry of every file tool's path: `raw`, resolved against `base` (the root the call runs in), is judged before
+/// the OS sees it. The spelling given and its resolution are judged as strings against the root, every link on the way
+/// is read with `lstat` (nothing is opened or stat'ed through one), and a write target then proves reachable and meets
+/// Node's `guardRealTarget`. `Ok(Err(text))` is the refusal.
+#[allow(clippy::result_large_err, reason = "preserve the canonical ToolError/FsError payload and exact filesystem-tool error contract without API boxing")]
+pub(crate) async fn admit(ctx: &ToolContext, base: &AbsPath, raw: &str, access: Access) -> Result<Result<AbsPath, String>, ToolError> {
+    let abs = match checked_path(base, raw, access)? {
+        Ok(abs) => abs,
+        Err(reason) => return Ok(Err(reason)),
+    };
     let (full, root, shown) = (abs.as_path().to_path_buf(), base.as_path().to_path_buf(), raw.to_owned());
     let linked = on_interactive(ctx, move || symlink_target_refusal(&super::path_admit::lane_roots(&root), &full, &shown)).await?;
     if let Some(text) = linked {

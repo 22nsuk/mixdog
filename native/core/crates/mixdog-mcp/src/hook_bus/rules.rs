@@ -171,11 +171,12 @@ pub fn names_tool(rule: &Value, name: &str) -> bool {
     tool_pattern(rule).is_some_and(|pattern| pattern.as_array().map_or_else(|| is(pattern), |list| list.iter().any(is)))
 }
 
+pub(super) fn targets_tool(rule: &Value, name: &str) -> bool {
+    rule.is_object() && rule.get("enabled") != Some(&Value::Bool(false)) && matches_list(tool_pattern(rule), name)
+}
+
 pub fn rule_matches(rule: &Value, subject: &Subject<'_>) -> bool {
-    if !rule.is_object() || rule.get("enabled") == Some(&Value::Bool(false)) {
-        return false;
-    }
-    if !matches_list(tool_pattern(rule), subject.name) {
+    if !targets_tool(rule, subject.name) {
         return false;
     }
     if let Some(cwd) = rule.get("cwd").filter(|c| !c.is_null() && c.as_str() != Some(""))

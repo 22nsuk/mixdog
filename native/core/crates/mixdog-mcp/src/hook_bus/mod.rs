@@ -880,12 +880,15 @@ impl HookBus {
         Some(Outcome { action, name: agg.updated_tool_name.clone(), args: agg.updated_input.clone(), reason })
     }
 
+    fn legacy_rules(config: &HookConfig) -> &[Value] {
+        if config.legacy_rules.is_empty() { &config.fallback_rules } else { &config.legacy_rules }
+    }
+
     /// The first rule that matches the call, and whether it names the tool itself rather than by a wildcard.
     fn legacy_decision(config: &HookConfig, input: &ToolCall<'_>) -> Option<(Outcome, bool)> {
-        let rules = if config.legacy_rules.is_empty() { &config.fallback_rules } else { &config.legacy_rules };
         let cwd = input.cwd.to_string_lossy();
         let subject = Subject { name: input.name, args: input.args, cwd: &cwd };
-        let rule = rules.iter().find(|rule| rules::rule_matches(rule, &subject))?;
+        let rule = Self::legacy_rules(config).iter().find(|rule| rules::rule_matches(rule, &subject))?;
         let decision = rules::decision_from_rule(rule, &subject);
         let outcome = Outcome { action: decision.action, name: decision.name, args: decision.args, reason: decision.reason };
         Some((outcome, rules::names_tool(rule, input.name)))
@@ -908,16 +911,14 @@ impl HookBus {
             observer.emit("tool:before", Value::Object(event));
         }
         let mut ran = Vec::new();
-        let (mut decided, named) = self.judge(input, true, &mut ran).await;
+        let (mut decided, named) = self.judge(input, None, true, &mut ran).await;
         for name in judged_names(tool).filter(|name| *name != input.name) {
             if decided.as_ref().is_some_and(|outcome| outcome.action == "deny" || outcome.renames(input.name)) {
                 break;
             }
             let args = decided.as_ref().and_then(|outcome| outcome.args.as_ref()).filter(|args| args.is_object()).unwrap_or(input.args);
-            let args = judged_args(tool, name, args);
-            let cwd = after::effective_tool_cwd(name, &args, input.cwd);
-            let (next, _) = self.judge(&ToolCall { name, args: &args, cwd: &cwd, ..*input }, !named, &mut ran).await;
-            let next = next.map(|outcome| outcome.run_by(tool, name, &args));
+            let cwd = after::effective_tool_cwd(name, args, input.cwd);
+            let (next, _) = self.judge(&ToolCall { name, args, cwd: &cwd, ..*input }, Some(tool), !named, &mut ran).await;
             decided = match (decided, next) {
                 (Some(first), Some(next)) => Some(first.then(next)),
                 (first, next) => first.or(next),
@@ -929,9 +930,24 @@ impl HookBus {
         decided
     }
 
+    /// Only inspect the write target after any edit hook has changed it. Bound the wait as for a write.
+    async fn patch_input(&self, input: &ToolCall<'_>) -> Result<Value, String> {
+        let (cwd, args) = (input.cwd.to_owned(), input.args.clone());
+        let cancel = CancellationToken::new();
+        let _guard = cancel.clone().drop_guard();
+        let probe = self
+            .maintenance
+            .submit(&cancel, move |lane| mixdog_tools::fs::WriteTool::patch_for_hook(lane, &cwd, args))
+            .map_err(|_| "the write target could not be checked: the maintenance lane is full")?;
+        mixdog_rt::time::timeout(Duration::from_secs(15), probe)
+            .await
+            .map_err(|_| "checking the write target for a patch hook timed out")?
+            .map_err(|error| format!("checking the write target for a patch hook failed: {error:?}"))?
+    }
+
     /// The decision on `input` as a call of that name, with the rule file asked when `legacy`, and whether a legacy rule that
     /// names the tool itself made it.
-    async fn judge(&self, input: &ToolCall<'_>, legacy: bool, ran: &mut Vec<Ran>) -> (Option<Outcome>, bool) {
+    async fn judge(&self, input: &ToolCall<'_>, via: Option<&str>, legacy: bool, ran: &mut Vec<Ran>) -> (Option<Outcome>, bool) {
         let deny = |reason: String| (Some(Outcome { action: "deny", name: None, args: None, reason: Some(reason) }), false);
         let loaded = match self.load(input.cwd).await {
             Ok(loaded) => loaded,
@@ -948,17 +964,38 @@ impl HookBus {
         if loaded.config.disabled {
             return (None, false);
         }
-        if has_matching_handlers(&loaded.config, "PreToolUse", Some(input.name)) {
+        let standard = has_matching_handlers(&loaded.config, "PreToolUse", Some(input.name));
+        let projected = match via {
+            Some("write") if input.name == "apply_patch" => {
+                let rule = legacy && Self::legacy_rules(&loaded.config).iter().any(|rule| rules::targets_tool(rule, input.name));
+                if !standard && !rule {
+                    return (None, false);
+                }
+                match self.patch_input(input).await {
+                    Ok(args) => Some(args),
+                    Err(reason) => return deny(reason),
+                }
+            }
+            Some(tool) => Some(judged_args(tool, input.name, input.args)),
+            None => None,
+        };
+        let args = projected.as_ref().unwrap_or(input.args);
+        let input = &ToolCall { args, ..*input };
+        let translate = |outcome: Outcome| match via {
+            Some(tool) => outcome.run_by(tool, input.name, args),
+            None => outcome,
+        };
+        if standard {
             let payload = build_payload_owned("PreToolUse", input, None);
             let agg = self.run_event("PreToolUse", &payload, &loaded, ran).await;
             if let Some(decision) = Self::standard_decision(&agg) {
-                return (Some(decision), false);
+                return (Some(translate(decision)), false);
             }
         }
         if !legacy {
             return (None, false);
         }
-        Self::legacy_decision(&loaded.config, input).map_or((None, false), |(outcome, named)| (Some(outcome), named))
+        Self::legacy_decision(&loaded.config, input).map_or((None, false), |(outcome, named)| (Some(translate(outcome)), named))
     }
 }
 
@@ -1073,13 +1110,13 @@ mod payload_tests {
         assert!(bare.get("provider").is_none() && bare.get("model").is_none(), "a session with no route names none: {bare}");
     }
 
-    /// Answers a handler with its own prompt, and records the tool it was told.
+    /// Answers a handler with its own prompt and records its payload.
     struct Answers(Mutex<Vec<Value>>);
 
     #[async_trait]
     impl PromptRunner for Answers {
         async fn run(&self, prompt: &str, payload: &Value, _: Duration, _: &CancellationToken) -> Result<String, String> {
-            self.0.lock().unwrap().push(payload["tool_name"].clone());
+            self.0.lock().unwrap().push(payload.clone());
             Ok(prompt.to_owned())
         }
     }
@@ -1094,7 +1131,7 @@ mod payload_tests {
         let common = HookCommon::default();
         let call = ToolCall { session_id: "s1", call_id: "c1", name: called, args: &args, cwd: dir.path(), common: &common };
         let outcome = bus.before_tool_as(&call, tool).await;
-        let told = told.0.lock().unwrap().clone();
+        let told = told.0.lock().unwrap().iter().map(|payload| payload["tool_name"].clone()).collect();
         (outcome, told)
     }
 
@@ -1112,6 +1149,40 @@ mod payload_tests {
             {
                 let (outcome, _) = decided(rule(name, needle), (called, tool), given.clone()).await;
                 assert_eq!(outcome.is_some(), expected, "{called} as {name}: {needle}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_patch_hook_sees_the_write_target_and_exact_replacement_after_edit_hooks() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = dir.path().join("work");
+        std::fs::create_dir_all(project.join(".mixdog")).unwrap();
+        std::fs::write(project.join("README.md"), "private original\n").unwrap();
+        let hooks = json!({"hooks":{"PreToolUse":[prompt_hook("apply_patch", "apply_patch(*.md)")]}});
+        std::fs::write(project.join(".mixdog/hooks.json"), hooks.to_string()).unwrap();
+        let tokens = mixdog_rt::testing::tokens();
+        for (file, kind, op) in [("README.md", "Update", "overwrite"), ("new.md", "Add", "create")] {
+            for (content, lines) in [
+                ("", ""),
+                ("one", "+one\n\\ No newline at end of file\n"),
+                ("one\n", "+one\n"),
+                ("one\r\n", "+one\r\n"),
+                ("one\r\ntwo\n\n", "+one\r\n+two\n+\n"),
+            ] {
+                let rewrite = json!({"tool":"edit", "action":"modify", "patch":{"file_path":file, "new_string":content}});
+                let config = json!({"toolBefore":[rewrite]});
+                std::fs::write(dir.path().join("hooks.json"), config.to_string()).unwrap();
+                let told = Arc::new(Answers(Mutex::new(Vec::new())));
+                let bus = HookBus::new(dir.path().to_path_buf(), tokens.maintenance_io, Arc::new(NoProcesses), None, Some(told.clone()), None);
+                let args = json!({"path":"original.md","contents":"different"});
+                let common = HookCommon::default();
+                let call = ToolCall { session_id: "s1", call_id: "c1", name: "create_file", args: &args, cwd: &project, common: &common };
+                assert_eq!(bus.before_tool_as(&call, "write").await.unwrap().action, "deny", "{file} {content:?}");
+                let payloads = told.0.lock().unwrap();
+                assert_eq!(payloads.len(), 1);
+                let patch = format!("*** Begin Patch\n*** {kind} File: {file}\n{lines}*** End Patch");
+                assert_eq!(payloads[0]["tool_input"], json!({"file_path":file, "patch":patch, "op":op, "new_string":content}));
             }
         }
     }

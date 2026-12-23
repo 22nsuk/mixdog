@@ -378,11 +378,10 @@ pub fn judged_names(name: &str) -> impl Iterator<Item = &str> {
 }
 
 /// The arguments of a call that runs `tool` as the tool `judged` takes them: the command of `bash` and `run` under `command`, what
-/// `write` writes as the `edit` or the patch that writes it. A call `tool` itself refuses may stay as it is.
+/// `write` as an `edit`. The patch view needs the target's metadata and runs on the hook I/O pool.
 pub fn judged_args(tool: &str, judged: &str, args: &Value) -> Value {
     let taken = match (tool, judged) {
         ("write", "edit") => crate::fs::WriteTool::as_edit(args),
-        ("write", "apply_patch") => crate::fs::WriteTool::as_patch(args),
         _ => None,
     };
     let mut args = taken.unwrap_or_else(|| args.clone());
