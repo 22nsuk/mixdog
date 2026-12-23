@@ -54,8 +54,9 @@ thread without printing a report.
   to `followupUnknownResult`. This result dimension overlaps the target categories.
 - Shell facts describe the second call in any changed pair. A command sent to the background is
   known by the result's metadata, one that exited by the exit code its result opens with. Exit
-  codes further down are the command's own output and are never read. Commands that waited for a
-  slot count as background. Only sessions from builds that recorded them separately show queued.
+  codes further down are the command's own output and are never read. That metadata does not tell a
+  running command from one still waiting for a slot: `shellBackgroundOrQueued` counts both.
+  `shellBackground` and `shellQueued` come only from builds that recorded them separately.
   An exit code alone does not determine success.
 - A repeat search matches a successful grep, glob, find or code_graph in the user turn.
   Only read, list, todo and search batches preserve matches.

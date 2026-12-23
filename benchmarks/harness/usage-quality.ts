@@ -218,8 +218,10 @@ function followupResult(call: Attempt, message?: Message) {
     const { code, exitCode } = message.toolMeta ?? {};
     // Results stored by earlier builds name their exit code in the metadata.
     const exit = code === 'shell_exit' ? exitCode : shellExit(message.content);
-    if (code === 'shell-report' || code === 'shell_background' || code === 'shell_queued') {
-      bump(call, code === 'shell_queued' ? 'shellQueued' : 'shellBackground');
+    // Only the earlier codes tell a command that waited for a slot from one that ran in the background.
+    const left = { 'shell-report': 'shellBackgroundOrQueued', shell_background: 'shellBackground', shell_queued: 'shellQueued' }[code];
+    if (left) {
+      bump(call, left);
     } else if (exit !== undefined) {
       bump(call, exit === 0 ? 'shellExitZero' : 'shellExitNonzero');
     } else {

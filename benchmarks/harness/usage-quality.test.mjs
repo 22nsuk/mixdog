@@ -366,7 +366,7 @@ test('shell exit facts are distinct from tool responses, and only the header of 
     [{ code: 'shell_exit', exitCode: 0 }, 'replaced by a hook', 'shellExitZero'],
     [{ code: 'shell_queued' }, exited(0), 'shellQueued'],
     [{ code: 'shell_background' }, exited(0), 'shellBackground'],
-    [{ code: 'shell-report', executionId: 'private' }, exited(0), 'shellBackground'],
+    [{ code: 'shell-report', executionId: 'private' }, exited(0), 'shellBackgroundOrQueued'],
     [undefined, `private\n${exited(0)}`, 'followupUnknownResult'],
     [undefined, [], 'followupUnknownResult'],
     [undefined, undefined, 'followupUnknownResult'],
