@@ -38,15 +38,15 @@ use self::config::SourceCache;
 use self::output::Aggregate;
 use self::output::HandlerRun;
 pub use self::output::MAX_BUFFER_BYTES;
-use self::output::handler_timeout;
 use self::output::parse_handler_output;
 use self::output::run_failure;
 use self::rules::Subject;
-use self::rules::dedupe_key;
+use self::rules::Target;
+use self::rules::Work;
 use self::rules::if_condition_passes;
 use self::runners::CommandContext;
 use self::runners::CommandRunner;
-use crate::hook_runner::run_mcp_tool_handler;
+use crate::hook_runner::run_target;
 use crate::hooks::HookGroup;
 use crate::hooks::HookHandler;
 use crate::hooks::NO_MATCHER_EVENTS;
@@ -123,16 +123,16 @@ fn barred(handler: &HookHandler) -> bool {
 
 /// A handler that ran for a call.
 struct Ran {
-    work: String,
+    work: Arc<Work>,
     detached: bool,
     source: PathBuf,
     cwd: Option<String>,
 }
 
 impl Ran {
-    fn of(handler: &HookHandler, payload: &Value, data_dir: &Path) -> Self {
+    fn of(handler: &HookHandler, event: &str, payload: &Value, data_dir: &Path) -> Self {
         let cwd = payload.get("cwd").and_then(Value::as_str).map(str::to_owned);
-        let work = dedupe_key(handler, Path::new(cwd.as_deref().unwrap_or_default()), data_dir);
+        let work = Arc::new(Work::new(handler, event, Path::new(cwd.as_deref().unwrap_or_default()), data_dir));
         Self { work, detached: rules::detached(handler), source: handler.source.clone(), cwd }
     }
 
@@ -518,7 +518,7 @@ impl HookBus {
         for handler in groups.iter().filter(fires).flat_map(|group| &group.handlers) {
             // The key includes kind and `if`. Keep the trust gate separate too, so equivalent
             // candidates have the same admission decision. Keep the waited one's own position.
-            let run = Ran::of(handler, payload, &self.data_dir);
+            let run = Ran::of(handler, event, payload, &self.data_dir);
             let key = (run.work.clone(), barred(handler));
             if let Some(&prior) = seen.get(&key) {
                 if run.detached || !handlers[prior].as_ref().is_some_and(|(_, previous)| previous.detached) {
@@ -533,58 +533,57 @@ impl HookBus {
     }
 
     /// The handler's `if` condition, the supported-type check and the trust gate for project
-    /// hooks: its type when it may run. `None`: it does not.
-    fn admitted<'h>(&self, handler: &'h HookHandler, event: &str, payload: &Value) -> Option<&'h str> {
+    /// hooks: only admitted handlers may run.
+    fn admitted(&self, handler: &HookHandler, event: &str, payload: &Value) -> bool {
         let tool_name = payload.get("tool_name").and_then(Value::as_str).unwrap_or_default();
         let error_name = if tool_name.is_empty() { event } else { tool_name };
         let tool_input = payload.get("tool_input").unwrap_or(&Value::Null);
         if !if_condition_passes(handler.raw.get("if"), event, tool_name, tool_input) {
-            return None;
+            return false;
         }
         let kind = js_trim(handler.raw.get("type").and_then(Value::as_str).unwrap_or_default());
         if !SUPPORTED_HANDLER_TYPES.contains(&kind) {
             let shown = if kind.is_empty() { "(missing)" } else { kind };
             self.emit("hook:error", json!({"name": error_name, "error": format!("unsupported hook type: {shown}")}));
-            return None;
+            return false;
         }
         if barred(handler) {
             self.emit(
                 "hook:error",
                 json!({"name": error_name, "error": format!("blocked {kind} hook from untrusted project (add project to trustedProjects to enable)")}),
             );
-            return None;
+            return false;
         }
-        Some(kind)
+        true
     }
 
-    /// Runs one [`Self::admitted`] handler of type `kind` through the runner of its type. `None`:
+    /// Runs one [`Self::admitted`] handler using the same settings as selection. `None`:
     /// nothing ran.
-    async fn run_one(&self, handler: &HookHandler, kind: &str, event: &str, payload: &Value, loaded: &SharedLoaded) -> Option<HandlerRun> {
+    async fn run_one(&self, handler: &HookHandler, run: &Ran, event: &str, payload: &Value, loaded: &SharedLoaded) -> Option<HandlerRun> {
         let tool_name = payload.get("tool_name").and_then(Value::as_str).unwrap_or_default();
         let error_name = if tool_name.is_empty() { event } else { tool_name };
         let text = |key: &str| handler.raw.get(key).and_then(Value::as_str).filter(|s| !s.is_empty());
         // Dropping this future (the call was cancelled) cancels whatever the handler started.
         let cancel = CancellationToken::new();
         let _cancel_on_drop = cancel.clone().drop_guard();
-        match kind {
-            "command" => {
+        let timeout = run.work.timeout;
+        match &run.work.target {
+            Target::Command { root, data, argv } => {
                 text("command")?;
                 let cwd = Path::new(payload.get("cwd").and_then(Value::as_str).unwrap_or_default());
-                let plugin_data = handler.plugin_data.as_deref().unwrap_or(&self.data_dir);
                 let report_detached = self.observer.clone().map(|observer| {
                     let name = error_name.to_owned();
                     Arc::new(move |error: String| observer.emit("hook:error", json!({"name": name, "error": format!("hook spawn failed: {error}")})))
                         as runners::DetachedReport
                 });
-                let ctx =
-                    CommandContext { project_dir: cwd, project_exists: loaded.project_exists, plugin_data_dir: plugin_data, payload, event, report_detached };
-                Some(self.commands.run(handler, &ctx).await)
+                let ctx = CommandContext { project_dir: cwd, project_exists: loaded.project_exists, plugin_data_dir: data, payload, event, report_detached };
+                Some(self.commands.run_prepared(&ctx, root.as_deref(), argv.clone(), timeout, run.detached).await)
             }
-            "http" => {
+            Target::Http(spec) => {
                 text("url")?;
-                Some(runners::run_http(handler, payload, event).await)
+                Some(runners::send_http(spec, payload, timeout).await)
             }
-            "mcp_tool" => match &self.hub {
+            Target::Mcp(name) => match &self.hub {
                 Some(hub) => {
                     // The hook runs in its session's runtime (`scopeId: rt.mcpScopeId`, `boot/infrastructure.mjs:98`);
                     // one that names no session runs in the daemon's own runtime, whose scope is the hub's.
@@ -593,15 +592,16 @@ impl HookBus {
                         Some(id) => self.scopes.get().and_then(|scope_of| scope_of(id)),
                         None => Some(hub.runtime_scope().to_owned()),
                     };
-                    Some(run_mcp_tool_handler(hub, scope.as_deref(), handler, payload.clone(), event, &cancel).await)
+                    Some(run_target(hub, scope.as_deref(), name, payload.clone(), timeout, &cancel).await)
                 }
                 None => {
                     self.emit("hook:error", json!({"name": error_name, "error": "handler type mcp_tool not configured"}));
                     None
                 }
             },
-            _ => match &self.prompt {
-                Some(runner) => Some(run_prompt(runner.as_ref(), handler, payload, event, &cancel).await),
+            Target::Unsupported(_) => None,
+            Target::Prompt(prompt) => match &self.prompt {
+                Some(runner) => Some(run_prompt(runner.as_ref(), prompt, payload, event, timeout, &cancel).await),
                 None => {
                     self.emit("hook:error", json!({"name": error_name, "error": "handler type prompt not configured"}));
                     None
@@ -626,19 +626,21 @@ impl HookBus {
             if ran.iter().any(|before| before.stands_for(&run)) {
                 continue;
             }
-            let Some(kind) = self.admitted(handler, event, payload) else { continue };
-            ran.push(run);
+            if !self.admitted(handler, event, payload) {
+                continue;
+            }
             if let (None, Some((id, export))) = (&exported, transcripts) {
                 exported = Some(with_transcript_path(payload, export.transcript_path(id).await));
             }
-            let Some(run) = self.run_one(handler, kind, event, exported.as_ref().unwrap_or(payload), loaded).await else { continue };
+            let Some(result) = self.run_one(handler, &run, event, exported.as_ref().unwrap_or(payload), loaded).await else { continue };
+            ran.push(run);
             let kind = rules::shell_count_for(handler);
             let what = ["command", "url"]
                 .iter()
                 .find_map(|k| handler.raw.get(*k).and_then(Value::as_str).filter(|s| !s.is_empty()))
                 .or_else(|| handler.raw.get("type").and_then(Value::as_str))
                 .unwrap_or_default();
-            if let Some(failure) = run_failure(&run, &kind, what) {
+            if let Some(failure) = run_failure(&result, &kind, what) {
                 self.emit("hook:error", json!({"name": error_name, "error": failure}));
                 if event == "PreToolUse" {
                     agg.fail_closed(&failure);
@@ -646,7 +648,7 @@ impl HookBus {
                 }
                 continue;
             }
-            agg.fold(parse_handler_output(&run, event));
+            agg.fold(parse_handler_output(&result, event));
             if agg.blocked && short_circuit {
                 break;
             }
@@ -1028,9 +1030,7 @@ impl HookBus {
 }
 
 /// Reads a `prompt` handler: a model's verdict is JSON (`ok: false` denies) or plain text.
-async fn run_prompt(runner: &dyn PromptRunner, handler: &HookHandler, payload: &Value, event: &str, cancel: &CancellationToken) -> HandlerRun {
-    let timeout = handler_timeout(&handler.raw, event);
-    let prompt = handler.raw.get("prompt").and_then(Value::as_str).unwrap_or_default();
+async fn run_prompt(runner: &dyn PromptRunner, prompt: &str, payload: &Value, event: &str, timeout: Duration, cancel: &CancellationToken) -> HandlerRun {
     if prompt.is_empty() {
         return HandlerRun::failed("prompt handler missing prompt", false);
     }

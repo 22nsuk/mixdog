@@ -186,6 +186,7 @@ fn is_link_local_v6(ip: Ipv6Addr) -> bool {
     ip.segments()[0] & 0xffc0 == 0xfe80
 }
 
+#[derive(PartialEq, Eq, Hash)]
 struct Checked {
     url: Url,
     allow_private: bool,
@@ -443,10 +444,22 @@ impl CommandRunner {
     }
 
     pub async fn run(&self, handler: &HookHandler, ctx: &CommandContext<'_>) -> HandlerRun {
+        let argv = spawn_spec(handler, ctx.project_dir, ctx.plugin_data_dir);
+        self.run_prepared(ctx, handler.plugin_root.as_deref(), argv, handler_timeout(&handler.raw, ctx.event), super::rules::detached(handler)).await
+    }
+
+    pub(super) async fn run_prepared(
+        &self,
+        ctx: &CommandContext<'_>,
+        root: Option<&Path>,
+        argv: Option<(String, Vec<String>)>,
+        timeout: std::time::Duration,
+        detached: bool,
+    ) -> HandlerRun {
         let project = ctx.project_dir.to_string_lossy().into_owned();
-        let plugin_root = handler.plugin_root.as_ref().map_or_else(|| project.clone(), |p| p.to_string_lossy().into_owned());
+        let plugin_root = root.unwrap_or(ctx.project_dir).to_string_lossy().into_owned();
         let plugin_data = ctx.plugin_data_dir.to_string_lossy().into_owned();
-        let Some((program, args)) = spawn_spec(handler, ctx.project_dir, ctx.plugin_data_dir) else {
+        let Some((program, args)) = argv else {
             return HandlerRun::spawn_failed("command handler has no command");
         };
         let cwd = if ctx.project_exists { ctx.project_dir.to_path_buf() } else { std::env::current_dir().unwrap_or_default() };
@@ -463,8 +476,6 @@ impl CommandRunner {
         if let Some(level) = effort {
             set.push(("CLAUDE_EFFORT".to_owned(), value_to_string(level)));
         }
-        let timeout = handler_timeout(&handler.raw, ctx.event);
-        let detached = super::rules::detached(handler);
         // Serialized before the spawn: nothing stands between the start and the subscription to the output.
         let input = json_stringify(ctx.payload).into_bytes();
         let handle = self.handle();
@@ -684,13 +695,43 @@ fn dns_error_message(error: &reqwest::Error) -> Option<&str> {
     None
 }
 
+/// Compare header templates without reading environment variables or logging credentials.
+/// URL validation also resolves the effective host policy for this destination.
+#[derive(PartialEq, Eq, Hash)]
+pub(super) struct HttpSpec {
+    destination: Result<Checked, String>,
+    headers: Vec<(String, Value)>,
+    allowed: Vec<String>,
+}
+
+impl HttpSpec {
+    pub(super) fn new(raw: &Value) -> Self {
+        let mut allowed: Vec<_> = raw["allowedEnvVars"].as_array().into_iter().flatten().map(value_to_string).collect();
+        allowed.sort_unstable();
+        allowed.dedup();
+        let mut headers = BTreeMap::from([("Content-Type".to_owned(), Value::from("application/json"))]);
+        if let Some(extra) = raw["headers"].as_object() {
+            headers.extend(extra.clone());
+        }
+        // reqwest compares names without regard to ASCII case and appends repeated
+        // fields. Preserve their send order, including the default Content-Type.
+        let mut headers: Vec<_> = headers.into_iter().map(|(key, value)| (key.to_ascii_lowercase(), value)).collect();
+        headers.sort_by(|a, b| a.0.cmp(&b.0));
+        Self { destination: validate_url(raw), headers, allowed }
+    }
+}
+
 /// POSTs the payload to an HTTP hook. Redirects are refused; a host that resolves to a
 /// non-public address is refused (and the connection is pinned to the address that was
 /// checked) unless the handler opts in.
 pub async fn run_http(handler: &HookHandler, payload: &Value, event: &str) -> HandlerRun {
-    let checked = match validate_url(&handler.raw) {
+    send_http(&HttpSpec::new(&handler.raw), payload, handler_timeout(&handler.raw, event)).await
+}
+
+pub(super) async fn send_http(spec: &HttpSpec, payload: &Value, timeout: std::time::Duration) -> HandlerRun {
+    let checked = match &spec.destination {
         Ok(checked) => checked,
-        Err(message) => return HandlerRun::spawn_failed(message),
+        Err(message) => return HandlerRun::spawn_failed(message.clone()),
     };
     if !checked.allow_private {
         let literal = match checked.url.host() {
@@ -703,21 +744,13 @@ pub async fn run_http(handler: &HookHandler, payload: &Value, event: &str) -> Ha
             return HandlerRun::spawn_failed(format!("blocked hook URL to a non-public address: {host}"));
         }
     }
-    let timeout = handler_timeout(&handler.raw, event);
     let client = match shared_http_client(checked.allow_private) {
         Ok(client) => client,
         Err(message) => return HandlerRun::spawn_failed(message),
     };
-    let allowed: Vec<String> = handler.raw.get("allowedEnvVars").and_then(Value::as_array).map(|v| v.iter().map(value_to_string).collect()).unwrap_or_default();
-    let mut headers: BTreeMap<String, String> = BTreeMap::from([("Content-Type".to_owned(), "application/json".to_owned())]);
-    if let Some(extra) = handler.raw.get("headers").and_then(Value::as_object) {
-        for (key, value) in extra {
-            headers.insert(key.clone(), resolve_header(value, &allowed));
-        }
-    }
     let mut request = client.post(checked.url.clone()).timeout(timeout).body(json_stringify(payload));
-    for (key, value) in &headers {
-        request = request.header(key, value);
+    for (key, value) in &spec.headers {
+        request = request.header(key, resolve_header(value, &spec.allowed));
     }
     let response = match request.send().await {
         Ok(response) => response,

@@ -18,7 +18,7 @@ use crate::server::CallError;
 
 /// The tool name the handler targets: `tool` as written, or the provider-safe name of
 /// `server` + `tool` the server's tool was registered under.
-fn target_name(handler: &Value) -> String {
+pub(crate) fn target_name(handler: &Value) -> String {
     let text = |key: &str| handler.get(key).and_then(Value::as_str).map(mixdog_js::js_trim).unwrap_or_default().to_owned();
     let (server, tool) = (text("server"), text("tool"));
     if !server.is_empty() && !tool.is_empty() && !tool.starts_with("mcp__") { qualified_tool_name(&server, &tool, PROVIDER_TOOL_NAME_MAX) } else { tool }
@@ -36,13 +36,22 @@ pub async fn run_mcp_tool_handler(
     event: &str,
     cancel: &CancellationToken,
 ) -> HandlerRun {
-    let name = target_name(&handler.raw);
+    run_target(hub, scope, &target_name(&handler.raw), payload, handler_timeout(&handler.raw, event), cancel).await
+}
+
+pub(crate) async fn run_target(
+    hub: &McpHub,
+    scope: Option<&str>,
+    name: &str,
+    payload: Value,
+    timeout: std::time::Duration,
+    cancel: &CancellationToken,
+) -> HandlerRun {
     if name.is_empty() {
         return HandlerRun::failed("mcp_tool handler missing tool name".to_owned(), false);
     }
-    let timeout = handler_timeout(&handler.raw, event);
     let scope = normalize_scope(scope);
-    let Some((server, entry)) = hub.resolve_in(&scope, &name) else {
+    let Some((server, entry)) = hub.resolve_in(&scope, name) else {
         let server = name.strip_prefix("mcp__").and_then(|r| r.split("__").next()).unwrap_or_default();
         return HandlerRun::failed(format!("MCP server \"{server}\" not connected"), false);
     };
@@ -52,7 +61,7 @@ pub async fn run_mcp_tool_handler(
     // Admitted by the gate of the session's scope, as Node's call is by its scope's registered server.
     let call = async {
         let account = hub
-            .resolve_tool_account_in(&scope, &name, &payload, &owner)
+            .resolve_tool_account_in(&scope, name, &payload, &owner)
             .await
             .map_err(|error| CallError::Recovery { message: error.to_string(), outcome_unknown: false })?
             .map(|account| mixdog_core_api::domain::tool::ConnectorAccountBinding { name: account.name, id: account.id });

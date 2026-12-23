@@ -71,29 +71,45 @@ pub fn if_condition_passes(condition: Option<&Value>, event: &str, tool_name: &s
     glob_regex(glob).is_none_or(|re| matched_args(tool_name, tool_input).iter().any(|arg| re.is_match(arg)))
 }
 
-/// The key two handlers share when they would run the same thing.
-pub(super) fn dedupe_key(handler: &HookHandler, cwd: &Path, data_dir: &Path) -> String {
-    let raw = &handler.raw;
-    let text = |key: &str| raw.get(key).map(value_to_string).unwrap_or_default();
-    let if_key = raw.get("if").filter(|v| !v.is_null()).map(|v| format!("|if:{}", json_stringify(v))).unwrap_or_default();
-    match js_trim(raw.get("type").and_then(Value::as_str).unwrap_or_default()) {
-        "command" => {
-            let data = handler.plugin_data.as_deref().unwrap_or(data_dir);
-            let root = handler.plugin_root.as_ref().map(|p| p.to_string_lossy());
-            let argv = super::runners::spawn_spec(handler, cwd, data);
-            let command = json_stringify(&serde_json::json!([root, data.to_string_lossy(), argv]));
-            format!("command:{command}{if_key}")
-        }
-        "http" => format!("http:{}{if_key}", text("url")),
-        "mcp_tool" => format!("mcp_tool:{}:{}{if_key}", text("server"), text("tool")),
-        "prompt" => format!("prompt:{}{if_key}", text("prompt")),
-        other => format!("{}:{}", if other.is_empty() { "unknown" } else { other }, json_stringify(raw)),
+/// What the runner will do. Keep the condition separate from the payload: a single
+/// registration matching two spellings of a call still runs under the first one.
+#[derive(PartialEq, Eq, Hash)]
+pub(super) struct Work {
+    condition: Value,
+    pub(super) timeout: std::time::Duration,
+    pub(super) target: Target,
+}
+
+#[derive(PartialEq, Eq, Hash)]
+pub(super) enum Target {
+    Command { root: Option<std::path::PathBuf>, data: std::path::PathBuf, argv: Option<(String, Vec<String>)> },
+    Http(super::runners::HttpSpec),
+    Mcp(String),
+    Prompt(String),
+    Unsupported(Value),
+}
+
+impl Work {
+    pub(super) fn new(handler: &HookHandler, event: &str, cwd: &Path, data_dir: &Path) -> Self {
+        let raw = &handler.raw;
+        let target = match js_trim(raw["type"].as_str().unwrap_or_default()) {
+            "command" => {
+                let data = handler.plugin_data.as_deref().unwrap_or(data_dir);
+                Target::Command { root: handler.plugin_root.clone(), data: data.to_owned(), argv: super::runners::spawn_spec(handler, cwd, data) }
+            }
+            "http" => Target::Http(super::runners::HttpSpec::new(raw)),
+            "mcp_tool" => Target::Mcp(crate::hook_runner::target_name(raw)),
+            "prompt" => Target::Prompt(raw["prompt"].as_str().unwrap_or_default().to_owned()),
+            _ => Target::Unsupported(raw.clone()),
+        };
+        Self { condition: raw["if"].clone(), timeout: super::output::handler_timeout(raw, event), target }
     }
 }
 
 /// Whether a command handler is started and not waited for, so that it decides nothing.
 pub fn detached(handler: &HookHandler) -> bool {
-    handler.raw.get("async") == Some(&Value::Bool(true))
+    // A direct CommandRunner call already knows its kind and can omit the type.
+    handler.raw["async"] == true && js_trim(handler.raw["type"].as_str().unwrap_or("command")) == "command"
 }
 
 /// What names a handler's shell in a failure message.
@@ -266,6 +282,26 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    #[test]
+    fn only_commands_can_detach_and_effective_timeouts_distinguish_work() {
+        for (kind, seconds) in [("prompt", 30), ("mcp_tool", 600), ("command", 600), ("http", 600)] {
+            let mut handler = HookHandler {
+                raw: json!({"type":kind,"async":true,"url":"https://example.com","command":"echo","prompt":"ok","tool":"check"}),
+                source: Default::default(),
+                plugin_root: None,
+                plugin_data: None,
+                untrusted: false,
+            };
+            assert_eq!(detached(&handler), kind == "command");
+            let work = |h: &HookHandler| Work::new(h, "PreToolUse", Path::new("."), Path::new("."));
+            let default = work(&handler);
+            handler.raw["timeout"] = json!(seconds);
+            assert!(default == work(&handler));
+            handler.raw["timeout"] = json!(seconds + 1);
+            assert!(default != work(&handler));
+        }
+    }
 
     #[test]
     fn if_conditions_match_tool_and_primary_argument() {
