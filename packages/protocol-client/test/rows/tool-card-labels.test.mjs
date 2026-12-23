@@ -40,18 +40,6 @@ test('agent cards are call, check or response, never decided by result content',
   );
 });
 
-test('worker cards show the role name while retaining numbered custom identities', () => {
-  for (const [id, name] of [
-    ['advanced-worker-2', 'Advanced Worker'],
-    ['senior-worker-2', 'Senior Worker'],
-    ['my-worker-2', 'My Worker 2'],
-  ]) {
-    assert.equal(C('agent', { agent: id }, '').labelText, `Spawn ${name}`);
-    assert.equal(C('agent', { action: 'status', type: 'result', agent: id }, '').labelText, `Status ${name}`);
-    assert.equal(C('agent', { type: 'result' }, `agent: ${id}`).labelText, `Response ${name}`);
-  }
-});
-
 test('terminal status comes from the head envelope, never from file content', () => {
   assert.equal(C('read', { file_path: 'a.ts' }, 'text\n\n<status>failed</status>').terminalStatus, 'completed');
   assert.equal(C('read', { file_path: 'a.ts' }, 'status: failed\nbody').terminalStatus, 'completed');

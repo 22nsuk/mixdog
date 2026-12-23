@@ -208,15 +208,9 @@ export function titleizeToolName(name) {
 const AGENT_DISPLAY_NAMES = new Map([
   ['maintainer', 'Maintainer'],
   ['worker', 'Worker'],
-  ['advanced-worker-2', 'Advanced Worker'],
-  ['senior-worker-2', 'Senior Worker'],
   ['heavy-worker', 'Heavy Worker'],
   ['reviewer', 'Reviewer'],
 ]);
-
-export function knownAgentName(text) {
-  return AGENT_DISPLAY_NAMES.get(text.toLowerCase().replace(/[\s_]+/g, '-'));
-}
 
 function titleizeDisplayName(value) {
   const text = String(value || '').trim();
@@ -227,7 +221,8 @@ function titleizeDisplayName(value) {
 export function displayAgentName(value) {
   const text = String(value || '').trim();
   if (!text) return '';
-  return knownAgentName(text) || titleizeDisplayName(text);
+  const key = text.toLowerCase().replace(/[\s_]+/g, '-');
+  return AGENT_DISPLAY_NAMES.get(key) || titleizeDisplayName(text);
 }
 
 export function displayModelName(model, provider, displayHint) {

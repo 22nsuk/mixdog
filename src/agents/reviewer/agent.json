@@ -1,7 +1,7 @@
 {
   "id": "reviewer",
   "name": "Reviewer",
-  "description": "Analyze a named code scope or independently review an integrated change for missed requirements, reachable regressions and material verification gaps.",
+  "description": "Read-only analysis and review. Analysis: how a named scope (files, a directory, a reference repository) works, what depends on it, what a change would break; not for a question answered by a location. Review: a feature's change once its implementation finishes, any author.",
   "entry": "AGENT.md",
   "noFileEdits": true
 }
