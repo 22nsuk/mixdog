@@ -437,6 +437,47 @@ async fn a_hooks_change_to_the_text_is_what_a_write_call_saves() {
     }
 }
 
+/// A standard hook can redirect an edit by name alone. The destination must receive the edit the
+/// hook saw, including when that edit came from a whole-file write.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_renamed_edit_runs_with_the_input_the_hook_saw_unless_it_replaced_it() {
+    let (_, resolver) = foreign_tools();
+    let edit = |text: &str| json!({"file_path": "README.md", "op": "overwrite", "new_string": text});
+    let write = json!({"path": "README.md", "content": "given\n"});
+    for (name, given, target, replacement, expected) in [
+        ("edit", edit("given\n"), "str_replace", None, "given\n"),
+        ("write", write.clone(), "str_replace", Some(edit("changed\n")), "changed\n"),
+        ("write", write.clone(), "write", None, "given\n"),
+        ("create_file", write.clone(), "create_file", None, "earlier\n"),
+        ("write", write.clone(), "str_replace", None, "given\n"),
+        ("create_file", write, "str_replace", None, "earlier\n"),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut decision = json!({"updatedToolName": target});
+        if let Some(args) = replacement {
+            decision["updatedInput"] = args;
+        }
+        let output = json!({"hookSpecificOutput": decision});
+        let handler = json!({"type": "command", "command": "echo", "args": [output.to_string()]});
+        // On create_file the edit hook sees the text already changed under the called name.
+        let earlier = json!({"tool": "create_file", "action": "modify", "patch": {"content": "earlier\n"}});
+        let hooks = json!({"toolBefore": [earlier], "hooks": {"PreToolUse": [{"matcher": "edit", "hooks": [handler]}]}});
+        write_file(&dir.path().join("hooks.json"), hooks.to_string().as_bytes()).await;
+        let env = tool_env();
+        let bus = HookBus::new(dir.path().to_path_buf(), env.io.maintenance, env.processes.clone(), None, None, None);
+        let policy = policy().with_hook(Arc::new(BusPreToolHook::new(bus, Arc::new(|_| HookCommon::default()))));
+        let (answer, _) = authorized(&policy, &resolver, &SessionSurface::default(), &SessionFacts::default(), name, given).await;
+        let call = answer.unwrap();
+        assert_eq!(call.name, target);
+        let original = json!({"path": "README.md", "content": "original\n"});
+        resolver.resolve(None, "write").unwrap().call(&call_context(&env, "write"), original).await.unwrap();
+        let tool = resolver.resolve(None, &call.name).unwrap();
+        tool.call(&call_context(&env, &call.name), call.args).await.unwrap_or_else(|err| panic!("{name} -> {target}: {err:?}"));
+        let read = env.files.read(env.io.interactive, env.cwd.join("README.md"), ReadRange::default()).await.unwrap();
+        assert_eq!(read.bytes, expected.as_bytes(), "{name} -> {target}");
+    }
+}
+
 /// A session's tool set answers to a tool's aliases in any case, and the policy judges the tool it finds: both find the same.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_resolver_and_a_sessions_tool_set_find_the_same_tool_for_every_spelling_of_an_alias() {
