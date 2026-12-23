@@ -387,7 +387,11 @@ pub fn judged_args(tool: &str, judged: &str, args: &Value) -> Value {
     };
     let mut args = taken.unwrap_or_else(|| args.clone());
     if matches!(tool, "bash" | "run") {
-        crate::exec::ForeignShellTool::name_command(&mut args);
+        if judged == "shell" {
+            crate::exec::ForeignShellTool::shell_input(&mut args);
+        } else {
+            crate::exec::ForeignShellTool::name_command(&mut args);
+        }
     }
     args
 }

@@ -1102,6 +1102,20 @@ mod payload_tests {
         json!({"matcher": matcher, "hooks": [{"type": "prompt", "prompt": "deny", "if": condition}]})
     }
 
+    #[tokio::test]
+    async fn only_the_called_shell_alias_sees_its_description() {
+        for (called, tool) in [("bash", "bash"), ("run", "run"), ("runcommand", "run")] {
+            let given = json!({"cmd": "echo ok", "description": "explain", "wait_ms": 1000});
+            let rule = |name: &str, needle: &str| json!({"toolBefore": [{"tool": name, "match": needle, "action": "deny"}]});
+            for (name, needle, expected) in
+                [(called, "description", true), ("shell", "description", false), ("shell", r#""command":"echo ok""#, true), ("shell", "wait_ms", true)]
+            {
+                let (outcome, _) = decided(rule(name, needle), (called, tool), given.clone()).await;
+                assert_eq!(outcome.is_some(), expected, "{called} as {name}: {needle}");
+            }
+        }
+    }
+
     /// `bash` runs its command in `shell`: a rule on `shell` holds for it and never lets through what a rule on `bash` or on
     /// every tool stops, while a rule that names `bash` still decides alone.
     #[tokio::test]
