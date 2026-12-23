@@ -1,6 +1,8 @@
 //! Handler selection details and the legacy before-tool rule file (Node `rules.mjs`,
 //! `handlers.mjs` `ifConditionPasses`).
 
+use std::path::Path;
+
 use mixdog_js::JsRegex;
 use mixdog_js::js_trim;
 use mixdog_js::json_stringify;
@@ -70,15 +72,17 @@ pub fn if_condition_passes(condition: Option<&Value>, event: &str, tool_name: &s
 }
 
 /// The key two handlers share when they would run the same thing.
-pub fn dedupe_key(handler: &HookHandler) -> String {
+pub(super) fn dedupe_key(handler: &HookHandler, cwd: &Path, data_dir: &Path) -> String {
     let raw = &handler.raw;
     let text = |key: &str| raw.get(key).map(value_to_string).unwrap_or_default();
     let if_key = raw.get("if").filter(|v| !v.is_null()).map(|v| format!("|if:{}", json_stringify(v))).unwrap_or_default();
-    match raw.get("type").and_then(Value::as_str).unwrap_or_default() {
+    match js_trim(raw.get("type").and_then(Value::as_str).unwrap_or_default()) {
         "command" => {
-            let root = handler.plugin_root.as_ref().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
-            let args = raw.get("args").filter(|v| !v.is_null()).map_or_else(|| "null".to_owned(), json_stringify);
-            format!("command:{root}:{}:{args}{if_key}", text("command"))
+            let data = handler.plugin_data.as_deref().unwrap_or(data_dir);
+            let root = handler.plugin_root.as_ref().map(|p| p.to_string_lossy());
+            let argv = super::runners::spawn_spec(handler, cwd, data);
+            let command = json_stringify(&serde_json::json!([root, data.to_string_lossy(), argv]));
+            format!("command:{command}{if_key}")
         }
         "http" => format!("http:{}{if_key}", text("url")),
         "mcp_tool" => format!("mcp_tool:{}:{}{if_key}", text("server"), text("tool")),
@@ -97,16 +101,20 @@ pub fn shell_count_for(handler: &HookHandler) -> String {
     let raw = &handler.raw;
     match raw.get("type").and_then(Value::as_str) {
         Some("command") => {
-            if raw.get("args").is_some_and(|a| !a.is_null() && a.as_bool() != Some(false)) {
+            if raw.get("args").is_some_and(Value::is_array) {
                 return "exec".to_owned();
             }
-            match raw.get("shell").and_then(Value::as_str) {
-                Some(shell @ ("powershell" | "bash")) => shell.to_owned(),
-                _ => default_shell_kind().to_owned(),
-            }
+            command_shell(raw).to_owned()
         }
         Some(other) => other.to_owned(),
         None => "unknown".to_owned(),
+    }
+}
+
+pub(super) fn command_shell(raw: &Value) -> &str {
+    match raw.get("shell").and_then(Value::as_str) {
+        Some(shell @ ("powershell" | "bash")) => shell,
+        _ => default_shell_kind(),
     }
 }
 

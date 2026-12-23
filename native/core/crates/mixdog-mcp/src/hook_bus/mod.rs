@@ -130,9 +130,10 @@ struct Ran {
 }
 
 impl Ran {
-    fn of(handler: &HookHandler, payload: &Value) -> Self {
+    fn of(handler: &HookHandler, payload: &Value, data_dir: &Path) -> Self {
         let cwd = payload.get("cwd").and_then(Value::as_str).map(str::to_owned);
-        Self { work: dedupe_key(handler), detached: rules::detached(handler), source: handler.source.clone(), cwd }
+        let work = dedupe_key(handler, Path::new(cwd.as_deref().unwrap_or_default()), data_dir);
+        Self { work, detached: rules::detached(handler), source: handler.source.clone(), cwd }
     }
 
     /// Whether `next` would only run the same again. One that was not waited for decided nothing, and the same command another
@@ -505,27 +506,28 @@ impl HookBus {
         Ok(loaded)
     }
 
-    fn select_handlers<'a>(&self, config: &'a HookConfig, event: &str, payload: &Value) -> Vec<&'a HookHandler> {
+    fn select_handlers<'a>(&self, config: &'a HookConfig, event: &str, payload: &Value) -> Vec<(&'a HookHandler, Ran)> {
         if config.disabled || !config.standard {
             return Vec::new();
         }
         let Some(groups) = config.events.get(event) else { return Vec::new() };
         let field = match_field(event, payload);
         let mut seen: HashMap<_, usize> = HashMap::new();
-        let mut handlers: Vec<Option<&HookHandler>> = Vec::new();
+        let mut handlers: Vec<Option<(&HookHandler, Ran)>> = Vec::new();
         let fires = |group: &&HookGroup| NO_MATCHER_EVENTS.contains(&event) || group.matcher.fires(field.unwrap_or_default());
         for handler in groups.iter().filter(fires).flat_map(|group| &group.handlers) {
             // The key includes kind and `if`. Keep the trust gate separate too, so equivalent
             // candidates have the same admission decision. Keep the waited one's own position.
-            let key = (dedupe_key(handler), barred(handler));
+            let run = Ran::of(handler, payload, &self.data_dir);
+            let key = (run.work.clone(), barred(handler));
             if let Some(&prior) = seen.get(&key) {
-                if rules::detached(handler) || !handlers[prior].is_some_and(rules::detached) {
+                if run.detached || !handlers[prior].as_ref().is_some_and(|(_, previous)| previous.detached) {
                     continue;
                 }
                 handlers[prior] = None;
             }
             seen.insert(key, handlers.len());
-            handlers.push(Some(handler));
+            handlers.push(Some((handler, run)));
         }
         handlers.into_iter().flatten().collect()
     }
@@ -568,14 +570,14 @@ impl HookBus {
             "command" => {
                 text("command")?;
                 let cwd = Path::new(payload.get("cwd").and_then(Value::as_str).unwrap_or_default());
-                let plugin_data = handler.plugin_data.clone().unwrap_or_else(|| self.data_dir.clone());
+                let plugin_data = handler.plugin_data.as_deref().unwrap_or(&self.data_dir);
                 let report_detached = self.observer.clone().map(|observer| {
                     let name = error_name.to_owned();
                     Arc::new(move |error: String| observer.emit("hook:error", json!({"name": name, "error": format!("hook spawn failed: {error}")})))
                         as runners::DetachedReport
                 });
                 let ctx =
-                    CommandContext { project_dir: cwd, project_exists: loaded.project_exists, plugin_data_dir: &plugin_data, payload, event, report_detached };
+                    CommandContext { project_dir: cwd, project_exists: loaded.project_exists, plugin_data_dir: plugin_data, payload, event, report_detached };
                 Some(self.commands.run(handler, &ctx).await)
             }
             "http" => {
@@ -620,8 +622,7 @@ impl HookBus {
         let mut agg = Aggregate { handlers_run: handlers.len(), ..Aggregate::default() };
         let short_circuit = output::EXIT2_BLOCK_EVENTS.contains(&event) || output::TOP_LEVEL_DECISION_EVENTS.contains(&event);
         let error_name = payload.get("tool_name").and_then(Value::as_str).filter(|n| !n.is_empty()).unwrap_or(event);
-        for handler in handlers {
-            let run = Ran::of(handler, payload);
+        for (handler, run) in handlers {
             if ran.iter().any(|before| before.stands_for(&run)) {
                 continue;
             }
@@ -1422,6 +1423,35 @@ mod payload_tests {
                     let got = runs(output, user, &project, &["here"], (name, json!({"command":"ls"}))).await;
                     assert_eq!(got, (1, Some(expected)), "{name} user async={detached}");
                 }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn command_hooks_are_deduplicated_by_the_program_and_arguments_they_run() {
+        let shell = |kind: &str| json!({"type":"command","command":"echo ok","shell":kind,"async":true});
+        let exec = |kind: &str, arg: &str| json!({"type":"command","command":"echo","args":[arg],"shell":kind,"async":true});
+        let default = json!({"type":"command","command":"echo ok","async":true});
+        let bash_exec = json!({"type":"command","command": if cfg!(windows) { "bash.exe" } else { "bash" }, "args":["-lc","echo ok"],"async":true});
+        for first in ["bash", "shell"] {
+            for (one, two, expected) in [
+                (shell("bash"), shell("powershell"), 2),
+                (shell("bash"), bash_exec.clone(), 1),
+                (exec("bash", "${MIXDOG_PROJECT_DIR}"), exec("bash", "${CLAUDE_PROJECT_DIR}"), 1),
+                (default.clone(), shell(rules::default_shell_kind()), 1),
+                (exec("bash", "ok"), exec("powershell", "ok"), 1),
+                (exec("bash", "one"), exec("bash", "two"), 2),
+            ] {
+                let dir = tempfile::tempdir().unwrap();
+                let hooks = json!({"hooks":{"PreToolUse":[{"matcher":first,"hooks":[one]},{"matcher":"shell","hooks":[two]}]}});
+                std::fs::write(dir.path().join("hooks.json"), hooks.to_string()).unwrap();
+                let processes = Arc::new(mixdog_core_api::domain::mock::MockProcessManager::default());
+                let bus = HookBus::new(dir.path().to_owned(), mixdog_rt::testing::tokens().maintenance_io, processes.clone(), None, None, None);
+                let args = json!({"command":"ls"});
+                let common = HookCommon::default();
+                let call = ToolCall { session_id: "s1", call_id: "c1", name: "bash", args: &args, cwd: dir.path(), common: &common };
+                bus.before_tool(&call).await;
+                assert_eq!(processes.list().len(), expected, "{hooks}");
             }
         }
     }

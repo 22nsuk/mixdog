@@ -40,7 +40,7 @@ use url::Url;
 use super::output::HandlerRun;
 use super::output::MAX_BUFFER_BYTES;
 use super::output::handler_timeout;
-use super::rules::default_shell_kind;
+use super::rules::command_shell;
 use crate::hooks::HookHandler;
 
 /// Variables a user command must not inherit from the host (runtime root, daemon identity,
@@ -72,18 +72,18 @@ fn resolve_placeholders(text: &str, project: &str, plugin_data: &str, plugin_roo
 
 /// The program and arguments a command handler runs: `command` + `args` as an exec, else the
 /// command line through the handler's shell.
-fn spawn_spec(handler: &HookHandler, project: &str, plugin_data: &str, plugin_root: &str) -> Option<(String, Vec<String>)> {
+pub(super) fn spawn_spec(handler: &HookHandler, project: &Path, plugin_data: &Path) -> Option<(String, Vec<String>)> {
     let raw = &handler.raw;
-    let command = resolve_placeholders(raw.get("command")?.as_str()?, project, plugin_data, plugin_root);
+    let plugin_root = handler.plugin_root.as_deref().unwrap_or(project).to_string_lossy();
+    let project = project.to_string_lossy();
+    let plugin_data = plugin_data.to_string_lossy();
+    let resolve = |text: &str| resolve_placeholders(text, &project, &plugin_data, &plugin_root);
+    let command = resolve(raw.get("command")?.as_str()?);
     if let Some(args) = raw.get("args").and_then(Value::as_array) {
-        let args = args.iter().map(|a| resolve_placeholders(&value_to_string(a), project, plugin_data, plugin_root)).collect();
+        let args = args.iter().map(|a| resolve(&value_to_string(a))).collect();
         return Some((command, args));
     }
-    let shell = match raw.get("shell").and_then(Value::as_str) {
-        Some(shell @ ("powershell" | "bash")) => shell,
-        _ => default_shell_kind(),
-    };
-    Some(if shell == "powershell" {
+    Some(if command_shell(raw) == "powershell" {
         (if cfg!(windows) { "powershell.exe" } else { "pwsh" }.to_owned(), vec!["-NoProfile".into(), "-NonInteractive".into(), "-Command".into(), command])
     } else {
         (if cfg!(windows) { "bash.exe" } else { "bash" }.to_owned(), vec!["-lc".into(), command])
@@ -446,7 +446,7 @@ impl CommandRunner {
         let project = ctx.project_dir.to_string_lossy().into_owned();
         let plugin_root = handler.plugin_root.as_ref().map_or_else(|| project.clone(), |p| p.to_string_lossy().into_owned());
         let plugin_data = ctx.plugin_data_dir.to_string_lossy().into_owned();
-        let Some((program, args)) = spawn_spec(handler, &project, &plugin_data, &plugin_root) else {
+        let Some((program, args)) = spawn_spec(handler, ctx.project_dir, ctx.plugin_data_dir) else {
             return HandlerRun::spawn_failed("command handler has no command");
         };
         let cwd = if ctx.project_exists { ctx.project_dir.to_path_buf() } else { std::env::current_dir().unwrap_or_default() };
