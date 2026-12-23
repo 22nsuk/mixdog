@@ -448,6 +448,10 @@ async fn a_renamed_edit_runs_with_the_input_the_hook_saw_unless_it_replaced_it()
         ("edit", edit("given\n"), "str_replace", None, "given\n"),
         ("write", write.clone(), "str_replace", Some(edit("changed\n")), "changed\n"),
         ("write", write.clone(), "write", None, "given\n"),
+        ("write", write.clone(), "create_file", None, "given\n"),
+        ("write", write.clone(), "CreateFile", None, "given\n"),
+        ("create_file", write.clone(), "write", None, "earlier\n"),
+        ("create_file", write.clone(), "CreateFile", Some(write.clone()), "given\n"),
         ("create_file", write.clone(), "create_file", None, "earlier\n"),
         ("write", write.clone(), "str_replace", None, "given\n"),
         ("create_file", write, "str_replace", None, "earlier\n"),
@@ -461,7 +465,10 @@ async fn a_renamed_edit_runs_with_the_input_the_hook_saw_unless_it_replaced_it()
         let handler = json!({"type": "command", "command": "echo", "args": [output.to_string()]});
         // On create_file the edit hook sees the text already changed under the called name.
         let earlier = json!({"tool": "create_file", "action": "modify", "patch": {"content": "earlier\n"}});
-        let hooks = json!({"toolBefore": [earlier], "hooks": {"PreToolUse": [{"matcher": "edit", "hooks": [handler]}]}});
+        let audit = json!({"type": "command", "command": "echo", "args": ["{}"]});
+        let hooks = json!({"toolBefore": [earlier], "hooks": {"PreToolUse": [
+            {"matcher": "edit", "hooks": [handler]}, {"matcher": "apply_patch", "hooks": [audit]}
+        ]}});
         write_file(&dir.path().join("hooks.json"), hooks.to_string().as_bytes()).await;
         let env = tool_env();
         let bus = HookBus::new(dir.path().to_path_buf(), env.io.maintenance, env.processes.clone(), None, None, None);
@@ -475,6 +482,32 @@ async fn a_renamed_edit_runs_with_the_input_the_hook_saw_unless_it_replaced_it()
         tool.call(&call_context(&env, &call.name), call.args).await.unwrap_or_else(|err| panic!("{name} -> {target}: {err:?}"));
         let read = env.files.read(env.io.interactive, env.cwd.join("README.md"), ReadRange::default()).await.unwrap();
         assert_eq!(read.bytes, expected.as_bytes(), "{name} -> {target}");
+        // A second spelling of write still owes the patch hook a decision.
+        let runs = if tool.spec().name == "write" { 2 } else { 1 };
+        assert_eq!(env.processes.list().len(), runs, "{name} -> {target}");
+    }
+}
+
+/// An exact tool name wins over another tool's alias, even for a hook's destination.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_hook_redirect_uses_the_session_resolver_for_colliding_names() {
+    let (mut pool, _) = foreign_tools();
+    let dir = tempfile::tempdir().unwrap();
+    let rule = json!({"tool":"shell", "action":"modify", "updatedToolName":"terminal"});
+    write_file(&dir.path().join("hooks.json"), json!({"toolBefore":[rule]}).to_string().as_bytes()).await;
+    let env = tool_env();
+    let bus = HookBus::new(dir.path().to_path_buf(), env.io.maintenance, env.processes.clone(), None, None, None);
+    let policy = policy().with_hook(Arc::new(BusPreToolHook::new(bus, Arc::new(|_| HookCommon::default()))));
+    let given = json!({"command":"ls", "description":"only on run"});
+    for separate in [false, true] {
+        if separate {
+            pool.push(named_tool("terminal", &[]));
+        }
+        let resolver = McpAwareResolver::new(pool.clone(), empty_hub());
+        let (answer, _) = authorized(&policy, &resolver, &SessionSurface::default(), &SessionFacts::default(), "run", given.clone()).await;
+        let call = answer.unwrap();
+        assert_eq!(call.name, "terminal");
+        assert_eq!(call.args.get("description").is_none(), separate);
     }
 }
 

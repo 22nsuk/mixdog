@@ -222,16 +222,13 @@ pub fn decision_from_rule(rule: &Value, subject: &Subject<'_>) -> RuleDecision {
             reason: Some(reason_of(rule).unwrap_or_else(|| format!("blocked by hook rule for {}", subject.name))),
         },
         "modify" | "rewrite" => {
-            let args = match rule.get("args").filter(|a| a.is_object()) {
-                Some(args) => args.clone(),
-                None => {
-                    let mut merged: Map<String, Value> = subject.args.as_object().cloned().unwrap_or_default();
-                    if let Some(patch) = rule.get("patch").and_then(Value::as_object) {
-                        merged.extend(patch.clone());
-                    }
-                    Value::Object(merged)
-                }
-            };
+            // Keep a name-only rewrite distinguishable from an explicit replacement.
+            let args = rule.get("args").filter(|a| a.is_object()).cloned().or_else(|| {
+                let patch = rule.get("patch")?.as_object()?;
+                let mut merged: Map<String, Value> = subject.args.as_object().cloned().unwrap_or_default();
+                merged.extend(patch.clone());
+                Some(Value::Object(merged))
+            });
             let name = ["updatedToolName", "replaceTool", "targetTool"]
                 .iter()
                 .find_map(|k| rule.get(*k).filter(|v| !v.is_null()))
@@ -241,7 +238,7 @@ pub fn decision_from_rule(rule: &Value, subject: &Subject<'_>) -> RuleDecision {
                 .map(str::to_owned);
             RuleDecision {
                 action: "modify",
-                args: Some(args),
+                args: args.or_else(|| name.is_none().then(|| subject.args.clone())),
                 name,
                 reason: Some(reason_of(rule).unwrap_or_else(|| format!("modified by hook rule for {}", subject.name))),
             }

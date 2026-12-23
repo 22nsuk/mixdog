@@ -70,6 +70,8 @@ pub struct HookCall<'a> {
     pub name: &'a str,
     /// The tool the call runs, when the session's tools answer to `name`.
     pub tool: Option<&'a ToolSpec>,
+    /// Whether a hook's destination still runs this tool in the calling session.
+    pub same_tool: &'a (dyn Fn(&str) -> bool + Sync),
     pub args: &'a Value,
     pub cwd: &'a Path,
 }
@@ -476,7 +478,14 @@ impl ToolPolicy {
         let Some(hook) = &self.hook else {
             return Ok(None);
         };
-        let call = HookCall { call_id: rq.call_id, thread_id: rq.thread_id, name: rq.name, tool: tool.map(|tool| tool.spec()), args: &rq.args, cwd: rq.cwd };
+        let tool = tool.map(|tool| tool.spec());
+        let same_tool = |target: &str| {
+            target == rq.name
+                || tool.is_some_and(|original| {
+                    target == original.name || rq.tools.resolve(rq.surface.mcp_scope.as_deref(), target).is_some_and(|found| found.spec().name == original.name)
+                })
+        };
+        let call = HookCall { call_id: rq.call_id, thread_id: rq.thread_id, name: rq.name, tool, same_tool: &same_tool, args: &rq.args, cwd: rq.cwd };
         tokio::select! {
             () = rq.cancel.cancelled() => Err(cancelled()),
             decided = hook.pre_tool(&call) => decided.map_err(|failure| check_failed(rq.name, &failure.0)),

@@ -76,6 +76,8 @@ pub struct Outcome {
     pub reason: Option<String>,
 }
 
+type SameTool<'a> = &'a (dyn Fn(&str) -> bool + Sync);
+
 impl Outcome {
     /// This decision with a later one on the same call: the stricter action, and the last rewrite.
     fn then(self, next: Self) -> Self {
@@ -92,11 +94,11 @@ impl Outcome {
     /// This decision on the call as one of the tool `judged`, with the arguments it was `told`, as a decision on the call that
     /// runs `tool`: a change is `tool`'s to carry out, and one it cannot carry out is refused. One that renames the call is about
     /// the tool it names.
-    fn run_by(mut self, tool: &str, called: &str, judged: &str, told: &Value) -> Self {
+    fn run_by(mut self, tool: &str, same_tool: SameTool<'_>, judged: &str, told: &Value) -> Self {
         if let Some(target) = self.redirect_from(judged) {
-            // Only the original call (by its given or resolved name) can inherit its own arguments.
-            // A redirect without updatedInput carries the input the hook saw.
-            if target != called && target != tool && self.args.is_none() {
+            // A different tool inherits the input the hook saw. Another spelling of the
+            // original tool keeps the running call, including any earlier rewrite.
+            if self.args.is_none() && !same_tool(target) {
                 self.args = Some(told.clone());
             }
             return self;
@@ -907,8 +909,12 @@ impl HookBus {
     /// [`Self::before_tool`] for a call that runs `tool`. Once decided under the name it was called by, what is left of it is
     /// judged as a call of each other name of [`judged_names`], and the strictest decision stands, with the change a hook made as
     /// `tool` takes it ([`Outcome::run_by`]). No handler runs twice. A legacy rule that names the called tool itself answers for
-    /// the whole rule file, and a hook that renames the call has the last word.
+    /// the whole rule file, and a hook that redirects to a different tool has the last word.
     pub async fn before_tool_as(&self, input: &ToolCall<'_>, tool: &str) -> Option<Outcome> {
+        self.before_tool_resolved(input, tool, &|name| name == input.name || name == tool).await
+    }
+
+    pub(crate) async fn before_tool_resolved(&self, input: &ToolCall<'_>, tool: &str, same_tool: SameTool<'_>) -> Option<Outcome> {
         if let Some(observer) = &self.observer {
             let mut event = Self::identity(input);
             event.insert("callId".into(), if input.call_id.is_empty() { Value::Null } else { json!(input.call_id) });
@@ -918,12 +924,12 @@ impl HookBus {
         let mut ran = Vec::new();
         let (mut decided, named) = self.judge(input, None, true, &mut ran).await;
         for name in judged_names(tool).filter(|name| *name != input.name) {
-            if decided.as_ref().is_some_and(|outcome| outcome.action == "deny" || outcome.redirect_from(input.name).is_some()) {
+            if decided.as_ref().is_some_and(|outcome| outcome.action == "deny" || outcome.redirect_from(input.name).is_some_and(|target| !same_tool(target))) {
                 break;
             }
             let args = decided.as_ref().and_then(|outcome| outcome.args.as_ref()).filter(|args| args.is_object()).unwrap_or(input.args);
             let cwd = after::effective_tool_cwd(name, args, input.cwd);
-            let (next, _) = self.judge(&ToolCall { name, args, cwd: &cwd, ..*input }, Some((tool, input.name)), !named, &mut ran).await;
+            let (next, _) = self.judge(&ToolCall { name, args, cwd: &cwd, ..*input }, Some((tool, same_tool)), !named, &mut ran).await;
             decided = match (decided, next) {
                 (Some(first), Some(next)) => Some(first.then(next)),
                 (first, next) => first.or(next),
@@ -952,8 +958,8 @@ impl HookBus {
 
     /// The decision on `input` as a call of that name, with the rule file asked when `legacy`, and whether a legacy rule that
     /// names the tool itself made it.
-    /// For a projected call, `via` holds the resolved tool and the name the caller used.
-    async fn judge(&self, input: &ToolCall<'_>, via: Option<(&str, &str)>, legacy: bool, ran: &mut Vec<Ran>) -> (Option<Outcome>, bool) {
+    /// For a projected call, `via` identifies the original tool in the session.
+    async fn judge(&self, input: &ToolCall<'_>, via: Option<(&str, SameTool<'_>)>, legacy: bool, ran: &mut Vec<Ran>) -> (Option<Outcome>, bool) {
         let deny = |reason: String| (Some(Outcome { action: "deny", name: None, args: None, reason: Some(reason) }), false);
         let loaded = match self.load(input.cwd).await {
             Ok(loaded) => loaded,
@@ -988,7 +994,7 @@ impl HookBus {
         let args = projected.as_ref().unwrap_or(input.args);
         let input = &ToolCall { args, ..*input };
         let translate = |outcome: Outcome| match via {
-            Some((tool, called)) => outcome.run_by(tool, called, input.name, args),
+            Some((tool, same_tool)) => outcome.run_by(tool, same_tool, input.name, args),
             None => outcome,
         };
         if standard {
