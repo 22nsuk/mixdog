@@ -828,6 +828,10 @@ async fn a_search_parts_what_a_response_read_without_streaming_shows_as_in_the_s
             [vec![think("Searching."), text("Let me look.")], search().to_vec(), vec![text("The answer.")]].concat(),
             vec![vec![("note", "Searching.\n\n"), ("text", "Let me look.")], vec![("text", "The answer.")]],
         ),
+        (
+            [vec![text("Let me look.")], search().to_vec(), vec![text("The answer.")]].concat(),
+            vec![vec![("text", "Let me look.")], vec![("text", "The answer.")]],
+        ),
     ];
     for (content, expected) in cases {
         let expected: Vec<Vec<_>> = expected.into_iter().map(|part| part.into_iter().map(|(kind, text)| (kind, text.to_owned())).collect()).collect();
