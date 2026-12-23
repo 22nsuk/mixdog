@@ -116,3 +116,77 @@ async fn handshake_session_json_and_sse_responses_work_over_http() {
     server.close().await;
     server_task.abort();
 }
+
+/// Count real requests and let the second policy veto the call. An HTTP hook always waits.
+#[tokio::test]
+async fn http_hooks_only_share_a_verdict_for_the_same_request() {
+    use mixdog_core_api::domain::mock::MockProcessManager;
+    use mixdog_mcp::hook_bus::{HookBus, HookCommon, ToolCall};
+    use mixdog_rt::LaneToken;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/policy", listener.local_addr().unwrap());
+    let (send, mut recv) = tokio::sync::mpsc::unbounded_channel();
+    let server = tokio::spawn(async move {
+        loop {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let (_, _, headers, body) = read_request(&mut stream).await;
+            let input: Value = serde_json::from_slice(&body).unwrap();
+            let step = &headers.iter().find(|(key, _)| key == "x-step").unwrap().1;
+            send.send((input["tool_name"].clone(), step.clone())).unwrap();
+            let answer = if step == "stop" { r#"{"decision":"block","reason":"second policy"}"# } else { "{}" };
+            respond(&mut stream, "200 OK", &[], answer).await;
+        }
+    });
+    let policy = json!({"type":"http","url":url,"allowPrivateHosts":true,"headers":{"X-Step":"check","X-Group":"a"},"timeout":5});
+    for first in ["bash", "shell"] {
+        for (change, count) in [
+            (json!({"headers":{"X-Group":"a","X-Step":"stop"}}), 2),
+            (json!({"headers":{"X-Group":"a","X-Step":"check"}}), 1),
+            (json!({"headers":{"x-step":"check","X-GROUP":"a"}}), 1),
+            (json!({"headers":{"X-Step":"check","X-Group":"a","x-group":"b"}}), 2),
+            (json!({"async":false}), 1),
+            (json!({"timeout":7}), 2),
+            (json!({"allowedEnvVars":["HOOK_STEP"]}), 2),
+            (json!({"allowPrivateHosts":false,"allowedHosts":["127.0.0.1"]}), 1),
+            (json!({"allowPrivateHosts":false}), 1),
+        ] {
+            let mut one = policy.clone();
+            one["async"] = json!(change.get("async").is_some());
+            let mut two = policy.clone();
+            two.as_object_mut().unwrap().extend(change.as_object().unwrap().clone());
+            let config = json!({"hooks":{"PreToolUse":[{"matcher": first,"hooks":[one]},{"matcher":"shell","hooks":[two]}]}});
+            let dir = tempfile::tempdir().unwrap();
+            let tokens = mixdog_rt::testing::tokens();
+            let path = dir.path().join("hooks.json");
+            tokens
+                .durability_io
+                .submit(&CancellationToken::new(), move |lane| mixdog_fsio::write(lane, path, config.to_string()))
+                .unwrap()
+                .await
+                .unwrap()
+                .unwrap();
+            let bus = HookBus::new(dir.path().to_owned(), tokens.maintenance_io, Arc::new(MockProcessManager::default()), None, None, None);
+            let args = json!({"command":"ls"});
+            let call = ToolCall { session_id: "s", call_id: "c", name: "bash", args: &args, cwd: dir.path(), common: &HookCommon::default() };
+            let result = bus.before_tool(&call).await;
+            let mut seen = vec![];
+            while let Ok(request) = recv.try_recv() {
+                seen.push(request);
+            }
+            assert_eq!(seen.len(), count, "{first} {change}: {seen:?}");
+            assert_eq!(seen[0], (json!(first), "check".to_owned()));
+            if change["headers"]["X-Step"] == "stop" {
+                assert_eq!(seen[1], (json!("shell"), "stop".to_owned()));
+                let decision = result.unwrap();
+                assert_eq!(decision.action, "deny");
+                assert_eq!(decision.reason.as_deref(), Some("second policy"));
+            } else if change["allowPrivateHosts"] == false && change["allowedHosts"].is_null() {
+                assert!(result.unwrap().reason.unwrap().contains("blocked hook URL"));
+            } else {
+                assert!(result.is_none(), "{result:?}");
+            }
+        }
+    }
+    server.abort();
+}

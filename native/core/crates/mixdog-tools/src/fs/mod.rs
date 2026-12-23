@@ -40,6 +40,7 @@ mod tests;
 mod view;
 
 pub use edit::EditTool;
+pub use edit::WriteIntent;
 pub use edit::WriteTool;
 pub use list::ListTool;
 pub use patch::ApplyPatchTool;

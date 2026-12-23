@@ -1,6 +1,8 @@
 //! Handler selection details and the legacy before-tool rule file (Node `rules.mjs`,
 //! `handlers.mjs` `ifConditionPasses`).
 
+use std::path::Path;
+
 use mixdog_js::JsRegex;
 use mixdog_js::js_trim;
 use mixdog_js::json_stringify;
@@ -69,22 +71,45 @@ pub fn if_condition_passes(condition: Option<&Value>, event: &str, tool_name: &s
     glob_regex(glob).is_none_or(|re| matched_args(tool_name, tool_input).iter().any(|arg| re.is_match(arg)))
 }
 
-/// The key two handlers share when they would run the same thing.
-pub fn dedupe_key(handler: &HookHandler) -> String {
-    let raw = &handler.raw;
-    let text = |key: &str| raw.get(key).map(value_to_string).unwrap_or_default();
-    let if_key = raw.get("if").filter(|v| !v.is_null()).map(|v| format!("|if:{}", json_stringify(v))).unwrap_or_default();
-    match raw.get("type").and_then(Value::as_str).unwrap_or_default() {
-        "command" => {
-            let root = handler.plugin_root.as_ref().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
-            let args = raw.get("args").filter(|v| !v.is_null()).map_or_else(|| "null".to_owned(), json_stringify);
-            format!("command:{root}:{}:{args}{if_key}", text("command"))
-        }
-        "http" => format!("http:{}{if_key}", text("url")),
-        "mcp_tool" => format!("mcp_tool:{}:{}{if_key}", text("server"), text("tool")),
-        "prompt" => format!("prompt:{}{if_key}", text("prompt")),
-        other => format!("{}:{}", if other.is_empty() { "unknown" } else { other }, json_stringify(raw)),
+/// What the runner will do. Keep the condition separate from the payload: a single
+/// registration matching two spellings of a call still runs under the first one.
+#[derive(PartialEq, Eq, Hash)]
+pub(super) struct Work {
+    condition: Value,
+    pub(super) timeout: std::time::Duration,
+    pub(super) target: Target,
+}
+
+#[derive(PartialEq, Eq, Hash)]
+pub(super) enum Target {
+    Command { root: Option<std::path::PathBuf>, data: std::path::PathBuf, argv: Option<(String, Vec<String>)> },
+    Http(super::runners::HttpSpec),
+    Mcp(String),
+    Prompt(String),
+    Unsupported(Value),
+}
+
+impl Work {
+    pub(super) fn new(handler: &HookHandler, event: &str, cwd: &Path, data_dir: &Path) -> Self {
+        let raw = &handler.raw;
+        let target = match js_trim(raw["type"].as_str().unwrap_or_default()) {
+            "command" => {
+                let data = handler.plugin_data.as_deref().unwrap_or(data_dir);
+                Target::Command { root: handler.plugin_root.clone(), data: data.to_owned(), argv: super::runners::spawn_spec(handler, cwd, data) }
+            }
+            "http" => Target::Http(super::runners::HttpSpec::new(raw)),
+            "mcp_tool" => Target::Mcp(crate::hook_runner::target_name(raw)),
+            "prompt" => Target::Prompt(raw["prompt"].as_str().unwrap_or_default().to_owned()),
+            _ => Target::Unsupported(raw.clone()),
+        };
+        Self { condition: raw["if"].clone(), timeout: super::output::handler_timeout(raw, event), target }
     }
+}
+
+/// Whether a command handler is started and not waited for, so that it decides nothing.
+pub fn detached(handler: &HookHandler) -> bool {
+    // A direct CommandRunner call already knows its kind and can omit the type.
+    handler.raw["async"] == true && js_trim(handler.raw["type"].as_str().unwrap_or("command")) == "command"
 }
 
 /// What names a handler's shell in a failure message.
@@ -92,16 +117,20 @@ pub fn shell_count_for(handler: &HookHandler) -> String {
     let raw = &handler.raw;
     match raw.get("type").and_then(Value::as_str) {
         Some("command") => {
-            if raw.get("args").is_some_and(|a| !a.is_null() && a.as_bool() != Some(false)) {
+            if raw.get("args").is_some_and(Value::is_array) {
                 return "exec".to_owned();
             }
-            match raw.get("shell").and_then(Value::as_str) {
-                Some(shell @ ("powershell" | "bash")) => shell.to_owned(),
-                _ => default_shell_kind().to_owned(),
-            }
+            command_shell(raw).to_owned()
         }
         Some(other) => other.to_owned(),
         None => "unknown".to_owned(),
+    }
+}
+
+pub(super) fn command_shell(raw: &Value) -> &str {
+    match raw.get("shell").and_then(Value::as_str) {
+        Some(shell @ ("powershell" | "bash")) => shell,
+        _ => default_shell_kind(),
     }
 }
 
@@ -152,20 +181,33 @@ fn matches_list(pattern: Option<&Value>, value: &str) -> bool {
     })
 }
 
+fn first_of<'a>(rule: &'a Value, keys: &[&str]) -> Option<&'a Value> {
+    keys.iter().find_map(|key| rule.get(*key).filter(|v| !v.is_null()))
+}
+
+fn tool_pattern(rule: &Value) -> Option<&Value> {
+    first_of(rule, &["tool", "name", "tools"])
+}
+
+/// Whether the rule names the tool `name` itself, not by a wildcard.
+pub fn names_tool(rule: &Value, name: &str) -> bool {
+    let is = |item: &Value| item.as_str().is_some_and(|text| js_trim(text) == name);
+    tool_pattern(rule).is_some_and(|pattern| pattern.as_array().map_or_else(|| is(pattern), |list| list.iter().any(is)))
+}
+
+pub(super) fn targets_tool(rule: &Value, name: &str) -> bool {
+    rule.is_object() && rule.get("enabled") != Some(&Value::Bool(false)) && matches_list(tool_pattern(rule), name)
+}
+
+pub(super) fn targets_call(rule: &Value, name: &str, cwd: &str) -> bool {
+    targets_tool(rule, name) && rule.get("cwd").filter(|c| !c.is_null() && c.as_str() != Some("")).is_none_or(|pattern| cwd.contains(&value_to_string(pattern)))
+}
+
 pub fn rule_matches(rule: &Value, subject: &Subject<'_>) -> bool {
-    if !rule.is_object() || rule.get("enabled") == Some(&Value::Bool(false)) {
+    if !targets_call(rule, subject.name, subject.cwd) {
         return false;
     }
-    let first = |keys: &[&str]| keys.iter().find_map(|k| rule.get(*k).filter(|v| !v.is_null()));
-    if !matches_list(first(&["tool", "name", "tools"]), subject.name) {
-        return false;
-    }
-    if let Some(cwd) = rule.get("cwd").filter(|c| !c.is_null() && c.as_str() != Some(""))
-        && !subject.cwd.contains(&value_to_string(cwd))
-    {
-        return false;
-    }
-    if let Some(needles) = first(&["match", "contains"]) {
+    if let Some(needles) = first_of(rule, &["match", "contains"]) {
         let haystack = json_stringify(
             &serde_json::json!({"args": subject.args, "cwd": if subject.cwd.is_empty() { Value::Null } else { Value::String(subject.cwd.to_owned()) }}),
         );
@@ -203,16 +245,13 @@ pub fn decision_from_rule(rule: &Value, subject: &Subject<'_>) -> RuleDecision {
             reason: Some(reason_of(rule).unwrap_or_else(|| format!("blocked by hook rule for {}", subject.name))),
         },
         "modify" | "rewrite" => {
-            let args = match rule.get("args").filter(|a| a.is_object()) {
-                Some(args) => args.clone(),
-                None => {
-                    let mut merged: Map<String, Value> = subject.args.as_object().cloned().unwrap_or_default();
-                    if let Some(patch) = rule.get("patch").and_then(Value::as_object) {
-                        merged.extend(patch.clone());
-                    }
-                    Value::Object(merged)
-                }
-            };
+            // Keep a name-only rewrite distinguishable from an explicit replacement.
+            let args = rule.get("args").filter(|a| a.is_object()).cloned().or_else(|| {
+                let patch = rule.get("patch")?.as_object()?;
+                let mut merged: Map<String, Value> = subject.args.as_object().cloned().unwrap_or_default();
+                merged.extend(patch.clone());
+                Some(Value::Object(merged))
+            });
             let name = ["updatedToolName", "replaceTool", "targetTool"]
                 .iter()
                 .find_map(|k| rule.get(*k).filter(|v| !v.is_null()))
@@ -222,7 +261,7 @@ pub fn decision_from_rule(rule: &Value, subject: &Subject<'_>) -> RuleDecision {
                 .map(str::to_owned);
             RuleDecision {
                 action: "modify",
-                args: Some(args),
+                args,
                 name,
                 reason: Some(reason_of(rule).unwrap_or_else(|| format!("modified by hook rule for {}", subject.name))),
             }
@@ -242,6 +281,26 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    #[test]
+    fn only_commands_can_detach_and_effective_timeouts_distinguish_work() {
+        for (kind, seconds) in [("prompt", 30), ("mcp_tool", 600), ("command", 600), ("http", 600)] {
+            let mut handler = HookHandler {
+                raw: json!({"type":kind,"async":true,"url":"https://example.com","command":"echo","prompt":"ok","tool":"check"}),
+                source: Default::default(),
+                plugin_root: None,
+                plugin_data: None,
+                untrusted: false,
+            };
+            assert_eq!(detached(&handler), kind == "command");
+            let work = |h: &HookHandler| Work::new(h, "PreToolUse", Path::new("."), Path::new("."));
+            let default = work(&handler);
+            handler.raw["timeout"] = json!(seconds);
+            assert!(default == work(&handler));
+            handler.raw["timeout"] = json!(seconds + 1);
+            assert!(default != work(&handler));
+        }
+    }
 
     #[test]
     fn if_conditions_match_tool_and_primary_argument() {

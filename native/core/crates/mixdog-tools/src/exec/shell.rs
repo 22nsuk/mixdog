@@ -273,7 +273,7 @@ impl Tool for ForeignShellTool {
     }
 
     async fn call(&self, ctx: &ToolContext, args: JsonValue) -> ToolOutcome {
-        let given = adapted_args(self, args, || self.refusal(ctx))?;
+        let given = adapted_args(args, || self.refusal(ctx))?;
         self.shell.call_as(ctx, given, self.posix).await.map_err(not_started)
     }
 }

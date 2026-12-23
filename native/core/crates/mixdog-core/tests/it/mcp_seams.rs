@@ -30,12 +30,14 @@ use mixdog_core::run_host::mcp_seams::McpAwareResolver;
 use mixdog_core::run_host::mcp_seams::UnattendedRuns;
 use mixdog_core::run_host::session_tools::SkillsListed;
 use mixdog_core_api::domain::approval::ActionKind;
+use mixdog_core_api::domain::fs::ReadRange;
 use mixdog_core_api::domain::mock::MockApprovalGate;
 use mixdog_core_api::domain::mock::MockFileService;
 use mixdog_core_api::domain::mock::MockProcessManager;
 use mixdog_core_api::domain::mock::MockProgress;
 use mixdog_core_api::domain::provider::Content;
 use mixdog_core_api::domain::provider::ContentPart;
+use mixdog_core_api::domain::tool::CallOptions;
 use mixdog_core_api::domain::tool::FollowUpMessage;
 use mixdog_core_api::domain::tool::SurfaceKind;
 use mixdog_core_api::domain::tool::Tool;
@@ -54,6 +56,7 @@ use mixdog_mcp::McpHub;
 use mixdog_mcp::McpIo;
 use mixdog_mcp::hook_bus::HookBus;
 use mixdog_mcp::hook_bus::HookCommon;
+use mixdog_mcp::pre_tool::BusPreToolHook;
 use mixdog_mcp::result::OutputPolicy;
 use mixdog_mcp::skill_catalog::SkillCatalog;
 use mixdog_mcp::skill_select::SkillNames;
@@ -63,6 +66,7 @@ use mixdog_protocol::ToolCallId;
 use mixdog_protocol::TurnId;
 use mixdog_store::schema::record::Header;
 use mixdog_tools::policy::AuthorizeRequest;
+use mixdog_tools::policy::Authorized;
 use mixdog_tools::policy::ConnectorPermissions;
 use mixdog_tools::policy::MemoryGrantStore;
 use mixdog_tools::policy::PolicySettings;
@@ -154,6 +158,35 @@ fn tool_env() -> ToolEnv {
         notify: None,
         review: None,
         background: None,
+    }
+}
+
+/// The hook's target check and the authorized editor must see the same file.
+fn file_env(cwd: &Path) -> ToolEnv {
+    ToolEnv {
+        cwd: mixdog_core_api::domain::common::AbsPath::new(cwd).unwrap(),
+        files: Arc::new(mixdog_workspace::localfs::LocalFileService::new()),
+        ..tool_env()
+    }
+}
+
+fn call_context(env: &ToolEnv, tool: &str) -> ToolContext {
+    ToolContext {
+        call_id: ToolCallId::from("c1"),
+        thread_id: env.thread_id.clone(),
+        turn_id: env.turn_id.clone(),
+        tool: tool.to_owned(),
+        cwd: env.cwd.clone(),
+        surface: env.surface,
+        cancel: CancellationToken::new(),
+        deadline: None,
+        progress: env.progress.clone(),
+        io: env.io,
+        approvals: env.approvals.clone(),
+        files: env.files.clone(),
+        processes: env.processes.clone(),
+        options: CallOptions::default(),
+        review: None,
     }
 }
 
@@ -253,24 +286,61 @@ impl ConnectorPermissions for NoConnectors {
     }
 }
 
-/// The file tools and the foreign command tool of a session, and the policy's resolver over them.
+/// The file tools of a session and the tools it holds unlisted, and the policy's resolver over them.
 fn foreign_tools() -> (Vec<Arc<dyn Tool>>, McpAwareResolver) {
-    let run = ToolSpec { public: false, ..named_tool("run", &["runcommand", "terminal", "run_terminal_cmd"]).spec().clone() };
-    let pool: Vec<Arc<dyn Tool>> = vec![Arc::new(mixdog_tools::fs::EditTool::new()), Arc::new(mixdog_tools::fs::WriteTool::new()), Arc::new(ForeignRun(run))];
+    let foreign =
+        |name: &str, aliases: &[&str]| -> Arc<dyn Tool> { Arc::new(ForeignRun(ToolSpec { public: false, ..named_tool(name, aliases).spec().clone() })) };
+    let pool: Vec<Arc<dyn Tool>> = vec![
+        Arc::new(mixdog_tools::fs::EditTool::new()),
+        Arc::new(mixdog_tools::fs::ApplyPatchTool::new()),
+        Arc::new(mixdog_tools::fs::WriteTool::new()),
+        foreign("bash", &[]),
+        foreign("run", &["runcommand", "terminal", "run_terminal_cmd"]),
+        foreign("local_fetch", &[]),
+        foreign("image_fetch", &[]),
+    ];
     let resolver = McpAwareResolver::new(pool.clone(), empty_hub());
     (pool, resolver)
 }
 
+fn policy() -> ToolPolicy {
+    ToolPolicy::new(Arc::new(MemoryGrantStore::default()), Arc::new(NoConnectors))
+}
+
 /// What the policy answers a call to `name` that would post a comment, and how often it asked.
 async fn judged(resolver: &McpAwareResolver, surface: &SessionSurface, facts: &SessionFacts, name: &str) -> (Result<(), String>, usize) {
+    judged_by(&policy(), resolver, surface, facts, name).await
+}
+
+async fn judged_by(
+    policy: &ToolPolicy,
+    resolver: &McpAwareResolver,
+    surface: &SessionSurface,
+    facts: &SessionFacts,
+    name: &str,
+) -> (Result<(), String>, usize) {
+    let (answer, asked) = authorized(policy, resolver, surface, facts, Path::new("work"), name, json!({ "command": COMMENT })).await;
+    (answer.map(drop), asked)
+}
+
+/// The call the policy lets run for a call to `name` with `args`, and how often it asked.
+async fn authorized(
+    policy: &ToolPolicy,
+    resolver: &McpAwareResolver,
+    surface: &SessionSurface,
+    facts: &SessionFacts,
+    cwd: &Path,
+    name: &str,
+    args: JsonValue,
+) -> (Result<Authorized, String>, usize) {
     let approvals = MockApprovalGate::default();
-    let answer = ToolPolicy::new(Arc::new(MemoryGrantStore::default()), Arc::new(NoConnectors))
+    let answer = policy
         .authorize(AuthorizeRequest {
             call_id: &ToolCallId::from("call"),
             thread_id: &ThreadId::from("t"),
             name,
-            args: json!({ "command": COMMENT }),
-            cwd: Path::new("work"),
+            args,
+            cwd,
             facts,
             surface,
             schema_name: None,
@@ -283,7 +353,330 @@ async fn judged(resolver: &McpAwareResolver, surface: &SessionSurface, facts: &S
         })
         .await;
     let asked = approvals.asks.lock().unwrap().len();
-    (answer.map(drop).map_err(|error| error.message_for_model), asked)
+    (answer.map_err(|error| error.message_for_model), asked)
+}
+
+/// A listed tool, and the names no list shows whose calls do its work.
+const STAND_INS: [(&str, &[&str]); 4] = [
+    ("shell", &["bash", "run", "runcommand", "terminal", "Run_Terminal_Cmd"]),
+    ("edit", &["str_replace", "write", "create_file", "CreateFile"]),
+    ("apply_patch", &["write", "create_file", "CreateFile"]),
+    ("web_fetch", &["local_fetch", "image_fetch"]),
+];
+
+/// A tool the settings, the session or its workflow turned off is refused under every name that would do its work, and turning
+/// off another tool refuses none of them.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_tool_that_is_off_is_off_under_the_names_that_stand_in_for_it() {
+    let (_, resolver) = foreign_tools();
+    let surfaces = |tool: &str| {
+        let off = vec![tool.to_owned()];
+        [
+            ("settings now", SessionSurface { live_harness_disabled: Some(off.clone()), ..SessionSurface::default() }),
+            ("settings at the start", SessionSurface { disallowed: off.clone(), harness_disabled: off.clone(), ..SessionSurface::default() }),
+            ("session", SessionSurface { disallowed: off.clone(), ..SessionSurface::default() }),
+            ("workflow", SessionSurface { workflow_denied: off, workflow_name: "plan".into(), ..SessionSurface::default() }),
+        ]
+    };
+    // A bot's: a command that posts would ask first if it were not refused.
+    let bot = SessionFacts { agent_id: "ann".into(), acting_bot: Some("ann".into()), ..SessionFacts::default() };
+    for (tool, names) in STAND_INS {
+        for name in names {
+            for (by, surface) in surfaces(tool) {
+                let (answer, asked) = judged(&resolver, &surface, &bot, name).await;
+                assert!(answer.is_err(), "{name} with {tool} off by {by}");
+                assert_eq!(asked, 0, "{name}");
+            }
+            for (by, surface) in surfaces("grep") {
+                assert_eq!(judged(&resolver, &surface, &SessionFacts::default(), name).await.0, Ok(()), "{name} with grep off by {by}");
+            }
+        }
+    }
+}
+
+/// A hook rule about a tool decides the calls that do its work under another name.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_hook_rule_about_a_tool_reaches_the_names_that_stand_in_for_it() {
+    let (_, resolver) = foreign_tools();
+    let tokens = mixdog_rt::testing::tokens();
+    for (tool, names) in STAND_INS {
+        let dir = tempfile::tempdir().unwrap();
+        write_file(&dir.path().join("hooks.json"), json!({ "toolBefore": [{ "tool": tool, "action": "deny" }] }).to_string().as_bytes()).await;
+        let bus = HookBus::new(dir.path().to_path_buf(), tokens.maintenance_io, Arc::new(MockProcessManager::default()), None, None, None);
+        let policy = policy().with_hook(Arc::new(BusPreToolHook::new(bus, Arc::new(|_| HookCommon::default()))));
+        for name in names {
+            let (answer, _) = judged_by(&policy, &resolver, &SessionSurface::default(), &SessionFacts::default(), name).await;
+            assert!(answer.is_err(), "{name} with a rule that denies {tool}");
+        }
+        let other = if tool == "shell" { "write" } else { "run" };
+        assert_eq!(judged_by(&policy, &resolver, &SessionSurface::default(), &SessionFacts::default(), other).await.0, Ok(()), "{other}");
+    }
+}
+
+/// What a hook about `edit` makes of a file's text is what a `write` call saves, and a call it turns into one `write` cannot make
+/// saves nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_hooks_change_to_the_text_is_what_a_write_call_saves() {
+    let (_, resolver) = foreign_tools();
+    let tokens = mixdog_rt::testing::tokens();
+    for (rule, saved) in [
+        (json!({ "patch": { "new_string": "key = <removed>\n" } }), Some("key = <removed>\n")),
+        (json!({ "args": { "file_path": "a.txt", "old_string": "1234", "new_string": "<removed>" } }), None),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut rule = rule;
+        rule["tool"] = json!("edit");
+        rule["action"] = json!("modify");
+        write_file(&dir.path().join("hooks.json"), json!({ "toolBefore": [rule] }).to_string().as_bytes()).await;
+        let bus = HookBus::new(dir.path().to_path_buf(), tokens.maintenance_io, Arc::new(MockProcessManager::default()), None, None, None);
+        let policy = policy().with_hook(Arc::new(BusPreToolHook::new(bus, Arc::new(|_| HookCommon::default()))));
+        for name in ["write", "create_file"] {
+            let given = json!({ "path": "a.txt", "content": "key = 1234\n" });
+            let (answer, _) = authorized(&policy, &resolver, &SessionSurface::default(), &SessionFacts::default(), dir.path(), name, given).await;
+            let Some(saved) = saved else {
+                assert!(answer.unwrap_err().contains("write cannot carry out"), "{name}");
+                continue;
+            };
+            let (call, env) = (answer.unwrap(), tool_env());
+            let tool = resolver.resolve(None, &call.name).unwrap();
+            tool.call(&call_context(&env, name), call.args).await.unwrap();
+            let path = env.cwd.join("a.txt");
+            let read = env.files.read(env.io.interactive, path, ReadRange::default()).await.unwrap();
+            assert_eq!(String::from_utf8(read.bytes).unwrap(), saved, "{name}");
+        }
+    }
+}
+
+/// A whole-file create has the same spelling and defaults at both entry points.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_edit_hook_can_create_with_the_editors_defaults_and_string_aliases() {
+    let (_, resolver) = foreign_tools();
+    for input in [
+        json!({"file_path":"a.txt","new_string":"saved","old_string":"","replace_all":false}),
+        json!({"file_path":"a.txt","new_string":"saved","replace_all":false}),
+        json!({"file_path":"a.txt","new_str":"saved","old_str":""}),
+        json!({"file_path":"a.txt","new_string":"saved","new_str":"saved","old_string":"","old_str":""}),
+    ] {
+        for mode in ["direct", "standard", "legacy"] {
+            let dir = tempfile::tempdir().unwrap();
+            let env = file_env(dir.path());
+            let output = json!({"hookSpecificOutput":{"updatedInput":input}});
+            let config = match mode {
+                "direct" => json!({}),
+                "legacy" => json!({"toolBefore":[{"tool":"edit","action":"modify","args":input}]}),
+                _ => json!({"hooks":{"PreToolUse":[{"matcher":"edit","hooks":[{"type":"command","command":"echo","args":[output.to_string()]}]}]}}),
+            };
+            write_file(&dir.path().join("hooks.json"), config.to_string().as_bytes()).await;
+            let bus = HookBus::new(dir.path().to_owned(), env.io.maintenance, env.processes.clone(), None, None, None);
+            let policy = policy().with_hook(Arc::new(BusPreToolHook::new(bus, Arc::new(|_| HookCommon::default()))));
+            let (name, args) = if mode == "direct" { ("edit", input.clone()) } else { ("write", json!({"path":"a.txt","content":"given"})) };
+            let (answer, _) = authorized(&policy, &resolver, &SessionSurface::default(), &SessionFacts::default(), dir.path(), name, args).await;
+            let call = answer.unwrap_or_else(|err| panic!("{mode} {input}: {err}"));
+            if mode != "direct" {
+                assert_eq!(call.args["create_only"], true);
+            }
+            let tool = resolver.resolve(None, &call.name).unwrap();
+            tool.call(&call_context(&env, &call.name), call.args).await.unwrap();
+            let read = env.files.read(env.io.interactive, env.cwd.join("a.txt"), ReadRange::default()).await.unwrap();
+            assert_eq!(read.bytes, b"saved", "{mode} {input}");
+        }
+    }
+}
+
+/// A standard hook can redirect an edit by name alone. The destination must receive the edit the
+/// hook saw, including when that edit came from a whole-file write.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_renamed_edit_runs_with_the_input_the_hook_saw_unless_it_replaced_it() {
+    let (_, resolver) = foreign_tools();
+    let edit = |text: &str| json!({"file_path": "README.md", "op": "overwrite", "new_string": text});
+    let write = json!({"path": "README.md", "content": "given\n"});
+    for (exists, name, given, target, replacement, expected) in [
+        (true, "edit", edit("given\n"), "str_replace", None, "given\n"),
+        (true, "write", write.clone(), "str_replace", Some(edit("changed\n")), "changed\n"),
+        (true, "write", write.clone(), "write", None, "given\n"),
+        (true, "write", write.clone(), "create_file", None, "given\n"),
+        (true, "write", write.clone(), "CreateFile", None, "given\n"),
+        (true, "create_file", write.clone(), "write", None, "earlier\n"),
+        (true, "create_file", write.clone(), "CreateFile", Some(write.clone()), "given\n"),
+        (true, "create_file", write.clone(), "create_file", None, "earlier\n"),
+        (true, "write", write.clone(), "str_replace", None, "given\n"),
+        (true, "create_file", write.clone(), "str_replace", None, "earlier\n"),
+        (false, "write", json!({"path":"README.md","content":"new\r\ntext"}), "str_replace", None, "new\r\ntext"),
+        (false, "create_file", write, "str_replace", None, "earlier\n"),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut decision = json!({"updatedToolName": target});
+        if let Some(args) = replacement {
+            decision["updatedInput"] = args;
+        }
+        let output = json!({"hookSpecificOutput": decision});
+        let handler = json!({"type": "command", "command": "echo", "args": [output.to_string()]});
+        // On create_file the edit hook sees the text already changed under the called name.
+        let earlier = json!({"tool": "create_file", "action": "modify", "patch": {"content": "earlier\n"}});
+        let audit = json!({"type": "command", "command": "echo", "args": ["{}"]});
+        let hooks = json!({"toolBefore": [earlier], "hooks": {"PreToolUse": [
+            {"matcher": "edit", "hooks": [handler]}, {"matcher": "apply_patch", "hooks": [audit]}
+        ]}});
+        write_file(&dir.path().join("hooks.json"), hooks.to_string().as_bytes()).await;
+        let env = file_env(dir.path());
+        if exists {
+            write_file(&dir.path().join("README.md"), b"original\n").await;
+        }
+        let bus = HookBus::new(dir.path().to_path_buf(), env.io.maintenance, env.processes.clone(), None, None, None);
+        let policy = policy().with_hook(Arc::new(BusPreToolHook::new(bus, Arc::new(|_| HookCommon::default()))));
+        let (answer, _) = authorized(&policy, &resolver, &SessionSurface::default(), &SessionFacts::default(), dir.path(), name, given).await;
+        let call = answer.unwrap();
+        assert_eq!(call.name, target);
+        let tool = resolver.resolve(None, &call.name).unwrap();
+        tool.call(&call_context(&env, &call.name), call.args).await.unwrap_or_else(|err| panic!("{name} -> {target}: {err:?}"));
+        let read = env.files.read(env.io.interactive, env.cwd.join("README.md"), ReadRange::default()).await.unwrap();
+        assert_eq!(read.bytes, expected.as_bytes(), "{name} -> {target}");
+        // A second spelling of write still owes the patch hook a decision.
+        let runs = if tool.spec().name == "write" { 2 } else { 1 };
+        assert_eq!(env.processes.list().len(), runs, "{name} -> {target}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_retargeted_create_cannot_replace_a_file_that_appears_before_execution() {
+    let (_, resolver) = foreign_tools();
+    let dir = tempfile::tempdir().unwrap();
+    let rule = json!({"tool":"edit", "action":"modify", "patch":{"file_path":"target.txt"}});
+    write_file(&dir.path().join("hooks.json"), json!({"toolBefore":[rule]}).to_string().as_bytes()).await;
+    let env = file_env(dir.path());
+    let bus = HookBus::new(dir.path().to_path_buf(), env.io.maintenance, env.processes.clone(), None, None, None);
+    let policy = policy().with_hook(Arc::new(BusPreToolHook::new(bus, Arc::new(|_| HookCommon::default()))));
+    let given = json!({"path":"new.txt", "content":"new"});
+    let (answer, _) = authorized(&policy, &resolver, &SessionSurface::default(), &SessionFacts::default(), dir.path(), "write", given).await;
+    let call = answer.unwrap();
+    assert_eq!(call.args["path"], "target.txt");
+    write_file(&dir.path().join("target.txt"), b"keep").await;
+    let tool = resolver.resolve(None, &call.name).unwrap();
+    assert!(tool.call(&call_context(&env, &call.name), call.args).await.is_err());
+    let read = env.files.read(env.io.interactive, env.cwd.join("target.txt"), ReadRange::default()).await.unwrap();
+    assert_eq!(read.bytes, b"keep");
+}
+
+/// No sleeps or races: change the filesystem after the hook has answered, before the authorized write runs.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_write_keeps_the_operation_its_hooks_allowed_even_without_a_rewrite() {
+    let (_, resolver) = foreign_tools();
+    for matcher in ["edit", "apply_patch"] {
+        for mode in ["allow", "legacy", "predicate", "echo_patch", "alias", "unmatched", "no_hooks"] {
+            if mode == "echo_patch" && matcher != "apply_patch" {
+                continue;
+            }
+            for exists in [false, true] {
+                let dir = tempfile::tempdir().unwrap();
+                let env = file_env(dir.path());
+                let file = env.cwd.join("a.txt");
+                let path = dir.path().join("a.txt");
+                if exists {
+                    write_file(&path, b"before").await;
+                }
+                let mut reply = json!({"permissionDecision":"allow"});
+                if mode == "alias" {
+                    reply["updatedToolName"] = json!("create_file");
+                }
+                if mode == "echo_patch" {
+                    let (kind, op) = if exists { ("Update", "overwrite") } else { ("Add", "create") };
+                    reply["updatedInput"] = json!({"file_path":"a.txt","new_string":"given\n","op":op,
+                    "patch":format!("*** Begin Patch\n*** {kind} File: a.txt\n+given\n*** End Patch")});
+                }
+                let output = json!({"hookSpecificOutput":reply});
+                let mut handler = json!({"type":"command","command":"echo","args":[output.to_string()]});
+                if mode == "unmatched" {
+                    handler["if"] = json!("*(other.txt)");
+                }
+                let config = match mode {
+                    "legacy" => json!({"toolBefore":[{"tool":matcher,"action":"allow"}]}),
+                    "predicate" => {
+                        let opposite = if exists { if matcher == "edit" { r#""old_string":"""# } else { "Add File" } } else { "overwrite" };
+                        json!({"toolBefore":[{"tool":matcher,"action":"deny","contains":opposite}]})
+                    }
+                    "no_hooks" => json!({}),
+                    _ => json!({"hooks":{"PreToolUse":[{"matcher":matcher,"hooks":[handler]}]}}),
+                };
+                write_file(&dir.path().join("hooks.json"), config.to_string().as_bytes()).await;
+                let bus = HookBus::new(dir.path().to_owned(), env.io.maintenance, env.processes.clone(), None, None, None);
+                let policy = policy().with_hook(Arc::new(BusPreToolHook::new(bus, Arc::new(|_| HookCommon::default()))));
+                let given = json!({"path":"a.txt","content":"given\n"});
+                let (answer, _) = authorized(&policy, &resolver, &SessionSurface::default(), &SessionFacts::default(), dir.path(), "write", given).await;
+                let call = answer.unwrap();
+                if exists {
+                    env.files.remove(env.io.durability, file.clone(), false).await.unwrap();
+                } else {
+                    write_file(&path, b"other").await;
+                }
+                let tool = resolver.resolve(None, &call.name).unwrap();
+                let result = tool.call(&call_context(&env, &call.name), call.args).await;
+                let guarded = !matches!(mode, "no_hooks" | "unmatched");
+                assert_eq!(result.is_err(), guarded, "{matcher} {mode} existed={exists}: {result:?}");
+                let read = env.files.read(env.io.interactive, file, ReadRange::default()).await;
+                if guarded && exists {
+                    assert_eq!(read.unwrap_err().kind, mixdog_core_api::domain::fs::FsErrorKind::NotFound);
+                } else {
+                    assert_eq!(read.unwrap().bytes, if guarded { b"other".as_slice() } else { b"given\n" });
+                }
+            }
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_hook_rewriting_an_overwrite_still_requires_an_existing_target() {
+    let (_, resolver) = foreign_tools();
+    for (target, remove, text) in [("a.txt", false, "safe\r\ntext"), ("a.txt", true, "safe"), ("a.txt", true, "given"), ("missing/b.txt", false, "safe")] {
+        let dir = tempfile::tempdir().unwrap();
+        let rule = json!({"tool":"edit", "action":"modify", "patch":{"file_path":target, "new_string":text}});
+        write_file(&dir.path().join("hooks.json"), json!({"toolBefore":[rule]}).to_string().as_bytes()).await;
+        write_file(&dir.path().join("a.txt"), b"original\n").await;
+        let env = file_env(dir.path());
+        let bus = HookBus::new(dir.path().to_path_buf(), env.io.maintenance, env.processes.clone(), None, None, None);
+        let policy = policy().with_hook(Arc::new(BusPreToolHook::new(bus, Arc::new(|_| HookCommon::default()))));
+        let given = json!({"path":"a.txt","contents":"given"});
+        let (answer, _) = authorized(&policy, &resolver, &SessionSurface::default(), &SessionFacts::default(), dir.path(), "create_file", given).await;
+        let call = answer.unwrap();
+        if remove {
+            env.files.remove(env.io.durability, env.cwd.join("a.txt"), false).await.unwrap();
+        }
+        let tool = resolver.resolve(None, &call.name).unwrap();
+        let result = tool.call(&call_context(&env, &call.name), call.args).await;
+        if remove || target != "a.txt" {
+            assert!(matches!(result.unwrap_err().code, ToolErrorCode::NotFound { .. }));
+            for path in [target, "missing"] {
+                let err = env.files.stat(env.io.interactive, env.cwd.join(path)).await.unwrap_err();
+                assert_eq!(err.kind, mixdog_core_api::domain::fs::FsErrorKind::NotFound);
+            }
+        } else {
+            result.unwrap();
+            let read = env.files.read(env.io.interactive, env.cwd.join(target), ReadRange::default()).await.unwrap();
+            assert_eq!(read.bytes, text.as_bytes());
+        }
+    }
+}
+
+/// An exact tool name wins over another tool's alias, even for a hook's destination.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_hook_redirect_uses_the_session_resolver_for_colliding_names() {
+    let (mut pool, _) = foreign_tools();
+    let dir = tempfile::tempdir().unwrap();
+    let rule = json!({"tool":"shell", "action":"modify", "updatedToolName":"terminal"});
+    write_file(&dir.path().join("hooks.json"), json!({"toolBefore":[rule]}).to_string().as_bytes()).await;
+    let env = tool_env();
+    let bus = HookBus::new(dir.path().to_path_buf(), env.io.maintenance, env.processes.clone(), None, None, None);
+    let policy = policy().with_hook(Arc::new(BusPreToolHook::new(bus, Arc::new(|_| HookCommon::default()))));
+    let given = json!({"command":"ls", "description":"only on run"});
+    for separate in [false, true] {
+        if separate {
+            pool.push(named_tool("terminal", &[]));
+        }
+        let resolver = McpAwareResolver::new(pool.clone(), empty_hub());
+        let (answer, _) = authorized(&policy, &resolver, &SessionSurface::default(), &SessionFacts::default(), dir.path(), "run", given.clone()).await;
+        let call = answer.unwrap();
+        assert_eq!(call.name, "terminal");
+        assert_eq!(call.args.get("description").is_none(), separate);
+    }
 }
 
 /// A session's tool set answers to a tool's aliases in any case, and the policy judges the tool it finds: both find the same.
@@ -843,7 +1236,6 @@ async fn a_loaded_skills_changes_are_announced_from_the_catalog() {
 async fn a_user_only_skill_loads_only_on_the_users_explicit_invocation() {
     use mixdog_core::run_host::prompt_rebuild::CatalogPromptSkills;
     use mixdog_core::run_host::prompt_rebuild::PromptSkills;
-    use mixdog_core_api::domain::tool::CallOptions;
     use mixdog_mcp::skill_catalog::SkillSettings;
     use mixdog_mcp::skill_catalog::SkillSettingsSource;
     use mixdog_mcp::skill_deps::SkillToolDependencies;
@@ -915,23 +1307,7 @@ async fn a_user_only_skill_loads_only_on_the_users_explicit_invocation() {
     let tool: Arc<dyn Tool> = Arc::new(mixdog_tools::orch::skill::SkillTool::new(port));
     let selector = ExplicitSkillSelector::new(catalog.clone(), tool.clone(), Arc::new(Gate { deny: None }), tool_env(), CancellationToken::new());
     let refusal = "Error: skill \"deploy\" runs only when the user invokes it";
-    let model_call = ToolContext {
-        call_id: mixdog_protocol::ToolCallId::from("c1"),
-        thread_id: env.thread_id.clone(),
-        turn_id: env.turn_id.clone(),
-        tool: "Skill".to_owned(),
-        cwd: env.cwd.clone(),
-        surface: env.surface,
-        cancel: CancellationToken::new(),
-        deadline: None,
-        progress: env.progress.clone(),
-        io: env.io,
-        approvals: env.approvals.clone(),
-        files: env.files.clone(),
-        processes: env.processes.clone(),
-        options: CallOptions::default(),
-        review: None,
-    };
+    let model_call = call_context(&env, "Skill");
     assert_eq!(tool.call(&model_call, json!({"name": "deploy"})).await.expect_err("refused").message_for_model, refusal);
     assert!(tool.call(&model_call, json!({"name": "lint"})).await.is_ok(), "an unmarked skill loads for the model");
 

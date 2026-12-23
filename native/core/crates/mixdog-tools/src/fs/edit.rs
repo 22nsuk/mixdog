@@ -352,21 +352,23 @@ fn op_arg(args: &JsonValue) -> Result<Option<Op>, ToolError> {
     Ok(Some(op))
 }
 
+/// The original bytes needed to commit a replacement against the observed file.
+#[allow(clippy::result_large_err, reason = "preserve the canonical ToolError/FsError payload and exact filesystem-tool error contract without API boxing")]
+async fn original_bytes(ctx: &ToolContext, abs: &AbsPath, full: &str) -> Result<Vec<u8>, ToolError> {
+    match guarded(ctx, "edit", ctx.files.read(ctx.io.interactive, abs.clone(), ReadRange::default())).await? {
+        Ok(b) => Ok(b.bytes),
+        Err(e) if e.kind == FsErrorKind::NotFound => Err(missing_file(full)),
+        Err(e) if e.kind == FsErrorKind::IsADirectory => Err(unreadable(full, "EISDIR: illegal operation on a directory, read")),
+        // Node `readEditTarget`: the failed read's own message (a file held open without sharing is EBUSY;
+        // a denied read is EPERM on Windows, as libuv names ERROR_ACCESS_DENIED, and EACCES elsewhere).
+        Err(e) => Err(unreadable(full, &read_message(&e, abs.as_path()))),
+    }
+}
+
 /// The whole of an existing file and its text, refused as `edit` refuses it.
 #[allow(clippy::result_large_err, reason = "preserve the canonical ToolError/FsError payload and exact filesystem-tool error contract without API boxing")]
 async fn read_text(ctx: &ToolContext, abs: &AbsPath, full: &str) -> Result<(Vec<u8>, String, Codec), ToolError> {
-    let bytes = match guarded(ctx, "edit", ctx.files.read(ctx.io.interactive, abs.clone(), ReadRange::default())).await? {
-        Ok(b) => b.bytes,
-        Err(e) if e.kind == FsErrorKind::NotFound => {
-            return Err(missing_file(full));
-        }
-        Err(e) if e.kind == FsErrorKind::IsADirectory => {
-            return Err(unreadable(full, "EISDIR: illegal operation on a directory, read"));
-        }
-        // Node `readEditTarget`: the failed read's own message (a file held open without sharing is EBUSY;
-        // a denied read is EPERM on Windows, as libuv names ERROR_ACCESS_DENIED, and EACCES elsewhere).
-        Err(e) => return Err(unreadable(full, &read_message(&e, abs.as_path()))),
-    };
+    let bytes = original_bytes(ctx, abs, full).await?;
     let (content, codec) = decode_text(&bytes).map_err(|reason| {
         fail(
             ToolErrorCode::NotText { reason },
@@ -401,14 +403,16 @@ async fn existing_file(ctx: &ToolContext, abs: &AbsPath, full: &str) -> Result<F
     if stat.kind == EntryKind::File { Ok(stat) } else { Err(unreadable(full, "not a regular file")) }
 }
 
+/// The path an `edit` call names; an empty one is no target (Node tests the argument's truthiness).
+fn edit_path(args: &JsonValue) -> Option<&str> {
+    ["file_path", "path"].into_iter().find_map(|key| arg_str(args, key).filter(|path| !path.is_empty()))
+}
+
 impl EditTool {
-    /// The call's `file_path`; an empty one is no target (Node tests the argument's truthiness).
+    /// The call's `file_path`.
     #[allow(clippy::result_large_err, reason = "preserve the canonical ToolError/FsError payload and exact filesystem-tool error contract without API boxing")]
     fn target<'a>(&self, ctx: &ToolContext, args: &'a JsonValue) -> Result<&'a str, ToolError> {
-        arg_str(args, "file_path")
-            .filter(|p| !p.is_empty())
-            .or_else(|| arg_str(args, "path").filter(|p| !p.is_empty()))
-            .ok_or_else(|| invalid("file_path", "required", crate::foreign::refusal(ctx.options.called_as.as_deref().unwrap_or(&self.spec.name))))
+        edit_path(args).ok_or_else(|| invalid("file_path", "required", crate::foreign::refusal(ctx.options.called_as.as_deref().unwrap_or(&self.spec.name))))
     }
 
     /// The file deleted, moved to `to`, or overwritten with `new_string`. A delete or a move runs as `apply_patch` runs one.
@@ -658,6 +662,41 @@ async fn create(ctx: &ToolContext, state: Option<&ReadState>, abs: &AbsPath, sho
     .await)
 }
 
+/// The operation a whole-file hook judged. No intent means the ordinary upsert.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum WriteIntent {
+    Create,
+    Overwrite,
+}
+
+impl WriteIntent {
+    fn key(self) -> &'static str {
+        match self {
+            Self::Create => "create_only",
+            Self::Overwrite => "overwrite_only",
+        }
+    }
+
+    pub(crate) fn required(args: &JsonValue) -> Result<Option<Self>, &'static str> {
+        match (args[Self::Create.key()] == true, args[Self::Overwrite.key()] == true) {
+            (true, true) => Err("write cannot both create and overwrite the same file"),
+            (true, false) => Ok(Some(Self::Create)),
+            (false, true) => Ok(Some(Self::Overwrite)),
+            (false, false) => Ok(None),
+        }
+    }
+
+    /// Bind the condition to the executable write. A later check cannot reverse it.
+    pub fn bind(self, args: &mut JsonValue) -> Result<(), &'static str> {
+        if Self::required(args)?.is_some_and(|earlier| earlier != self) {
+            return Err("the write target changed between hook checks");
+        }
+        let fields = args.as_object_mut().ok_or("invalid write input")?;
+        fields.insert(self.key().to_owned(), JsonValue::Bool(true));
+        Ok(())
+    }
+}
+
 /// The tool names of other agent CLIs that [`WriteTool`] answers to (`WRITE_NAMES`).
 const WRITE_ALIASES: [&str; 2] = ["create_file", "createfile"];
 
@@ -706,6 +745,81 @@ impl WriteTool {
         self.state = Some(state);
         self
     }
+
+    /// The path and the content a `write` call gives.
+    fn given(args: &JsonValue) -> Option<(&str, &str)> {
+        let present = |key: &str| args.get(key).filter(|v| !v.is_null());
+        let contents = ["contents", "content", "file_text"].into_iter().find_map(present)?.as_str()?;
+        let path = present("path").or_else(|| args.get("file_path"))?.as_str().filter(|path| !path.is_empty())?;
+        Some((path, contents))
+    }
+
+    /// Both hook views come from the same observation. A later hook checks again after
+    /// a possible retarget. The patch preview contains only the new side, never the original.
+    pub fn hook_input(
+        lane: &impl mixdog_fsio::ReadProof,
+        cwd: &std::path::Path,
+        args: JsonValue,
+        patch: bool,
+    ) -> Result<(JsonValue, Option<WriteIntent>), String> {
+        let Some((path, contents)) = Self::given(&args) else { return Ok((args, None)) };
+        let intent = if write_target_exists(lane, cwd, path)? { WriteIntent::Overwrite } else { WriteIntent::Create };
+        let input = if patch {
+            Self::patch_preview(path, contents, intent)
+        } else {
+            match intent {
+                WriteIntent::Overwrite => serde_json::json!({ "file_path": path, "op": "overwrite", "new_string": contents }),
+                WriteIntent::Create => serde_json::json!({ "file_path": path, "old_string": "", "new_string": contents }),
+            }
+        };
+        Ok((input, Some(intent)))
+    }
+
+    fn patch_preview(path: &str, contents: &str, intent: WriteIntent) -> JsonValue {
+        let (kind, op) = match intent {
+            WriteIntent::Overwrite => ("Update", "overwrite"),
+            WriteIntent::Create => ("Add", "create"),
+        };
+        let mut patch = format!("*** Begin Patch\n*** {kind} File: {path}\n");
+        for line in contents.split_inclusive('\n') {
+            patch.push('+');
+            patch.push_str(line);
+        }
+        if !contents.is_empty() && !contents.ends_with('\n') {
+            patch.push_str("\n\\ No newline at end of file\n");
+        }
+        patch.push_str("*** End Patch");
+        serde_json::json!({ "file_path": path, "patch": patch, "op": op, "new_string": contents })
+    }
+
+    /// The `write` call that does what the `edit` call `args` does: one that gives the file's whole content and nothing else.
+    pub(crate) fn from_edit(args: &JsonValue) -> Option<JsonValue> {
+        // Keep the editor's validation of operations, string aliases and conflicts.
+        // A write cannot silently discard an option outside the whole-file subset.
+        let fields = args.as_object()?;
+        let present = |key: &str| fields.get(key).is_some_and(|v| !v.is_null());
+        if (present("path") && present("file_path"))
+            || fields.iter().any(|(key, value)| {
+                !value.is_null() && !matches!(key.as_str(), "file_path" | "path" | "op" | "new_string" | "new_str" | "old_string" | "old_str" | "replace_all")
+            })
+        {
+            return None;
+        }
+        let (contents, guard) = match op_arg(args).ok()? {
+            Some(Op::Overwrite) => (arg_str(args, "new_string")?, WriteIntent::Overwrite),
+            None => {
+                let (old, new) = string_args(args).ok()?;
+                if !old.is_empty() || (present("replace_all") && args["replace_all"] != false) {
+                    return None;
+                }
+                (new, WriteIntent::Create)
+            }
+            Some(Op::Delete | Op::Move) => return None,
+        };
+        let mut write = serde_json::json!({ "path": edit_path(args)?, "contents": contents });
+        guard.bind(&mut write).ok()?;
+        Some(write)
+    }
 }
 
 impl Default for WriteTool {
@@ -721,22 +835,23 @@ impl Tool for WriteTool {
     }
 
     async fn call(&self, ctx: &ToolContext, args: JsonValue) -> ToolOutcome {
-        let not_adapted = || invalid("path", "required", crate::foreign::refusal(ctx.options.called_as.as_deref().unwrap_or(&self.spec.name)));
-        let contents = ["contents", "content", "file_text"]
-            .iter()
-            .find_map(|key| args.get(*key).filter(|v| !v.is_null()))
-            .and_then(JsonValue::as_str)
-            .ok_or_else(not_adapted)?;
-        let raw = args
-            .get("path")
-            .filter(|v| !v.is_null())
-            .or_else(|| args.get("file_path"))
-            .and_then(JsonValue::as_str)
-            .filter(|p| !p.is_empty())
-            .ok_or_else(not_adapted)?;
+        let (raw, contents) = Self::given(&args)
+            .ok_or_else(|| invalid("path", "required", crate::foreign::refusal(ctx.options.called_as.as_deref().unwrap_or(&self.spec.name))))?;
         let abs = resolve_write_target(ctx, raw).await?;
         let full = abs.as_path().display().to_string();
         let _locked = lock_edit_target(ctx, &abs).await?;
+        let intent = WriteIntent::required(&args).map_err(|why| invalid("overwrite_only", "conflict", format!("Error: {why}")))?;
+        if intent == Some(WriteIntent::Create) {
+            return create(ctx, self.state.as_deref(), &abs, &full, &full, contents).await;
+        }
+        if intent == Some(WriteIntent::Overwrite) {
+            // Use edit's checked commit, but preserve the exact bytes write was asked to save.
+            let stat = existing_file(ctx, &abs, &full).await?;
+            let pre = self.state.as_ref().and_then(|_| FileVersion::of(&stat));
+            let bytes = original_bytes(ctx, &abs, &full).await?;
+            let output = text_output(format!("Updated {full} ({} lines) ({} bytes)", contents.lines().count(), contents.len()));
+            return commit_replacement(ctx, self.state.as_deref(), &abs, &full, Observed { stat, bytes, pre }, contents.as_bytes().to_vec(), output).await;
+        }
         let stat = ctx.files.stat(ctx.io.interactive, abs.clone()).await.ok();
         // Node tests existence (existsSync), not readability: a target that cannot be read is still "Updated".
         let existed = stat.is_some();

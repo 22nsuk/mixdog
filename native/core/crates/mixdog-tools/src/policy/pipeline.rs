@@ -19,6 +19,7 @@ use mixdog_core_api::domain::approval::ApprovalKind;
 use mixdog_core_api::domain::tool::Tool;
 use mixdog_core_api::domain::tool::ToolError;
 use mixdog_core_api::domain::tool::ToolErrorCode;
+use mixdog_core_api::domain::tool::ToolSpec;
 use mixdog_protocol::ApprovalRemember;
 use mixdog_protocol::ApprovalResolution;
 use mixdog_protocol::HumanGateResponse;
@@ -67,11 +68,16 @@ pub struct HookCall<'a> {
     pub call_id: &'a ToolCallId,
     pub thread_id: &'a ThreadId,
     pub name: &'a str,
+    /// The tool the call runs, when the session's tools answer to `name`.
+    pub tool: Option<&'a ToolSpec>,
+    /// Whether a hook's destination still runs this tool in the calling session.
+    pub same_tool: &'a (dyn Fn(&str) -> bool + Sync),
     pub args: &'a Value,
     pub cwd: &'a Path,
 }
 
-/// A PreToolUse decision. `name` and `args` take effect on `Ask` and `Rewrite`.
+/// Only Ask and Rewrite can replace the tool or its arguments. Allow may still
+/// restrict a whole-file write to the operation the hook checked.
 #[derive(Clone, PartialEq, Debug, Default)]
 pub struct HookDecision {
     pub action: HookAction,
@@ -321,7 +327,7 @@ impl ToolPolicy {
             return Ok((Authorized { name: name.to_owned(), args: rq.args, allow_not_saved: false }, None));
         }
 
-        let decision = self.run_hook(&rq).await?.unwrap_or_default();
+        let decision = self.run_hook(&rq, resolved.as_deref()).await?.unwrap_or_default();
         if decision.action == HookAction::Deny {
             return Err(denied_by_hook(name, decision.reason.as_deref()));
         }
@@ -335,6 +341,14 @@ impl ToolPolicy {
             }
             if let Some(args) = decision.args.as_ref().filter(|args| args.is_object()) {
                 call_args = args.clone();
+            }
+        } else if resolved.as_ref().is_some_and(|tool| tool.spec().name == "write")
+            && let Some(approved) = &decision.args
+        {
+            // Never accept replacement paths or contents from an Allow decision.
+            let refused = |reason| denied_by_hook(name, Some(reason));
+            if let Some(intent) = crate::fs::WriteIntent::required(approved).map_err(refused)? {
+                intent.bind(&mut call_args).map_err(refused)?;
             }
         }
 
@@ -428,9 +442,10 @@ impl ToolPolicy {
     #[allow(clippy::result_large_err, reason = "Preserve the canonical structured ToolError and ToolOutcome contract without per-error boxing.")]
     pub async fn runs_unasked(&self, mut rq: AuthorizeRequest<'_>) -> Result<(), ToolError> {
         let name = rq.name;
-        let kind = self.session_refusal(&mut rq).await?.and_then(|tool| judged_kind(rq.facts, tool.as_ref(), &rq.args));
+        let resolved = self.session_refusal(&mut rq).await?;
+        let kind = resolved.as_ref().and_then(|tool| judged_kind(rq.facts, tool.as_ref(), &rq.args));
         let asks = |reason: &str| denied(name, ToolErrorCode::DeniedByPolicy { rule: "asks-first".into() }, &format!(": it asks before it runs ({reason})"));
-        let decision = self.run_hook(&rq).await?.unwrap_or_default();
+        let decision = self.run_hook(&rq, resolved.as_deref()).await?.unwrap_or_default();
         match decision.action {
             HookAction::Allow => {}
             HookAction::Deny => return Err(denied_by_hook(name, decision.reason.as_deref())),
@@ -468,11 +483,18 @@ impl ToolPolicy {
     }
 
     #[allow(clippy::result_large_err, reason = "Preserve the canonical structured ToolError and ToolOutcome contract without per-error boxing.")]
-    async fn run_hook(&self, rq: &AuthorizeRequest<'_>) -> Result<Option<HookDecision>, ToolError> {
+    async fn run_hook(&self, rq: &AuthorizeRequest<'_>, tool: Option<&dyn Tool>) -> Result<Option<HookDecision>, ToolError> {
         let Some(hook) = &self.hook else {
             return Ok(None);
         };
-        let call = HookCall { call_id: rq.call_id, thread_id: rq.thread_id, name: rq.name, args: &rq.args, cwd: rq.cwd };
+        let tool = tool.map(|tool| tool.spec());
+        let same_tool = |target: &str| {
+            target == rq.name
+                || tool.is_some_and(|original| {
+                    target == original.name || rq.tools.resolve(rq.surface.mcp_scope.as_deref(), target).is_some_and(|found| found.spec().name == original.name)
+                })
+        };
+        let call = HookCall { call_id: rq.call_id, thread_id: rq.thread_id, name: rq.name, tool, same_tool: &same_tool, args: &rq.args, cwd: rq.cwd };
         tokio::select! {
             () = rq.cancel.cancelled() => Err(cancelled()),
             decided = hook.pre_tool(&call) => decided.map_err(|failure| check_failed(rq.name, &failure.0)),
@@ -695,7 +717,6 @@ mod tests {
     use mixdog_core_api::domain::tool::ToolContext;
     use mixdog_core_api::domain::tool::ToolOutcome;
     use mixdog_core_api::domain::tool::ToolOutput;
-    use mixdog_core_api::domain::tool::ToolSpec;
     use mixdog_protocol::ConnectionKind;
     use mixdog_protocol::ToolApprovalDecision;
 
