@@ -1471,6 +1471,25 @@ test('release-gate.yml: complete fails any job its own `if` selected that did no
   }
 });
 
+test('release-gate.yml: a pull request alone leaves out the macOS side jobs, and every other run has the legs the plan declares', () => {
+  assert.equal(
+    gate.jobs['runtime-macos'].if,
+    "github.event_name != 'pull_request' && needs.changes.outputs.runtime == 'true'"
+  );
+  const plan = JSON.parse(readFileSync(new URL('scripts/ci/coverage/plan.json', ROOT), 'utf8'));
+  for (const job of ['computer-backend', 'spawn']) {
+    const branches = /^\$\{\{ fromJSON\(github\.event_name == 'pull_request' && '([^']+)' \|\| '([^']+)'\) \}\}$/.exec(
+      gate.jobs[job].strategy.matrix
+    );
+    assert.ok(branches, `${job}: ${gate.jobs[job].strategy.matrix}`);
+    const [pullRequest, otherwise] = branches.slice(1).map((text) => JSON.parse(text));
+    assert.deepEqual(pullRequest, { runner: ['ubuntu-22.04', 'windows-2022'] }, job);
+    assert.deepEqual(otherwise, { runner: ['ubuntu-22.04', 'macos-15', 'windows-2022'] }, job);
+    const legs = plan.legs.filter((leg) => leg.workflow === 'release-gate.yml' && leg.job === job);
+    assert.equal(legs.length, otherwise.runner.length, `${job}: one matrix entry for each leg of the plan`);
+  }
+});
+
 // The gate function of `complete`, run over a selected / result pair.
 function runGate(selected, result) {
   const script = stepsOf(gate.jobs.complete)[0].run;

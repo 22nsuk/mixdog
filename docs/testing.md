@@ -495,6 +495,18 @@ graph to have succeeded, and the reconciliation then requires the evidence of ev
 that did not run the three systems cannot pass a release. A newer push cancels an older one's run: the older commit has no
 verdict of its own, and the newer run tests the whole tree.
 
+A pull request starts no macOS job: `runtime-macos` and the macOS legs of `spawn` and `computer-backend` are left to the other
+runs. A change to code that only macOS runs needs a manual run of its pushed branch, which has those three;
+`-f full_gate=true` adds the core on macOS and Windows. Name the repository that holds the branch: in a clone of a fork, `gh`
+can otherwise take the parent, which does not have it. The run speaks for the pull request only when its `headSha` is the pull
+request's `headRefOid`.
+
+```sh
+gh workflow run release-gate.yml --repo 22nsuk/mixdog --ref <branch>
+gh run list --repo 22nsuk/mixdog --workflow release-gate.yml --event workflow_dispatch --branch <branch> --limit 1 --json headSha,status,url
+gh pr view <number> --repo 22nsuk/mixdog --json headRefOid
+```
+
 A deploy does not run the full gate twice. Its release commit is the pushed commit with the release stamp on it: the version
 lines and the dated changelog headings. The release's call of the gate passes that pushed commit as `base`, and `changes`
 proves two things with the base's copy of `scripts/ci/gate-proof.mjs`: the diff from `base` to the release commit is that stamp

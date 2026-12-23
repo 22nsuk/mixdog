@@ -860,9 +860,11 @@ jobs:
   # The same default lane on macOS, where the CLI and desktop runtime ship as
   # well: platform branches (paths, shells, keychain, native assets) are only
   # exercised on the system they were written for.
+  # A pull request starts no macOS job here, in `computer-backend` or in `spawn`: GitHub often assigns this fork no hosted Mac, and
+  # the gate then fails on the wait alone. A manual run of the branch has them (docs/testing.md, "CI coverage").
   runtime-macos:
     needs: changes
-    if: needs.changes.outputs.runtime == 'true'
+    if: github.event_name != 'pull_request' && needs.changes.outputs.runtime == 'true'
     timeout-minutes: 20
     runs-on: ${{ needs.changes.outputs.macos_side }}
     env:
@@ -965,8 +967,7 @@ jobs:
     timeout-minutes: 15
     strategy:
       fail-fast: false
-      matrix:
-        runner: [ubuntu-22.04, macos-15, windows-2022]
+      matrix: ${{ fromJSON(github.event_name == 'pull_request' && '{"runner":["ubuntu-22.04","windows-2022"]}' || '{"runner":["ubuntu-22.04","macos-15","windows-2022"]}') }}
     runs-on: ${{ matrix.runner == 'macos-15' && needs.changes.outputs.macos_side || matrix.runner }}
     env:
       MIXDOG_LEG: ${{ format('{0}/computer/1of1', startsWith(matrix.runner, 'ubuntu') && 'linux' || startsWith(matrix.runner, 'macos') && 'macos' || 'windows') }}
@@ -2037,8 +2038,7 @@ jobs:
     timeout-minutes: 30
     strategy:
       fail-fast: false
-      matrix:
-        runner: [ubuntu-22.04, macos-15, windows-2022]
+      matrix: ${{ fromJSON(github.event_name == 'pull_request' && '{"runner":["ubuntu-22.04","windows-2022"]}' || '{"runner":["ubuntu-22.04","macos-15","windows-2022"]}') }}
     runs-on: ${{ matrix.runner == 'macos-15' && needs.changes.outputs.macos_side || matrix.runner }}
     env:
       MIXDOG_LEG: ${{ format('{0}/spawn/1of1', startsWith(matrix.runner, 'ubuntu') && 'linux' || startsWith(matrix.runner, 'macos') && 'macos' || 'windows') }}
@@ -5091,7 +5091,7 @@ jobs:
           CORE_REAL_DEV: ${{ needs.core-real-dev.result }}
           SEL_RUNTIME: ${{ needs.changes.outputs.runtime == 'true' }}
           SEL_RUNTIME_SLOW: ${{ needs.changes.outputs.runtime == 'true' }}
-          SEL_RUNTIME_MACOS: ${{ needs.changes.outputs.runtime == 'true' }}
+          SEL_RUNTIME_MACOS: ${{ github.event_name != 'pull_request' && needs.changes.outputs.runtime == 'true' }}
           SEL_COMPUTER_BACKEND: ${{ needs.changes.outputs.computer == 'true' }}
           SEL_DESKTOP: ${{ needs.changes.outputs.desktop == 'true' || needs.changes.outputs.desktop_computer == 'true' }}
           SEL_DESKTOP_TESTS: ${{ needs.changes.outputs.desktop_tests == 'true' }}
