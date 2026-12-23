@@ -401,14 +401,16 @@ async fn existing_file(ctx: &ToolContext, abs: &AbsPath, full: &str) -> Result<F
     if stat.kind == EntryKind::File { Ok(stat) } else { Err(unreadable(full, "not a regular file")) }
 }
 
+/// The path an `edit` call names; an empty one is no target (Node tests the argument's truthiness).
+fn edit_path(args: &JsonValue) -> Option<&str> {
+    ["file_path", "path"].into_iter().find_map(|key| arg_str(args, key).filter(|path| !path.is_empty()))
+}
+
 impl EditTool {
-    /// The call's `file_path`; an empty one is no target (Node tests the argument's truthiness).
+    /// The call's `file_path`.
     #[allow(clippy::result_large_err, reason = "preserve the canonical ToolError/FsError payload and exact filesystem-tool error contract without API boxing")]
     fn target<'a>(&self, ctx: &ToolContext, args: &'a JsonValue) -> Result<&'a str, ToolError> {
-        arg_str(args, "file_path")
-            .filter(|p| !p.is_empty())
-            .or_else(|| arg_str(args, "path").filter(|p| !p.is_empty()))
-            .ok_or_else(|| invalid("file_path", "required", crate::foreign::refusal(ctx.options.called_as.as_deref().unwrap_or(&self.spec.name))))
+        edit_path(args).ok_or_else(|| invalid("file_path", "required", crate::foreign::refusal(ctx.options.called_as.as_deref().unwrap_or(&self.spec.name))))
     }
 
     /// The file deleted, moved to `to`, or overwritten with `new_string`. A delete or a move runs as `apply_patch` runs one.
@@ -706,6 +708,37 @@ impl WriteTool {
         self.state = Some(state);
         self
     }
+
+    /// The path and the content a `write` call gives.
+    fn given(args: &JsonValue) -> Option<(&str, &str)> {
+        let present = |key: &str| args.get(key).filter(|v| !v.is_null());
+        let contents = ["contents", "content", "file_text"].into_iter().find_map(present)?.as_str()?;
+        let path = present("path").or_else(|| args.get("file_path"))?.as_str().filter(|path| !path.is_empty())?;
+        Some((path, contents))
+    }
+
+    /// The `edit` call that writes what the `write` call `args` writes.
+    pub(crate) fn as_edit(args: &JsonValue) -> Option<JsonValue> {
+        Self::given(args).map(|(path, contents)| serde_json::json!({ "file_path": path, "op": "overwrite", "new_string": contents }))
+    }
+
+    /// The `write` call `args` as a patch shows it, to be judged and not to run: the patch adds the file, and `file_path` names it
+    /// for a rule about a path.
+    pub(crate) fn as_patch(args: &JsonValue) -> Option<JsonValue> {
+        let (path, contents) = Self::given(args)?;
+        let lines: String = contents.lines().flat_map(|line| ["+", line, "\n"]).collect();
+        Some(serde_json::json!({ "file_path": path, "patch": format!("*** Begin Patch\n*** Add File: {path}\n{lines}*** End Patch") }))
+    }
+
+    /// The `write` call that does what the `edit` call `args` does: one that gives the file's whole content and nothing else.
+    pub(crate) fn from_edit(args: &JsonValue) -> Option<JsonValue> {
+        let mut given: Vec<&str> = args.as_object()?.iter().filter(|(_, value)| !value.is_null()).map(|(key, _)| key.as_str()).collect();
+        given.sort_unstable();
+        if !matches!(given[..], ["file_path", "new_string", "op"] | ["new_string", "op", "path"]) || arg_str(args, "op") != Some("overwrite") {
+            return None;
+        }
+        Some(serde_json::json!({ "path": edit_path(args)?, "contents": arg_str(args, "new_string")? }))
+    }
 }
 
 impl Default for WriteTool {
@@ -721,19 +754,8 @@ impl Tool for WriteTool {
     }
 
     async fn call(&self, ctx: &ToolContext, args: JsonValue) -> ToolOutcome {
-        let not_adapted = || invalid("path", "required", crate::foreign::refusal(ctx.options.called_as.as_deref().unwrap_or(&self.spec.name)));
-        let contents = ["contents", "content", "file_text"]
-            .iter()
-            .find_map(|key| args.get(*key).filter(|v| !v.is_null()))
-            .and_then(JsonValue::as_str)
-            .ok_or_else(not_adapted)?;
-        let raw = args
-            .get("path")
-            .filter(|v| !v.is_null())
-            .or_else(|| args.get("file_path"))
-            .and_then(JsonValue::as_str)
-            .filter(|p| !p.is_empty())
-            .ok_or_else(not_adapted)?;
+        let (raw, contents) = Self::given(&args)
+            .ok_or_else(|| invalid("path", "required", crate::foreign::refusal(ctx.options.called_as.as_deref().unwrap_or(&self.spec.name))))?;
         let abs = resolve_write_target(ctx, raw).await?;
         let full = abs.as_path().display().to_string();
         let _locked = lock_edit_target(ctx, &abs).await?;

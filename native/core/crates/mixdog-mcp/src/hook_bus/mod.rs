@@ -25,6 +25,7 @@ use mixdog_rt::LaneToken;
 use mixdog_rt::MaintenanceIo;
 use mixdog_tools::policy::surface::judged_args;
 use mixdog_tools::policy::surface::judged_names;
+use mixdog_tools::policy::surface::run_args;
 use serde_json::Map;
 use serde_json::Value;
 use serde_json::json;
@@ -86,6 +87,50 @@ impl Outcome {
     /// Whether the call goes to another tool than the one it was `called` by.
     fn renames(&self, called: &str) -> bool {
         self.name.as_deref().map(js_trim).is_some_and(|name| !name.is_empty() && name != called)
+    }
+
+    /// This decision on the call as one of the tool `judged`, with the arguments it was `told`, as a decision on the call that
+    /// runs `tool`: a change is `tool`'s to carry out, and one it cannot carry out is refused. One that renames the call is about
+    /// the tool it names.
+    fn run_by(self, tool: &str, judged: &str, told: &Value) -> Self {
+        if self.renames(judged) {
+            return self;
+        }
+        let changed = self.args.filter(|args| args.is_object() && args != told);
+        let args = changed.map(|args| run_args(tool, judged, args));
+        if let Some(None) = args {
+            let reason = format!("a hook on {judged} changed this call in a way {tool} cannot carry out");
+            return Self { action: "deny", name: None, args: None, reason: Some(reason) };
+        }
+        Self { name: None, args: args.flatten(), ..self }
+    }
+}
+
+/// Executable and network handlers from an untrusted project's hooks file are an RCE and
+/// exfiltration vector without a user-level trust opt-in: they do not run.
+fn barred(handler: &HookHandler) -> bool {
+    let kind = js_trim(handler.raw.get("type").and_then(Value::as_str).unwrap_or_default());
+    handler.untrusted && matches!(kind, "command" | "http" | "mcp_tool")
+}
+
+/// A handler that ran for a call.
+struct Ran {
+    work: String,
+    detached: bool,
+    source: PathBuf,
+    cwd: Option<String>,
+}
+
+impl Ran {
+    fn of(handler: &HookHandler, payload: &Value) -> Self {
+        let cwd = payload.get("cwd").and_then(Value::as_str).map(str::to_owned);
+        Self { work: dedupe_key(handler), detached: rules::detached(handler), source: handler.source.clone(), cwd }
+    }
+
+    /// Whether `next` would only run the same again. One that was not waited for decided nothing, and the same command another
+    /// project registers is that project's own.
+    fn stands_for(&self, next: &Self) -> bool {
+        self.work == next.work && (self.source == next.source || self.cwd == next.cwd) && (!self.detached || next.detached)
     }
 }
 
@@ -462,7 +507,7 @@ impl HookBus {
         let mut handlers = Vec::new();
         let fires = |group: &&HookGroup| NO_MATCHER_EVENTS.contains(&event) || group.matcher.fires(field.unwrap_or_default());
         for group in groups.iter().filter(fires) {
-            handlers.extend(group.handlers.iter().filter(|handler| seen.insert(dedupe_key(handler))));
+            handlers.extend(group.handlers.iter().filter(|handler| seen.insert((dedupe_key(handler), barred(handler)))));
         }
         handlers
     }
@@ -482,9 +527,7 @@ impl HookBus {
             self.emit("hook:error", json!({"name": error_name, "error": format!("unsupported hook type: {shown}")}));
             return None;
         }
-        // Executable and network handlers from an untrusted project's hooks file are an RCE and
-        // exfiltration vector without a user-level trust opt-in.
-        if handler.untrusted && matches!(kind, "command" | "http" | "mcp_tool") {
+        if barred(handler) {
             self.emit(
                 "hook:error",
                 json!({"name": error_name, "error": format!("blocked {kind} hook from untrusted project (add project to trustedProjects to enable)")}),
@@ -549,9 +592,9 @@ impl HookBus {
 
     /// Runs the standard handlers of `event` in order and folds their verdicts. Once a denial
     /// lands on an event that can be denied, the remaining handlers do not run. The session's
-    /// transcript is exported only once a handler is admitted to run. A handler in `ran` has judged this call already and is
-    /// left out; each one that runs joins it.
-    async fn run_event(&self, event: &str, payload: &Value, loaded: &SharedLoaded, ran: &mut Vec<HookHandler>) -> Aggregate {
+    /// transcript is exported only once a handler is admitted to run. A handler one of `ran` stands for has judged this call
+    /// already and is left out; each one that runs joins them.
+    async fn run_event(&self, event: &str, payload: &Value, loaded: &SharedLoaded, ran: &mut Vec<Ran>) -> Aggregate {
         let handlers = self.select_handlers(&loaded.config, event, payload);
         let session_id = payload.get("session_id").and_then(Value::as_str).filter(|id| !id.is_empty());
         let transcripts = session_id.zip(self.transcripts.get());
@@ -560,11 +603,12 @@ impl HookBus {
         let short_circuit = output::EXIT2_BLOCK_EVENTS.contains(&event) || output::TOP_LEVEL_DECISION_EVENTS.contains(&event);
         let error_name = payload.get("tool_name").and_then(Value::as_str).filter(|n| !n.is_empty()).unwrap_or(event);
         for handler in handlers {
-            if ran.contains(handler) {
+            let run = Ran::of(handler, payload);
+            if ran.iter().any(|before| before.stands_for(&run)) {
                 continue;
             }
             let Some(kind) = self.admitted(handler, event, payload) else { continue };
-            ran.push(handler.clone());
+            ran.push(run);
             if let (None, Some((id, export))) = (&exported, transcripts) {
                 exported = Some(with_transcript_path(payload, export.transcript_path(id).await));
             }
@@ -852,8 +896,9 @@ impl HookBus {
     }
 
     /// [`Self::before_tool`] for a call that runs `tool`. Once decided under the name it was called by, what is left of it is
-    /// judged as a call of each other name of [`judged_names`], and the strictest decision stands. No handler runs twice. A legacy
-    /// rule that names the called tool itself answers for the whole rule file, and a hook that renames the call has the last word.
+    /// judged as a call of each other name of [`judged_names`], and the strictest decision stands, with the change a hook made as
+    /// `tool` takes it ([`Outcome::run_by`]). No handler runs twice. A legacy rule that names the called tool itself answers for
+    /// the whole rule file, and a hook that renames the call has the last word.
     pub async fn before_tool_as(&self, input: &ToolCall<'_>, tool: &str) -> Option<Outcome> {
         if let Some(observer) = &self.observer {
             let mut event = Self::identity(input);
@@ -868,9 +913,10 @@ impl HookBus {
                 break;
             }
             let args = decided.as_ref().and_then(|outcome| outcome.args.as_ref()).filter(|args| args.is_object()).unwrap_or(input.args);
-            let args = judged_args(tool, name, args.clone());
+            let args = judged_args(tool, name, args);
             let cwd = after::effective_tool_cwd(name, &args, input.cwd);
             let (next, _) = self.judge(&ToolCall { name, args: &args, cwd: &cwd, ..*input }, !named, &mut ran).await;
+            let next = next.map(|outcome| outcome.run_by(tool, name, &args));
             decided = match (decided, next) {
                 (Some(first), Some(next)) => Some(first.then(next)),
                 (first, next) => first.or(next),
@@ -884,7 +930,7 @@ impl HookBus {
 
     /// The decision on `input` as a call of that name, with the rule file asked when `legacy`, and whether a legacy rule that
     /// names the tool itself made it.
-    async fn judge(&self, input: &ToolCall<'_>, legacy: bool, ran: &mut Vec<HookHandler>) -> (Option<Outcome>, bool) {
+    async fn judge(&self, input: &ToolCall<'_>, legacy: bool, ran: &mut Vec<Ran>) -> (Option<Outcome>, bool) {
         let deny = |reason: String| (Some(Outcome { action: "deny", name: None, args: None, reason: Some(reason) }), false);
         let loaded = match self.load(input.cwd).await {
             Ok(loaded) => loaded,
@@ -1111,8 +1157,11 @@ mod payload_tests {
         assert_eq!(decided(hooks(every), ("run", "run"), push).await, (None, vec![json!("run")]));
 
         let both = json!({"path": "protected.txt", "file_path": "other.txt", "contents": "x"});
-        let (outcome, _) = decided(hooks(prompt_hook("edit", "edit(protected.txt)")), ("create_file", "write"), both).await;
-        assert_eq!(outcome.map(|outcome| outcome.action), Some("deny"), "`write` writes to `path`");
+        for tool in ["edit", "apply_patch"] {
+            let hook = prompt_hook(tool, &format!("{tool}(protected.txt)"));
+            let (outcome, _) = decided(hooks(hook), ("create_file", "write"), both.clone()).await;
+            assert_eq!(outcome.map(|outcome| outcome.action), Some("deny"), "`write` writes to `path`: {tool}");
+        }
     }
 
     /// The called name is decided first and whole: a denial of `bash` stands before any handler on `shell` could change the call,
@@ -1150,6 +1199,112 @@ mod payload_tests {
             let heard: Vec<_> = events.iter().map(|(event, payload)| (event.as_str(), payload["name"].as_str().unwrap())).collect();
             assert_eq!(heard, [("tool:before", "run"), (format!("tool:{expected}").as_str(), "run")]);
         }
+    }
+
+    /// `write` is judged as the `edit` and the patch that write the same file. What a hook on `edit` makes of that call is what
+    /// `write` is given to write, and a call `write` cannot make is refused, never run as it was.
+    #[tokio::test]
+    async fn what_a_hook_makes_of_the_other_tools_call_is_what_runs() {
+        let given = json!({"path": "a.txt", "contents": "secret\nx"});
+        let decided_on = async |tool: &str, rule: Value| {
+            let mut rule = rule;
+            rule["tool"] = json!(tool);
+            rule["action"] = json!("modify");
+            let outcome = decided(json!({"toolBefore": [rule]}), ("create_file", "write"), given.clone()).await.0.unwrap();
+            (outcome.action, outcome.name, outcome.args)
+        };
+        let written = |path: &str, contents: &str| ("modify", None, Some(json!({"path": path, "contents": contents})));
+        assert_eq!(decided_on("edit", json!({"patch": {"new_string": "safe"}})).await, written("a.txt", "safe"));
+        assert_eq!(decided_on("edit", json!({"patch": {"file_path": "b.txt"}})).await, written("b.txt", "secret\nx"));
+        assert_eq!(decided_on("edit", json!({"patch": {"new_string": "safe"}, "updatedToolName": "edit"})).await, written("a.txt", "safe"));
+        for (tool, unchanged) in [("edit", json!({})), ("apply_patch", json!({}))] {
+            assert_eq!(decided_on(tool, unchanged).await, ("modify", None, None), "{tool}");
+        }
+        for (tool, rule) in [
+            ("edit", json!({"args": {"file_path": "a.txt", "old_string": "x", "new_string": "y"}})),
+            ("edit", json!({"patch": {"op": "delete", "new_string": null}})),
+            ("edit", json!({"args": {"file_path": "a.txt", "op": "overwrite"}})),
+            ("edit", json!({"patch": {"edits": [{"lines": [1, 1], "text": "safe"}]}})),
+            ("edit", json!({"patch": {"path": "b.txt"}})),
+            ("apply_patch", json!({"patch": {"patch": "*** Begin Patch\n*** Delete File: a.txt\n*** End Patch"}})),
+        ] {
+            assert_eq!(decided_on(tool, rule.clone()).await, ("deny", None, None), "{tool} {rule}");
+        }
+        let renamed = decided_on("edit", json!({"args": {"file_path": "a.txt"}, "updatedToolName": "read"})).await;
+        assert_eq!(renamed, ("modify", Some("read".to_owned()), Some(json!({"file_path": "a.txt"}))));
+
+        for (tool, holds) in [("edit", r#""new_string":"secret\nx""#), ("apply_patch", r"*** Add File: a.txt\n+secret\n+x\n")] {
+            let config = json!({"toolBefore": [{"tool": tool, "match": holds, "action": "deny"}]});
+            assert_eq!(decided(config, ("write", "write"), given.clone()).await.0.map(|outcome| outcome.action), Some("deny"), "{tool}");
+        }
+    }
+
+    /// A bus over one `PreToolUse` command hook of each file: the user's, then one of each folder of `projects`, all of the same
+    /// command. `trusted` names the folders whose hooks may run.
+    async fn runs(
+        output: &Value,
+        user: Option<(&str, bool)>,
+        projects: &[(&str, (&str, bool))],
+        trusted: &[&str],
+        call: (&str, Value),
+    ) -> (usize, Option<&'static str>) {
+        let hook = |(matcher, detached): (&str, bool)| {
+            let run = json!({"type": "command", "command": "echo", "args": [output.to_string()], "async": detached});
+            json!({"hooks": {"PreToolUse": [{"matcher": matcher, "hooks": [run]}]}}).to_string()
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let (data, work) = (dir.path().join("data"), dir.path().join("work"));
+        std::fs::create_dir_all(&data).unwrap();
+        std::fs::create_dir_all(&work).unwrap();
+        let trusted: Vec<_> = trusted.iter().map(|folder| work.join(folder).to_string_lossy().into_owned()).collect();
+        std::fs::write(data.join("config.json"), json!({"trustedProjects": trusted}).to_string()).unwrap();
+        if let Some(user) = user {
+            std::fs::write(data.join("hooks.json"), hook(user)).unwrap();
+        }
+        for (folder, project) in projects {
+            std::fs::create_dir_all(work.join(folder).join(".mixdog")).unwrap();
+            std::fs::write(work.join(folder).join(".mixdog").join("hooks.json"), hook(*project)).unwrap();
+        }
+        let processes = Arc::new(mixdog_core_api::domain::mock::MockProcessManager::default());
+        let bus = HookBus::new(data, mixdog_rt::testing::tokens().maintenance_io, processes.clone(), None, None, None);
+        let (name, args) = call;
+        let (cwd, common) = (work.join("here"), HookCommon::default());
+        let call = ToolCall { session_id: "s1", call_id: "c1", name, args: &args, cwd: &cwd, common: &common };
+        let outcome = bus.before_tool_as(&call, name).await;
+        (processes.list().len(), outcome.map(|outcome| outcome.action))
+    }
+
+    /// A handler two files register for the same work runs once for a call, under whichever name it matched first, as it does for a
+    /// direct call. One that was not waited for decided nothing, so the same one waited for under the other name still runs, and so
+    /// does the same command of another folder's project.
+    #[tokio::test]
+    async fn the_same_handler_runs_once_for_a_call_judged_as_two_tools() {
+        let (audit, deny) = (json!({}), json!({"decision": "block", "reason": "no"}));
+        let ls = json!({"command": "ls"});
+        for (output, user, project, called, expected) in [
+            (&audit, ("*", false), ("shell", false), "shell", (1, None)),
+            (&audit, ("*", false), ("shell", false), "bash", (1, None)),
+            (&deny, ("*", true), ("shell", true), "bash", (1, None)),
+            (&deny, ("*", true), ("shell", false), "bash", (2, Some("deny"))),
+        ] {
+            let got = runs(output, Some(user), &[("here", project)], &["here"], (called, ls.clone())).await;
+            assert_eq!(got, expected, "{output} {user:?} {project:?} {called}");
+        }
+        let there = ("bash", json!({"command": "ls", "cwd": "../there"}));
+        let projects = [("here", ("*", false)), ("there", ("shell", false))];
+        assert_eq!(runs(&audit, None, &projects, &["here", "there"], there.clone()).await, (2, None));
+        assert_eq!(runs(&audit, Some(("*", false)), &[], &[], there).await, (1, None));
+    }
+
+    /// A hook that may not run takes no other's place: the user's own of the same command still decides.
+    #[tokio::test]
+    async fn an_untrusted_projects_hook_does_not_stand_for_the_users_own() {
+        let deny = json!({"decision": "block", "reason": "no"});
+        for (trusted, expected) in [(&["here"][..], (1, Some("deny"))), (&[], (1, Some("deny")))] {
+            let got = runs(&deny, Some(("*", false)), &[("here", ("*", false))], trusted, ("shell", json!({"command": "ls"}))).await;
+            assert_eq!(got, expected, "{trusted:?}");
+        }
+        assert_eq!(runs(&deny, None, &[("here", ("*", false))], &[], ("shell", json!({"command": "ls"}))).await, (0, None));
     }
 
     #[tokio::test]

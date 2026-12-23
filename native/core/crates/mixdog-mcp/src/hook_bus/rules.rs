@@ -87,6 +87,11 @@ pub fn dedupe_key(handler: &HookHandler) -> String {
     }
 }
 
+/// Whether a command handler is started and not waited for, so that it decides nothing.
+pub fn detached(handler: &HookHandler) -> bool {
+    handler.raw.get("async") == Some(&Value::Bool(true))
+}
+
 /// What names a handler's shell in a failure message.
 pub fn shell_count_for(handler: &HookHandler) -> String {
     let raw = &handler.raw;

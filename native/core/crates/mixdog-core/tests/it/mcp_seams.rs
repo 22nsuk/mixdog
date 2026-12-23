@@ -30,12 +30,14 @@ use mixdog_core::run_host::mcp_seams::McpAwareResolver;
 use mixdog_core::run_host::mcp_seams::UnattendedRuns;
 use mixdog_core::run_host::session_tools::SkillsListed;
 use mixdog_core_api::domain::approval::ActionKind;
+use mixdog_core_api::domain::fs::ReadRange;
 use mixdog_core_api::domain::mock::MockApprovalGate;
 use mixdog_core_api::domain::mock::MockFileService;
 use mixdog_core_api::domain::mock::MockProcessManager;
 use mixdog_core_api::domain::mock::MockProgress;
 use mixdog_core_api::domain::provider::Content;
 use mixdog_core_api::domain::provider::ContentPart;
+use mixdog_core_api::domain::tool::CallOptions;
 use mixdog_core_api::domain::tool::FollowUpMessage;
 use mixdog_core_api::domain::tool::SurfaceKind;
 use mixdog_core_api::domain::tool::Tool;
@@ -64,6 +66,7 @@ use mixdog_protocol::ToolCallId;
 use mixdog_protocol::TurnId;
 use mixdog_store::schema::record::Header;
 use mixdog_tools::policy::AuthorizeRequest;
+use mixdog_tools::policy::Authorized;
 use mixdog_tools::policy::ConnectorPermissions;
 use mixdog_tools::policy::MemoryGrantStore;
 use mixdog_tools::policy::PolicySettings;
@@ -155,6 +158,26 @@ fn tool_env() -> ToolEnv {
         notify: None,
         review: None,
         background: None,
+    }
+}
+
+fn call_context(env: &ToolEnv, tool: &str) -> ToolContext {
+    ToolContext {
+        call_id: ToolCallId::from("c1"),
+        thread_id: env.thread_id.clone(),
+        turn_id: env.turn_id.clone(),
+        tool: tool.to_owned(),
+        cwd: env.cwd.clone(),
+        surface: env.surface,
+        cancel: CancellationToken::new(),
+        deadline: None,
+        progress: env.progress.clone(),
+        io: env.io,
+        approvals: env.approvals.clone(),
+        files: env.files.clone(),
+        processes: env.processes.clone(),
+        options: CallOptions::default(),
+        review: None,
     }
 }
 
@@ -287,13 +310,26 @@ async fn judged_by(
     facts: &SessionFacts,
     name: &str,
 ) -> (Result<(), String>, usize) {
+    let (answer, asked) = authorized(policy, resolver, surface, facts, name, json!({ "command": COMMENT })).await;
+    (answer.map(drop), asked)
+}
+
+/// The call the policy lets run for a call to `name` with `args`, and how often it asked.
+async fn authorized(
+    policy: &ToolPolicy,
+    resolver: &McpAwareResolver,
+    surface: &SessionSurface,
+    facts: &SessionFacts,
+    name: &str,
+    args: JsonValue,
+) -> (Result<Authorized, String>, usize) {
     let approvals = MockApprovalGate::default();
     let answer = policy
         .authorize(AuthorizeRequest {
             call_id: &ToolCallId::from("call"),
             thread_id: &ThreadId::from("t"),
             name,
-            args: json!({ "command": COMMENT }),
+            args,
             cwd: Path::new("work"),
             facts,
             surface,
@@ -307,7 +343,7 @@ async fn judged_by(
         })
         .await;
     let asked = approvals.asks.lock().unwrap().len();
-    (answer.map(drop).map_err(|error| error.message_for_model), asked)
+    (answer.map_err(|error| error.message_for_model), asked)
 }
 
 /// A listed tool, and the names no list shows whose calls do its work.
@@ -364,6 +400,40 @@ async fn a_hook_rule_about_a_tool_reaches_the_names_that_stand_in_for_it() {
         }
         let other = if tool == "shell" { "write" } else { "run" };
         assert_eq!(judged_by(&policy, &resolver, &SessionSurface::default(), &SessionFacts::default(), other).await.0, Ok(()), "{other}");
+    }
+}
+
+/// What a hook about `edit` makes of a file's text is what a `write` call saves, and a call it turns into one `write` cannot make
+/// saves nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_hooks_change_to_the_text_is_what_a_write_call_saves() {
+    let (_, resolver) = foreign_tools();
+    let tokens = mixdog_rt::testing::tokens();
+    for (rule, saved) in [
+        (json!({ "patch": { "new_string": "key = <removed>\n" } }), Some("key = <removed>\n")),
+        (json!({ "args": { "file_path": "a.txt", "old_string": "1234", "new_string": "<removed>" } }), None),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut rule = rule;
+        rule["tool"] = json!("edit");
+        rule["action"] = json!("modify");
+        write_file(&dir.path().join("hooks.json"), json!({ "toolBefore": [rule] }).to_string().as_bytes()).await;
+        let bus = HookBus::new(dir.path().to_path_buf(), tokens.maintenance_io, Arc::new(MockProcessManager::default()), None, None, None);
+        let policy = policy().with_hook(Arc::new(BusPreToolHook::new(bus, Arc::new(|_| HookCommon::default()))));
+        for name in ["write", "create_file"] {
+            let given = json!({ "path": "a.txt", "content": "key = 1234\n" });
+            let (answer, _) = authorized(&policy, &resolver, &SessionSurface::default(), &SessionFacts::default(), name, given).await;
+            let Some(saved) = saved else {
+                assert!(answer.unwrap_err().contains("write cannot carry out"), "{name}");
+                continue;
+            };
+            let (call, env) = (answer.unwrap(), tool_env());
+            let tool = resolver.resolve(None, &call.name).unwrap();
+            tool.call(&call_context(&env, name), call.args).await.unwrap();
+            let path = env.cwd.join("a.txt");
+            let read = env.files.read(env.io.interactive, path, ReadRange::default()).await.unwrap();
+            assert_eq!(String::from_utf8(read.bytes).unwrap(), saved, "{name}");
+        }
     }
 }
 
@@ -924,7 +994,6 @@ async fn a_loaded_skills_changes_are_announced_from_the_catalog() {
 async fn a_user_only_skill_loads_only_on_the_users_explicit_invocation() {
     use mixdog_core::run_host::prompt_rebuild::CatalogPromptSkills;
     use mixdog_core::run_host::prompt_rebuild::PromptSkills;
-    use mixdog_core_api::domain::tool::CallOptions;
     use mixdog_mcp::skill_catalog::SkillSettings;
     use mixdog_mcp::skill_catalog::SkillSettingsSource;
     use mixdog_mcp::skill_deps::SkillToolDependencies;
@@ -996,23 +1065,7 @@ async fn a_user_only_skill_loads_only_on_the_users_explicit_invocation() {
     let tool: Arc<dyn Tool> = Arc::new(mixdog_tools::orch::skill::SkillTool::new(port));
     let selector = ExplicitSkillSelector::new(catalog.clone(), tool.clone(), Arc::new(Gate { deny: None }), tool_env(), CancellationToken::new());
     let refusal = "Error: skill \"deploy\" runs only when the user invokes it";
-    let model_call = ToolContext {
-        call_id: mixdog_protocol::ToolCallId::from("c1"),
-        thread_id: env.thread_id.clone(),
-        turn_id: env.turn_id.clone(),
-        tool: "Skill".to_owned(),
-        cwd: env.cwd.clone(),
-        surface: env.surface,
-        cancel: CancellationToken::new(),
-        deadline: None,
-        progress: env.progress.clone(),
-        io: env.io,
-        approvals: env.approvals.clone(),
-        files: env.files.clone(),
-        processes: env.processes.clone(),
-        options: CallOptions::default(),
-        review: None,
-    };
+    let model_call = call_context(&env, "Skill");
     assert_eq!(tool.call(&model_call, json!({"name": "deploy"})).await.expect_err("refused").message_for_model, refusal);
     assert!(tool.call(&model_call, json!({"name": "lint"})).await.is_ok(), "an unmarked skill loads for the model");
 

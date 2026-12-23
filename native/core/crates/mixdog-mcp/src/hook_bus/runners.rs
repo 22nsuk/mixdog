@@ -464,7 +464,7 @@ impl CommandRunner {
             set.push(("CLAUDE_EFFORT".to_owned(), value_to_string(level)));
         }
         let timeout = handler_timeout(&handler.raw, ctx.event);
-        let detached = handler.raw.get("async") == Some(&Value::Bool(true));
+        let detached = super::rules::detached(handler);
         // Serialized before the spawn: nothing stands between the start and the subscription to the output.
         let input = json_stringify(ctx.payload).into_bytes();
         let handle = self.handle();

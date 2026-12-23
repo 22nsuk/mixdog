@@ -377,22 +377,29 @@ pub fn judged_names(name: &str) -> impl Iterator<Item = &str> {
     std::iter::once(name).chain(stands_in_for(name).iter().copied())
 }
 
-/// The arguments of a call that runs `tool` as the tool `judged` takes them: the command of `bash` and `run` under `command`, the
-/// file `write` writes to under `file_path`.
-pub fn judged_args(tool: &str, judged: &str, mut args: Value) -> Value {
-    match tool {
-        "bash" | "run" => crate::exec::ForeignShellTool::name_command(&mut args),
-        "write" if judged != tool => {
-            if let Some(fields) = args.as_object_mut()
-                && fields.get("path").is_some_and(|path| !path.is_null())
-                && let Some(path) = fields.shift_remove("path")
-            {
-                fields.insert("file_path".to_owned(), path);
-            }
-        }
-        _ => {}
+/// The arguments of a call that runs `tool` as the tool `judged` takes them: the command of `bash` and `run` under `command`, what
+/// `write` writes as the `edit` or the patch that writes it. A call `tool` itself refuses may stay as it is.
+pub fn judged_args(tool: &str, judged: &str, args: &Value) -> Value {
+    let taken = match (tool, judged) {
+        ("write", "edit") => crate::fs::WriteTool::as_edit(args),
+        ("write", "apply_patch") => crate::fs::WriteTool::as_patch(args),
+        _ => None,
+    };
+    let mut args = taken.unwrap_or_else(|| args.clone());
+    if matches!(tool, "bash" | "run") {
+        crate::exec::ForeignShellTool::name_command(&mut args);
     }
     args
+}
+
+/// The arguments with which `tool` makes the call `args` is of the tool `judged` ([`judged_args`] the other way); `None` when
+/// it cannot.
+pub fn run_args(tool: &str, judged: &str, args: Value) -> Option<Value> {
+    match (tool, judged) {
+        ("write", "edit") => crate::fs::WriteTool::from_edit(&args),
+        ("write", "apply_patch") => None,
+        _ => Some(args),
+    }
 }
 
 /// The disabled tool that turns `name` off in `disabled`: itself or one it stands in for (`local_fetch` and `image_fetch`
