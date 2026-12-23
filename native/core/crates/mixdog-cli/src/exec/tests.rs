@@ -536,6 +536,41 @@ async fn a_message_completed_again_with_its_record_is_printed_once_in_its_place(
     }
 }
 
+/// The end of a turn that names `answer` as its reply's row.
+fn turn_end(answer: Option<&str>) -> RpcNotification {
+    let mut end = json!({ "type": "turnEnd", "id": "end", "status": "done", "elapsedMs": 1 });
+    if let Some(answer) = answer {
+        end["finalAssistantId"] = json!(answer);
+    }
+    item("item/completed", end)
+}
+
+/// A progress note written after the answer is a message of the run, not its result: the turn's end names the answer. A turn
+/// whose end names none, or a message the run did not see, answers with its last one.
+#[tokio::test]
+async fn the_result_is_the_message_the_turns_end_names_not_a_note_after_it() {
+    for (named, result) in [(Some("a"), "the answer"), (Some("unseen"), "One more look."), (None, "One more look.")] {
+        for json in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let first = [open_loop(), said("first", "started"), turn_end(Some("first")), completed(), turn_started(), turn_loop(None)];
+            let last = [said("a", "the answer"), said("b", "One more look."), turn_end(named), completed()];
+            let launcher = FakeLauncher::new("sess_note", vec![Turn::Events(first.into_iter().chain(last).collect())]);
+            let mut opts = options(dir.path());
+            opts.json = json;
+            let (code, sink) = run_with(opts, &launcher, dir.path(), never()).await;
+            assert_eq!((code, sink.stderr()), (0, Vec::<String>::new()));
+            if !json {
+                assert_eq!(sink.stdout(), [format!("{result}\n")], "{named:?}");
+                continue;
+            }
+            let events = json_lines(&sink);
+            let messages: Vec<&str> = events.iter().filter_map(|event| event["item"]["text"].as_str()).collect();
+            assert_eq!(messages, ["started", "the answer", "One more look."], "{named:?}");
+            assert_eq!(events.last().unwrap()["result"], result, "{named:?}");
+        }
+    }
+}
+
 /// A follow-up turn that fails or is interrupted fails the run: the earlier answer is not passed off as its result.
 #[tokio::test]
 async fn a_follow_up_turn_that_does_not_complete_fails_the_run() {

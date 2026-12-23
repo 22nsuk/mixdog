@@ -118,7 +118,6 @@ pub struct Lifecycle {
     active_request: Option<Request>,
     active_batch: Option<Batch>,
     reasoning_text: String,
-    last_assistant_text: String,
     pending_tools: Vec<ToolEntry>,
     completed_tools: HashSet<String>,
 }
@@ -201,7 +200,6 @@ impl Lifecycle {
             active_request: None,
             active_batch: None,
             reasoning_text: String::new(),
-            last_assistant_text: String::new(),
             pending_tools: Vec::new(),
             completed_tools: HashSet::new(),
         }
@@ -335,15 +333,10 @@ impl Lifecycle {
 
     pub fn on_assistant_text(&mut self, text: &str) {
         let at = (self.now)();
-        self.emit_assistant(text, at);
-    }
-
-    fn emit_assistant(&mut self, text: &str, at: i64) {
         if js_trim(text).is_empty() {
             return;
         }
         self.flush_reasoning(at);
-        self.last_assistant_text = text.to_owned();
         let id = self.next_item_id("message");
         self.item_completed(json!({ "id": id, "type": "agent_message", "text": text, "status": "completed" }), at);
     }
@@ -497,9 +490,6 @@ impl Lifecycle {
         self.ensure_started();
         let completed_at = (self.now)();
         let (duration_ms, usage) = self.settle_turn(stats, "completed", Value::Null, completed_at);
-        if !js_trim(text).is_empty() && text != self.last_assistant_text {
-            self.emit_assistant(text, completed_at);
-        }
         let termination = Some(clean(result.termination_reason.as_deref())).filter(|reason| !reason.is_empty());
         self.turn_event(
             "turn.completed",

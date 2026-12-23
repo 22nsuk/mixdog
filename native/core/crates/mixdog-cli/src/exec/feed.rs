@@ -39,6 +39,8 @@ pub enum Obs {
         id: String,
         text: String,
     },
+    /// The id of the message the turn's end names as its answer. A progress note can follow it.
+    Answer(String),
     ToolObserved(ToolCall),
     ToolResult(ToolResult),
     BatchStarted,
@@ -146,6 +148,7 @@ fn item_completed(params: &Value) -> Result<Option<Obs>, String> {
         item if completion_card(&item) => None,
         // As its record reads: a text settled ahead of a tool call still ends in the line breaks it streamed with.
         ThreadItem::AgentMessage { id, text, .. } => Some(Obs::Assistant { id: id.to_string(), text: mixdog_js::js_trim(&inline(&text)?).to_owned() }),
+        ThreadItem::TurnEnd { final_assistant_id, .. } => final_assistant_id.map(|id| Obs::Answer(id.to_string())),
         ThreadItem::Reasoning { summary, content, .. } => {
             let parts = if content.is_empty() { summary } else { content };
             Some(Obs::Reasoning(parts.concat()))

@@ -1,3 +1,4 @@
+use mixdog_core_api::domain::provider::ProgressKind;
 use mixdog_core_api::domain::provider::ProviderReplay;
 use mixdog_core_api::domain::provider::StreamEvent;
 use mixdog_core_api::domain::provider::ToolCall;
@@ -60,6 +61,7 @@ pub(super) fn events(owner: &ProviderId, requested: &str, message: &Value, relay
     }
     let field = |block: &Value, name: &str| block.get(name).and_then(Value::as_str).unwrap_or("").to_owned();
     let note = |block: &Value| Some(field(block, "thinking")).filter(|text| relays_updates && kind(block) == "thinking" && update_shows(text));
+    let native = |block: &Value| NATIVE_CALL_TYPES.contains(&kind(block).as_str()) || NATIVE_RESULT_TYPES.contains(&kind(block).as_str());
     if blocks.iter().any(|block| note(block).is_some()) {
         // The text too as it would stream, among the notes: what is shown of a reply with notes is what its deltas showed.
         let mut after = None;
@@ -79,6 +81,9 @@ pub(super) fn events(owner: &ProviderId, requested: &str, message: &Value, relay
                 after = Some("text");
             } else if kind(block) == "tool_use" {
                 out.push(tool_call(block));
+            } else if native(block) {
+                // What is shown before a tool the provider ran is a row of its own.
+                out.push(StreamEvent::Progress(ProgressKind::Tool));
             }
         }
     } else {
@@ -95,7 +100,7 @@ pub(super) fn events(owner: &ProviderId, requested: &str, message: &Value, relay
         out.push(StreamEvent::ThinkingBlocks(Value::Array(thinking)));
     }
     // The native server-tool blocks, as the streamed turn reports them (`ServerToolBlock`).
-    for block in replayable.iter().filter(|b| NATIVE_CALL_TYPES.contains(&kind(b).as_str()) || NATIVE_RESULT_TYPES.contains(&kind(b).as_str())) {
+    for block in replayable.iter().filter(|b| native(b)) {
         out.push(StreamEvent::ServerToolBlock(block.clone()));
     }
     out.push(StreamEvent::ReasoningReplay(ProviderReplay { owner: owner.clone(), items: Value::Array(replayable) }));
