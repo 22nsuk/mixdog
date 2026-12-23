@@ -330,7 +330,7 @@ impl SkillsListed for CatalogSkillsListed {
     }
 }
 
-/// `ToolResolver` for the policy: a tool of the pool by name or alias, or an MCP tool by its
+/// `ToolResolver` for the policy: a tool of the pool by name, or by alias in any case, or an MCP tool by its
 /// qualified name (`mcp__<server>__<tool>`) on a ready server of the calling session's scope, which a
 /// pool alone cannot resolve (`isRegisteredMcpTool(name, sessionRef.mcpScopeId)`, `tool-exec/dispatch.mjs:57-59`).
 /// A name neither knows resolves to nothing, and no other session's server is consulted.
@@ -348,12 +348,17 @@ impl McpAwareResolver {
 
 impl ToolResolver for McpAwareResolver {
     fn resolve(&self, scope: Option<&str>, name: &str) -> Option<Arc<dyn Tool>> {
-        // A tool of exactly that name outranks another tool's alias of it (`terminal` is an alias of the `run` adapter).
+        // A tool of exactly that name outranks another tool's alias of it (`terminal` is an alias of the `run` adapter), and an
+        // exact alias one that matches in another case. The session's tool set looks a name up in this order (`ToolSet::get`):
+        // the policy judges the tool that runs.
+        let folded = name.to_lowercase();
+        let aliased = |matches: &dyn Fn(&str) -> bool| self.pool.iter().find(|tool| tool.spec().aliases.iter().any(|alias| matches(alias)));
         let pooled = self
             .pool
             .iter()
             .find(|tool| tool.spec().name == name)
-            .or_else(|| self.pool.iter().find(|tool| tool.spec().aliases.iter().any(|alias| alias == name)));
+            .or_else(|| aliased(&|alias| alias == name))
+            .or_else(|| aliased(&|alias| alias.to_lowercase() == folded));
         pooled.cloned().or_else(|| self.hub.tool_in(&normalize_scope(scope), name))
     }
 
