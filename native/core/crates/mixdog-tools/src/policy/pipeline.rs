@@ -19,6 +19,7 @@ use mixdog_core_api::domain::approval::ApprovalKind;
 use mixdog_core_api::domain::tool::Tool;
 use mixdog_core_api::domain::tool::ToolError;
 use mixdog_core_api::domain::tool::ToolErrorCode;
+use mixdog_core_api::domain::tool::ToolSpec;
 use mixdog_protocol::ApprovalRemember;
 use mixdog_protocol::ApprovalResolution;
 use mixdog_protocol::HumanGateResponse;
@@ -67,6 +68,8 @@ pub struct HookCall<'a> {
     pub call_id: &'a ToolCallId,
     pub thread_id: &'a ThreadId,
     pub name: &'a str,
+    /// The tool the call runs, when the session's tools answer to `name`.
+    pub tool: Option<&'a ToolSpec>,
     pub args: &'a Value,
     pub cwd: &'a Path,
 }
@@ -321,7 +324,7 @@ impl ToolPolicy {
             return Ok((Authorized { name: name.to_owned(), args: rq.args, allow_not_saved: false }, None));
         }
 
-        let decision = self.run_hook(&rq).await?.unwrap_or_default();
+        let decision = self.run_hook(&rq, resolved.as_deref()).await?.unwrap_or_default();
         if decision.action == HookAction::Deny {
             return Err(denied_by_hook(name, decision.reason.as_deref()));
         }
@@ -428,9 +431,10 @@ impl ToolPolicy {
     #[allow(clippy::result_large_err, reason = "Preserve the canonical structured ToolError and ToolOutcome contract without per-error boxing.")]
     pub async fn runs_unasked(&self, mut rq: AuthorizeRequest<'_>) -> Result<(), ToolError> {
         let name = rq.name;
-        let kind = self.session_refusal(&mut rq).await?.and_then(|tool| judged_kind(rq.facts, tool.as_ref(), &rq.args));
+        let resolved = self.session_refusal(&mut rq).await?;
+        let kind = resolved.as_ref().and_then(|tool| judged_kind(rq.facts, tool.as_ref(), &rq.args));
         let asks = |reason: &str| denied(name, ToolErrorCode::DeniedByPolicy { rule: "asks-first".into() }, &format!(": it asks before it runs ({reason})"));
-        let decision = self.run_hook(&rq).await?.unwrap_or_default();
+        let decision = self.run_hook(&rq, resolved.as_deref()).await?.unwrap_or_default();
         match decision.action {
             HookAction::Allow => {}
             HookAction::Deny => return Err(denied_by_hook(name, decision.reason.as_deref())),
@@ -468,11 +472,11 @@ impl ToolPolicy {
     }
 
     #[allow(clippy::result_large_err, reason = "Preserve the canonical structured ToolError and ToolOutcome contract without per-error boxing.")]
-    async fn run_hook(&self, rq: &AuthorizeRequest<'_>) -> Result<Option<HookDecision>, ToolError> {
+    async fn run_hook(&self, rq: &AuthorizeRequest<'_>, tool: Option<&dyn Tool>) -> Result<Option<HookDecision>, ToolError> {
         let Some(hook) = &self.hook else {
             return Ok(None);
         };
-        let call = HookCall { call_id: rq.call_id, thread_id: rq.thread_id, name: rq.name, args: &rq.args, cwd: rq.cwd };
+        let call = HookCall { call_id: rq.call_id, thread_id: rq.thread_id, name: rq.name, tool: tool.map(|tool| tool.spec()), args: &rq.args, cwd: rq.cwd };
         tokio::select! {
             () = rq.cancel.cancelled() => Err(cancelled()),
             decided = hook.pre_tool(&call) => decided.map_err(|failure| check_failed(rq.name, &failure.0)),
@@ -695,7 +699,6 @@ mod tests {
     use mixdog_core_api::domain::tool::ToolContext;
     use mixdog_core_api::domain::tool::ToolOutcome;
     use mixdog_core_api::domain::tool::ToolOutput;
-    use mixdog_core_api::domain::tool::ToolSpec;
     use mixdog_protocol::ConnectionKind;
     use mixdog_protocol::ToolApprovalDecision;
 

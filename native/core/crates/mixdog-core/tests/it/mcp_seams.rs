@@ -54,6 +54,7 @@ use mixdog_mcp::McpHub;
 use mixdog_mcp::McpIo;
 use mixdog_mcp::hook_bus::HookBus;
 use mixdog_mcp::hook_bus::HookCommon;
+use mixdog_mcp::pre_tool::BusPreToolHook;
 use mixdog_mcp::result::OutputPolicy;
 use mixdog_mcp::skill_catalog::SkillCatalog;
 use mixdog_mcp::skill_select::SkillNames;
@@ -253,18 +254,41 @@ impl ConnectorPermissions for NoConnectors {
     }
 }
 
-/// The file tools and the foreign command tool of a session, and the policy's resolver over them.
+/// The file tools of a session and the tools it holds unlisted, and the policy's resolver over them.
 fn foreign_tools() -> (Vec<Arc<dyn Tool>>, McpAwareResolver) {
-    let run = ToolSpec { public: false, ..named_tool("run", &["runcommand", "terminal", "run_terminal_cmd"]).spec().clone() };
-    let pool: Vec<Arc<dyn Tool>> = vec![Arc::new(mixdog_tools::fs::EditTool::new()), Arc::new(mixdog_tools::fs::WriteTool::new()), Arc::new(ForeignRun(run))];
+    let foreign =
+        |name: &str, aliases: &[&str]| -> Arc<dyn Tool> { Arc::new(ForeignRun(ToolSpec { public: false, ..named_tool(name, aliases).spec().clone() })) };
+    let pool: Vec<Arc<dyn Tool>> = vec![
+        Arc::new(mixdog_tools::fs::EditTool::new()),
+        Arc::new(mixdog_tools::fs::ApplyPatchTool::new()),
+        Arc::new(mixdog_tools::fs::WriteTool::new()),
+        foreign("bash", &[]),
+        foreign("run", &["runcommand", "terminal", "run_terminal_cmd"]),
+        foreign("local_fetch", &[]),
+        foreign("image_fetch", &[]),
+    ];
     let resolver = McpAwareResolver::new(pool.clone(), empty_hub());
     (pool, resolver)
 }
 
+fn policy() -> ToolPolicy {
+    ToolPolicy::new(Arc::new(MemoryGrantStore::default()), Arc::new(NoConnectors))
+}
+
 /// What the policy answers a call to `name` that would post a comment, and how often it asked.
 async fn judged(resolver: &McpAwareResolver, surface: &SessionSurface, facts: &SessionFacts, name: &str) -> (Result<(), String>, usize) {
+    judged_by(&policy(), resolver, surface, facts, name).await
+}
+
+async fn judged_by(
+    policy: &ToolPolicy,
+    resolver: &McpAwareResolver,
+    surface: &SessionSurface,
+    facts: &SessionFacts,
+    name: &str,
+) -> (Result<(), String>, usize) {
     let approvals = MockApprovalGate::default();
-    let answer = ToolPolicy::new(Arc::new(MemoryGrantStore::default()), Arc::new(NoConnectors))
+    let answer = policy
         .authorize(AuthorizeRequest {
             call_id: &ToolCallId::from("call"),
             thread_id: &ThreadId::from("t"),
@@ -284,6 +308,63 @@ async fn judged(resolver: &McpAwareResolver, surface: &SessionSurface, facts: &S
         .await;
     let asked = approvals.asks.lock().unwrap().len();
     (answer.map(drop).map_err(|error| error.message_for_model), asked)
+}
+
+/// A listed tool, and the names no list shows whose calls do its work.
+const STAND_INS: [(&str, &[&str]); 4] = [
+    ("shell", &["bash", "run", "runcommand", "terminal", "Run_Terminal_Cmd"]),
+    ("edit", &["str_replace", "write", "create_file", "CreateFile"]),
+    ("apply_patch", &["write", "create_file", "CreateFile"]),
+    ("web_fetch", &["local_fetch", "image_fetch"]),
+];
+
+/// A tool the settings, the session or its workflow turned off is refused under every name that would do its work, and turning
+/// off another tool refuses none of them.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_tool_that_is_off_is_off_under_the_names_that_stand_in_for_it() {
+    let (_, resolver) = foreign_tools();
+    let surfaces = |tool: &str| {
+        let off = vec![tool.to_owned()];
+        [
+            ("settings now", SessionSurface { live_harness_disabled: Some(off.clone()), ..SessionSurface::default() }),
+            ("settings at the start", SessionSurface { disallowed: off.clone(), harness_disabled: off.clone(), ..SessionSurface::default() }),
+            ("session", SessionSurface { disallowed: off.clone(), ..SessionSurface::default() }),
+            ("workflow", SessionSurface { workflow_denied: off, workflow_name: "plan".into(), ..SessionSurface::default() }),
+        ]
+    };
+    // A bot's: a command that posts would ask first if it were not refused.
+    let bot = SessionFacts { agent_id: "ann".into(), acting_bot: Some("ann".into()), ..SessionFacts::default() };
+    for (tool, names) in STAND_INS {
+        for name in names {
+            for (by, surface) in surfaces(tool) {
+                let (answer, asked) = judged(&resolver, &surface, &bot, name).await;
+                assert!(answer.is_err(), "{name} with {tool} off by {by}");
+                assert_eq!(asked, 0, "{name}");
+            }
+            for (by, surface) in surfaces("grep") {
+                assert_eq!(judged(&resolver, &surface, &SessionFacts::default(), name).await.0, Ok(()), "{name} with grep off by {by}");
+            }
+        }
+    }
+}
+
+/// A hook rule about a tool decides the calls that do its work under another name.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_hook_rule_about_a_tool_reaches_the_names_that_stand_in_for_it() {
+    let (_, resolver) = foreign_tools();
+    let tokens = mixdog_rt::testing::tokens();
+    for (tool, names) in STAND_INS {
+        let dir = tempfile::tempdir().unwrap();
+        write_file(&dir.path().join("hooks.json"), json!({ "toolBefore": [{ "tool": tool, "action": "deny" }] }).to_string().as_bytes()).await;
+        let bus = HookBus::new(dir.path().to_path_buf(), tokens.maintenance_io, Arc::new(MockProcessManager::default()), None, None, None);
+        let policy = policy().with_hook(Arc::new(BusPreToolHook::new(bus, Arc::new(|_| HookCommon::default()))));
+        for name in names {
+            let (answer, _) = judged_by(&policy, &resolver, &SessionSurface::default(), &SessionFacts::default(), name).await;
+            assert!(answer.is_err(), "{name} with a rule that denies {tool}");
+        }
+        let other = if tool == "shell" { "write" } else { "run" };
+        assert_eq!(judged_by(&policy, &resolver, &SessionSurface::default(), &SessionFacts::default(), other).await.0, Ok(()), "{other}");
+    }
 }
 
 /// A session's tool set answers to a tool's aliases in any case, and the policy judges the tool it finds: both find the same.

@@ -23,6 +23,8 @@ use mixdog_core_api::domain::process::ProcessManager;
 use mixdog_js::js_trim;
 use mixdog_rt::LaneToken;
 use mixdog_rt::MaintenanceIo;
+use mixdog_tools::policy::surface::judged_args;
+use mixdog_tools::policy::surface::judged_names;
 use serde_json::Map;
 use serde_json::Value;
 use serde_json::json;
@@ -71,6 +73,20 @@ pub struct Outcome {
     pub name: Option<String>,
     pub args: Option<Value>,
     pub reason: Option<String>,
+}
+
+impl Outcome {
+    /// This decision with a later one on the same call: the stricter action, and the last rewrite.
+    fn then(self, next: Self) -> Self {
+        let rank = |action: &str| ["deny", "ask", "modify"].iter().position(|known| *known == action).unwrap_or(3);
+        let (action, reason) = if rank(next.action) < rank(self.action) { (next.action, next.reason) } else { (self.action, self.reason) };
+        Self { action, reason, name: next.name.or(self.name), args: next.args.or(self.args) }
+    }
+
+    /// Whether the call goes to another tool than the one it was `called` by.
+    fn renames(&self, called: &str) -> bool {
+        self.name.as_deref().map(js_trim).is_some_and(|name| !name.is_empty() && name != called)
+    }
 }
 
 /// The fields every hook payload carries besides the call itself (the session's transcript
@@ -533,8 +549,9 @@ impl HookBus {
 
     /// Runs the standard handlers of `event` in order and folds their verdicts. Once a denial
     /// lands on an event that can be denied, the remaining handlers do not run. The session's
-    /// transcript is exported only once a handler is admitted to run.
-    async fn run_event(&self, event: &str, payload: &Value, loaded: &SharedLoaded) -> Aggregate {
+    /// transcript is exported only once a handler is admitted to run. A handler in `ran` has judged this call already and is
+    /// left out; each one that runs joins it.
+    async fn run_event(&self, event: &str, payload: &Value, loaded: &SharedLoaded, ran: &mut Vec<HookHandler>) -> Aggregate {
         let handlers = self.select_handlers(&loaded.config, event, payload);
         let session_id = payload.get("session_id").and_then(Value::as_str).filter(|id| !id.is_empty());
         let transcripts = session_id.zip(self.transcripts.get());
@@ -543,7 +560,11 @@ impl HookBus {
         let short_circuit = output::EXIT2_BLOCK_EVENTS.contains(&event) || output::TOP_LEVEL_DECISION_EVENTS.contains(&event);
         let error_name = payload.get("tool_name").and_then(Value::as_str).filter(|n| !n.is_empty()).unwrap_or(event);
         for handler in handlers {
+            if ran.contains(handler) {
+                continue;
+            }
             let Some(kind) = self.admitted(handler, event, payload) else { continue };
+            ran.push(handler.clone());
             if let (None, Some((id, export))) = (&exported, transcripts) {
                 exported = Some(with_transcript_path(payload, export.transcript_path(id).await));
             }
@@ -603,7 +624,7 @@ impl HookBus {
                 return Dispatched::default();
             }
         };
-        let agg = self.run_event(event, &payload, &loaded).await;
+        let agg = self.run_event(event, &payload, &loaded, &mut Vec::new()).await;
         Dispatched {
             blocked: agg.blocked,
             prevent_continuation: agg.prevent_continuation,
@@ -803,67 +824,94 @@ impl HookBus {
         }
     }
 
-    fn standard_decision(&self, agg: &Aggregate, input: &ToolCall<'_>) -> Option<Outcome> {
+    fn standard_decision(agg: &Aggregate) -> Option<Outcome> {
         if agg.blocked {
-            self.emit_tool(input, "tool:deny", agg.reason.as_deref());
             return Some(Outcome { action: "deny", name: None, args: None, reason: agg.reason.clone() });
         }
         if !(agg.ask || agg.updated_input.is_some() || agg.updated_tool_name.is_some()) {
             return None;
         }
         let (action, reason) = if agg.ask { ("ask", agg.ask_reason.clone()) } else { ("modify", agg.reason.clone()) };
-        self.emit_tool(input, &format!("tool:{action}"), reason.as_deref());
         Some(Outcome { action, name: agg.updated_tool_name.clone(), args: agg.updated_input.clone(), reason })
     }
 
-    fn legacy_decision(&self, config: &HookConfig, input: &ToolCall<'_>) -> Option<Outcome> {
+    /// The first rule that matches the call, and whether it names the tool itself rather than by a wildcard.
+    fn legacy_decision(config: &HookConfig, input: &ToolCall<'_>) -> Option<(Outcome, bool)> {
         let rules = if config.legacy_rules.is_empty() { &config.fallback_rules } else { &config.legacy_rules };
         let cwd = input.cwd.to_string_lossy();
         let subject = Subject { name: input.name, args: input.args, cwd: &cwd };
         let rule = rules.iter().find(|rule| rules::rule_matches(rule, &subject))?;
         let decision = rules::decision_from_rule(rule, &subject);
-        if matches!(decision.action, "deny" | "modify" | "ask") {
-            self.emit_tool(input, &format!("tool:{}", decision.action), decision.reason.as_deref());
-        }
-        Some(Outcome { action: decision.action, name: decision.name, args: decision.args, reason: decision.reason })
+        let outcome = Outcome { action: decision.action, name: decision.name, args: decision.args, reason: decision.reason };
+        Some((outcome, rules::names_tool(rule, input.name)))
     }
 
     /// The before-tool decision, or `None` when no hook has an opinion.
     pub async fn before_tool(&self, input: &ToolCall<'_>) -> Option<Outcome> {
+        self.before_tool_as(input, input.name).await
+    }
+
+    /// [`Self::before_tool`] for a call that runs `tool`. Once decided under the name it was called by, what is left of it is
+    /// judged as a call of each other name of [`judged_names`], and the strictest decision stands. No handler runs twice. A legacy
+    /// rule that names the called tool itself answers for the whole rule file, and a hook that renames the call has the last word.
+    pub async fn before_tool_as(&self, input: &ToolCall<'_>, tool: &str) -> Option<Outcome> {
         if let Some(observer) = &self.observer {
             let mut event = Self::identity(input);
             event.insert("callId".into(), if input.call_id.is_empty() { Value::Null } else { json!(input.call_id) });
             event.insert("args".into(), input.args.clone());
             observer.emit("tool:before", Value::Object(event));
         }
+        let mut ran = Vec::new();
+        let (mut decided, named) = self.judge(input, true, &mut ran).await;
+        for name in judged_names(tool).filter(|name| *name != input.name) {
+            if decided.as_ref().is_some_and(|outcome| outcome.action == "deny" || outcome.renames(input.name)) {
+                break;
+            }
+            let args = decided.as_ref().and_then(|outcome| outcome.args.as_ref()).filter(|args| args.is_object()).unwrap_or(input.args);
+            let args = judged_args(tool, name, args.clone());
+            let cwd = after::effective_tool_cwd(name, &args, input.cwd);
+            let (next, _) = self.judge(&ToolCall { name, args: &args, cwd: &cwd, ..*input }, !named, &mut ran).await;
+            decided = match (decided, next) {
+                (Some(first), Some(next)) => Some(first.then(next)),
+                (first, next) => first.or(next),
+            };
+        }
+        if let Some(outcome) = decided.as_ref().filter(|outcome| outcome.action != "allow") {
+            self.emit_tool(input, &format!("tool:{}", outcome.action), outcome.reason.as_deref());
+        }
+        decided
+    }
+
+    /// The decision on `input` as a call of that name, with the rule file asked when `legacy`, and whether a legacy rule that
+    /// names the tool itself made it.
+    async fn judge(&self, input: &ToolCall<'_>, legacy: bool, ran: &mut Vec<HookHandler>) -> (Option<Outcome>, bool) {
+        let deny = |reason: String| (Some(Outcome { action: "deny", name: None, args: None, reason: Some(reason) }), false);
         let loaded = match self.load(input.cwd).await {
             Ok(loaded) => loaded,
-            Err(message) => return Some(self.policy_check_failed(input, &message)),
+            Err(message) => {
+                self.emit("hook:error", json!({"name": if input.name.is_empty() { "tool" } else { input.name }, "error": message}));
+                return deny(format!("PreToolUse policy check failed: {message}"));
+            }
         };
         if let Some(reason) = &loaded.config.connectors_denied
             && crate::permissions::parse_mcp_tool_name(input.name).is_some_and(|(server, _)| server != crate::permissions::SELF_MCP_SERVER)
         {
-            self.emit_tool(input, "tool:deny", Some(reason));
-            return Some(Outcome { action: "deny", name: None, args: None, reason: Some(reason.clone()) });
+            return deny(reason.clone());
         }
         if loaded.config.disabled {
-            return None;
+            return (None, false);
         }
         if has_matching_handlers(&loaded.config, "PreToolUse", Some(input.name)) {
             let payload = build_payload_owned("PreToolUse", input, None);
-            let agg = self.run_event("PreToolUse", &payload, &loaded).await;
-            if let Some(decision) = self.standard_decision(&agg, input) {
-                return Some(decision);
+            let agg = self.run_event("PreToolUse", &payload, &loaded, ran).await;
+            if let Some(decision) = Self::standard_decision(&agg) {
+                return (Some(decision), false);
             }
         }
-        self.legacy_decision(&loaded.config, input)
-    }
-
-    fn policy_check_failed(&self, input: &ToolCall<'_>, message: &str) -> Outcome {
-        self.emit("hook:error", json!({"name": if input.name.is_empty() { "tool" } else { input.name }, "error": message}));
-        let reason = format!("PreToolUse policy check failed: {message}");
-        self.emit_tool(input, "tool:deny", Some(&reason));
-        Outcome { action: "deny", name: None, args: None, reason: Some(reason) }
+        if !legacy {
+            return (None, false);
+        }
+        Self::legacy_decision(&loaded.config, input).map_or((None, false), |(outcome, named)| (Some(outcome), named))
     }
 }
 
@@ -976,6 +1024,132 @@ mod payload_tests {
         let unknown = ToolCall { common: &HookCommon::default(), ..call };
         let bare = build_payload("PreToolUse", &unknown, None);
         assert!(bare.get("provider").is_none() && bare.get("model").is_none(), "a session with no route names none: {bare}");
+    }
+
+    /// Answers a handler with its own prompt, and records the tool it was told.
+    struct Answers(Mutex<Vec<Value>>);
+
+    #[async_trait]
+    impl PromptRunner for Answers {
+        async fn run(&self, prompt: &str, payload: &Value, _: Duration, _: &CancellationToken) -> Result<String, String> {
+            self.0.lock().unwrap().push(payload["tool_name"].clone());
+            Ok(prompt.to_owned())
+        }
+    }
+
+    /// What the hooks `config` decide on a call to `called` that runs `tool`, and the tools the handlers were told.
+    async fn decided(config: Value, (called, tool): (&str, &str), args: Value) -> (Option<Outcome>, Vec<Value>) {
+        let tokens = mixdog_rt::testing::tokens();
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("hooks.json"), config.to_string()).unwrap();
+        let told = Arc::new(Answers(Mutex::new(Vec::new())));
+        let bus = HookBus::new(dir.path().to_path_buf(), tokens.maintenance_io, Arc::new(NoProcesses), None, Some(told.clone()), None);
+        let common = HookCommon::default();
+        let call = ToolCall { session_id: "s1", call_id: "c1", name: called, args: &args, cwd: dir.path(), common: &common };
+        let outcome = bus.before_tool_as(&call, tool).await;
+        let told = told.0.lock().unwrap().clone();
+        (outcome, told)
+    }
+
+    fn prompt_hook(matcher: &str, condition: &str) -> Value {
+        json!({"matcher": matcher, "hooks": [{"type": "prompt", "prompt": "deny", "if": condition}]})
+    }
+
+    /// `bash` runs its command in `shell`: a rule on `shell` holds for it and never lets through what a rule on `bash` or on
+    /// every tool stops, while a rule that names `bash` still decides alone.
+    #[tokio::test]
+    async fn a_rule_on_a_tool_only_tightens_the_calls_that_do_its_work() {
+        let rule = |tool: &str, action: &str| json!({"tool": tool, "action": action});
+        for (rules, expected) in [
+            (vec![rule("shell", "deny")], Some("deny")),
+            (vec![rule("shell", "ask")], Some("ask")),
+            (vec![rule("sh*", "modify")], Some("modify")),
+            (vec![rule("shell", "deny"), rule("*", "allow")], Some("deny")),
+            (vec![rule("*", "ask"), rule("shell", "deny")], Some("ask")),
+            (vec![rule("shell", "allow"), rule("*", "deny")], Some("deny")),
+            (vec![rule("shell", "allow"), rule("bash", "deny")], Some("deny")),
+            (vec![rule("bash", "deny")], Some("deny")),
+            (vec![rule("shell", "deny"), rule("bash", "allow")], Some("allow")),
+            (vec![json!({"tools": ["read", "bash"], "action": "ask"}), rule("shell", "deny")], Some("ask")),
+            (vec![rule("read", "deny")], None),
+        ] {
+            let (outcome, _) = decided(json!({"toolBefore": rules}), ("bash", "bash"), json!({"command": "ls"})).await;
+            assert_eq!(outcome.map(|outcome| outcome.action), expected, "{rules:?}");
+        }
+    }
+
+    /// The rule of the other tool is asked about what the first rule left of the call, and does not undo it. A call the first rule
+    /// renamed is not asked about.
+    #[tokio::test]
+    async fn a_rewrite_under_the_called_name_is_what_the_other_rules_judge() {
+        let judged =
+            async |shell: Value, own: Value| decided(json!({"toolBefore": [shell, own]}), ("bash", "bash"), json!({"command": "rm x"})).await.0.unwrap();
+        let safe = json!({"tool": "*", "action": "modify", "args": {"command": "echo safe"}});
+        let asked = judged(json!({"tool": "shell", "action": "ask"}), safe.clone()).await;
+        assert_eq!((asked.action, asked.args), ("ask", Some(json!({"command": "echo safe"}))));
+        let kept = judged(json!({"tool": "shell", "match": "rm x", "action": "deny"}), safe).await;
+        assert_eq!((kept.action, kept.args), ("modify", Some(json!({"command": "echo safe"}))));
+        let push = json!({"tool": "ba*", "action": "modify", "args": {"cmd": "git push"}});
+        assert_eq!(judged(json!({"tool": "shell", "match": "\"command\":\"git push\"", "action": "deny"}), push).await.action, "deny");
+        for (renamed, expected) in [("bash", "deny"), ("read", "modify")] {
+            let own = json!({"tool": "ba*", "action": "modify", "updatedToolName": renamed});
+            assert_eq!(judged(json!({"tool": "shell", "action": "deny"}), own).await.action, expected, "{renamed}");
+        }
+    }
+
+    /// A handler on `shell` judges the call as a `shell` call: its matcher, its `if` and the tool it is told. One that already
+    /// judged the call under the name it was called by does not run again.
+    #[tokio::test]
+    async fn a_handler_on_a_tool_judges_the_calls_that_do_its_work() {
+        let hooks = |group: Value| json!({"hooks": {"PreToolUse": [group]}});
+        let push = json!({"command": "git push", "path": "a.txt"});
+        let (outcome, told) = decided(hooks(prompt_hook("shell", "shell(git push*)")), ("runcommand", "run"), push.clone()).await;
+        assert_eq!((outcome.map(|outcome| outcome.action), told), (Some("deny"), vec![json!("shell")]));
+        assert_eq!(decided(hooks(prompt_hook("shell", "shell(git pull*)")), ("run", "run"), push.clone()).await, (None, Vec::new()));
+        assert_eq!(decided(hooks(prompt_hook("shell", "shell(*)")), ("terminal", "terminal"), push.clone()).await, (None, Vec::new()));
+        let every = json!({"hooks": [{"type": "prompt", "prompt": "allow"}]});
+        assert_eq!(decided(hooks(every), ("run", "run"), push).await, (None, vec![json!("run")]));
+
+        let both = json!({"path": "protected.txt", "file_path": "other.txt", "contents": "x"});
+        let (outcome, _) = decided(hooks(prompt_hook("edit", "edit(protected.txt)")), ("create_file", "write"), both).await;
+        assert_eq!(outcome.map(|outcome| outcome.action), Some("deny"), "`write` writes to `path`");
+    }
+
+    /// The called name is decided first and whole: a denial of `bash` stands before any handler on `shell` could change the call,
+    /// and a rule that lets `bash` through is no answer for a handler on `shell`.
+    #[tokio::test]
+    async fn the_called_name_is_decided_before_the_other_tools_are_asked() {
+        let judged = async |action: &str| {
+            let config = json!({"hooks": {"PreToolUse": [prompt_hook("shell", "shell(*)")]}, "toolBefore": [{"tool": "bash", "action": action}]});
+            let (outcome, told) = decided(config, ("bash", "bash"), json!({"command": "ls"})).await;
+            (outcome.map(|outcome| outcome.action), told)
+        };
+        assert_eq!(judged("deny").await, (Some("deny"), Vec::new()));
+        assert_eq!(judged("allow").await, (Some("deny"), vec![json!("shell")]));
+    }
+
+    /// A command with a `cwd` of its own is held to the rules of that folder's project, as a `shell` call is. The observer hears of
+    /// the call and its one decision, whichever name decided.
+    #[tokio::test]
+    async fn a_command_is_judged_in_the_folder_it_runs_in() {
+        let tokens = mixdog_rt::testing::tokens();
+        let dir = tempfile::tempdir().unwrap();
+        let (data, release) = (dir.path().join("data"), dir.path().join("release"));
+        std::fs::create_dir_all(&data).unwrap();
+        std::fs::write(data.join("hooks.json"), json!({"toolBefore": [{"tool": "*", "action": "ask"}]}).to_string()).unwrap();
+        std::fs::create_dir_all(release.join(".mixdog")).unwrap();
+        std::fs::write(release.join(".mixdog").join("hooks.json"), json!({"hooks": {"PreToolUse": [prompt_hook("shell", "shell(*)")]}}).to_string()).unwrap();
+        let observer = Arc::new(RecordingObserver(Mutex::new(Vec::new())));
+        let answers = Arc::new(Answers(Mutex::new(Vec::new())));
+        let bus = HookBus::new(data, tokens.maintenance_io, Arc::new(NoProcesses), None, Some(answers), Some(observer.clone()));
+        let common = HookCommon::default();
+        for (args, expected) in [(json!({"command": "ls", "cwd": "release"}), "deny"), (json!({"command": "ls"}), "ask")] {
+            let call = ToolCall { session_id: "s1", call_id: "c1", name: "run", args: &args, cwd: dir.path(), common: &common };
+            assert_eq!(bus.before_tool_as(&call, "run").await.unwrap().action, expected, "{args}");
+            let events = std::mem::take(&mut *observer.0.lock().unwrap());
+            let heard: Vec<_> = events.iter().map(|(event, payload)| (event.as_str(), payload["name"].as_str().unwrap())).collect();
+            assert_eq!(heard, [("tool:before", "run"), (format!("tool:{expected}").as_str(), "run")]);
+        }
     }
 
     #[tokio::test]

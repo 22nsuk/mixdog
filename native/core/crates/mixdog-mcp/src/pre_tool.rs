@@ -37,7 +37,8 @@ impl PreToolHook for BusPreToolHook {
         let cwd = effective_tool_cwd(call.name, call.args, call.cwd);
         let tool_call =
             ToolCall { session_id: call.thread_id.as_str(), call_id: call.call_id.as_str(), name: call.name, args: call.args, cwd: &cwd, common: &common };
-        let Some(outcome) = self.bus.before_tool(&tool_call).await else { return Ok(None) };
+        let tool = call.tool.map_or(call.name, |spec| &spec.name);
+        let Some(outcome) = self.bus.before_tool_as(&tool_call, tool).await else { return Ok(None) };
         let action = match outcome.action {
             "deny" => HookAction::Deny,
             "ask" => HookAction::Ask,

@@ -290,7 +290,8 @@ async fn a_routed_call_is_judged_under_its_schema_name() {
     let denied = SessionSurface { disallowed: vec!["web_fetch".into()], ..SessionSurface::default() };
     let r = rig(Connectors::default(), denied, false);
     assert_eq!(r.gate.pre_dispatch_deny(&routed(Some("web_fetch"))).as_deref(), Some("Error: tool \"local_fetch\" is not available in this session."));
-    assert_eq!(r.gate.pre_dispatch_deny(&routed(None)), None);
+    // Called by its transport name alone, it still does the denied tool's work.
+    assert!(r.gate.pre_dispatch_deny(&routed(None)).is_some());
 
     let r = rig(Connectors { disabled: vec!["web_fetch".into()], ..Connectors::default() }, SessionSurface::default(), false);
     assert_eq!(r.gate.pre_dispatch_deny(&routed(Some("web_fetch"))).as_deref(), Some("Error: tool \"local_fetch\" is not available to this agent."));

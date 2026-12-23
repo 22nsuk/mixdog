@@ -12,9 +12,14 @@ impl ForeignShellTool {
     /// Hooks, approval cards and execution must all see the same command. Leave conflicts for the adapter to refuse.
     pub(crate) fn normalize_command(tool: &dyn Tool, args: &mut JsonValue) {
         let spec = tool.spec();
-        if !spec.public
-            && matches!(spec.name.as_str(), "bash" | "run")
-            && let Some(fields) = args.as_object_mut()
+        if !spec.public && matches!(spec.name.as_str(), "bash" | "run") {
+            Self::name_command(args);
+        }
+    }
+
+    /// Puts the command given as `cmd` under `command`.
+    pub(crate) fn name_command(args: &mut JsonValue) {
+        if let Some(fields) = args.as_object_mut()
             && (!fields.contains_key("command") || fields.get("command") == fields.get("cmd"))
             && let Some(cmd) = fields.shift_remove("cmd")
         {

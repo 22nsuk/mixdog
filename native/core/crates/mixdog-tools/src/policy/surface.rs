@@ -360,14 +360,49 @@ pub fn setting_disabled_in(name: &str, denied: &[String]) -> Option<&'static str
     setting_gated(name).filter(|gated| denied.iter().any(|tool| tool == gated))
 }
 
-/// Canonical disabled name when `name` is turned off in `disabled` (`local_fetch` and `image_fetch`
+/// The listed tools a hidden tool does the work of: `bash` and `run` run their command in `shell`, `write` writes files as `edit`
+/// and `apply_patch` do, `local_fetch` and `image_fetch` fetch for `web_fetch`. No setting, definition or rule lists the hidden
+/// tool, so what is decided about any of these holds for it.
+fn stands_in_for(name: &str) -> &'static [&'static str] {
+    match name {
+        "bash" | "run" => &["shell"],
+        "write" => &["edit", "apply_patch"],
+        "local_fetch" | "image_fetch" => &["web_fetch"],
+        _ => &[],
+    }
+}
+
+/// The names a call that runs the tool `name` is judged by: its own, then those of the tools it stands in for.
+pub fn judged_names(name: &str) -> impl Iterator<Item = &str> {
+    std::iter::once(name).chain(stands_in_for(name).iter().copied())
+}
+
+/// The arguments of a call that runs `tool` as the tool `judged` takes them: the command of `bash` and `run` under `command`, the
+/// file `write` writes to under `file_path`.
+pub fn judged_args(tool: &str, judged: &str, mut args: Value) -> Value {
+    match tool {
+        "bash" | "run" => crate::exec::ForeignShellTool::name_command(&mut args),
+        "write" if judged != tool => {
+            if let Some(fields) = args.as_object_mut()
+                && fields.get("path").is_some_and(|path| !path.is_null())
+                && let Some(path) = fields.shift_remove("path")
+            {
+                fields.insert("file_path".to_owned(), path);
+            }
+        }
+        _ => {}
+    }
+    args
+}
+
+/// The disabled tool that turns `name` off in `disabled`: itself or one it stands in for (`local_fetch` and `image_fetch`
 /// follow `web_fetch`; `load_tool` and `call_tool` cannot be disabled).
 pub fn tool_disabled_in<'a>(name: &'a str, disabled: &[String]) -> Option<&'a str> {
     let canonical = if matches!(name, "local_fetch" | "image_fetch") { "web_fetch" } else { name };
     if BRIDGE_DISCOVERY_TOOLS.iter().any(|tool| tool.eq_ignore_ascii_case(canonical)) || canonical.eq_ignore_ascii_case(BRIDGE_CALL_TOOL) {
         return None;
     }
-    disabled.iter().any(|tool| tool.eq_ignore_ascii_case(canonical)).then_some(canonical)
+    judged_names(canonical).find(|tool| listed(disabled, tool))
 }
 
 /// The session's tool policy as the session actor holds it.
@@ -481,11 +516,14 @@ impl SessionSurface {
         self.refusal_for_tool(name, schema_name, args, None)
     }
 
-    /// [`Self::refusal_for_call`] for a call that runs `tool`: the session's denied tools are judged on the tool's own name
-    /// as well as the name it was called by, so a denied tool called by one of its aliases is denied too. Its aliases are not
-    /// judged themselves: one can be another tool's name (`terminal` of the `run` adapter), which a denial means.
+    /// [`Self::refusal_for_call`] for a call that runs `tool`: the denied tools are judged on the tool's own name and on the
+    /// tools it stands in for ([`judged_names`]) as well as the name it was called by, so a denied tool called by one of its
+    /// aliases is denied too. Its aliases are not judged themselves: one can be another tool's name (`terminal` of the `run`
+    /// adapter), which a denial means.
     pub fn refusal_for_tool(&self, name: &str, schema_name: Option<&str>, args: &Value, tool: Option<&ToolSpec>) -> Option<ToolError> {
         let schema = schema_name.unwrap_or(name);
+        let judged = || judged_names(schema).chain(tool.into_iter().flat_map(|spec| judged_names(&spec.name)));
+        let denied_in = |list: &[String]| judged().find(|candidate| listed(list, candidate));
         if self.bridge && name == BRIDGE_CALL_TOOL {
             return Some(refused(
                 "bridge-recursion",
@@ -499,16 +537,16 @@ impl SessionSurface {
         if !bridge_discovery && self.schema_allowed.as_ref().is_some_and(|allowed| !listed(allowed, schema)) {
             return Some(refused("schema-allowlist", format!("Error: tool \"{name}\" is not available on this session's schema allowlist.")));
         }
-        if listed(&self.workflow_denied, schema) {
+        if let Some(denied) = denied_in(&self.workflow_denied) {
             return Some(refused(
                 "workflow-denied",
                 format!(
-                    "Error: tool \"{schema}\" is not available in workflow {}: this conversation switched to it. Do the work without it.",
+                    "Error: tool \"{denied}\" is not available in workflow {}: this conversation switched to it. Do the work without it.",
                     self.workflow_name
                 ),
             ));
         }
-        if let Some(denied) = std::iter::once(schema).chain(tool.map(|spec| spec.name.as_str())).find(|candidate| listed(&self.disallowed, candidate)) {
+        if let Some(denied) = denied_in(&self.disallowed) {
             let harness_off = tool_disabled_in(denied, self.active_harness_disabled()).is_some() || tool_disabled_in(denied, &self.harness_disabled).is_some();
             // A file-writing tool denied outside `harness.json` is an agent whose definition allows no file edits.
             let writes_files = tool.is_some_and(|spec| spec.name == denied && SessionClass::ReadOnlyAgent.denies_tool_group(spec));

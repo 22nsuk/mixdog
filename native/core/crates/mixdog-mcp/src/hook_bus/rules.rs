@@ -152,12 +152,25 @@ fn matches_list(pattern: Option<&Value>, value: &str) -> bool {
     })
 }
 
+fn first_of<'a>(rule: &'a Value, keys: &[&str]) -> Option<&'a Value> {
+    keys.iter().find_map(|key| rule.get(*key).filter(|v| !v.is_null()))
+}
+
+fn tool_pattern(rule: &Value) -> Option<&Value> {
+    first_of(rule, &["tool", "name", "tools"])
+}
+
+/// Whether the rule names the tool `name` itself, not by a wildcard.
+pub fn names_tool(rule: &Value, name: &str) -> bool {
+    let is = |item: &Value| item.as_str().is_some_and(|text| js_trim(text) == name);
+    tool_pattern(rule).is_some_and(|pattern| pattern.as_array().map_or_else(|| is(pattern), |list| list.iter().any(is)))
+}
+
 pub fn rule_matches(rule: &Value, subject: &Subject<'_>) -> bool {
     if !rule.is_object() || rule.get("enabled") == Some(&Value::Bool(false)) {
         return false;
     }
-    let first = |keys: &[&str]| keys.iter().find_map(|k| rule.get(*k).filter(|v| !v.is_null()));
-    if !matches_list(first(&["tool", "name", "tools"]), subject.name) {
+    if !matches_list(tool_pattern(rule), subject.name) {
         return false;
     }
     if let Some(cwd) = rule.get("cwd").filter(|c| !c.is_null() && c.as_str() != Some(""))
@@ -165,7 +178,7 @@ pub fn rule_matches(rule: &Value, subject: &Subject<'_>) -> bool {
     {
         return false;
     }
-    if let Some(needles) = first(&["match", "contains"]) {
+    if let Some(needles) = first_of(rule, &["match", "contains"]) {
         let haystack = json_stringify(
             &serde_json::json!({"args": subject.args, "cwd": if subject.cwd.is_empty() { Value::Null } else { Value::String(subject.cwd.to_owned()) }}),
         );
