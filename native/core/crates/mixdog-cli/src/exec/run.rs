@@ -147,7 +147,7 @@ fn record_usage(state: &mut RunState, delta: &UsageDelta) {
     let _ = state.write_usage();
 }
 
-/// Folds one observation into the run. `said` is the turn's messages so far (id and text); its last one is the answer. The
+/// Folds one observation into the run. `said` holds answer candidates until a turn-end row selects one or clears them. The
 /// usage snapshot is rewritten after every model response, not only on the way out: a run killed mid-way never reaches the exit
 /// path and would otherwise leave no document for spend that already happened.
 fn apply(state: &mut RunState, said: &mut Vec<(String, String)>, obs: Obs) -> Result<Step, String> {
@@ -180,7 +180,8 @@ fn apply(state: &mut RunState, said: &mut Vec<(String, String)>, obs: Obs) -> Re
             }
             said.push((id, text));
         }
-        Obs::Answer(id) => {
+        Obs::Answer(None) => said.clear(),
+        Obs::Answer(Some(id)) => {
             if let Some(at) = said.iter().position(|(message, _)| *message == id) {
                 said.truncate(at + 1);
             }

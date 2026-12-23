@@ -545,11 +545,10 @@ fn turn_end(answer: Option<&str>) -> RpcNotification {
     item("item/completed", end)
 }
 
-/// A progress note written after the answer is a message of the run, not its result: the turn's end names the answer. A turn
-/// whose end names none, or a message the run did not see, answers with its last one.
+/// A progress note written after the answer is a message of the run, not its result.
 #[tokio::test]
 async fn the_result_is_the_message_the_turns_end_names_not_a_note_after_it() {
-    for (named, result) in [(Some("a"), "the answer"), (Some("unseen"), "One more look."), (None, "One more look.")] {
+    for (named, result) in [(Some("a"), "the answer"), (Some("unseen"), "One more look.")] {
         for json in [true, false] {
             let dir = tempfile::tempdir().unwrap();
             let first = [open_loop(), said("first", "started"), turn_end(Some("first")), completed(), turn_started(), turn_loop(None)];
@@ -567,6 +566,36 @@ async fn the_result_is_the_message_the_turns_end_names_not_a_note_after_it() {
             let messages: Vec<&str> = events.iter().filter_map(|event| event["item"]["text"].as_str()).collect();
             assert_eq!(messages, ["started", "the answer", "One more look."], "{named:?}");
             assert_eq!(events.last().unwrap()["result"], result, "{named:?}");
+        }
+    }
+}
+
+/// An explicit end without an answer differs from an older feed with no end row at all.
+#[tokio::test]
+async fn a_notes_only_turn_has_no_answer_but_an_older_feed_still_uses_the_last_message() {
+    for explicit in [true, false] {
+        for json in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut events = vec![said("a", "One."), said("b", "Two."), said("c", "Three."), said("d", "Four.")];
+            if explicit {
+                events.push(turn_end(None));
+            }
+            events.push(completed());
+            let launcher = FakeLauncher::new("sess_notes", vec![Turn::Events(events)]);
+            let mut opts = options(dir.path());
+            opts.json = json;
+            let (code, sink) = run_with(opts, &launcher, dir.path(), never()).await;
+            assert_eq!((code, sink.stderr()), (0, Vec::<String>::new()));
+            if json {
+                let events = json_lines(&sink);
+                let messages: Vec<_> = events.iter().filter_map(|event| event["item"]["text"].as_str()).collect();
+                assert_eq!(messages, ["One.", "Two.", "Three.", "Four."]);
+                assert_eq!(events.last().unwrap()["result"], if explicit { "" } else { "Four." });
+            } else if explicit {
+                assert!(sink.stdout().is_empty(), "{:?}", sink.stdout());
+            } else {
+                assert_eq!(sink.stdout(), ["Four.\n"]);
+            }
         }
     }
 }

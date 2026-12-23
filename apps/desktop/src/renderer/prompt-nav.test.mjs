@@ -30,7 +30,7 @@ const { openReaderPlace, pendingReaderPlace, voidReaderPlace } = await import('.
 const { noteCarried } = await import('./list-carry.ts');
 const { createWheelStepper, mergeStoredPrompts, navPrompts } = await import('./prompt-nav-model.ts');
 const { PromptNav, promptStepOf } = await import('./prompt-nav.tsx');
-const { setPromptRail } = await import('./prompt-rail-preference.ts');
+const { getPromptRail, setPromptRail } = await import('./prompt-rail-preference.ts');
 const { GeneralPanel } = await import('./settings/general-panel.tsx');
 
 const PANE = 'pane-1';
@@ -1164,6 +1164,50 @@ test('Settings › General › Message list: on by default, it takes the rail of
   } finally {
     await nav.unmount();
     await settings.unmount();
+  }
+});
+
+test('a failed Message list save keeps the new choice in Settings and the open pane until a later save', async (t) => {
+  installPointer(t, { touch: false });
+  setPromptRail(true);
+  const settings = await mountSettings();
+  const nav = await mount(turns(5));
+  const storage = window.Storage.prototype;
+  const write = storage.setItem;
+  const blocked = t.mock.method(storage, 'setItem', function (key, value) {
+    if (key === RAIL_KEY) throw new window.DOMException('Storage full', 'QuotaExceededError');
+    return write.call(this, key, value);
+  });
+  try {
+    await act(async () => settings.toggle().click());
+    assert.equal(window.localStorage.getItem(RAIL_KEY), 'on');
+    assert.equal(settings.toggle().checked, false);
+    assert.equal(nav.dots().length, 0);
+    assert.equal(getPromptRail(), false);
+    await act(async () => window.dispatchEvent(new window.StorageEvent('storage', { key: 'another-setting' })));
+    assert.equal(getPromptRail(), false);
+    await act(async () => window.dispatchEvent(new window.StorageEvent('storage', { key: RAIL_KEY, newValue: 'on' })));
+    assert.equal(settings.toggle().checked, true);
+    assert.equal(nav.dots().length, 5);
+    await act(async () => {
+      assert.equal(setPromptRail(false), false);
+    });
+    assert.equal(nav.dots().length, 0);
+    blocked.mock.restore();
+    await act(async () => settings.toggle().click());
+    assert.equal(settings.toggle().checked, true);
+    assert.equal(nav.dots().length, 5);
+    await act(async () => settings.toggle().click());
+    assert.equal(window.localStorage.getItem(RAIL_KEY), 'off');
+    assert.equal(nav.nav(), null);
+    window.localStorage.setItem(RAIL_KEY, 'on');
+    await act(async () => window.dispatchEvent(new window.StorageEvent('storage', { key: RAIL_KEY })));
+    assert.equal(nav.dots().length, 5);
+  } finally {
+    blocked.mock.restore();
+    await nav.unmount();
+    await settings.unmount();
+    setPromptRail(true);
   }
 });
 
