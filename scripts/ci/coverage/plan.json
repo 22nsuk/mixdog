@@ -1700,7 +1700,9 @@
     "mixdogd-linux",
     "mixdogd-windows",
     "core-lint",
-    "core-real"
+    "core-real",
+    "computer-backend",
+    "spawn"
   ],
   "gateCallIfAllowed": [],
   "sinks": [
@@ -1912,7 +1914,7 @@
         "commands": [
           "node scripts/ci/coverage/cli.mjs reconcile --root . --manifest coverage/manifest.json --evidence evidence --rust-lists rust-lists --sha \"$EXPECTED_SHA\" --run-id \"$GITHUB_RUN_ID\" --attempt \"$GITHUB_RUN_ATTEMPT\" --repository \"$GITHUB_REPOSITORY\" --workflow \"$GITHUB_WORKFLOW_REF\""
         ],
-        "digest": "151af3de34c7e8e9b1871f9aef21de266b6b5502b6ac94e0244788b41610af18"
+        "digest": "e74dcc87bbf467104088f14eb7b2c00273f5a38be7203c2c55326ffa2a4a26fb"
       },
       "release.yml#prepared-runtime-join": {
         "if": "",
