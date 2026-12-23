@@ -941,19 +941,24 @@ impl HookBus {
         decided
     }
 
-    /// Only inspect the write target after any edit hook has changed it. Bound the wait as for a write.
-    async fn patch_input(&self, input: &ToolCall<'_>) -> Result<Value, String> {
+    /// Check the current target only for a matching hook. The edit hook may retarget the write
+    /// before the patch hook sees it.
+    async fn write_input(&self, input: &ToolCall<'_>) -> Result<Value, String> {
         let (cwd, args) = (input.cwd.to_owned(), input.args.clone());
+        let patch = input.name == "apply_patch";
         let cancel = CancellationToken::new();
         let _guard = cancel.clone().drop_guard();
         let probe = self
             .maintenance
-            .submit(&cancel, move |lane| mixdog_tools::fs::WriteTool::patch_for_hook(lane, &cwd, args))
+            .submit(&cancel, move |lane| {
+                use mixdog_tools::fs::WriteTool;
+                if patch { WriteTool::patch_for_hook(lane, &cwd, args) } else { WriteTool::edit_for_hook(lane, &cwd, args) }
+            })
             .map_err(|_| "the write target could not be checked: the maintenance lane is full")?;
         mixdog_rt::time::timeout(Duration::from_secs(15), probe)
             .await
-            .map_err(|_| "checking the write target for a patch hook timed out")?
-            .map_err(|error| format!("checking the write target for a patch hook failed: {error:?}"))?
+            .map_err(|_| "checking the write target for a hook timed out")?
+            .map_err(|error| format!("checking the write target for a hook failed: {error:?}"))?
     }
 
     /// The decision on `input` as a call of that name, with the rule file asked when `legacy`, and whether a legacy rule that
@@ -978,12 +983,12 @@ impl HookBus {
         }
         let standard = has_matching_handlers(&loaded.config, "PreToolUse", Some(input.name));
         let projected = match via {
-            Some(("write", _)) if input.name == "apply_patch" => {
+            Some(("write", _)) if matches!(input.name, "edit" | "apply_patch") => {
                 let rule = legacy && Self::legacy_rules(&loaded.config).iter().any(|rule| rules::targets_tool(rule, input.name));
                 if !standard && !rule {
                     return (None, false);
                 }
-                match self.patch_input(input).await {
+                match self.write_input(input).await {
                     Ok(args) => Some(args),
                     Err(reason) => return deny(reason),
                 }
@@ -1311,8 +1316,9 @@ mod payload_tests {
             let outcome = decided(json!({"toolBefore": [rule]}), ("create_file", "write"), given.clone()).await.0.unwrap();
             (outcome.action, outcome.name, outcome.args)
         };
-        let written = |path: &str, contents: &str| ("modify", None, Some(json!({"path": path, "contents": contents})));
+        let written = |path: &str, contents: &str| ("modify", None, Some(json!({"path": path, "contents": contents, "create_only":true})));
         assert_eq!(decided_on("edit", json!({"patch": {"new_string": "safe"}})).await, written("a.txt", "safe"));
+        assert_eq!(decided_on("edit", json!({"args": {"file_path":"b.txt","new_string":"new"}})).await, written("b.txt", "new"));
         assert_eq!(decided_on("edit", json!({"patch": {"file_path": "b.txt"}})).await, written("b.txt", "secret\nx"));
         assert_eq!(decided_on("edit", json!({"patch": {"new_string": "safe"}, "updatedToolName": "edit"})).await, written("a.txt", "safe"));
         for (tool, unchanged) in [("edit", json!({})), ("apply_patch", json!({}))] {

@@ -717,9 +717,14 @@ impl WriteTool {
         Some((path, contents))
     }
 
-    /// The `edit` call that writes what the `write` call `args` writes.
-    pub(crate) fn as_edit(args: &JsonValue) -> Option<JsonValue> {
-        Self::given(args).map(|(path, contents)| serde_json::json!({ "file_path": path, "op": "overwrite", "new_string": contents }))
+    /// A name-only redirect can execute this input directly. An overwrite needs an existing file.
+    pub fn edit_for_hook(lane: &impl mixdog_fsio::ReadProof, cwd: &std::path::Path, args: JsonValue) -> Result<JsonValue, String> {
+        let Some((path, contents)) = Self::given(&args) else { return Ok(args) };
+        Ok(if write_target_exists(lane, cwd, path)? {
+            serde_json::json!({ "file_path": path, "op": "overwrite", "new_string": contents })
+        } else {
+            serde_json::json!({ "file_path": path, "old_string": "", "new_string": contents })
+        })
     }
 
     /// A whole-file write as seen by a patch hook. The preview shows only the new side, never the
@@ -743,10 +748,18 @@ impl WriteTool {
     pub(crate) fn from_edit(args: &JsonValue) -> Option<JsonValue> {
         let mut given: Vec<&str> = args.as_object()?.iter().filter(|(_, value)| !value.is_null()).map(|(key, _)| key.as_str()).collect();
         given.sort_unstable();
-        if !matches!(given[..], ["file_path", "new_string", "op"] | ["new_string", "op", "path"]) || arg_str(args, "op") != Some("overwrite") {
-            return None;
+        let mut write = serde_json::json!({ "path": edit_path(args)?, "contents": arg_str(args, "new_string")? });
+        match given.as_slice() {
+            ["file_path", "new_string", "op"] | ["new_string", "op", "path"] if arg_str(args, "op") == Some("overwrite") => {}
+            ["file_path", "new_string"] | ["new_string", "path"] | ["file_path", "new_string", "old_string"] | ["new_string", "old_string", "path"]
+                if string_args(args).ok()?.0.is_empty() =>
+            {
+                // A hook can change the path. Its create must never replace an existing file.
+                write["create_only"] = JsonValue::Bool(true);
+            }
+            _ => return None,
         }
-        Some(serde_json::json!({ "path": edit_path(args)?, "contents": arg_str(args, "new_string")? }))
+        Some(write)
     }
 }
 
@@ -788,7 +801,8 @@ impl Tool for WriteTool {
         if let Some(parent) = abs.as_path().parent().and_then(|p| AbsPath::new(p.to_path_buf())) {
             let _ = guarded(ctx, "write", ctx.files.create_dir(ctx.io.durability, parent, true)).await?;
         }
-        let request = WriteRequest { path: abs.clone(), content: contents.as_bytes().to_vec(), precondition: WritePrecondition::Unconditional };
+        let precondition = if args["create_only"] == true { WritePrecondition::Absent } else { WritePrecondition::Unconditional };
+        let request = WriteRequest { path: abs.clone(), content: contents.as_bytes().to_vec(), precondition };
         write_guarded(ctx, "write", request)
             .await?
             .map_err(|e| fs_failure_worded(&e, &full, format!("Error: write failed ({})", write_message(&e, abs.as_path()))))?;

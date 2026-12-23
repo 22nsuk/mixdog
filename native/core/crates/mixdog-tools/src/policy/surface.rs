@@ -377,14 +377,9 @@ pub fn judged_names(name: &str) -> impl Iterator<Item = &str> {
     std::iter::once(name).chain(stands_in_for(name).iter().copied())
 }
 
-/// The arguments of a call that runs `tool` as the tool `judged` takes them: the command of `bash` and `run` under `command`, what
-/// `write` as an `edit`. The patch view needs the target's metadata and runs on the hook I/O pool.
+/// The in-memory projections of a call. Both file views of `write` need metadata on the hook I/O pool.
 pub fn judged_args(tool: &str, judged: &str, args: &Value) -> Value {
-    let taken = match (tool, judged) {
-        ("write", "edit") => crate::fs::WriteTool::as_edit(args),
-        _ => None,
-    };
-    let mut args = taken.unwrap_or_else(|| args.clone());
+    let mut args = args.clone();
     if matches!(tool, "bash" | "run") {
         if judged == "shell" {
             crate::exec::ForeignShellTool::shell_input(&mut args);

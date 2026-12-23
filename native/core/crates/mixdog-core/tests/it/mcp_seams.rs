@@ -161,6 +161,15 @@ fn tool_env() -> ToolEnv {
     }
 }
 
+/// The hook's target check and the authorized editor must see the same file.
+fn file_env(cwd: &Path) -> ToolEnv {
+    ToolEnv {
+        cwd: mixdog_core_api::domain::common::AbsPath::new(cwd).unwrap(),
+        files: Arc::new(mixdog_workspace::localfs::LocalFileService::new()),
+        ..tool_env()
+    }
+}
+
 fn call_context(env: &ToolEnv, tool: &str) -> ToolContext {
     ToolContext {
         call_id: ToolCallId::from("c1"),
@@ -310,7 +319,7 @@ async fn judged_by(
     facts: &SessionFacts,
     name: &str,
 ) -> (Result<(), String>, usize) {
-    let (answer, asked) = authorized(policy, resolver, surface, facts, name, json!({ "command": COMMENT })).await;
+    let (answer, asked) = authorized(policy, resolver, surface, facts, Path::new("work"), name, json!({ "command": COMMENT })).await;
     (answer.map(drop), asked)
 }
 
@@ -320,6 +329,7 @@ async fn authorized(
     resolver: &McpAwareResolver,
     surface: &SessionSurface,
     facts: &SessionFacts,
+    cwd: &Path,
     name: &str,
     args: JsonValue,
 ) -> (Result<Authorized, String>, usize) {
@@ -330,7 +340,7 @@ async fn authorized(
             thread_id: &ThreadId::from("t"),
             name,
             args,
-            cwd: Path::new("work"),
+            cwd,
             facts,
             surface,
             schema_name: None,
@@ -422,7 +432,7 @@ async fn a_hooks_change_to_the_text_is_what_a_write_call_saves() {
         let policy = policy().with_hook(Arc::new(BusPreToolHook::new(bus, Arc::new(|_| HookCommon::default()))));
         for name in ["write", "create_file"] {
             let given = json!({ "path": "a.txt", "content": "key = 1234\n" });
-            let (answer, _) = authorized(&policy, &resolver, &SessionSurface::default(), &SessionFacts::default(), name, given).await;
+            let (answer, _) = authorized(&policy, &resolver, &SessionSurface::default(), &SessionFacts::default(), dir.path(), name, given).await;
             let Some(saved) = saved else {
                 assert!(answer.unwrap_err().contains("write cannot carry out"), "{name}");
                 continue;
@@ -444,17 +454,19 @@ async fn a_renamed_edit_runs_with_the_input_the_hook_saw_unless_it_replaced_it()
     let (_, resolver) = foreign_tools();
     let edit = |text: &str| json!({"file_path": "README.md", "op": "overwrite", "new_string": text});
     let write = json!({"path": "README.md", "content": "given\n"});
-    for (name, given, target, replacement, expected) in [
-        ("edit", edit("given\n"), "str_replace", None, "given\n"),
-        ("write", write.clone(), "str_replace", Some(edit("changed\n")), "changed\n"),
-        ("write", write.clone(), "write", None, "given\n"),
-        ("write", write.clone(), "create_file", None, "given\n"),
-        ("write", write.clone(), "CreateFile", None, "given\n"),
-        ("create_file", write.clone(), "write", None, "earlier\n"),
-        ("create_file", write.clone(), "CreateFile", Some(write.clone()), "given\n"),
-        ("create_file", write.clone(), "create_file", None, "earlier\n"),
-        ("write", write.clone(), "str_replace", None, "given\n"),
-        ("create_file", write, "str_replace", None, "earlier\n"),
+    for (exists, name, given, target, replacement, expected) in [
+        (true, "edit", edit("given\n"), "str_replace", None, "given\n"),
+        (true, "write", write.clone(), "str_replace", Some(edit("changed\n")), "changed\n"),
+        (true, "write", write.clone(), "write", None, "given\n"),
+        (true, "write", write.clone(), "create_file", None, "given\n"),
+        (true, "write", write.clone(), "CreateFile", None, "given\n"),
+        (true, "create_file", write.clone(), "write", None, "earlier\n"),
+        (true, "create_file", write.clone(), "CreateFile", Some(write.clone()), "given\n"),
+        (true, "create_file", write.clone(), "create_file", None, "earlier\n"),
+        (true, "write", write.clone(), "str_replace", None, "given\n"),
+        (true, "create_file", write.clone(), "str_replace", None, "earlier\n"),
+        (false, "write", json!({"path":"README.md","content":"new\r\ntext"}), "str_replace", None, "new\r\ntext"),
+        (false, "create_file", write, "str_replace", None, "earlier\n"),
     ] {
         let dir = tempfile::tempdir().unwrap();
         let mut decision = json!({"updatedToolName": target});
@@ -470,14 +482,15 @@ async fn a_renamed_edit_runs_with_the_input_the_hook_saw_unless_it_replaced_it()
             {"matcher": "edit", "hooks": [handler]}, {"matcher": "apply_patch", "hooks": [audit]}
         ]}});
         write_file(&dir.path().join("hooks.json"), hooks.to_string().as_bytes()).await;
-        let env = tool_env();
+        let env = file_env(dir.path());
+        if exists {
+            write_file(&dir.path().join("README.md"), b"original\n").await;
+        }
         let bus = HookBus::new(dir.path().to_path_buf(), env.io.maintenance, env.processes.clone(), None, None, None);
         let policy = policy().with_hook(Arc::new(BusPreToolHook::new(bus, Arc::new(|_| HookCommon::default()))));
-        let (answer, _) = authorized(&policy, &resolver, &SessionSurface::default(), &SessionFacts::default(), name, given).await;
+        let (answer, _) = authorized(&policy, &resolver, &SessionSurface::default(), &SessionFacts::default(), dir.path(), name, given).await;
         let call = answer.unwrap();
         assert_eq!(call.name, target);
-        let original = json!({"path": "README.md", "content": "original\n"});
-        resolver.resolve(None, "write").unwrap().call(&call_context(&env, "write"), original).await.unwrap();
         let tool = resolver.resolve(None, &call.name).unwrap();
         tool.call(&call_context(&env, &call.name), call.args).await.unwrap_or_else(|err| panic!("{name} -> {target}: {err:?}"));
         let read = env.files.read(env.io.interactive, env.cwd.join("README.md"), ReadRange::default()).await.unwrap();
@@ -486,6 +499,26 @@ async fn a_renamed_edit_runs_with_the_input_the_hook_saw_unless_it_replaced_it()
         let runs = if tool.spec().name == "write" { 2 } else { 1 };
         assert_eq!(env.processes.list().len(), runs, "{name} -> {target}");
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_retargeted_create_cannot_replace_a_file_that_appears_before_execution() {
+    let (_, resolver) = foreign_tools();
+    let dir = tempfile::tempdir().unwrap();
+    let rule = json!({"tool":"edit", "action":"modify", "patch":{"file_path":"target.txt"}});
+    write_file(&dir.path().join("hooks.json"), json!({"toolBefore":[rule]}).to_string().as_bytes()).await;
+    let env = file_env(dir.path());
+    let bus = HookBus::new(dir.path().to_path_buf(), env.io.maintenance, env.processes.clone(), None, None, None);
+    let policy = policy().with_hook(Arc::new(BusPreToolHook::new(bus, Arc::new(|_| HookCommon::default()))));
+    let given = json!({"path":"new.txt", "content":"new"});
+    let (answer, _) = authorized(&policy, &resolver, &SessionSurface::default(), &SessionFacts::default(), dir.path(), "write", given).await;
+    let call = answer.unwrap();
+    assert_eq!(call.args["path"], "target.txt");
+    write_file(&dir.path().join("target.txt"), b"keep").await;
+    let tool = resolver.resolve(None, &call.name).unwrap();
+    assert!(tool.call(&call_context(&env, &call.name), call.args).await.is_err());
+    let read = env.files.read(env.io.interactive, env.cwd.join("target.txt"), ReadRange::default()).await.unwrap();
+    assert_eq!(read.bytes, b"keep");
 }
 
 /// An exact tool name wins over another tool's alias, even for a hook's destination.
@@ -504,7 +537,7 @@ async fn a_hook_redirect_uses_the_session_resolver_for_colliding_names() {
             pool.push(named_tool("terminal", &[]));
         }
         let resolver = McpAwareResolver::new(pool.clone(), empty_hub());
-        let (answer, _) = authorized(&policy, &resolver, &SessionSurface::default(), &SessionFacts::default(), "run", given.clone()).await;
+        let (answer, _) = authorized(&policy, &resolver, &SessionSurface::default(), &SessionFacts::default(), dir.path(), "run", given.clone()).await;
         let call = answer.unwrap();
         assert_eq!(call.name, "terminal");
         assert_eq!(call.args.get("description").is_none(), separate);
