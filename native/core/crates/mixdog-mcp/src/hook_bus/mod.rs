@@ -23,6 +23,8 @@ use mixdog_core_api::domain::process::ProcessManager;
 use mixdog_js::js_trim;
 use mixdog_rt::LaneToken;
 use mixdog_rt::MaintenanceIo;
+use mixdog_tools::fs::WriteIntent;
+use mixdog_tools::fs::WriteTool;
 use mixdog_tools::policy::surface::judged_args;
 use mixdog_tools::policy::surface::judged_names;
 use mixdog_tools::policy::surface::run_args;
@@ -91,26 +93,40 @@ impl Outcome {
         self.name.as_deref().map(js_trim).filter(|name| !name.is_empty() && *name != called)
     }
 
-    /// This decision on the call as one of the tool `judged`, with the arguments it was `told`, as a decision on the call that
-    /// runs `tool`: a change is `tool`'s to carry out, and one it cannot carry out is refused. One that renames the call is about
-    /// the tool it names.
-    fn run_by(mut self, tool: &str, same_tool: SameTool<'_>, judged: &str, told: &Value) -> Self {
-        if let Some(target) = self.redirect_from(judged) {
-            // A different tool inherits the input the hook saw. Another spelling of the
-            // original tool keeps the running call, including any earlier rewrite.
-            if self.args.is_none() && !same_tool(target) {
-                self.args = Some(told.clone());
-            }
+    /// Translate the view the hook judged back to the executable call. A different
+    /// tool inherits the view, while another spelling of the same tool keeps earlier changes.
+    fn run_by(mut self, tool: &str, same_tool: SameTool<'_>, input: &ToolCall<'_>, told: &Value, intent: Option<WriteIntent>) -> Self {
+        if self.action == "deny" {
             return self;
         }
-        // An explicit edit still requires a create or overwrite even when its text is unchanged.
-        let changed = self.args.filter(|args| args.is_object() && (args != told || (tool, judged) == ("write", "edit")));
-        let args = changed.map(|args| run_args(tool, judged, args));
-        if let Some(None) = args {
-            let reason = format!("a hook on {judged} changed this call in a way {tool} cannot carry out");
-            return Self { action: "deny", name: None, args: None, reason: Some(reason) };
+        let judged = input.name;
+        if let Some(target) = self.redirect_from(judged) {
+            if !same_tool(target) {
+                self.args.get_or_insert_with(|| told.clone());
+                return self;
+            }
+        } else {
+            self.name = None;
+            // An explicit edit supplies its own operation, even for unchanged text.
+            if let Some(args) = self.args.take().filter(|args| args.is_object() && (args != told || (tool, judged) == ("write", "edit"))) {
+                let Some(translated) = run_args(tool, judged, args) else {
+                    return Self::deny(format!("a hook on {judged} changed this call in a way {tool} cannot carry out"));
+                };
+                self.args = Some(translated);
+                return self;
+            }
         }
-        Self { name: None, args: args.flatten(), ..self }
+        // The operation a hook permitted survives a plain allow, ask or same-tool redirect.
+        if let Some(intent) = intent
+            && let Err(reason) = intent.bind(self.args.get_or_insert_with(|| input.args.clone()))
+        {
+            return Self::deny(reason.to_owned());
+        }
+        self
+    }
+
+    fn deny(reason: String) -> Self {
+        Self { action: "deny", name: None, args: None, reason: Some(reason) }
     }
 }
 
@@ -956,17 +972,14 @@ impl HookBus {
 
     /// Check the current target only for a matching hook. The edit hook may retarget the write
     /// before the patch hook sees it.
-    async fn write_input(&self, input: &ToolCall<'_>) -> Result<Value, String> {
+    async fn write_input(&self, input: &ToolCall<'_>) -> Result<(Value, Option<WriteIntent>), String> {
         let (cwd, args) = (input.cwd.to_owned(), input.args.clone());
         let patch = input.name == "apply_patch";
         let cancel = CancellationToken::new();
         let _guard = cancel.clone().drop_guard();
         let probe = self
             .maintenance
-            .submit(&cancel, move |lane| {
-                use mixdog_tools::fs::WriteTool;
-                if patch { WriteTool::patch_for_hook(lane, &cwd, args) } else { WriteTool::edit_for_hook(lane, &cwd, args) }
-            })
+            .submit(&cancel, move |lane| WriteTool::hook_input(lane, &cwd, args, patch))
             .map_err(|_| "the write target could not be checked: the maintenance lane is full")?;
         mixdog_rt::time::timeout(Duration::from_secs(15), probe)
             .await
@@ -978,7 +991,7 @@ impl HookBus {
     /// names the tool itself made it.
     /// For a projected call, `via` identifies the original tool in the session.
     async fn judge(&self, input: &ToolCall<'_>, via: Option<(&str, SameTool<'_>)>, legacy: bool, ran: &mut Vec<Ran>) -> (Option<Outcome>, bool) {
-        let deny = |reason: String| (Some(Outcome { action: "deny", name: None, args: None, reason: Some(reason) }), false);
+        let deny = |reason| (Some(Outcome::deny(reason)), false);
         let loaded = match self.load(input.cwd).await {
             Ok(loaded) => loaded,
             Err(message) => {
@@ -995,14 +1008,22 @@ impl HookBus {
             return (None, false);
         }
         let standard = has_matching_handlers(&loaded.config, "PreToolUse", Some(input.name));
+        let mut write_intent = None;
+        let mut rule_checks_write = false;
         let projected = match via {
             Some(("write", _)) if matches!(input.name, "edit" | "apply_patch") => {
-                let rule = legacy && Self::legacy_rules(&loaded.config).iter().any(|rule| rules::targets_tool(rule, input.name));
-                if !standard && !rule {
+                // Even a non-matching content predicate (e.g. deny Update File) can
+                // depend on which operation the hook is shown.
+                let cwd = input.cwd.to_string_lossy();
+                rule_checks_write = legacy && Self::legacy_rules(&loaded.config).iter().any(|rule| rules::targets_call(rule, input.name, &cwd));
+                if !standard && !rule_checks_write {
                     return (None, false);
                 }
                 match self.write_input(input).await {
-                    Ok(args) => Some(args),
+                    Ok((args, intent)) => {
+                        write_intent = intent;
+                        Some(args)
+                    }
                     Err(reason) => return deny(reason),
                 }
             }
@@ -1010,22 +1031,25 @@ impl HookBus {
             None => None,
         };
         let args = projected.as_ref().unwrap_or(input.args);
-        let input = &ToolCall { args, ..*input };
-        let translate = |outcome: Outcome| match via {
-            Some((tool, same_tool)) => outcome.run_by(tool, same_tool, input.name, args),
-            None => outcome,
+        let view = ToolCall { args, ..*input };
+        let before = ran.len();
+        let standard_decision = if standard {
+            let payload = build_payload_owned("PreToolUse", &view, None);
+            Self::standard_decision(&self.run_event("PreToolUse", &payload, &loaded, ran).await)
+        } else {
+            None
         };
-        if standard {
-            let payload = build_payload_owned("PreToolUse", input, None);
-            let agg = self.run_event("PreToolUse", &payload, &loaded, ran).await;
-            if let Some(decision) = Self::standard_decision(&agg) {
-                return (Some(translate(decision)), false);
-            }
+        let checked = rule_checks_write || ran[before..].iter().any(|handler| !handler.detached);
+        let decision = standard_decision.map(|outcome| (outcome, false)).or_else(|| if legacy { Self::legacy_decision(&loaded.config, &view) } else { None });
+        let (mut outcome, named) = match decision {
+            Some(decision) => decision,
+            None if checked && write_intent.is_some() => (Outcome { action: "allow", name: None, args: None, reason: None }, false),
+            None => return (None, false),
+        };
+        if let Some((tool, same_tool)) = via {
+            outcome = outcome.run_by(tool, same_tool, input, args, write_intent);
         }
-        if !legacy {
-            return (None, false);
-        }
-        Self::legacy_decision(&loaded.config, input).map_or((None, false), |(outcome, named)| (Some(translate(outcome)), named))
+        (Some(outcome), named)
     }
 }
 
@@ -1257,6 +1281,28 @@ mod payload_tests {
         }
     }
 
+    #[tokio::test]
+    async fn checking_a_write_keeps_its_verdict_and_never_reverses_an_earlier_condition() {
+        let given = json!({"path":"a.txt","content":"text"});
+        for action in ["allow", "ask"] {
+            let rules = json!({"toolBefore":[{"tool":"edit","action":action},{"tool":"apply_patch","action":"allow"}]});
+            let (answer, _) = decided(rules, ("write", "write"), given.clone()).await;
+            let outcome = answer.unwrap();
+            assert_eq!(outcome.action, action);
+            assert_eq!(outcome.args, Some(json!({"path":"a.txt","content":"text","create_only":true})));
+        }
+
+        // The edit requires an existing file, but the next check sees a missing target.
+        let rules = json!({"toolBefore":[
+            {"tool":"edit","action":"modify","args":{"file_path":"missing.txt","op":"overwrite","new_string":"changed"}},
+            {"tool":"apply_patch","action":"allow"}
+        ]});
+        let (answer, _) = decided(rules, ("write", "write"), given).await;
+        let outcome = answer.unwrap();
+        assert_eq!(outcome.action, "deny");
+        assert!(outcome.reason.unwrap().contains("changed between hook checks"));
+    }
+
     /// A handler on `shell` judges the call as a `shell` call: its matcher, its `if` and the tool it is told. One that already
     /// judged the call under the name it was called by does not run again.
     #[tokio::test]
@@ -1333,7 +1379,9 @@ mod payload_tests {
         assert_eq!(decided_on("edit", json!({"patch": {"file_path": "b.txt"}})).await, written("b.txt", "secret\nx"));
         assert_eq!(decided_on("edit", json!({"patch": {"new_string": "safe"}, "updatedToolName": "edit"})).await, written("a.txt", "safe"));
         for (tool, unchanged) in [("edit", json!({})), ("apply_patch", json!({}))] {
-            assert_eq!(decided_on(tool, unchanged).await, ("modify", None, None), "{tool}");
+            let mut guarded = given.clone();
+            guarded["create_only"] = json!(true);
+            assert_eq!(decided_on(tool, unchanged).await, ("modify", None, Some(guarded)), "{tool}");
         }
         for (tool, rule) in [
             ("edit", json!({"args": {"file_path": "a.txt", "old_string": "x", "new_string": "y"}})),

@@ -557,6 +557,72 @@ async fn a_retargeted_create_cannot_replace_a_file_that_appears_before_execution
     assert_eq!(read.bytes, b"keep");
 }
 
+/// No sleeps or races: change the filesystem after the hook has answered, before the authorized write runs.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_write_keeps_the_operation_its_hooks_allowed_even_without_a_rewrite() {
+    let (_, resolver) = foreign_tools();
+    for matcher in ["edit", "apply_patch"] {
+        for mode in ["allow", "legacy", "predicate", "echo_patch", "alias", "unmatched", "no_hooks"] {
+            if mode == "echo_patch" && matcher != "apply_patch" {
+                continue;
+            }
+            for exists in [false, true] {
+                let dir = tempfile::tempdir().unwrap();
+                let env = file_env(dir.path());
+                let file = env.cwd.join("a.txt");
+                let path = dir.path().join("a.txt");
+                if exists {
+                    write_file(&path, b"before").await;
+                }
+                let mut reply = json!({"permissionDecision":"allow"});
+                if mode == "alias" {
+                    reply["updatedToolName"] = json!("create_file");
+                }
+                if mode == "echo_patch" {
+                    let (kind, op) = if exists { ("Update", "overwrite") } else { ("Add", "create") };
+                    reply["updatedInput"] = json!({"file_path":"a.txt","new_string":"given\n","op":op,
+                    "patch":format!("*** Begin Patch\n*** {kind} File: a.txt\n+given\n*** End Patch")});
+                }
+                let output = json!({"hookSpecificOutput":reply});
+                let mut handler = json!({"type":"command","command":"echo","args":[output.to_string()]});
+                if mode == "unmatched" {
+                    handler["if"] = json!("*(other.txt)");
+                }
+                let config = match mode {
+                    "legacy" => json!({"toolBefore":[{"tool":matcher,"action":"allow"}]}),
+                    "predicate" => {
+                        let opposite = if exists { if matcher == "edit" { r#""old_string":"""# } else { "Add File" } } else { "overwrite" };
+                        json!({"toolBefore":[{"tool":matcher,"action":"deny","contains":opposite}]})
+                    }
+                    "no_hooks" => json!({}),
+                    _ => json!({"hooks":{"PreToolUse":[{"matcher":matcher,"hooks":[handler]}]}}),
+                };
+                write_file(&dir.path().join("hooks.json"), config.to_string().as_bytes()).await;
+                let bus = HookBus::new(dir.path().to_owned(), env.io.maintenance, env.processes.clone(), None, None, None);
+                let policy = policy().with_hook(Arc::new(BusPreToolHook::new(bus, Arc::new(|_| HookCommon::default()))));
+                let given = json!({"path":"a.txt","content":"given\n"});
+                let (answer, _) = authorized(&policy, &resolver, &SessionSurface::default(), &SessionFacts::default(), dir.path(), "write", given).await;
+                let call = answer.unwrap();
+                if exists {
+                    env.files.remove(env.io.durability, file.clone(), false).await.unwrap();
+                } else {
+                    write_file(&path, b"other").await;
+                }
+                let tool = resolver.resolve(None, &call.name).unwrap();
+                let result = tool.call(&call_context(&env, &call.name), call.args).await;
+                let guarded = !matches!(mode, "no_hooks" | "unmatched");
+                assert_eq!(result.is_err(), guarded, "{matcher} {mode} existed={exists}: {result:?}");
+                let read = env.files.read(env.io.interactive, file, ReadRange::default()).await;
+                if guarded && exists {
+                    assert_eq!(read.unwrap_err().kind, mixdog_core_api::domain::fs::FsErrorKind::NotFound);
+                } else {
+                    assert_eq!(read.unwrap().bytes, if guarded { b"other".as_slice() } else { b"given\n" });
+                }
+            }
+        }
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_hook_rewriting_an_overwrite_still_requires_an_existing_target() {
     let (_, resolver) = foreign_tools();

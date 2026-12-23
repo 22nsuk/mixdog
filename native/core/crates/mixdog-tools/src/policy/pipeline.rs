@@ -76,7 +76,8 @@ pub struct HookCall<'a> {
     pub cwd: &'a Path,
 }
 
-/// A PreToolUse decision. `name` and `args` take effect on `Ask` and `Rewrite`.
+/// Only Ask and Rewrite can replace the tool or its arguments. Allow may still
+/// restrict a whole-file write to the operation the hook checked.
 #[derive(Clone, PartialEq, Debug, Default)]
 pub struct HookDecision {
     pub action: HookAction,
@@ -340,6 +341,14 @@ impl ToolPolicy {
             }
             if let Some(args) = decision.args.as_ref().filter(|args| args.is_object()) {
                 call_args = args.clone();
+            }
+        } else if resolved.as_ref().is_some_and(|tool| tool.spec().name == "write")
+            && let Some(approved) = &decision.args
+        {
+            // Never accept replacement paths or contents from an Allow decision.
+            let refused = |reason| denied_by_hook(name, Some(reason));
+            if let Some(intent) = crate::fs::WriteIntent::required(approved).map_err(refused)? {
+                intent.bind(&mut call_args).map_err(refused)?;
             }
         }
 

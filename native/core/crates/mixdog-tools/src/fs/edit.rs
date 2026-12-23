@@ -662,6 +662,41 @@ async fn create(ctx: &ToolContext, state: Option<&ReadState>, abs: &AbsPath, sho
     .await)
 }
 
+/// The operation a whole-file hook judged. No intent means the ordinary upsert.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum WriteIntent {
+    Create,
+    Overwrite,
+}
+
+impl WriteIntent {
+    fn key(self) -> &'static str {
+        match self {
+            Self::Create => "create_only",
+            Self::Overwrite => "overwrite_only",
+        }
+    }
+
+    pub(crate) fn required(args: &JsonValue) -> Result<Option<Self>, &'static str> {
+        match (args[Self::Create.key()] == true, args[Self::Overwrite.key()] == true) {
+            (true, true) => Err("write cannot both create and overwrite the same file"),
+            (true, false) => Ok(Some(Self::Create)),
+            (false, true) => Ok(Some(Self::Overwrite)),
+            (false, false) => Ok(None),
+        }
+    }
+
+    /// Bind the condition to the executable write. A later check cannot reverse it.
+    pub fn bind(self, args: &mut JsonValue) -> Result<(), &'static str> {
+        if Self::required(args)?.is_some_and(|earlier| earlier != self) {
+            return Err("the write target changed between hook checks");
+        }
+        let fields = args.as_object_mut().ok_or("invalid write input")?;
+        fields.insert(self.key().to_owned(), JsonValue::Bool(true));
+        Ok(())
+    }
+}
+
 /// The tool names of other agent CLIs that [`WriteTool`] answers to (`WRITE_NAMES`).
 const WRITE_ALIASES: [&str; 2] = ["create_file", "createfile"];
 
@@ -719,21 +754,32 @@ impl WriteTool {
         Some((path, contents))
     }
 
-    /// A name-only redirect can execute this input directly. An overwrite needs an existing file.
-    pub fn edit_for_hook(lane: &impl mixdog_fsio::ReadProof, cwd: &std::path::Path, args: JsonValue) -> Result<JsonValue, String> {
-        let Some((path, contents)) = Self::given(&args) else { return Ok(args) };
-        Ok(if write_target_exists(lane, cwd, path)? {
-            serde_json::json!({ "file_path": path, "op": "overwrite", "new_string": contents })
+    /// Both hook views come from the same observation. A later hook checks again after
+    /// a possible retarget. The patch preview contains only the new side, never the original.
+    pub fn hook_input(
+        lane: &impl mixdog_fsio::ReadProof,
+        cwd: &std::path::Path,
+        args: JsonValue,
+        patch: bool,
+    ) -> Result<(JsonValue, Option<WriteIntent>), String> {
+        let Some((path, contents)) = Self::given(&args) else { return Ok((args, None)) };
+        let intent = if write_target_exists(lane, cwd, path)? { WriteIntent::Overwrite } else { WriteIntent::Create };
+        let input = if patch {
+            Self::patch_preview(path, contents, intent)
         } else {
-            serde_json::json!({ "file_path": path, "old_string": "", "new_string": contents })
-        })
+            match intent {
+                WriteIntent::Overwrite => serde_json::json!({ "file_path": path, "op": "overwrite", "new_string": contents }),
+                WriteIntent::Create => serde_json::json!({ "file_path": path, "old_string": "", "new_string": contents }),
+            }
+        };
+        Ok((input, Some(intent)))
     }
 
-    /// A whole-file write as seen by a patch hook. The preview shows only the new side, never the
-    /// previous file's contents. `new_string` is the exact replacement. This is not a patch to execute.
-    pub fn patch_for_hook(lane: &impl mixdog_fsio::ReadProof, cwd: &std::path::Path, args: JsonValue) -> Result<JsonValue, String> {
-        let Some((path, contents)) = Self::given(&args) else { return Ok(args) };
-        let (kind, op) = if write_target_exists(lane, cwd, path)? { ("Update", "overwrite") } else { ("Add", "create") };
+    fn patch_preview(path: &str, contents: &str, intent: WriteIntent) -> JsonValue {
+        let (kind, op) = match intent {
+            WriteIntent::Overwrite => ("Update", "overwrite"),
+            WriteIntent::Create => ("Add", "create"),
+        };
         let mut patch = format!("*** Begin Patch\n*** {kind} File: {path}\n");
         for line in contents.split_inclusive('\n') {
             patch.push('+');
@@ -743,7 +789,7 @@ impl WriteTool {
             patch.push_str("\n\\ No newline at end of file\n");
         }
         patch.push_str("*** End Patch");
-        Ok(serde_json::json!({ "file_path": path, "patch": patch, "op": op, "new_string": contents }))
+        serde_json::json!({ "file_path": path, "patch": patch, "op": op, "new_string": contents })
     }
 
     /// The `write` call that does what the `edit` call `args` does: one that gives the file's whole content and nothing else.
@@ -760,18 +806,18 @@ impl WriteTool {
             return None;
         }
         let (contents, guard) = match op_arg(args).ok()? {
-            Some(Op::Overwrite) => (arg_str(args, "new_string")?, "overwrite_only"),
+            Some(Op::Overwrite) => (arg_str(args, "new_string")?, WriteIntent::Overwrite),
             None => {
                 let (old, new) = string_args(args).ok()?;
                 if !old.is_empty() || (present("replace_all") && args["replace_all"] != false) {
                     return None;
                 }
-                (new, "create_only")
+                (new, WriteIntent::Create)
             }
             Some(Op::Delete | Op::Move) => return None,
         };
         let mut write = serde_json::json!({ "path": edit_path(args)?, "contents": contents });
-        write[guard] = JsonValue::Bool(true);
+        guard.bind(&mut write).ok()?;
         Some(write)
     }
 }
@@ -794,10 +840,11 @@ impl Tool for WriteTool {
         let abs = resolve_write_target(ctx, raw).await?;
         let full = abs.as_path().display().to_string();
         let _locked = lock_edit_target(ctx, &abs).await?;
-        if args["overwrite_only"] == true {
-            if args["create_only"] == true {
-                return Err(invalid("overwrite_only", "conflict", "Error: write cannot both create and overwrite the same file"));
-            }
+        let intent = WriteIntent::required(&args).map_err(|why| invalid("overwrite_only", "conflict", format!("Error: {why}")))?;
+        if intent == Some(WriteIntent::Create) {
+            return create(ctx, self.state.as_deref(), &abs, &full, &full, contents).await;
+        }
+        if intent == Some(WriteIntent::Overwrite) {
             // Use edit's checked commit, but preserve the exact bytes write was asked to save.
             let stat = existing_file(ctx, &abs, &full).await?;
             let pre = self.state.as_ref().and_then(|_| FileVersion::of(&stat));
@@ -825,8 +872,7 @@ impl Tool for WriteTool {
         if let Some(parent) = abs.as_path().parent().and_then(|p| AbsPath::new(p.to_path_buf())) {
             let _ = guarded(ctx, "write", ctx.files.create_dir(ctx.io.durability, parent, true)).await?;
         }
-        let precondition = if args["create_only"] == true { WritePrecondition::Absent } else { WritePrecondition::Unconditional };
-        let request = WriteRequest { path: abs.clone(), content: contents.as_bytes().to_vec(), precondition };
+        let request = WriteRequest { path: abs.clone(), content: contents.as_bytes().to_vec(), precondition: WritePrecondition::Unconditional };
         write_guarded(ctx, "write", request)
             .await?
             .map_err(|e| fs_failure_worded(&e, &full, format!("Error: write failed ({})", write_message(&e, abs.as_path()))))?;

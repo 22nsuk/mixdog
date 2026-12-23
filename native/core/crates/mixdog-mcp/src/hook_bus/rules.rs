@@ -199,13 +199,12 @@ pub(super) fn targets_tool(rule: &Value, name: &str) -> bool {
     rule.is_object() && rule.get("enabled") != Some(&Value::Bool(false)) && matches_list(tool_pattern(rule), name)
 }
 
+pub(super) fn targets_call(rule: &Value, name: &str, cwd: &str) -> bool {
+    targets_tool(rule, name) && rule.get("cwd").filter(|c| !c.is_null() && c.as_str() != Some("")).is_none_or(|pattern| cwd.contains(&value_to_string(pattern)))
+}
+
 pub fn rule_matches(rule: &Value, subject: &Subject<'_>) -> bool {
-    if !targets_tool(rule, subject.name) {
-        return false;
-    }
-    if let Some(cwd) = rule.get("cwd").filter(|c| !c.is_null() && c.as_str() != Some(""))
-        && !subject.cwd.contains(&value_to_string(cwd))
-    {
+    if !targets_call(rule, subject.name, subject.cwd) {
         return false;
     }
     if let Some(needles) = first_of(rule, &["match", "contains"]) {
