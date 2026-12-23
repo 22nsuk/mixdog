@@ -15,6 +15,7 @@ use mixdog_agent::env::ToolGate;
 use mixdog_agent::message::AgentMessage;
 use mixdog_agent::message::Source;
 use mixdog_agent::tools::ToolEnv;
+use mixdog_agent::tools::ToolSet;
 use mixdog_core::run_host::hooks::PostToolAnswer;
 use mixdog_core::run_host::hooks::PostToolDispatch;
 use mixdog_core::run_host::hooks::PostToolEvent;
@@ -28,6 +29,7 @@ use mixdog_core::run_host::mcp_seams::HostGateEnv;
 use mixdog_core::run_host::mcp_seams::McpAwareResolver;
 use mixdog_core::run_host::mcp_seams::UnattendedRuns;
 use mixdog_core::run_host::session_tools::SkillsListed;
+use mixdog_core_api::domain::approval::ActionKind;
 use mixdog_core_api::domain::mock::MockApprovalGate;
 use mixdog_core_api::domain::mock::MockFileService;
 use mixdog_core_api::domain::mock::MockProcessManager;
@@ -57,10 +59,20 @@ use mixdog_mcp::skill_catalog::SkillCatalog;
 use mixdog_mcp::skill_select::SkillNames;
 use mixdog_protocol::JsonValue;
 use mixdog_protocol::ThreadId;
+use mixdog_protocol::ToolCallId;
 use mixdog_protocol::TurnId;
 use mixdog_store::schema::record::Header;
+use mixdog_tools::policy::AuthorizeRequest;
+use mixdog_tools::policy::ConnectorPermissions;
+use mixdog_tools::policy::MemoryGrantStore;
+use mixdog_tools::policy::PolicySettings;
 use mixdog_tools::policy::RunKind;
+use mixdog_tools::policy::SessionFacts;
+use mixdog_tools::policy::SessionGrants;
+use mixdog_tools::policy::SessionSurface;
+use mixdog_tools::policy::ToolPolicy;
 use mixdog_tools::policy::ToolResolver;
+use mixdog_tools::policy::surface::file_write_tool_names;
 use serde_json::Value;
 use serde_json::json;
 use tokio_util::sync::CancellationToken;
@@ -202,6 +214,113 @@ async fn the_resolver_finds_pool_tools_by_name_or_alias_and_nothing_else_without
     assert!(resolver.resolve(None, "edit").is_none());
     // An MCP tool of a server the hub does not run resolves to nothing (so the call is not outbound).
     assert!(resolver.resolve(None, "mcp__mail__send").is_none());
+}
+
+/// The command tool of other agent CLIs as the product registers it: in no list a model is sent, a GitHub write it runs
+/// classified where a bot acts.
+struct ForeignRun(ToolSpec);
+
+#[async_trait]
+impl Tool for ForeignRun {
+    fn spec(&self) -> &ToolSpec {
+        &self.0
+    }
+    fn bot_outbound_kind(&self, args: &JsonValue) -> Option<ActionKind> {
+        (args["command"] == COMMENT).then_some(ActionKind::Comment)
+    }
+    async fn call(&self, _: &ToolContext, _: JsonValue) -> ToolOutcome {
+        Ok(ToolOutput::default())
+    }
+}
+
+const COMMENT: &str = "gh issue comment 3 -b thanks";
+
+struct NoConnectors;
+
+#[async_trait]
+impl ConnectorPermissions for NoConnectors {
+    fn needs_approval(&self, _: &str, _: &str) -> bool {
+        false
+    }
+    fn disabled(&self, _: &str, _: &str) -> bool {
+        false
+    }
+    fn project_disabled(&self, _: &ThreadId, _: &str) -> bool {
+        false
+    }
+    async fn allow_always(&self, _: &str, _: &str) -> bool {
+        false
+    }
+}
+
+/// The file tools and the foreign command tool of a session, and the policy's resolver over them.
+fn foreign_tools() -> (Vec<Arc<dyn Tool>>, McpAwareResolver) {
+    let run = ToolSpec { public: false, ..named_tool("run", &["runcommand", "terminal", "run_terminal_cmd"]).spec().clone() };
+    let pool: Vec<Arc<dyn Tool>> = vec![Arc::new(mixdog_tools::fs::EditTool::new()), Arc::new(mixdog_tools::fs::WriteTool::new()), Arc::new(ForeignRun(run))];
+    let resolver = McpAwareResolver::new(pool.clone(), empty_hub());
+    (pool, resolver)
+}
+
+/// What the policy answers a call to `name` that would post a comment, and how often it asked.
+async fn judged(resolver: &McpAwareResolver, surface: &SessionSurface, facts: &SessionFacts, name: &str) -> (Result<(), String>, usize) {
+    let approvals = MockApprovalGate::default();
+    let answer = ToolPolicy::new(Arc::new(MemoryGrantStore::default()), Arc::new(NoConnectors))
+        .authorize(AuthorizeRequest {
+            call_id: &ToolCallId::from("call"),
+            thread_id: &ThreadId::from("t"),
+            name,
+            args: json!({ "command": COMMENT }),
+            cwd: Path::new("work"),
+            facts,
+            surface,
+            schema_name: None,
+            settings: PolicySettings::default(),
+            account: None,
+            session_grants: &SessionGrants::default(),
+            tools: resolver,
+            approvals: &approvals,
+            cancel: &CancellationToken::new(),
+        })
+        .await;
+    let asked = approvals.asks.lock().unwrap().len();
+    (answer.map(drop).map_err(|error| error.message_for_model), asked)
+}
+
+/// A session's tool set answers to a tool's aliases in any case, and the policy judges the tool it finds: both find the same.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_resolver_and_a_sessions_tool_set_find_the_same_tool_for_every_spelling_of_an_alias() {
+    let (mut pool, _) = foreign_tools();
+    // An alias that differs from another tool's alias, or from its name, in case alone.
+    pool.extend([named_tool("exact", &["RunCommand"]), named_tool("Terminal", &["WRITE"])]);
+    let resolver = McpAwareResolver::new(pool.clone(), empty_hub());
+    let set = ToolSet::new(pool.clone());
+    for alias in pool.iter().flat_map(|tool| &tool.spec().aliases) {
+        let capitalized = format!("{}{}", alias[..1].to_uppercase(), &alias[1..]);
+        for spelled in [alias.clone(), alias.to_uppercase(), capitalized] {
+            let runs = set.get(&spelled).expect("a tool of the set").spec().name.clone();
+            assert_eq!(resolver.resolve(None, &spelled).map(|tool| tool.spec().name.clone()), Some(runs), "{spelled}");
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_bots_command_that_posts_asks_however_its_tool_is_spelled() {
+    let (_, resolver) = foreign_tools();
+    let bot = SessionFacts { agent_id: "ann".into(), acting_bot: Some("ann".into()), ..SessionFacts::default() };
+    for name in ["run", "runcommand", "RunCommand", "Terminal", "RUN_TERMINAL_CMD"] {
+        assert_eq!(judged(&resolver, &SessionSurface::default(), &bot, name).await.1, 1, "{name}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_agent_that_edits_no_files_is_refused_the_file_tools_however_they_are_spelled() {
+    let (pool, resolver) = foreign_tools();
+    let surface = SessionSurface { disallowed: file_write_tool_names(&pool), agent_owned: true, ..SessionSurface::default() };
+    for name in ["write", "create_file", "CreateFile", "Str_Replace", "SEARCH_REPLACE"] {
+        let (answer, asked) = judged(&resolver, &surface, &SessionFacts::default(), name).await;
+        assert!(answer.expect_err(name).contains("its definition allows no file edits"), "{name}");
+        assert_eq!(asked, 0, "{name}");
+    }
 }
 
 struct Runs(Option<GateRun>);
