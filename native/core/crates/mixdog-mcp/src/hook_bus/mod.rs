@@ -510,14 +510,23 @@ impl HookBus {
         }
         let Some(groups) = config.events.get(event) else { return Vec::new() };
         let field = match_field(event, payload);
-        let mut seen = std::collections::HashSet::new();
-        let mut handlers = Vec::new();
+        let mut seen: HashMap<_, usize> = HashMap::new();
+        let mut handlers: Vec<Option<&HookHandler>> = Vec::new();
         let fires = |group: &&HookGroup| NO_MATCHER_EVENTS.contains(&event) || group.matcher.fires(field.unwrap_or_default());
-        for group in groups.iter().filter(fires) {
-            // Only a handler that actually ran can stand for one with a different wait mode.
-            handlers.extend(group.handlers.iter().filter(|handler| seen.insert((dedupe_key(handler), barred(handler), rules::detached(handler)))));
+        for handler in groups.iter().filter(fires).flat_map(|group| &group.handlers) {
+            // The key includes kind and `if`. Keep the trust gate separate too, so equivalent
+            // candidates have the same admission decision. Keep the waited one's own position.
+            let key = (dedupe_key(handler), barred(handler));
+            if let Some(&prior) = seen.get(&key) {
+                if rules::detached(handler) || !handlers[prior].is_some_and(rules::detached) {
+                    continue;
+                }
+                handlers[prior] = None;
+            }
+            seen.insert(key, handlers.len());
+            handlers.push(Some(handler));
         }
-        handlers
+        handlers.into_iter().flatten().collect()
     }
 
     /// The handler's `if` condition, the supported-type check and the trust gate for project
@@ -1409,8 +1418,8 @@ mod payload_tests {
                 let user = Some(("shell", detached));
                 let project = [("here", ("shell", !detached))];
                 for (output, expected) in [(&deny, "deny"), (&rewrite, "modify")] {
-                    let (_, action) = runs(output, user, &project, &["here"], (name, json!({"command":"ls"}))).await;
-                    assert_eq!(action, Some(expected), "{name} user async={detached}");
+                    let got = runs(output, user, &project, &["here"], (name, json!({"command":"ls"}))).await;
+                    assert_eq!(got, (1, Some(expected)), "{name} user async={detached}");
                 }
             }
         }
@@ -1425,6 +1434,12 @@ mod payload_tests {
             assert_eq!(got, expected, "{trusted:?}");
         }
         assert_eq!(runs(&deny, None, &[("here", ("*", false))], &[], ("shell", json!({"command": "ls"}))).await, (0, None));
+        // A barred waited command cannot displace the user's detached one, or vice versa.
+        for (user_async, expected) in [(true, None), (false, Some("deny"))] {
+            let project = [("here", ("shell", !user_async))];
+            let got = runs(&deny, Some(("shell", user_async)), &project, &[], ("shell", json!({"command":"ls"}))).await;
+            assert_eq!(got, (1, expected));
+        }
     }
 
     #[tokio::test]
