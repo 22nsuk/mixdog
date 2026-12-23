@@ -751,21 +751,8 @@ fn shown(events: &[StreamEvent]) -> Vec<(&'static str, String)> {
     shown
 }
 
-/// A response read whole shows its notes as the streamed one does: each block with text in its place, a paragraph of its own;
-/// an empty block and the API's notice of an interrupted response show nothing. The answer to a request that asked for no
-/// updates, a refusal's replay among them, shows none.
-#[tokio::test]
-async fn a_response_read_without_streaming_shows_the_notes_the_stream_would() {
-    let call = |id: &str| json!({"type": "tool_use", "id": id, "name": "read", "input": {}});
-    let content = [
-        think(""),
-        think("Reading both files.\n\n"),
-        call("c1"),
-        think("Then the tests."),
-        text("Both next."),
-        call("c2"),
-        think("This part of the response was interrupted before it finished.\n\n"),
-    ];
+/// `content` as a response read whole, and as the frames of the same response streamed.
+fn whole_and_streamed(content: &[Value]) -> (String, String) {
     let whole = json!({"model": "m", "content": content, "stop_reason": "tool_use", "usage": {"input_tokens": 1, "output_tokens": 1}}).to_string();
     let mut frames = vec![json!({"type": "message_start", "message": {"model": "m", "usage": {"input_tokens": 1}}})];
     for (index, block) in content.iter().enumerate() {
@@ -782,9 +769,27 @@ async fn a_response_read_without_streaming_shows_the_notes_the_stream_would() {
     }
     frames.push(json!({"type": "message_delta", "delta": {"stop_reason": "tool_use"}, "usage": {"output_tokens": 1}}));
     frames.push(json!({"type": "message_stop"}));
+    (whole, sse(&frames))
+}
+
+/// A response read whole shows its notes as the streamed one does: each block with text in its place, a paragraph of its own;
+/// an empty block and the API's notice of an interrupted response show nothing. The answer to a request that asked for no
+/// updates, a refusal's replay among them, shows none.
+#[tokio::test]
+async fn a_response_read_without_streaming_shows_the_notes_the_stream_would() {
+    let call = |id: &str| json!({"type": "tool_use", "id": id, "name": "read", "input": {}});
+    let (whole, stream) = whole_and_streamed(&[
+        think(""),
+        think("Reading both files.\n\n"),
+        call("c1"),
+        think("Then the tests."),
+        text("Both next."),
+        call("c2"),
+        think("This part of the response was interrupted before it finished.\n\n"),
+    ]);
     let no_streaming = || refusal(404, "not_found_error", "no streaming here");
 
-    let endpoint = Endpoint::new([reply(200, &sse(&frames)), no_streaming(), reply(200, &whole)]);
+    let endpoint = Endpoint::new([reply(200, &stream), no_streaming(), reply(200, &whole)]);
     let adapter_updates = adapter(config(display_caps()), &endpoint);
     let streamed = events_of(&adapter_updates, ask("claude-opus-5-7", "hi", RequestOptions::default())).await;
     let read = events_of(&adapter_updates, ask("claude-opus-5-7", "hi", RequestOptions::default())).await;
@@ -798,6 +803,42 @@ async fn a_response_read_without_streaming_shows_the_notes_the_stream_would() {
     let endpoint = Endpoint::new([refusal(400, "invalid_request_error", DISPLAY_REFUSAL), no_streaming(), reply(200, &whole)]);
     let read = events_of(&adapter(config(display_caps()), &endpoint), ask("claude-opus-5-8", "hi", RequestOptions::default())).await;
     assert!(!shown(&read).iter().any(|(kind, _)| *kind == "note"), "{read:?}");
+}
+
+/// A search the provider ran parts what is shown before it from what is shown after it, in a response read whole as in the
+/// streamed one.
+#[tokio::test]
+async fn a_search_parts_what_a_response_read_without_streaming_shows_as_in_the_stream() {
+    let search = || {
+        [
+            json!({"type": "server_tool_use", "id": "s1", "name": "web_search", "input": {}}),
+            json!({"type": "web_search_tool_result", "tool_use_id": "s1", "content": []}),
+        ]
+    };
+    let parts = |events: &[StreamEvent]| {
+        let searched = |event: &StreamEvent| matches!(event, StreamEvent::Progress(mixdog_core_api::domain::provider::ProgressKind::Tool));
+        events.split(searched).map(shown).filter(|part| !part.is_empty()).collect::<Vec<_>>()
+    };
+    let cases = [
+        (
+            [vec![text("The answer.")], search().to_vec(), vec![think("One more look.")]].concat(),
+            vec![vec![("text", "The answer.")], vec![("note", "\n\nOne more look.")]],
+        ),
+        (
+            [vec![think("Searching."), text("Let me look.")], search().to_vec(), vec![text("The answer.")]].concat(),
+            vec![vec![("note", "Searching.\n\n"), ("text", "Let me look.")], vec![("text", "The answer.")]],
+        ),
+    ];
+    for (content, expected) in cases {
+        let expected: Vec<Vec<_>> = expected.into_iter().map(|part| part.into_iter().map(|(kind, text)| (kind, text.to_owned())).collect()).collect();
+        let (whole, stream) = whole_and_streamed(&content);
+        let endpoint = Endpoint::new([reply(200, &stream), refusal(404, "not_found_error", "no streaming here"), reply(200, &whole)]);
+        let adapter = adapter(config(display_caps()), &endpoint);
+        for how in ["streamed", "read whole"] {
+            let events = events_of(&adapter, ask("claude-opus-5-9", "hi", RequestOptions::default())).await;
+            assert_eq!(parts(&events), expected, "{how}: {content:?}");
+        }
+    }
 }
 
 // Replay blocks (Node `lib/anthropic-replay-blocks.mjs`)

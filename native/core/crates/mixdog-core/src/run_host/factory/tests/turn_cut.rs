@@ -356,6 +356,7 @@ async fn a_note_of_a_response_with_no_tool_call_stays_shown_and_is_not_the_answe
             Some("the answer"),
         ),
         (vec![(vec![text("the answer"), searched(), note("One more look."), done()], None)], vec!["the answer", "One more look."], Some("the answer")),
+        (vec![(vec![text("the answer"), note("\n\nOne more look."), done()], None)], vec!["the answer", "One more look."], Some("the answer")),
         (vec![(vec![text("Let me look."), searched(), text("the answer"), done()], None)], vec!["Let me look.", "the answer"], Some("the answer")),
         (vec![cut_after("Reading both files."), (vec![text("the answer"), done()], None)], vec!["Reading both files.", "the answer"], Some("the answer")),
         (

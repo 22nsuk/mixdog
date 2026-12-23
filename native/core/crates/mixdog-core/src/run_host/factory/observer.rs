@@ -403,6 +403,10 @@ impl RunObserver for PortObserver {
                 if !self.thinking_updates.swap(true, std::sync::atomic::Ordering::Relaxed) {
                     let _ = self.out.send(Shown::Call(mixdog_core_session::session::run::CallMark::ThinkingUpdates(true)));
                 }
+                // An update after the reply's own text is a row of its own too: the answer's row holds no update.
+                if lock(&self.streaming).answering() {
+                    self.settle_text();
+                }
                 self.chunked.delta_quiet(&self.progress_tx, self.clock.as_ref(), StreamKind::Text);
                 if !text.is_empty() {
                     let mut observed = lock(&self.observed);

@@ -45,6 +45,11 @@ impl Segments {
         (id, opened)
     }
 
+    /// Whether the open segment holds text of the response's own.
+    pub(super) fn answering(&self) -> bool {
+        self.open.as_ref().is_some_and(|(id, ..)| self.answer.as_ref() == Some(id))
+    }
+
     /// The response's message holds `content`. One read whole streamed none of it: after updates it is a segment of its own,
     /// ahead of the calls as a whole text's row is.
     pub(super) fn answered(&mut self, content: &str) {
