@@ -4,6 +4,8 @@ const REDUNDANT_WORKFLOW_PRESET_IDS = new Set(['workflow-agent', 'workflow-memor
 
 export const DEFAULT_DISABLED_AGENT_IDS = Object.freeze([
   'worker',
+  'advanced-worker-2',
+  'senior-worker-2',
   'heavy-worker',
   'reviewer',
   'advisor',

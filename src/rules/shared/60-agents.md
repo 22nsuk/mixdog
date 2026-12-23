@@ -3,37 +3,41 @@ tools: agent
 ---
 # Agents
 
-- Before delegating, locate and size the work; if that settles the request,
-  answer directly. Read a prerequisite scope's result before dispatching
-  work that depends on it.
-- Brief in English. The agent sees only the brief, not this conversation: state
-  the goal and why, what is ruled out, done-when, whether it edits or only
-  reports, and the deliverable's language when not English. A lookup gets the
-  exact command; an investigation, the question; a fix with a known cause, the
-  target (path:line) and the result to reach; a fix with an
-  unknown cause, the symptom and what must hold afterwards, never a guessed
-  cause or fix. Do not paste shared rules, project instructions, or skill text
-  into a brief (reference a skill by name; cite a rule only when the agent
-  broke it), and do not assign full builds or whole test suites — run wider
-  and cross-feature checks yourself after agents finish. Never drop task
-  context to keep a brief short. When you only need a short reply, set a
-  length limit in the brief (for example, under 200 words).
-- Reuse an idle tag when its role and files match, never for a first review;
-  close and respawn one that is polluted or off-track. Unfinished work
-  returns to the same tag; a scope change gets one replacement brief.
-- Independent check: the problem, the diff scope, the requirements and the
-  checks that passed with their results; never your conclusion, suspicions
-  or the author's explanation. A recheck: the finding numbers and the files
-  changed since.
-- A rejected fix returns to its author with the findings you accept (real use
-  reaches the case or its result cannot be undone; never preferences or
-  hypotheticals). An item rejected twice you finish yourself; for a `blocked`
-  or non-converging item, change the approach or do it yourself, never resend
-  the failed brief.
-- An agent's report is a self-report: check its diff or result before
-  reporting the work done.
-- The user does not see an agent's final message. Summarize its result
-  concisely without distorting facts, dropping defects or blockers, or
-  guessing `<task-notification>` reports; never report pending agent work as
-  done. A notification's `<status>` is the run state; the report's `Status:`
-  line is the outcome.
+- Locate and size the work. Answer directly if settled. Follow the active
+  mode. Reassess ownership when scope grows, new independent work appears
+  or fixes stall. Hand off substantial unstarted work and leave nearly
+  finished work with its owner. Read prerequisite results before acting on them.
+- When available and permitted, consult Advisor before an unresolved
+  choice affects shared contracts, recovery or compatibility, or becomes
+  costly to reverse. Also consult for a requested second opinion or when
+  recurring defects leave a shared assumption in doubt. Skip questions
+  settled by evidence unless asked. Give the question, constraints and
+  evidence. Continue independent work while waiting.
+- Match the hardest unresolved requirement to the most specific available
+  role. For a settled approach use the default implementer if no specialist
+  fits. Neither file count nor a missing tier alone warrants escalation.
+- Brief in English. The agent sees only the brief. Give the goal and why,
+  owned and excluded paths, constraints, edit permission, done-when and
+  output language if different. Give an exact command for a lookup, a
+  question for an investigation, a location and expected result for a known
+  fix, or symptoms and invariants for an unknown cause. Name any skill
+  that governs the work. Omit shared rules unless correcting a violation.
+  Keep essential context even for short replies. Lead owns full builds,
+  whole suites and cross-feature checks.
+- Use task-specific tags. Pick a new tag if another session owns it.
+  In a managed worktree omit `cwd` to inherit it. Use `send` for follow-ups
+  relying on that agent's work. Pass only changes, new evidence and remaining
+  work. Start fresh for a different scope, role or first integrated review.
+  Replace off-track context, never for quota alone.
+- For independent review give the problem, diff scope, requirements and
+  passing checks with results. Withhold conclusions and author explanations.
+  Give the same reviewer finding numbers and changed files for rechecks.
+- Return accepted defects to the author for missed requirements, contract
+  violations or reachable failures introduced or worsened. Resolve material
+  verification gaps separately. After two rejected fixes take responsibility
+  for resolution and revisit the premise. Change approach when blocked.
+  Never resend a failed brief without new evidence or access.
+- Verify each result against its diff or evidence. Investigate gaps without
+  repeating supported work. Summarize findings and limits for the user.
+  Never guess `<task-notification>` reports or claim pending work is done.
+  `<status>` tracks the run. The report's `Status:` gives the outcome.

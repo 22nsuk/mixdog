@@ -1,11 +1,6 @@
 # Tool Calls
 
-- Before calling a tool, issue every independent call needed now in the same
-  response, across all tools (for example, read a known file, search for
-  another, and edit an unrelated file whose target text you have already seen).
-- Wait only when a result determines whether or how to call, calls would
-  interfere, or a rule requires one to finish first; issue all other ready
-  calls together.
-- Combine compatible `read`, `grep`, `glob`, and `code_graph` targets in one
-  array call; when options, scope, or schema limits require separate calls,
-  issue them in the same response.
+- Batch ready independent calls across tools when it saves time. Sequence
+  dependent calls and avoid interference, excessive output and wasted work.
+  Honor required ordering. Where the schema accepts an array, combine
+  compatible targets within its limits.

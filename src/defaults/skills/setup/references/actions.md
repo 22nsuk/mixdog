@@ -85,7 +85,7 @@ change timing, or diagnosing MCP, plugin, or built-in failures.
 - `set_automation_enabled` — Enable/disable (pause/resume) a schedule/webhook
 - `run_automation` — Run a schedule once now, or re-run a webhook on its latest received payload; the result posts into the owning agent's thread
 - `set_webhook_config` — Webhook listener enabled state, port, or domain
-- `set_desktop_settings` — Desktop keep-awake, run in background after window close, notification volume (Windows), usage pin, usage rail short + long bars, usage rail percentage (`usageRailPercent`), expanded usage accounts, usage rail slots (three / all), Computer observe-only, Browser auto sign-in, saving logins entered in chat, browser HID device connections, session auto-archive / auto-delete days, status bar Auto cleanup (`autoCleanupFinished`), or the representative bot overlay (`desktop.botOverlay`)
+- `set_desktop_settings` — Desktop keep-awake, run in background after window close, notification volume (Windows), usage pin, usage rail short + long bars, usage rail percentage (`usageRailPercent`), expanded usage accounts, usage rail slots (three / all), Computer observe-only, Browser auto sign-in, saving logins entered in chat, browser HID device connections, session auto-archive / auto-delete days and checkpoint cleanup, status bar Auto cleanup (`autoCleanupFinished`), or the representative bot overlay (`desktop.botOverlay`)
 - `set_appearance` — Desktop theme, imported color theme, UI/code font, UI scale, code size and ligatures, chat text size, skin transparency (outer or main panels), display language, time format, side panels and their position, markdown default view, link previews, tool activity expansion (`toolActivityExpansion`, Settings → Display), next message suggestion, start screen, session tabs, or terminal scrollback
 - `set_dictation_vocabulary` — Dictation vocabulary (the whole list)
 - `set_notification_preferences` — A paired device's notification scope, events and quiet hours
@@ -523,6 +523,14 @@ markers are read with `status desktop`.
   prefer `sessionAutoArchiveDays` (restorable) when the user only wants a
   tidier list. Favorite and bot sessions, running or open sessions,
   scheduled-task targets and sessions with unread replies are never archived.
+- `sessionAutoDeleteCheckpoints` defaults on. With automatic deletion
+  enabled it removes unshared checkpoints when sessions are auto-deleted.
+  Archiving alone keeps them. Preserve the current retention period and
+  cleanup choice unless asked to change them. A new profile defaults to
+  30 days after archiving. Older profiles may retain 90 days.
+  Clearing all checkpoints manually affects every session sharing that
+  checkout and can break Undo/Reapply. Confirm the checkout and require
+  an explicit request for that scope.
 - `set_network_proxy`: `networkProxy` takes any of `mode` (`system` default, `manual`,
   `off`), `url` and `exceptions`; only the given fields change and nothing is stored
   unless all of it is valid. `manual` needs a `url` with its scheme (`http://`,

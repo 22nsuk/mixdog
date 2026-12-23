@@ -16,6 +16,10 @@ own lineup.
   coding model, at medium effort (Heavy Worker high). On a plan whose usage of
   that model is tight, its next tier down serves these roles.
 - Worker and Writer: the provider's middle tier at medium effort.
+- If available, Advanced Worker coordinates changes across components
+  with a clear approach. Senior Worker handles open design decisions
+  within a subsystem. Keep their assigned models and reasoning settings
+  unless the user asks to change them.
 - Reviewer and Advisor: high effort, the Advisor the highest the model offers.
   Take them from a provider other than the Lead's and Heavy Worker's when the
   user has more than one: a different model family catches what the main one
@@ -31,7 +35,7 @@ own lineup.
 
 ## Delegation and roster
 
-Modes and the agents each turns on:
+Suggested starting rosters for new profiles:
 
 - Solo (`none`): no agents.
 - Focused (`focused`): Worker, Reviewer.
@@ -39,7 +43,7 @@ Modes and the agents each turns on:
 - Swarm (`swarm`): Worker, Reviewer, Heavy Worker, Advisor, Writer, Front
   Worker.
 
-Maintainer and Web Search are on in every mode. The default suggestion follows
+Suggest Maintainer and Web Search for every mode. The default suggestion follows
 the Lead provider's plan (`plan` in `status providers`): no subscription or a
 free tier (Anthropic `none`; OpenAI `free`, `none`; Google `free-tier`) Solo;
 Anthropic `pro`, OpenAI `plus`, Google `standard-tier`, `legacy-tier` Focused;
@@ -55,9 +59,12 @@ know, suggest Focused.
 2. Suggest the mode the plan points to (the default suggestion); the user's
    preference overrides it. Ask once, set it with `set_orchestration_mode`, and
    say it can be changed later in settings.
-3. The roster follows the chosen mode: turn on only Maintainer, Web Search and
-   that mode's agents, using `set_agent_route` with `route.disabled` false for
-   what the user accepts and true for the rest; do not enable others.
+3. Read the current roster first. A mode change alone preserves existing
+   role choices and routes. For a new profile, offer the suggested roster
+   and leave optional Advanced and Senior Workers off unless requested.
+   Apply only accepted changes with `set_agent_route`. For a toggle send
+   just `route.disabled` (false to enable, true to disable). Leave archived
+   roles alone.
 4. For Solo or Focused, offer lean review as a cost saver: the Lead reviews its
    own work, Reviewer stays off, Advisor is on but used rarely (only when
    stuck). Advisor in Balanced or Swarm is a light, occasional second opinion

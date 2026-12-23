@@ -1,7 +1,7 @@
 {
   "id": "advisor",
   "name": "Advisor",
-  "description": "Read-only advice on very hard work: choosing a structure or design, a change that is hard to undo or spans many scopes, a cause still unknown after analysis, fixes that keep opening new defects, or on the user's request. Not for locating or plain analysis; never for final verification.",
+  "description": "Give an independent recommendation on an open contract, compatibility or recovery choice, a costly reversal, recurring defects or a requested second opinion.",
   "entry": "AGENT.md",
   "noFileEdits": true
 }
