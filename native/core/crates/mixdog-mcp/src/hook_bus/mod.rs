@@ -1337,6 +1337,11 @@ mod payload_tests {
         }
         for (tool, rule) in [
             ("edit", json!({"args": {"file_path": "a.txt", "old_string": "x", "new_string": "y"}})),
+            ("edit", json!({"patch": {"new_str":"conflict"}})),
+            ("edit", json!({"patch": {"old_str":"conflict"}})),
+            ("edit", json!({"patch": {"replace_all":true}})),
+            ("edit", json!({"patch": {"replace_all":"false"}})),
+            ("edit", json!({"args": {"op":"overwrite","file_path":"a.txt","new_string":"x","replace_all":false}})),
             ("edit", json!({"patch": {"op": "delete", "new_string": null}})),
             ("edit", json!({"args": {"file_path": "a.txt", "op": "overwrite"}})),
             ("edit", json!({"patch": {"edits": [{"lines": [1, 1], "text": "safe"}]}})),

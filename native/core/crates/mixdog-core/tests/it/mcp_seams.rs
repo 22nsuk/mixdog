@@ -447,6 +447,42 @@ async fn a_hooks_change_to_the_text_is_what_a_write_call_saves() {
     }
 }
 
+/// A whole-file create has the same spelling and defaults at both entry points.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_edit_hook_can_create_with_the_editors_defaults_and_string_aliases() {
+    let (_, resolver) = foreign_tools();
+    for input in [
+        json!({"file_path":"a.txt","new_string":"saved","old_string":"","replace_all":false}),
+        json!({"file_path":"a.txt","new_string":"saved","replace_all":false}),
+        json!({"file_path":"a.txt","new_str":"saved","old_str":""}),
+        json!({"file_path":"a.txt","new_string":"saved","new_str":"saved","old_string":"","old_str":""}),
+    ] {
+        for mode in ["direct", "standard", "legacy"] {
+            let dir = tempfile::tempdir().unwrap();
+            let env = file_env(dir.path());
+            let output = json!({"hookSpecificOutput":{"updatedInput":input}});
+            let config = match mode {
+                "direct" => json!({}),
+                "legacy" => json!({"toolBefore":[{"tool":"edit","action":"modify","args":input}]}),
+                _ => json!({"hooks":{"PreToolUse":[{"matcher":"edit","hooks":[{"type":"command","command":"echo","args":[output.to_string()]}]}]}}),
+            };
+            write_file(&dir.path().join("hooks.json"), config.to_string().as_bytes()).await;
+            let bus = HookBus::new(dir.path().to_owned(), env.io.maintenance, env.processes.clone(), None, None, None);
+            let policy = policy().with_hook(Arc::new(BusPreToolHook::new(bus, Arc::new(|_| HookCommon::default()))));
+            let (name, args) = if mode == "direct" { ("edit", input.clone()) } else { ("write", json!({"path":"a.txt","content":"given"})) };
+            let (answer, _) = authorized(&policy, &resolver, &SessionSurface::default(), &SessionFacts::default(), dir.path(), name, args).await;
+            let call = answer.unwrap_or_else(|err| panic!("{mode} {input}: {err}"));
+            if mode != "direct" {
+                assert_eq!(call.args["create_only"], true);
+            }
+            let tool = resolver.resolve(None, &call.name).unwrap();
+            tool.call(&call_context(&env, &call.name), call.args).await.unwrap();
+            let read = env.files.read(env.io.interactive, env.cwd.join("a.txt"), ReadRange::default()).await.unwrap();
+            assert_eq!(read.bytes, b"saved", "{mode} {input}");
+        }
+    }
+}
+
 /// A standard hook can redirect an edit by name alone. The destination must receive the edit the
 /// hook saw, including when that edit came from a whole-file write.
 #[tokio::test(flavor = "multi_thread")]

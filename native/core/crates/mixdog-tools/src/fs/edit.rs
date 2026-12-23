@@ -748,21 +748,30 @@ impl WriteTool {
 
     /// The `write` call that does what the `edit` call `args` does: one that gives the file's whole content and nothing else.
     pub(crate) fn from_edit(args: &JsonValue) -> Option<JsonValue> {
-        let mut given: Vec<&str> = args.as_object()?.iter().filter(|(_, value)| !value.is_null()).map(|(key, _)| key.as_str()).collect();
-        given.sort_unstable();
-        let mut write = serde_json::json!({ "path": edit_path(args)?, "contents": arg_str(args, "new_string")? });
-        match given.as_slice() {
-            ["file_path", "new_string", "op"] | ["new_string", "op", "path"] if arg_str(args, "op") == Some("overwrite") => {
-                write["overwrite_only"] = JsonValue::Bool(true);
-            }
-            ["file_path", "new_string"] | ["new_string", "path"] | ["file_path", "new_string", "old_string"] | ["new_string", "old_string", "path"]
-                if string_args(args).ok()?.0.is_empty() =>
-            {
-                // A hook can change the path. Its create must never replace an existing file.
-                write["create_only"] = JsonValue::Bool(true);
-            }
-            _ => return None,
+        // Keep the editor's validation of operations, string aliases and conflicts.
+        // A write cannot silently discard an option outside the whole-file subset.
+        let fields = args.as_object()?;
+        let present = |key: &str| fields.get(key).is_some_and(|v| !v.is_null());
+        if (present("path") && present("file_path"))
+            || fields.iter().any(|(key, value)| {
+                !value.is_null() && !matches!(key.as_str(), "file_path" | "path" | "op" | "new_string" | "new_str" | "old_string" | "old_str" | "replace_all")
+            })
+        {
+            return None;
         }
+        let (contents, guard) = match op_arg(args).ok()? {
+            Some(Op::Overwrite) => (arg_str(args, "new_string")?, "overwrite_only"),
+            None => {
+                let (old, new) = string_args(args).ok()?;
+                if !old.is_empty() || (present("replace_all") && args["replace_all"] != false) {
+                    return None;
+                }
+                (new, "create_only")
+            }
+            Some(Op::Delete | Op::Move) => return None,
+        };
+        let mut write = serde_json::json!({ "path": edit_path(args)?, "contents": contents });
+        write[guard] = JsonValue::Bool(true);
         Some(write)
     }
 }
