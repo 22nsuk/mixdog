@@ -373,8 +373,13 @@ impl Health for ReadyHealth {
     async fn check(&self, _: u16, _: &str) -> bool {
         true
     }
+    /// The port of a server that cuts every connection, so its props stay unknown: Windows tries a closed port for 2 s before
+    /// it refuses.
     async fn free_port(&self) -> Result<u16, String> {
-        Ok(43123)
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move { while listener.accept().await.is_ok() {} });
+        Ok(port)
     }
 }
 
@@ -979,6 +984,10 @@ async fn automatic_pin_migration_runs_once_when_idle_and_respects_user_revert_un
             break;
         }
         ticks3.changed().await.unwrap();
+    }
+    // As above: the old build's folder goes when the migration's job ends, a step after the status shows the switch.
+    while provider3.runtime_job_active() {
+        tokio::task::yield_now().await;
     }
     assert_eq!(runtime_version_dirs(&provider3), vec!["b10621", "b13500"]);
 }

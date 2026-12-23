@@ -1,6 +1,6 @@
 import { useCallback, useState } from 'react';
 
-export type UsageSurfaceMode = 'tokens' | 'quota' | 'requests' | 'quality';
+export type UsageSurfaceMode = 'tokens' | 'quota' | 'requests';
 export type QuotaFocus = { provider: string; window?: string; account?: string };
 
 const MODE_STORAGE_KEY = 'mixdog.desktop.usage-surface-mode.v1';
@@ -77,8 +77,7 @@ export function useUsageSurfaceMode(
   const [state, setState] = useState(() => ({ open, mode: openingMode() }));
   if (state.open !== open) setState({ open, mode: open ? openingMode() : state.mode });
   const choose = useCallback((mode: UsageSurfaceMode) => {
-    // Reading model history always requires an explicit tab selection.
-    if (mode !== 'quality') writeUsageSurfaceMode(mode);
+    writeUsageSurfaceMode(mode);
     setState((current) => ({ ...current, mode }));
   }, []);
   // A host without the request log (an older remote host) shows token usage

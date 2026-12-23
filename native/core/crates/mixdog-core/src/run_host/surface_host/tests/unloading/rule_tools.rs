@@ -153,71 +153,6 @@ async fn a_tool_no_rule_is_for_keeps_the_prefix() {
     }
 }
 
-/// A thread stored before the variant named the denied tools keeps its prefix, and its tools' rules follow the gates from
-/// then on.
-#[tokio::test]
-async fn a_thread_stored_with_the_older_variant_is_rebuilt_only_when_its_rules_move() {
-    let composer = RoutedRules::new();
-    let (store, gates, _) = warm(&composer, &["read", "tidy", "web_search", "edit"], json!({ "toolMode": "lead" })).await;
-    let older = json!({ "provider": "anthropic-oauth", "model": "claude-opus-5-5", "edit": "edit", "browser": false, "explore": false });
-    store.0.lock().unwrap()["promptIdentity"]["ruleVariant"] = older;
-    let before = stored(&store);
-    let resumed = host_with_harness(store.clone(), composer, gates.clone(), pool());
-    assert_eq!(prefix(&resumed.reconcile(&thread(), true).await.unwrap()), prefix(&before), "resumed with nothing changed");
-    gates.set(closed(&["tidy"]));
-    assert_eq!(prefix(&resumed.reconcile(&thread(), true).await.unwrap()), prefix(&before), "a tool no rule is for");
-    gates.set(closed(&["tidy", "web_search"]));
-    assert_eq!(rules(&resumed.reconcile(&thread(), true).await.unwrap()), ["COMMON", "EDIT"]);
-}
-
-/// The older variant tells which of `edit`, `browser` and `explore` its prompt has rules for, and the header which tools a
-/// workflow switch opened: where the switch rewrote the denials before the first turn since, the prompt is composed again
-/// once if its rules are wrong and stays if they are right.
-#[tokio::test]
-async fn an_older_variant_is_judged_by_what_it_tells_after_a_workflow_switch_rewrote_the_denials() {
-    for (composed_without, denied, opened, expected) in [
-        (&["explore"][..], &[][..], &[][..], Some(&["COMMON", "SEARCH", "EXPLORE", "EDIT"][..])),
-        (&["edit"], &[], &[], Some(&["COMMON", "SEARCH", "EXPLORE", "EDIT"])),
-        (&["web_search"], &[], &["web_search"], Some(&["COMMON", "SEARCH", "EXPLORE", "EDIT"])),
-        (&[], &["explore"], &[], Some(&["COMMON", "SEARCH", "EDIT"])),
-        (&["explore"], &["explore"], &[], None),
-        (&["web_search"], &["web_search"], &["web_search"], None),
-        (&[], &[], &[], None),
-    ] {
-        let case = format!("{composed_without:?} -> {denied:?}");
-        let composer = RoutedRules::new();
-        let tools = ["read", "web_search", "explore", "edit"];
-        let (store, gates, host) = warm(&composer, &tools, json!({ "toolMode": "lead" })).await;
-        let held = stored(&store)["tools"].clone();
-        gates.set(closed(composed_without));
-        host.reconcile(&thread(), true).await.unwrap();
-        gates.set(closed(denied));
-        {
-            let mut header = store.0.lock().unwrap();
-            header.retain(|key, _| !matches!(key.as_str(), "pendingCacheBreakIntent" | "thinkingRebindPending"));
-            let shown = |tool: &str| !composed_without.contains(&tool);
-            header["promptIdentity"]["ruleVariant"] = json!({
-                "provider": "anthropic-oauth", "model": "claude-opus-5-5",
-                "edit": shown("edit").then_some("edit"), "browser": false, "explore": shown("explore"),
-            });
-            header.insert("disallowedTools".into(), json!(denied));
-            header.insert("workflowOpenedTools".into(), json!(opened));
-            // The switch brings the definitions of the tools it opens.
-            header.insert("tools".into(), held);
-        }
-        // Text the prompt was not composed from: a rebuild without need would take it.
-        composer.write("shared/60-agents.md", "NEWER");
-        let before = stored(&store);
-        let resumed = host_with_harness(store.clone(), composer, gates, pool());
-        let after = resumed.reconcile(&thread(), true).await.unwrap();
-        match expected {
-            Some(expected) => assert_eq!(rules(&after), expected, "{case}"),
-            None => assert_eq!(prefix(&after), prefix(&before), "{case}"),
-        }
-        assert_eq!(prefix(&resumed.reconcile(&thread(), true).await.unwrap()), prefix(&after), "{case}: once");
-    }
-}
-
 /// A passage a role file marks for a tool, which the prompt carries in `core`, follows that tool as a shared rule does.
 #[tokio::test(flavor = "multi_thread")]
 #[allow(clippy::disallowed_methods, reason = "the test writes its rules on the test thread")]
@@ -372,6 +307,49 @@ async fn a_readonly_thread_drops_the_rules_of_a_servers_tool_it_refuses() {
     let after = host.reconcile(&thread(), true).await.unwrap();
     assert_eq!(rules(&after), ["COMMON"]);
     assert_eq!(prefix(&host.reconcile(&thread(), true).await.unwrap()), prefix(&after), "once");
+}
+
+/// An earlier build's variant tells of `edit`, `browser` and `explore` alone, also where the build after it (#94) named the
+/// denied tools in it and composed nothing. Its prompt may lack any other rule, such as one for `web_search` and a server's
+/// tool of a thread whose web search was switched on later: it is composed again once, in either mode, and then keeps its prefix.
+#[tokio::test]
+async fn an_older_variant_is_composed_again_once_whatever_tools_the_thread_holds_now() {
+    for (mode, denied_named, connected) in [
+        ("readonly", false, false),
+        ("readonly", true, false),
+        ("readonly", false, true),
+        ("readonly", true, true),
+        ("lead", false, false),
+        ("lead", true, true),
+    ] {
+        let case = format!("{mode}, denied named: {denied_named}, server connected: {connected}");
+        let composer = RoutedRules::new();
+        let (store, gates, _) = warm(&composer, &["read", "web_search"], json!({ "toolMode": mode })).await;
+        let mut older = json!({ "provider": "anthropic-oauth", "model": "claude-opus-5-5", "edit": null, "browser": false, "explore": false });
+        {
+            let variant = &mut store.0.lock().unwrap()["promptIdentity"]["ruleVariant"];
+            if denied_named {
+                older["denied"] = variant["denied"].clone();
+            }
+            *variant = older;
+        }
+        // The stored prompt has no such rule, as one composed while web search was off.
+        composer.write("shared/70-tickets.md", "---\ntools: web_search, mcp__demo__ping\n---\nTICKETS");
+        assert_eq!(rules(&stored(&store)), ["COMMON", "SEARCH"], "{case}");
+        let servers = Arc::new(Servers::default());
+        if connected {
+            servers.0.lock().unwrap().push(mcp_ping());
+        }
+        let resumed = host_with_servers(store.clone(), composer.clone(), gates, pool(), servers);
+        let repaired = resumed.reconcile(&thread(), true).await.unwrap();
+        assert_eq!(rules(&repaired), ["COMMON", "SEARCH", "TICKETS"], "{case}");
+        let variant = repaired["promptIdentity"]["ruleVariant"].as_object().unwrap();
+        assert_eq!(variant.keys().collect::<Vec<_>>(), ["provider", "model", "denied"], "{case}");
+        composer.write("shared/10-common.md", "COMMON\nNEWER");
+        for _ in 0..2 {
+            assert_eq!(prefix(&resumed.reconcile(&thread(), true).await.unwrap()), prefix(&repaired), "{case}: once");
+        }
+    }
 }
 
 /// A new thread is composed before its servers connect: a Lead and a delegate read the rules of their tools, and the

@@ -355,7 +355,6 @@ impl Compactor for CompactsOnce {
             pipeline_ms: 0.0,
             summary_ms: None,
             summary_route: None,
-            replay_room: None,
         })
     }
 }

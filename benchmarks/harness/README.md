@@ -15,10 +15,8 @@ Run separately on each host. Among the first 100 listed threads, select up to `-
 `--before`. Date-only values use local midnight. Use timestamps with an explicit offset for
 deployment comparisons. The cutoff selects threads. It cannot verify the build used for each call.
 
-The desktop Quality tab uses the current connection, a 10-thread limit and an optional local
-start date. Apply filters to load a fresh sample. SSH windows transfer model messages over that
-connection. The web client has no reader. The CLI prints aggregate values. The tab keeps the
-aggregate in memory while open. Neither writes messages to a new store.
+The CLI prints aggregate values and writes no messages to a new store. The app has no view of
+them.
 
 Each thread contributes **one** contiguous page of up to 100 available model messages.
 `--position first` is the default. `--position latest` reads the count with limit zero before
@@ -38,6 +36,9 @@ thread without printing a report.
   The lowercase final segment of the recorded model ID determines the group, including
   prefixed Astra IDs. Missing IDs are `unknown`, unlisted IDs are `other`. Matching across
   batches requires the same nonempty original provider and model ID, even within a group.
+- `rates` gives the shares to compare by, for all sampled calls, by model and under `legacy`:
+  `errors` (and `errors.<tool>`), `unchangedRetriesPerError`, `normalAfterArgumentChange`,
+  `repeatedSearches` and `todoShare`. One without a denominator is left out.
 - Tool errors divide errors by matched normal and error results. Calls include skipped and
   pending calls. Todo share divides todo calls by all calls in the selected group.
 - Compare adjacent assistant batches within one user turn on the same route and recognized
@@ -51,16 +52,19 @@ thread without printing a report.
   Count state checks, different actions, different targets and unknown targets separately.
   Missing or skipped results and normal shell responses without structured facts contribute
   to `followupUnknownResult`. This result dimension overlaps the target categories.
-- Shell facts describe the second call in any changed pair. Separate exit zero, nonzero,
-  queued and background using only structured tool metadata. An exit code alone does not
-  determine success. Output text, including exit markers in old sessions, is never parsed.
+- Shell facts describe the second call in any changed pair. A command sent to the background is
+  known by the result's metadata, one that exited by the exit code its result opens with. Exit
+  codes further down are the command's own output and are never read. That metadata does not tell a
+  running command from one still waiting for a slot: `shellBackgroundOrQueued` counts both.
+  `shellBackground` and `shellQueued` come only from builds that recorded them separately.
+  An exit code alone does not determine success.
 - A repeat search matches a successful grep, glob, find or code_graph in the user turn.
   Only read, list, todo and search batches preserve matches.
 
 ## Check the sample and recovery metrics
 
 ```sh
-node --import tsx --test benchmarks/harness/recovery.test.mjs apps/desktop/src/shared/usage-quality.test.mjs
+node --import tsx --test benchmarks/harness/*.test.mjs
 ```
 
 The metrics CLI also reports `recovery.context` for recorded notices, counting identical

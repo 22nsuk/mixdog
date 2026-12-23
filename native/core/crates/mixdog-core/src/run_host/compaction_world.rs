@@ -902,12 +902,6 @@ pub(crate) mod tests {
         assert_eq!(calls.load(Ordering::SeqCst), 4);
         assert_eq!(saved.acp_handoff_room_floor(&thread, &acp_route), None);
 
-        // An output the loop turned down re-arms the marker with the room it had, which the pass had cleared as a success.
-        c4.refused(improved_out.replay_room.expect("a summary was written"));
-        assert_eq!(saved.acp_handoff_room_floor(&thread, &acp_route), Some(201));
-        assert!(!build_compactor(&compactors, &settings, &thread, &acp_header).await.reduces(&req(&turn_improved, true, true)).await);
-        saved.clear_acp_handoff_overflow(&thread);
-
         // Re-arm marker, then verify session clear/end drops the marker.
         replies.lock().unwrap().extend([long_valid.clone(), concise_valid.to_owned()]);
         assert!(build_compactor(&compactors, &settings, &thread, &acp_header).await.compact(req(&turn1, true, true)).await.is_err());

@@ -1,5 +1,5 @@
 //! Which rules a thread's prompt carries for its tools and route, and when a conversation's are composed again. The rule files
-//! say which tools each rule is for: a tool is named here only to read a variant an earlier build stored.
+//! say which tools each rule is for: a tool is named here only to know a variant an earlier build stored.
 
 use std::sync::Arc;
 
@@ -8,7 +8,7 @@ use mixdog_core_api::CoreError;
 use mixdog_core_api::ids::ThreadId;
 use mixdog_core_base::support::failed;
 use mixdog_core_prompt::prompt::notice::OwnedSections;
-use mixdog_core_session::session::session_options::readonly_session;
+use mixdog_core_session::session::tool_access::readonly_session;
 use mixdog_store::schema::record::Header;
 use serde_json::Map;
 use serde_json::Value;
@@ -67,37 +67,17 @@ impl PromptRebuild for RecordedRules {
     }
 }
 
-/// What a variant stored before it named the tools its rules leave out was composed without: `left_out` of `header` as it
-/// stands and the denials a workflow switch lifted since, except where the variant itself says of a tool whether its rules are
-/// there (`edit`, `browser`, `explore`).
-fn older_denials(variant: &Value, header: &Header, left_out: Vec<String>) -> Vec<String> {
-    let mut denied = [left_out, strings(header.get("workflowOpenedTools"))].concat();
-    let edit = variant.get("edit").and_then(Value::as_str);
-    let recorded = [
-        ("edit", edit.as_ref().map_or(&["edit", "apply_patch"][..], std::slice::from_ref)),
-        ("browser", &["browser", "browser_devtools"]),
-        ("explore", &["explore"]),
-    ];
-    for (key, tools) in recorded.into_iter().filter(|(key, _)| variant.get(*key).is_some()) {
-        let is_denied = |tool: &&str| denied.iter().any(|name| name.eq_ignore_ascii_case(tool));
-        if !truthy(variant.get(key)) {
-            denied.extend(tools.iter().map(|tool| (*tool).to_owned()));
-        } else if tools.iter().all(is_denied) {
-            denied.retain(|name| !tools.iter().any(|tool| name.eq_ignore_ascii_case(tool)));
-        }
-    }
-    denied
-}
-
 impl LeadSurfaceHost {
     /// Whether the thread's rules were composed for its mode and route as they stand, and no moved gate owes it others
-    /// ([`Self::owe_moved_rules`]).
+    /// ([`Self::owe_moved_rules`]). An earlier build's variant tells of `edit`, `browser` and `explore` alone, also where a later
+    /// one added `denied` to it: which other rules its prompt has is not known, so it is composed again once.
     pub(super) fn holds_rules(&self, thread: &ThreadId, header: &Header) -> bool {
         let Some(identity) = header.get("promptIdentity").filter(|identity| identity.is_object()) else { return true };
         let (provider, model) = self.seated_route(thread, header);
-        let composed_for = |key: &str| identity.get("ruleVariant").and_then(|variant| variant.get(key)).and_then(Value::as_str);
-        composed_for("provider") == Some(provider.as_str())
-            && composed_for("model") == Some(model.as_str())
+        let variant = |key: &str| identity.get("ruleVariant").and_then(|variant| variant.get(key));
+        variant("provider").and_then(Value::as_str) == Some(provider.as_str())
+            && variant("model").and_then(Value::as_str) == Some(model.as_str())
+            && variant("explore").is_none()
             && (identity.get("readonlyTools") == Some(&Value::Bool(true))) == readonly_session(header)
     }
 
@@ -129,7 +109,8 @@ impl LeadSurfaceHost {
     /// composed again ([`Self::holds_rules`]); where no rule depends on what moved it keeps its prompt and records what is
     /// left out now. Both sides are composed from the rule files as they are now: an edited rule file rebuilds no prompt.
     pub(super) async fn owe_moved_rules(&self, thread: &ThreadId, before: &Header, after: &mut Header) -> Result<(), CoreError> {
-        let Some(variant) = after.get("promptIdentity").and_then(|identity| identity.get("ruleVariant")) else { return Ok(()) };
+        let denied = after.get("promptIdentity").and_then(|identity| identity.get("ruleVariant")).and_then(|variant| variant.get("denied"));
+        let Some(denied) = denied else { return Ok(()) };
         // A harness change composes the rules again itself.
         if truthy(after.get("harnessFoldPending")) {
             return Ok(());
@@ -137,7 +118,7 @@ impl LeadSurfaceHost {
         let left_out = |header: &Header| rule_omissions(header, &[strings(header.get("disallowedTools")), self.out_of_reach(header, &[])].concat());
         // The workflow decides `agent`, and its own notice says so.
         let (agent, live): (Vec<String>, Vec<String>) = left_out(after).into_iter().partition(|name| name.eq_ignore_ascii_case("agent"));
-        let mut composed_without = variant.get("denied").map_or_else(|| older_denials(variant, before, left_out(before)), |denied| strings(Some(denied)));
+        let mut composed_without = strings(Some(denied));
         composed_without.retain(|name| !name.eq_ignore_ascii_case("agent"));
         if sorted_lower_names(&composed_without) == sorted_lower_names(&live) {
             return Ok(());

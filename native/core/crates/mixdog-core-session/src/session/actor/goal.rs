@@ -174,7 +174,7 @@ impl SessionActor {
         }
         self.goal_scheduled = true;
         self.goal_decision_cut_epoch = self.undo_cut_epoch;
-        let todo_available = super::super::session_options::has_todo_tool(&self.projected.header);
+        let todo_available = super::super::tool_access::has_todo_tool(&self.projected.header);
         let (deps, thread) = (self.deps.clone(), self.id.clone());
         let end = DecisionEnd(Some(self.jobs_tx.clone()));
         self.goal_call(Box::pin(async move {
@@ -258,7 +258,7 @@ impl SessionActor {
             return;
         }
         self.goal_checking = true;
-        let todo_available = super::super::session_options::has_todo_tool(&self.projected.header);
+        let todo_available = super::super::tool_access::has_todo_tool(&self.projected.header);
         let (deps, thread) = (self.deps.clone(), self.id.clone());
         let closeout = super::super::goal_lane::is_closeout(&entry);
         // The check is the busy session's running work, which a confirmed stop's abort cancels (Node's forced `shutdown` aborts every
@@ -316,7 +316,7 @@ impl SessionActor {
         checked: std::collections::HashMap<String, bool>,
         entries: Vec<(String, Value)>,
     ) {
-        let todo_available = super::super::session_options::has_todo_tool(&self.projected.header);
+        let todo_available = super::super::tool_access::has_todo_tool(&self.projected.header);
         let (deps, thread) = (self.deps.clone(), self.id.clone());
         self.goal_call(Box::pin(async move {
             let mut seen = Vec::new();

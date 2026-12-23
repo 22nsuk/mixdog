@@ -1,4 +1,4 @@
-import { modelBucket, routeKey } from '../../apps/desktop/src/shared/usage-quality.ts';
+import { modelBucket, routeKey } from './usage-quality.ts';
 
 // Observations within one page. Do not retain model text, action targets, IDs or arguments.
 export function recoverySample() {

@@ -20,6 +20,7 @@ use mixdog_core_api::domain::process::ProcessExit;
 use mixdog_core_api::domain::process::ProcessManager;
 use mixdog_core_api::domain::process::ProcessOwner;
 use mixdog_core_api::domain::process::SpawnRequest;
+use mixdog_core_api::domain::tool::BackgroundAsk;
 use mixdog_core_api::domain::tool::ProgressSink;
 use mixdog_core_api::domain::tool::Tool;
 use mixdog_core_api::domain::tool::ToolContext;
@@ -146,9 +147,14 @@ fn background_message(reason: PromotionReason, elapsed_ms: u64) -> String {
     format!("{verb}; still running. {BACKGROUND_GUIDANCE}")
 }
 
-/// What a call moved to the background by new user input after `elapsed_ms` says of it.
-pub fn user_input_background_message(elapsed_ms: u64) -> String {
-    background_message(PromotionReason::Input, elapsed_ms)
+/// What a call moved to the background after `elapsed_ms` says of it: on its own `ask`, or by new user input (`None`).
+pub fn call_background_message(ask: Option<BackgroundAsk>, elapsed_ms: u64) -> String {
+    let reason = match ask {
+        None => PromotionReason::Input,
+        Some(BackgroundAsk::AtOnce) => PromotionReason::Background,
+        Some(BackgroundAsk::WaitOver) => PromotionReason::Threshold,
+    };
+    background_message(reason, elapsed_ms)
 }
 
 #[derive(Deserialize)]
@@ -263,7 +269,7 @@ impl Tool for ForeignShellTool {
     }
 
     fn bot_outbound_kind(&self, args: &JsonValue) -> Option<ActionKind> {
-        self.shell.outbound_kind_as(args, self.posix).or_else(|| self.shell.outbound_kind_as(&serde_json::json!({ "command": args.get("cmd")? }), self.posix))
+        self.shell.outbound_kind_as(args, self.posix)
     }
 
     async fn call(&self, ctx: &ToolContext, args: JsonValue) -> ToolOutcome {
@@ -886,16 +892,14 @@ fn render_foreground_result(
                     marker.push_str(if has_stdout { "\n[note: stderr non-empty; shown after stdout]" } else { "\n[note: stderr non-empty]" });
                 }
             }
-            let mut output = text_output(compose(marker, false, code != 0 && benign.is_none()));
-            output.meta = Some(serde_json::json!({"code": "shell_exit", "exitCode": code}));
-            Ok(output)
+            Ok(text_output(compose(marker, false, code != 0 && benign.is_none())))
         }
     }
 }
 
 /// The result of a command that outlived the hold (`renderBackgroundedResult`).
 #[allow(clippy::result_large_err, reason = "Preserve the canonical structured ToolError and ToolOutcome contract without per-error boxing.")]
-fn backgrounded(job: &Job, command: &str, guard_note: &str, message: &str, code: &str) -> ToolOutcome {
+fn backgrounded(job: &Job, command: &str, guard_note: &str, message: &str) -> ToolOutcome {
     let block = job.render(true, None);
     let partial = job.read_output(ReadOptions { digest: true, initial: true, ..ReadOptions::default() });
     let mut lines = Vec::new();
@@ -908,7 +912,8 @@ fn backgrounded(job: &Job, command: &str, guard_note: &str, message: &str, code:
         lines.push(format!("\n{partial}"));
     }
     let mut output = text_output(prepend_warning(command, lines.join("\n")));
-    output.meta = Some(serde_json::json!({"code": code}));
+    // The task-report chain reads this meta: a reported turn's answer waits for this job's completion turn.
+    output.meta = Some(serde_json::json!({ "code": "shell-report", "executionId": job.id }));
     Ok(output)
 }
 
@@ -982,7 +987,6 @@ mod tests {
             let mut output = ForegroundOutput { payload: "(no output)".into(), ..ForegroundOutput::default() };
             output.recheck_exit(|| Some(ProcessExit { status: ExitStatus::Code(1), killed: None }), || benign_exit_one(command, 1, false, stderr, false));
             let result = render_foreground_result(output, command, "", 0, &cancel, None).unwrap();
-            assert_eq!(result.meta, Some(serde_json::json!({"code": "shell_exit", "exitCode": 1})));
             assert!(matches!(result.parts.as_slice(), [ToolPart::Text(text)] if text == expected), "{stderr:?}");
         }
     }
@@ -1513,7 +1517,7 @@ async fn queue_saturated(
         "shell admission wait exceeded {sat_ms}ms; queued as background task [task_id: {}] that starts when an execution slot frees. The task start time records queue entry. Command execution is unconfirmed. Session shutdown or cancellation may stop it. Completion arrives automatically as a notification that starts your next turn; do not poll it with task read.",
         job.id
     );
-    backgrounded(&job, &command, guard_note, &queued_msg, "shell_queued")
+    backgrounded(&job, &command, guard_note, &queued_msg)
 }
 
 async fn discard(runtime: &ExecRuntime, unused: impl IntoIterator<Item = PathBuf>) {
@@ -2151,7 +2155,7 @@ impl StartedCommand<'_> {
                 "{}\nSession-managed command; shutdown or cancellation may stop it.{lifetime} Backgrounding does not confirm readiness or persistence.",
                 background_message(reason, runtime.now_ms().saturating_sub(job.started_ms))
             );
-            backgrounded(job, &self.command, &self.guard_note, &message, "shell_background")
+            backgrounded(job, &self.command, &self.guard_note, &message)
         } else {
             drop(lease);
             runtime.release(job);

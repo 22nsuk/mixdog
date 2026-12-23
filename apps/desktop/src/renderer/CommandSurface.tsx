@@ -11,6 +11,7 @@ import { acquireModalLayer } from './modal-layer';
 import { useErrorToast } from './notifications';
 import { PaneSurfaceGate } from './PaneSurfaceGate';
 import type { SurfaceApi } from './command-surface-cache';
+import { useConversationCover } from './conversation-cover';
 import { useCommandSurfaceLifecycle } from './command-surface-lifecycle';
 import { SurfaceBody } from './command-surface-body';
 import { commandSurfaceDisplaySnapshot } from './command-surface-state';
@@ -114,11 +115,9 @@ export function CommandSurface({
   const onCloseRef = useRef(onClose);
   onCloseRef.current = onClose;
 
-  // Each tab that reads its own data can open without waiting for the ledger.
+  // The usage dialog's two questions are its tabs; the dialog keeps its name.
   const requestsSupported = usageRequestsSupported(api);
-  const [choice, setUsageMode] = useUsageSurfaceMode(surface === 'stats' && open, requestsSupported);
-  const usageMode = choice === 'quality' && !api.readUsageQuality ? 'tokens' : choice;
-  const quality = surface === 'stats' && usageMode === 'quality';
+  const [usageMode, setUsageMode] = useUsageSurfaceMode(surface === 'stats' && open, requestsSupported);
   const { data, loading, refreshing, pending, error, sessionId, run, requestCapability } = useCommandSurfaceLifecycle({
     surface,
     open,
@@ -127,12 +126,13 @@ export function CommandSurface({
     sessionId: explicitSessionId,
     // Subscription usage reads its own history; token statistics wait for
     // their tab instead of queueing ahead of it on the ledger worker.
-    deferLoad: quality || (surface === 'stats' && usageMode === 'quota'),
+    deferLoad: surface === 'stats' && usageMode === 'quota',
   });
 
   useErrorToast(open && surface !== 'stats' ? error : '', `command:${surface}`);
 
   useModalSurfaceFocus(open, dialog, surfaceLayer, onCloseRef);
+  useConversationCover(open, dialog, surfaceLayer);
 
   const title = commandSurfaceTitle(surface);
   if (surface === 'stats' && !open) return null;
@@ -140,7 +140,7 @@ export function CommandSurface({
   // These surfaces read their headline from the snapshot they already hold, so
   // they paint complete at once and fill in the measured detail when it lands.
   const paintsFromSnapshot = surface === 'context' || surface === 'inherit' || surface === 'stats';
-  const showStatsErrorOnly = surface === 'stats' && !quality && Boolean(error) && !data.getUsageStats;
+  const showStatsErrorOnly = surface === 'stats' && Boolean(error) && !data.getUsageStats;
   const showLoadingPlaceholder = loading && !paintsFromSnapshot;
 
   return createPortal(
@@ -161,7 +161,7 @@ export function CommandSurface({
         aria-labelledby="command-surface-title"
         aria-describedby="command-surface-description"
         tabIndex={-1}
-        aria-busy={!quality && (loading || refreshing || Boolean(pending))}
+        aria-busy={loading || refreshing || Boolean(pending)}
       >
         <div className="mixdog-settings__panel">
           <header className="mixdog-settings__header">
@@ -169,12 +169,7 @@ export function CommandSurface({
               {title}
             </h1>
             {surface === 'stats' && (
-              <UsageModeTabs
-                mode={usageMode}
-                onChange={setUsageMode}
-                requests={requestsSupported}
-                quality={!!api.readUsageQuality}
-              />
+              <UsageModeTabs mode={usageMode} onChange={setUsageMode} requests={requestsSupported} />
             )}
             <div className="command-surface-header-actions">
               {surface === 'context' && (
@@ -201,7 +196,7 @@ export function CommandSurface({
                 <p id="command-surface-description" className="sr-only">
                   {t('{{title}} for the active session.', { title })}
                 </p>
-                {surface === 'stats' && !quality && error && (
+                {surface === 'stats' && error && (
                   <ErrorNotice error={error} failed={t("Couldn't load usage.")} className="stats-error" />
                 )}
                 {!showStatsErrorOnly && showLoadingPlaceholder && (

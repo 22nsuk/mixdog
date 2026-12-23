@@ -135,6 +135,7 @@ pub mod thread_settings;
 pub mod thread_switches;
 #[cfg(test)]
 mod toast_tests;
+pub mod tool_access;
 mod tool_args_preview;
 pub mod tool_events;
 pub(crate) mod undo;
@@ -265,6 +266,8 @@ mod thread_fence_tests;
 pub mod thread_settings_rig;
 #[cfg(test)]
 mod turn_admission_tests;
+#[cfg(test)]
+mod view_pace_tests;
 
 use std::sync::Arc;
 

@@ -2213,37 +2213,3 @@ button.quota-chart-slot[aria-expanded="true"] {
 :root[data-mixdog-theme="light"] .seti-icon {
   color: color-mix(in srgb, var(--seti-color, var(--mx-icon-muted)) 65%, #000);
 }
-
-.usage-quality .mx-segmented {
-  align-self: flex-start;
-  flex-wrap: wrap;
-  max-width: 100%;
-}
-.usage-quality .stats-cards {
-  grid-template-columns: repeat(auto-fit, minmax(min(100%, 195px), 1fr));
-}
-.usage-quality .stats-card small {
-  white-space: normal;
-  overflow-wrap: anywhere;
-}
-.usage-quality .stats-controls {
-  color: var(--mx-text-muted);
-  font-size: var(--mx-font-meta);
-}
-.usage-quality form :is(input, select) {
-  height: 28px;
-  padding: 0 8px;
-  color: var(--mx-text);
-  background: var(--mx-bg-layer-2);
-  border: var(--mx-hairline) solid var(--mx-border);
-  border-radius: var(--mx-radius-md);
-  font: inherit;
-}
-.quality-table {
-  table-layout: auto;
-  min-width: 440px;
-  font-variant-numeric: tabular-nums;
-}
-.quality-table :is(th, td):not(:first-child) {
-  text-align: right;
-}

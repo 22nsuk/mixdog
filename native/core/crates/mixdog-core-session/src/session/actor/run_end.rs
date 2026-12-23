@@ -210,6 +210,7 @@ impl SessionActor {
         let stopped = slot.token.is_cancelled();
         let stays =
             |ask: &mixdog_core_api::domain::approval::ApprovalAsk| !stopped && ask.call_id.as_ref().is_some_and(|call| detached.contains(call.as_str()));
+        self.handover.take_if(|(held, ask)| *held == turn && !stays(ask));
         for aid in self.book.take_run_but(&turn, stays) {
             self.resolve(aid, &turn, resolution.clone());
         }
@@ -264,6 +265,9 @@ impl SessionActor {
         // A wait on the person the run ended in (its requests were just taken) closes with it.
         let ended_at = self.deps.clock.now_ms();
         slot.paused.close(ended_at);
+        for (_, hold) in slot.sends {
+            hold.end_at(u64::try_from(ended_at).unwrap_or_default());
+        }
         let turn_loop = self.close_loop(&turn, ended_at);
         match error {
             Some(error) => {

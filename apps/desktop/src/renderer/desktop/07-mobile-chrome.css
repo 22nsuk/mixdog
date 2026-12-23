@@ -1818,11 +1818,18 @@ html[data-mixdog-mobile-tabs] :is(.message.assistant .response-footer, .response
 html[data-mixdog-mobile-tabs] .message .response-footer,
 html[data-mixdog-mobile-tabs] .message.assistant .response-footer:has(.turn-status),
 html[data-mixdog-mobile-tabs] .response-footer-trailing:has(.turn-status),
+html[data-mixdog-mobile-tabs] .message.assistant .response-footer.response-footer-toolless,
+html[data-mixdog-mobile-tabs] .response-footer-trailing.response-footer-toolless,
 html[data-mixdog-mobile-tabs] .live-activity-slot[data-busy="true"],
 html[data-mixdog-mobile-tabs] .transcript-virtual-row-content[data-band-seat="true"] .turn-status,
 html[data-mixdog-mobile-tabs] .transcript-virtual-row-content[data-band-seat="true"] .compaction-divider,
 html[data-mixdog-mobile-tabs] .markdown-code > header {
   min-height: var(--mx-touch-fixed-main);
+}
+/* The settled status centres in that taller slot: the working line stands on the same line. Its reasoning link keeps
+   its own place under it. */
+html[data-mixdog-mobile-tabs] .live-activity-slot[data-busy="true"] .live-activity-status {
+  margin-top: calc((var(--mx-touch-fixed-main) - 24px) / 2);
 }
 html[data-mixdog-mobile-tabs] .turn-review-action-slot {
   width: auto;
@@ -2093,13 +2100,23 @@ html[data-mixdog-mobile-tabs] :is(.studio-detail-stage-close, .studio-detail-nav
   max-width: none;
   border-radius: var(--mx-radius-xl);
 }
+/* A version to take: its title, the button and the close on one line. */
+.mx-toast.app-update-banner.is-row {
+  align-items: center;
+  gap: 4px;
+  padding: 8px 8px 8px 16px;
+}
 .app-update-copy {
   min-width: 0;
   flex: 1;
   display: grid;
   gap: 4px;
 }
-.app-update-copy > b {
+.app-update-banner.is-row > b {
+  min-width: 0;
+  flex: 1;
+}
+:is(.app-update-copy, .app-update-banner.is-row) > b {
   font-size: var(--mx-font-ui);
   font-weight: var(--mx-weight-semibold);
   line-height: var(--mx-line-ui);
@@ -2123,20 +2140,17 @@ html[data-mixdog-mobile-tabs] :is(.studio-detail-stage-close, .studio-detail-nav
   border-radius: inherit;
   background: var(--mx-text-accent);
 }
-.app-update-meter[data-done] > i {
-  background: var(--mx-success);
-}
 .app-update-actions {
   display: flex;
   flex-wrap: wrap;
   gap: 8px;
   margin-top: 8px;
 }
-.app-update-actions .mx-button {
+:is(.app-update-actions, .app-update-banner.is-row) > .mx-button {
   min-height: 36px;
 }
 /* Phone-only banner: the close keeps its 16px mark in the row-tier box,
-   pulled back into the toast's padding. */
+   pulled back into the toast's padding beside a text of several lines. */
 .app-update-close {
   flex: none;
   width: var(--mx-touch-row, 36px);
@@ -2150,6 +2164,9 @@ html[data-mixdog-mobile-tabs] :is(.studio-detail-stage-close, .studio-detail-nav
   color: var(--mx-icon-muted);
   background: transparent;
   cursor: pointer;
+}
+.is-row > .app-update-close {
+  margin: 0;
 }
 
 /* Download / save controls share ONE phone spec with the header icon buttons:
@@ -2226,9 +2243,27 @@ html[data-mixdog-mobile-tabs] .agent-chat-status[data-kind="running"]::before {
   box-shadow:
     7px 0 #b9bfca,
     14px 0 #b9bfca;
-  animation: mx-list-typing 1.2s ease-in-out infinite;
+  animation: mx-list-typing calc(30s / 24) steps(3, end) infinite;
 }
+/* An ease-in-out 1 -> 0.35 -> 1, sampled every tenth (steps() replaces the
+   easing). */
 @keyframes mx-list-typing {
+  10%,
+  90% {
+    opacity: 0.947;
+  }
+  20%,
+  80% {
+    opacity: 0.784;
+  }
+  30%,
+  70% {
+    opacity: 0.566;
+  }
+  40%,
+  60% {
+    opacity: 0.403;
+  }
   50% {
     opacity: 0.35;
   }

@@ -111,7 +111,7 @@ async fn foreign_shells_reject_workdir_before_spawn_and_honor_cwd() {
 }
 
 /// A foreign shell name refuses another CLI's execution controls and a `cmd` that conflicts with `command` before anything
-/// starts, saying so; a `cmd` alone is the command, a description is dropped, and a `gh` write in `cmd` is classified.
+/// starts, saying so; a `cmd` alone is the command, which the policy judges as one, and a description is dropped.
 #[tokio::test]
 async fn foreign_shell_validates_execution_controls_before_spawn() {
     use mixdog_core_api::domain::approval::ActionKind;
@@ -126,7 +126,9 @@ async fn foreign_shell_validates_execution_controls_before_spawn() {
         let bad = serde_json::json!({"command":"echo ok","wait_ms":1});
         let err = tool.call(&ctx(&rig, "invalid"), bad).await.unwrap_err();
         assert!(err.message_for_model.contains("wait_ms") && err.message_for_model.contains("not started"), "{err:?}");
-        assert_eq!(tool.bot_outbound_kind(&serde_json::json!({"cmd":"gh pr merge 7"})), Some(ActionKind::Delete));
+        let mut given = serde_json::json!({"cmd":"gh pr merge 7"});
+        ForeignShellTool::normalize_command(tool.as_ref(), &mut given);
+        assert_eq!(tool.bot_outbound_kind(&given), Some(ActionKind::Delete));
     }
     assert!(rig.processes.seen.lock().unwrap().is_empty());
     let tools = ForeignShellTool::of(&Arc::new(ShellTool::new(rig.runtime.clone())));

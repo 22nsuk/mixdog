@@ -24,16 +24,6 @@ async fn a_search_that_found_nothing_is_marked_no_match() {
     assert_eq!(text, "[exit code: 1]\n[outcome: no-match]\n\n(no output)");
 }
 
-/// A command that exits within its call, failed or not, gives its exit code in the result's metadata.
-#[tokio::test]
-async fn a_foreground_exit_carries_its_code_in_the_metadata() {
-    let rig = rig();
-    for (call, command, code) in [("c1", "echo hi", 0), ("c2", "fail", 3)] {
-        let out = rig.shell.call(&ctx(&rig, call), serde_json::json!({"command": command})).await.unwrap();
-        assert_eq!(out.meta, Some(serde_json::json!({"code": "shell_exit", "exitCode": code})), "{command}");
-    }
-}
-
 #[tokio::test]
 async fn repeated_output_is_compacted_and_the_full_capture_is_archived() {
     let rig = rig();
@@ -101,12 +91,23 @@ async fn a_foreground_only_shell_rejects_background_options_before_starting() {
     assert!(rig.processes.seen.lock().unwrap().is_empty());
 }
 
+/// Every job that goes to the background names itself to the task-report chain, started there or moved there at the end of
+/// its hold; a command that ended within its call names nothing.
+#[tokio::test(start_paused = true)]
+async fn every_backgrounded_job_and_no_foreground_run_carries_the_report_meta() {
+    let rig = rig();
+    let started = rig.shell.call(&ctx(&rig, "b1"), serde_json::json!({"command": "sleep 100", "background": true})).await.unwrap();
+    assert_eq!(started.meta, Some(serde_json::json!({"code": "shell-report", "executionId": "task-b1"})));
+    let promoted = rig.shell.call(&ctx(&rig, "p1"), serde_json::json!({"command": "run-limited", "timeout_ms": 4000, "wait_ms": 1000})).await.unwrap();
+    assert_eq!(promoted.meta, Some(serde_json::json!({"code": "shell-report", "executionId": "task-p1"})));
+    let foreground = rig.shell.call(&ctx(&rig, "f1"), serde_json::json!({"command": "echo hi"})).await.unwrap();
+    assert_eq!(foreground.meta.as_ref().and_then(|meta| meta.get("code")), None, "{:?}", foreground.meta);
+}
+
 #[tokio::test]
 async fn held_command_moves_to_background_and_task_cancels_it() {
     let rig = rig();
-    let result = rig.shell.call(&ctx(&rig, "c1"), serde_json::json!({"command": "sleep 100", "background": true})).await;
-    assert_eq!(result.as_ref().unwrap().meta, Some(serde_json::json!({"code": "shell_background"})));
-    let text = body(result);
+    let text = body(rig.shell.call(&ctx(&rig, "c1"), serde_json::json!({"command": "sleep 100", "background": true})).await);
     assert!(
         text.ends_with("\nstarted in the background; still running. Its result is delivered automatically when it finishes.\nSession-managed command; shutdown or cancellation may stop it. Backgrounding does not confirm readiness or persistence."),
         "{text}"

@@ -50,6 +50,7 @@ use mixdog_store::sqlite::LineageLevel;
 use mixdog_store::sqlite::Retirement;
 use mixdog_store::sqlite::SqliteStore;
 use mixdog_store::sqlite::UnitRow;
+use mixdog_store::sqlite::rewind::MessageSpan;
 use mixdog_store::summary::CatalogHead;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
@@ -65,6 +66,7 @@ use super::seams::HeadRead;
 use super::seams::OpenedLog;
 use super::seams::RecordCodec;
 use super::seams::SessionLog;
+use super::seams::StoredMessages;
 use super::seams::StoredOp;
 use super::seams::ThreadStore;
 use super::seams::WindowRead;
@@ -619,7 +621,7 @@ fn archived_ordinals(rows: &[HistoryRow]) -> Vec<u64> {
 }
 
 /// Context rows read per page.
-pub(super) const CONTEXT_PAGE_ROWS: usize = 200;
+const CONTEXT_PAGE_ROWS: usize = 200;
 
 /// A model-context read between its lane steps.
 struct ContextState {
@@ -2202,18 +2204,23 @@ impl StoreThreads {
 
     /// `pick` of the folded header of a stored session's record, read without opening the thread: `threadNotFound` for an
     /// unknown or deleted one.
-    #[allow(clippy::disallowed_methods, reason = "runs inside an interactive-io lane job (lane proof argument)")]
     fn with_header<T>(
         &self,
         lane: &InLane<InteractiveIo>,
         id: &ThreadId,
         pick: impl FnOnce(&mixdog_store::schema::shared_header::SharedHeader) -> T,
     ) -> Result<T, CoreError> {
+        self.with_fold(lane, id, |fold| pick(&fold.header))
+    }
+
+    /// [`Self::with_header`] of the whole fold.
+    #[allow(clippy::disallowed_methods, reason = "runs inside an interactive-io lane job (lane proof argument)")]
+    fn with_fold<T>(&self, lane: &InLane<InteractiveIo>, id: &ThreadId, pick: impl FnOnce(&Fold) -> T) -> Result<T, CoreError> {
         let _gate = self.read_gate(id)?;
         if !self.dir(id.as_str()).is_dir() {
             return Err(Self::not_found(id));
         }
-        Ok(pick(&self.open(lane, id)?.fold.header))
+        Ok(pick(&self.open(lane, id)?.fold))
     }
 
     pub(super) async fn marked_catalog(&self) -> Result<Vec<mixdog_store::sqlite::lead::LeadRow>, String> {
@@ -3688,6 +3695,10 @@ impl ThreadStore for StoreThreads {
         self.with_header(lane, id, mixdog_store::schema::shared_header::SharedHeader::to_map)
     }
 
+    fn queued_ids(&self, lane: &InLane<InteractiveIo>, id: &ThreadId) -> Result<Vec<String>, CoreError> {
+        self.with_fold(lane, id, |fold| fold.queue.iter().map(|entry| entry.qid.clone()).collect())
+    }
+
     /// Kept by the version of the session's log (`log_epoch`), as [`StoreThreads::shape`] is: the header is folded
     /// from the session's own log alone, so the picked members hold until an operation on that log begins.
     fn read_header_fields(&self, lane: &InLane<InteractiveIo>, id: &ThreadId, fields: &'static [&'static str]) -> Result<Option<Header>, CoreError> {
@@ -3964,6 +3975,15 @@ impl ThreadStore for StoreThreads {
 
     fn undo_history(&self, lane: &InLane<InteractiveIo>, id: &ThreadId, shown: &str) -> Result<super::seams::StoredUndoRead, CoreError> {
         self.read_undo_history(lane, id, shown)
+    }
+
+    fn own_messages(&self, lane: &InLane<InteractiveIo>, id: &ThreadId, span: MessageSpan) -> Result<StoredMessages, CoreError> {
+        self.wait(lane, self.projector.caught_up_of(id.as_str()))?;
+        let _gate = self.read_gate(id)?;
+        let read = self.index.own_messages_on_lane(lane, id.as_str(), span).map_err(|e| internal("own-messages", &e))?;
+        let mut reader = log::FrameReader::default();
+        let rows = read.rows.iter().map(|row| Ok((row.ordinal, self.history_item_with(lane, id, row, &mut reader)?)));
+        Ok(StoredMessages { history_rev: read.history_rev, tail_ordinal: read.tail_ordinal, rows: rows.collect::<Result<_, CoreError>>()? })
     }
 
     fn history_tail(&self, lane: &InLane<InteractiveIo>, id: &ThreadId, want: usize) -> Result<(u64, Vec<ItemRecord>, bool), CoreError> {

@@ -26,7 +26,6 @@ import { modelDisplayName } from './provider-display';
 import { uiCurrency } from './ui-format';
 import { useClock } from './use-clock';
 import { loopWaitingOf, useTurnLoopEnd } from './turn-loop';
-import { lockDecorativeLoops } from './decorative-motion-sync';
 import { liveAgentRows } from './agent-activity-model';
 import { onSessionPreviewsDeleted } from './image-preview-store';
 import { goalHasBackgroundWork } from './session-goal-presentation';
@@ -637,7 +636,7 @@ export function commandActivityStartedAt(snapshot: Snapshot): number {
 
 const LiveActivityIcon = memo(function LiveActivityIcon({ gradientId }: { gradientId: string }) {
   return (
-    <span className="live-activity-icon" aria-hidden="true" ref={lockDecorativeLoops}>
+    <span className="live-activity-icon" aria-hidden="true">
       <span className="live-activity-logo live-activity-arcs">
         <span className="live-activity-arc-strip" style={LIVE_ACTIVITY_ARC_STRIP_STYLE} />
       </span>
@@ -1169,7 +1168,7 @@ export function LiveActivity({
         data-animate={animateEnter ? 'true' : undefined}
       >
         {persistentTurn ? (
-          <span className="live-activity-icon live-activity-persistent" aria-hidden="true" ref={lockDecorativeLoops}>
+          <span className="live-activity-icon live-activity-persistent" aria-hidden="true">
             <PersistentGlyph />
           </span>
         ) : (
@@ -1435,10 +1434,13 @@ export function CompletionStatus({
   item,
   completionActivityKey: activityKey = '',
   backgroundWork,
+  toolless = false,
 }: {
   item: TranscriptItem;
   completionActivityKey?: string;
   backgroundWork?: BackgroundWorkCounts;
+  /** The turn did no tool work: a finished turn's "Worked for" stays out. */
+  toolless?: boolean;
 }) {
   useLayoutEffect(() => {
     if (!activityKey) return;
@@ -1464,6 +1466,7 @@ export function CompletionStatus({
       </div>
     );
   }
+  if (toolless && item.kind === 'turndone') return null;
   const displayDetail = translateStatusDetail(item.detail);
   return (
     <div className="turn-status complete" role="status">

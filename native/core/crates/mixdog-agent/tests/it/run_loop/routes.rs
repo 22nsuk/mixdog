@@ -737,29 +737,6 @@ async fn the_request_a_run_sends_carries_the_tail_reminder_last_for_a_model_with
 }
 
 #[tokio::test]
-async fn context_reading_shares_the_tail_and_leaves_the_cached_prefix_unchanged() {
-    for hidden in [false, true] {
-        let h = Harness::new(vec![turn(vec![text("ok"), done(StopReason::EndTurn)])]).with_tail(mixdog_agent::tail_rules::TailContext {
-            provider: "anthropic-oauth".into(),
-            language: Some(mixdog_agent::tail_rules::TailLanguage { id: "ko".into(), name: "Korean".into() }),
-            role: mixdog_agent::tail_rules::TailRole::Lead,
-        });
-        let mut cfg = config();
-        cfg.model = "claude-opus-5-5".into();
-        cfg.hidden_agent = hidden;
-        cfg.compact = Some(CompactSettings { context_window: Some(100_000), last_context_tokens: Some(71_000), ..Default::default() });
-        finish(h.run(cfg, vec![Echo::tool()], vec![AgentMessage::user("hello")])).await;
-        let sent = h.provider.requests()[0].clone();
-        let last = sent.messages.last().unwrap();
-        assert_eq!(last.source, Some(MessageSource::TailReminder));
-        let Content::Text(text) = &last.content else { panic!("expected a text reminder") };
-        assert!(text.contains("Korean"));
-        assert_eq!(text.contains("Context last measured: 71000/100000 tokens (71%). Automatic compaction: off."), !hidden);
-        assert_eq!(wire_dump(&mixdog_agent::without_tail_reminder(&sent)), ["User:hello"]);
-    }
-}
-
-#[tokio::test]
 async fn a_later_loader_keeps_its_receipt_and_only_registers_new_or_changed_schemas() {
     for (name, definition, want_update) in [("Skill", "original", false), ("load_tool", "original", false), ("load_tool", "revised", true)] {
         let loader = |name: &str, description| {
