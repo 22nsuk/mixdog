@@ -201,6 +201,13 @@ function editPath(args: Call['arguments']) {
   }
 }
 
+// Only the earlier codes tell a command that waited for a slot from one that ran in the background.
+const SHELL_LEFT = new Map([
+  ['shell-report', 'shellBackgroundOrQueued'],
+  ['shell_background', 'shellBackground'],
+  ['shell_queued', 'shellQueued'],
+]);
+
 function followupResult(call: Attempt, message?: Message) {
   if (!call.followup) return;
   if (message?.toolKind !== 'normal' && message?.toolKind !== 'error') {
@@ -218,8 +225,7 @@ function followupResult(call: Attempt, message?: Message) {
     const { code, exitCode } = message.toolMeta ?? {};
     // Results stored by earlier builds name their exit code in the metadata.
     const exit = code === 'shell_exit' ? exitCode : shellExit(message.content);
-    // Only the earlier codes tell a command that waited for a slot from one that ran in the background.
-    const left = { 'shell-report': 'shellBackgroundOrQueued', shell_background: 'shellBackground', shell_queued: 'shellQueued' }[code];
+    const left = code && SHELL_LEFT.get(code);
     if (left) {
       bump(call, left);
     } else if (exit !== undefined) {
