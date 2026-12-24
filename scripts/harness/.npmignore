@@ -1,0 +1,2 @@
+# package.json ships scripts/. This folder is for a checkout only, and leaving it out here keeps package.json as upstream has it.
+*
