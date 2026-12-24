@@ -774,6 +774,8 @@ impl IdAllocator {
 
     fn refill(&self, b: &mut Blocks) {
         b.refilling = true;
+        // The reservation starting now decides; an earlier one's error must not outlive it.
+        b.failed = None;
         let (state, name, block, shared) = (self.state.clone(), self.name.clone(), self.block, self.shared.clone());
         tokio::spawn(async move {
             let reserved = state.reserve_ids(&name, block).await;
@@ -889,6 +891,23 @@ mod tests {
         assert!(ids.next().await.is_err());
         // Repaired, the next call reserves again.
         state.write(|tx| tx.put_meta("seq:approval", "10")).await.unwrap();
+        assert_eq!(ids.next().await.unwrap(), 10);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_new_reservation_replaces_an_earlier_ones_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("core.sqlite");
+        let (state, _) = CoreState::open(tokens().sqlite_writer_thread, tokens().interactive_io, &path).unwrap();
+        let ids = IdAllocator::new(state.clone(), "approval", 2).await.unwrap();
+        state.write(|tx| tx.put_meta("seq:approval", "broken")).await.unwrap();
+        assert_eq!(ids.next().await.unwrap(), 1);
+        while ids.shared.blocks.lock().unwrap().failed.is_none() {
+            tokio::task::yield_now().await;
+        }
+        state.write(|tx| tx.put_meta("seq:approval", "10")).await.unwrap();
+        // This id starts the reservation that succeeds.
+        assert_eq!(ids.next().await.unwrap(), 2);
         assert_eq!(ids.next().await.unwrap(), 10);
     }
 
