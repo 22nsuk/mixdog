@@ -1,13 +1,4 @@
-import {
-  useCallback,
-  useEffect,
-  useLayoutEffect,
-  useMemo,
-  useRef,
-  useState,
-  type ReactNode,
-  type RefObject,
-} from 'react';
+import { useCallback, useEffect, useLayoutEffect, useRef, useState, type ReactNode, type RefObject } from 'react';
 import { isAgentHomeSessionId } from '../shared/core-src/runtime/agent/orchestrator/session/agent-home.mjs';
 import { BROWSER_SECRET_SELF_DECISION } from '../shared/contract-browser';
 import { isOtherDevice } from '../shared/session-devices';
@@ -26,8 +17,8 @@ import { AskUserRecord, formatLocalAskUserResult } from './ask-user-record';
 import { useAgentChatSession } from './agent-chat-mode';
 import { approvalQuestions, buildAnswers, type QuestionDraft, questionDraftAnswered } from './question-card-logic';
 import type { ComposerIslandFlash } from './ComposerIsland';
-import type { Snapshot, TranscriptItem } from './desktop-types';
-import { CarriedFacts, carriedFold } from './list-carry';
+import type { ConversationView } from './desktop-snapshot-store';
+import type { TranscriptItem } from './desktop-types';
 import { t } from './i18n';
 import { approvalInstanceKey } from './renderer-logic.mjs';
 import { RETIRED_APPROVAL_MS, type RetiredApproval, useRetiredApproval } from './use-retired-approval';
@@ -41,31 +32,16 @@ export const UNCONFIRMED = 'unconfirmed';
 type AnsweredElsewhere = { id: string; device: string };
 
 const NO_ITEMS: readonly TranscriptItem[] = [];
-/** Whether a transcript's prompts name more than one device: each device's first prompt is noted with its place, so a
- *  list carried on is read from the rows it did not keep. */
-export const usesMultipleDevices = carriedFold<TranscriptItem, CarriedFacts<string, number>, boolean>({
-  make: () => new CarriedFacts(),
-  rewind: (devices, from) => devices.rewind(from),
-  read(devices, items, from) {
-    for (let index = from; index < items.length; index += 1) {
-      const item = items[index];
-      if (item?.kind !== 'user' || typeof item.device !== 'string' || !item.device) continue;
-      if (!devices.has(item.device)) devices.set(index, item.device, index);
-    }
-  },
-  result: (devices) => devices.size > 1,
-});
 
-/** Tool approvals for the session this pane renders: the pending card, the
- *  approvals this device answered itself, and whether the conversation was
- *  used from several devices (only then is a device named). */
+/** Tool approvals for the session this pane renders: the pending card and the
+ *  approvals this device answered itself. */
 type LocalDecidedApproval = RetiredApproval & { sessionId: string; resultBefore: string };
 
 /** The approval this device answered, kept once it left the dock (device ''
  *  names this PC) so the island can say what was decided. It belongs to the
  *  session it was answered in: another chat never shows it. `resultBefore` is
  *  the server's resolved approval at the time of the answer. */
-function useLocalDecidedApproval(snapshot: Snapshot, decidedSessionId: string) {
+function useLocalDecidedApproval(snapshot: ConversationView, decidedSessionId: string) {
   const [localDecided, setLocalDecided] = useState<LocalDecidedApproval | null>(null);
   const resolved = snapshot.toolApprovalResult;
   const resolvedId = String(resolved?.id ?? '');
@@ -92,7 +68,7 @@ function useLocalDecidedApproval(snapshot: Snapshot, decidedSessionId: string) {
 }
 
 export function useConversationApprovals(
-  snapshot: Snapshot,
+  snapshot: ConversationView,
   routeSessionIdRef: RefObject<string>,
   /** `docked`: this view renders the composer dock (a read-only view does
    *  not, so it claims no browser approval and those only mark the session). */
@@ -132,7 +108,6 @@ export function useConversationApprovals(
     }
   }, [refusedElsewhere, decidedSessionId, pendingApprovalId]);
   const answeredElsewhere = refusedElsewhere?.sessionId === decidedSessionId ? refusedElsewhere : null;
-  const multiDevice = useMemo(() => usesMultipleDevices(snapshot.items ?? NO_ITEMS), [snapshot.items]);
   const viewerDevice = useViewerDevice();
   // Agent mode (agent-chat-mode.ts) narrows both cards to the bubble column together.
   const agentMode = useAgentChatSession(decidedSessionId);
@@ -323,7 +298,6 @@ export function useConversationApprovals(
     wrapSubmit,
     retiredApproval,
     answeredElsewhere,
-    multiDevice,
     viewerDevice,
   };
 }

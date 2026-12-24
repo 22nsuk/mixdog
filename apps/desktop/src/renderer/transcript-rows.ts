@@ -1,8 +1,8 @@
 import type { TranscriptItem } from './desktop-types';
-import { CarriedFacts, keptFrom, noteCarried } from './list-carry';
+import { CarriedFacts, carriedState, keptFrom, noteCarried } from './list-carry';
 import type { TurnChangesRef } from './turn-changes-model';
 import { completionTone, isTakenOverTurnEnd } from './transcript-primitives';
-import { isVisibleTranscriptItem } from './transcript-row';
+import { isVisibleTranscriptItem, showsResponseFooter } from './transcript-row';
 import { workerOpenOf } from './visualize-card-model';
 import { replyEndedAt, type TurnLoop, turnLoopEndOf } from './turn-loop';
 import { streamingTextPaints } from './use-transcript-text-reveal';
@@ -65,6 +65,15 @@ export type TranscriptRowModel =
       turnKey: string;
       /** false: nothing runs, the row only keeps the band's room (use-conversation-rows.ts `useNextTurnRoom`). */
       active: boolean;
+    }
+  | {
+      /** The working band's room once no turn runs, at the transcript's live end alone: what the status line of the last
+       *  reply (`under`) does not fill of it, or, for a while, all of it under the reports that came after that reply. The
+       *  next turn's band takes it, and no reply's height tells whether a row follows it. */
+      _tag: 'BandRest';
+      key: string;
+      turnKey: string;
+      under: string;
     }
   | {
       _tag: 'Error';
@@ -920,9 +929,12 @@ export function appendLiveTranscriptRows({
   afterLiveTurnKeys,
   thinking = false,
   room = false,
+  rest = false,
+  restUnderReports = false,
   opening = false,
   closing = false,
   turnRunning = false,
+  bandTaken,
   prior,
 }: {
   /** What runs has settled no row yet after a turn's end: its band and its arriving reply open a turn of their own
@@ -946,13 +958,20 @@ export function appendLiveTranscriptRows({
   /** The turn key each of `callsAfterLive` settles under, by index. */
   afterLiveTurnKeys?: readonly string[];
   thinking?: boolean;
-  /** Nothing runs, and the band's row keeps its room for the turn about to start. */
+  /** Nothing runs, and the band's row keeps its room for what is on its way (`useNextTurnRoom`). */
   room?: boolean;
+  /** The rows reach the live end of a coding transcript: what a reply's status line leaves of the band's room stays under
+   *  it. */
+  rest?: boolean;
+  /** The band's room stays under the reports that came after the reply too (`useNextTurnRoom`). */
+  restUnderReports?: boolean;
   /** The session reports a running turn: the tool group it ends in stays open. */
   turnRunning?: boolean;
+  /** Whether the row the band would stand under has its place already: a band that shows nothing is no row. */
+  bandTaken?: (above: TranscriptRowModel | undefined, turnKey: string) => boolean;
 }): TranscriptRowModel[] {
   const builder: TranscriptRowBuilder = {
-    rows: [...settled.rows],
+    rows: settled.rows.slice(),
     currentTurnKey: settled.currentTurnKey,
     previousRowWasUser: settled.previousRowWasUser,
     toolGroupKeys: new Set(),
@@ -963,6 +982,9 @@ export function appendLiveTranscriptRows({
   const itemCount = settled.itemCount;
   const waits = closing && endsTurnAlone(builder.rows.at(-1)) ? builder.rows.length - 1 : -1;
   if (waits >= 0) builder.rows.pop();
+  const settledCount = builder.rows.length;
+  // Read of every frame's settled rows, so the next is carried on from it, whether or not a band is shown now.
+  const settledRuns = settledRunsOf(settled.rows);
   pendingItems.forEach((item, index) => {
     pushBuilderItem(builder, sessionKey, item, itemCount + index, `pending:${String(item.id ?? index)}`);
   });
@@ -1006,15 +1028,20 @@ export function appendLiveTranscriptRows({
   const optimisticSubmission = pendingItems.some(
     (item) => item?.kind === 'user' && item.pending === true && !settled.hasSettledItem(item.id)
   );
-  if (thinking || optimisticSubmission || room) {
+  const bandTurnKey = steerItems.length ? builder.currentTurnKey : activeTurnKey;
+  if ((thinking || optimisticSubmission || room) && !bandTaken?.(builder.rows.at(-1), bandTurnKey)) {
     pushThinkingRow(
       builder,
       sessionKey,
-      steerItems.length ? builder.currentTurnKey : activeTurnKey,
+      bandTurnKey,
       thinking || optimisticSubmission,
       prior?.at(-1),
-      steerItems.length && opening ? builder.currentTurnKey : runTurnKey(builder.rows, activeTurnKey)
+      steerItems.length && opening
+        ? builder.currentTurnKey
+        : runTurnKey(builder.rows, settledRuns, settledCount, activeTurnKey)
     );
+  } else if (rest) {
+    pushBandRest(builder.rows, restUnderReports, prior?.at(-1));
   }
   settledUnder.set(builder.rows, { rows: settled.rows, opened, waits });
   const under = prior ? settledUnder.get(prior) : undefined;
@@ -1065,18 +1092,46 @@ function pushLiveAssistantRow(
   builder.previousRowWasUser = false;
 }
 
-/** The turn the run began under: a message it took mid-run opens a turn of its own, the run goes on under the first. */
-function runTurnKey(rows: readonly TranscriptRowModel[], turnKey: string): string {
+/** Of the settled rows: where each run of rows of one turn begins, and, per turn, the turn the run it is of began under,
+ *  as its newest message says. */
+const settledRunsOf = carriedState<TranscriptRowModel, { starts: number[]; began: CarriedFacts<string, string> }>({
+  make: () => ({ starts: [], began: new CarriedFacts() }),
+  rewind(state, from) {
+    while ((state.starts.at(-1) ?? -1) >= from) state.starts.pop();
+    state.began.rewind(from);
+  },
+  read(state, rows, from) {
+    for (let at = from; at < rows.length; at += 1) {
+      const row = rows[at] as TranscriptRowModel;
+      if (at === 0 || rows[at - 1]?.turnKey !== row.turnKey) state.starts.push(at);
+      if (at === 0 || row._tag !== 'UserMessage') continue;
+      const before = row.item.steered ? rows[(state.starts.at(-1) as number) - 1] : undefined;
+      state.began.set(at, row.turnKey, before ? (state.began.get(before.turnKey) ?? before.turnKey) : row.turnKey);
+    }
+  },
+});
+
+/** The turn the run began under: a message it took mid-run opens a turn of its own, the run goes on under the first.
+ *  `settled`: the runs of the settled rows, the first `count` of which `rows` begins with. */
+function runTurnKey(
+  rows: readonly TranscriptRowModel[],
+  { starts, began }: ReturnType<typeof settledRunsOf>,
+  count: number,
+  turnKey: string
+): string {
   let key = turnKey;
-  for (let index = rows.length - 1; index > 0; index -= 1) {
-    const row = rows[index];
+  for (let index = rows.length - 1; index >= count && index > 0; index -= 1) {
+    const row = rows[index] as TranscriptRowModel;
     if (row.turnKey !== key || row._tag !== 'UserMessage') continue;
-    if (!row.item.steered) break;
-    const before = rows.findLast((other, at) => at < index && other.turnKey !== key);
-    if (!before) break;
+    if (!row.item.steered) return key;
+    let at = index - 1;
+    while (at >= count && rows[at]?.turnKey === key) at -= 1;
+    if (at < count && rows[at]?.turnKey === key) at = (starts.findLast((start) => start <= at) as number) - 1;
+    const before = rows[at];
+    if (!before) return key;
     key = before.turnKey;
   }
-  return key;
+  return began.get(key) ?? key;
 }
 
 /** The session's own band, where `last`, the row that ends a list, is one. */
@@ -1104,6 +1159,30 @@ function pushThinkingRow(
       : { _tag: 'Thinking', key, turnKey, active }
   );
   builder.previousRowWasUser = false;
+}
+
+const bandRestKey = (above: string): string => `${above}:band-rest`;
+
+/** Whether `last`, the row that ended a list of the session's, is the band's room kept under reports. */
+export function restsUnderReports(sessionKey: string, last: TranscriptRowModel | undefined): boolean {
+  return last?._tag === 'BandRest' && last.key.startsWith(`${sessionKey}:`) && last.key !== bandRestKey(last.under);
+}
+
+/** `held`: the row that ended the list made before. The rest is keyed by the row above it: one that comes between takes its
+ *  room, and it opens again under that one. */
+function pushBandRest(rows: TranscriptRowModel[], underReports: boolean, held?: TranscriptRowModel): void {
+  const reply = rows[endBeforeTrailingReports(rows) - 1];
+  const above = rows.at(-1);
+  if (!above || reply?._tag !== 'AssistantPart' || !showsResponseFooter(reply.item, reply.completion)) return;
+  if (above !== reply && !underReports) return;
+  const { turnKey } = above;
+  const key = bandRestKey(above.key);
+  const under = reply.key;
+  rows.push(
+    held?._tag === 'BandRest' && held.key === key && held.turnKey === turnKey && held.under === under
+      ? held
+      : { _tag: 'BandRest', key, turnKey, under }
+  );
 }
 
 /** Shows the tool group a running turn ends in as open; the row it replaced, or -1. */

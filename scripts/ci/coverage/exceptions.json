@@ -3203,6 +3203,23 @@
     {
       "id": [
         "node",
+        "apps/desktop/src/main/browser/profile-import-own-cookies.test.mjs",
+        "an import tells where the cookies it stored are sent, an automatic one of none unchanged or left to a sign-in made here"
+      ],
+      "platform": "linux",
+      "kind": "skip",
+      "reasonCode": "uncoded",
+      "reasonText": "",
+      "owner": "release-engineering",
+      "reason": "Windows-only behaviour (skips on Linux and macOS)",
+      "replacement": {
+        "kind": "runs",
+        "in": ["windows/desktop-computer/2of2#windows-only"]
+      }
+    },
+    {
+      "id": [
+        "node",
         "apps/desktop/src/main/browser/profile-import-saved-key.slow.test.mjs",
         "a source says what may raise the prompt: all that Chrome locks, but the cookies a saved key opens"
       ],
@@ -10588,24 +10605,6 @@
             "containment::an_uncontained_job_proves_nothing_a_breakaway_child_escapes_its_cancel"
           ]
         ]
-      }
-    },
-    {
-      "id": [
-        "rust",
-        "native/mixdog-spawn/Cargo.toml",
-        "test",
-        "atomic_job",
-        "a_packaged_program_starts_beside_another_of_its_package_in_a_job_of_its_own"
-      ],
-      "platform": "windows",
-      "kind": "ignored",
-      "reasonCode": "nextest-ignored",
-      "owner": "release-engineering",
-      "reason": "needs App Installer's app execution alias WindowsPackageManagerMCPServer.exe, which the windows-2022 runner does not have",
-      "replacement": {
-        "kind": "none",
-        "reason": "manual before release: a Windows 11 desktop with App Installer (--run-ignored only)"
       }
     },
     {

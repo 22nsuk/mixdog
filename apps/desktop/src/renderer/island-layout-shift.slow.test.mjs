@@ -6,7 +6,8 @@ import test, { after } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { build } from './test-support/cached-build.mjs';
 import puppeteer from 'puppeteer-core';
-import { VIRTUAL_CLOCK, VIRTUAL_CLOCK_ARGS } from './test-support/virtual-clock.mjs';
+import { leftOutLibraries } from './test-support/left-out-libraries.mjs';
+import { installVirtualClock, VIRTUAL_CLOCK_ARGS } from './test-support/virtual-clock.mjs';
 
 const resolveDir = fileURLToPath(new URL('.', import.meta.url));
 
@@ -260,7 +261,7 @@ const PANELS_PAGE = `
   // Another checkout's status as git reads it.
   window.__folderStatus = (folder, patch) => { statuses[folder] = { ...statusOf(folder), ...patch }; };
   // Every frame as it is about to be painted (read in its animation frame), from before act() until settled() has
-  // held for 40 frames.
+  // held for 40 frames; one that never does is an error.
   window.__watch = async (act, settled) => {
     for (let i = 0; i < 10; i += 1) await frame();
     const read = () => ({
@@ -285,6 +286,7 @@ const PANELS_PAGE = `
     const start = performance.now();
     while (rest < 40 && performance.now() - start < 15_000) await frame();
     stop = true;
+    if (rest < 40) throw new Error('the island never settled: ' + JSON.stringify(frames.at(-1)));
     return frames;
   };
 `;
@@ -295,6 +297,13 @@ function moved(a, b, keys = Object.keys(a)) {
     .filter((key) => a[key] && b[key])
     .filter((key) => a[key].some((value, index) => Math.abs(value - b[key][index]) > 0.5))
     .map((key) => `${key} ${a[key].map(Math.round)} -> ${b[key].map(Math.round)}`);
+}
+
+/** The pill's width through the frames, to half a pixel, each run of equal ones once. */
+function widthRuns(frames) {
+  return frames
+    .map((frame) => Math.round(frame.island.width * 2) / 2)
+    .filter((width, index, all) => index === 0 || width !== all[index - 1]);
 }
 
 let shared = null;
@@ -308,6 +317,7 @@ function sharedBrowser() {
           builder.onLoad({ filter: /.*/, namespace: 'worker-stub' }, () => ({ contents: 'export default class {};' }));
         },
       },
+      leftOutLibraries,
     ];
     const loader = { '.woff': 'dataurl', '.woff2': 'dataurl', '.ttf': 'dataurl', '.svg': 'dataurl', '.png': 'dataurl' };
     const bundle = (contents, kind) =>
@@ -366,7 +376,7 @@ async function islandPage(t, surface, script = 'js') {
       #dock { flex: none; width: 100%; max-width: 760px; margin: 0 auto; padding: 0 12px 12px; }
     </style></head><body><section class="conversation" id="pane"><div class="fill"></div><div class="composer-region" id="dock"></div></section></body></html>`
   );
-  await page.evaluate(VIRTUAL_CLOCK);
+  await installVirtualClock(page);
   await page.addScriptTag({ content: js });
   return page;
 }
@@ -412,9 +422,7 @@ for (const surface of SURFACES) {
     assert.ok(!frames.at(-1).files, 'the changed files have left');
     const gone = frames.filter((frame) => !frame.git).length;
     assert.equal(gone, 0, `the Git segment left for ${gone} of ${frames.length} frames`);
-    const widths = frames
-      .map((frame) => Math.round(frame.island.width * 2) / 2)
-      .filter((w, i, all) => i === 0 || w !== all[i - 1]);
+    const widths = widthRuns(frames);
     assert.ok(widths.length <= 2, `the pill moved more than once: ${widths.join(' -> ')}`);
     const pushed = await page.evaluate(() =>
       window.__watch(
@@ -501,6 +509,51 @@ for (const surface of SURFACES) {
       [],
       'the rows after it and the composer stay'
     );
+  });
+
+  test(`agents panel (${surface.name}): the times in sight tick, those scrolled out wait, and are right once scrolled to`, async (t) => {
+    const page = await islandPage(t, surface);
+    await page.evaluate(() => window.__pool(Array.from({ length: 40 }, (_, index) => window.__agent(`w${index}`))));
+    await page.click('.composer-island-seg-agents');
+    const [opened, ticked, scrolled] = await page.evaluate(async () => {
+      const pass = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+      const frame = () => new Promise((resolve) => requestAnimationFrame(resolve));
+      const list = document.querySelector('.composer-island-agents');
+      // Each row's time in seconds, whether it stands in the list's box, and the seconds since the first reading.
+      const start = Date.now();
+      const read = () => {
+        const box = list.getBoundingClientRect();
+        const times = [...list.querySelectorAll('.agent-pool-row time')].map((time) => {
+          const { top, bottom } = time.getBoundingClientRect();
+          const [minutes, seconds] = time.textContent.split(':').map(Number);
+          return { seen: bottom > box.top && top < box.bottom, seconds: minutes * 60 + seconds };
+        });
+        return { times, passed: (Date.now() - start) / 1000 };
+      };
+      const readings = [read()];
+      await pass(5_000);
+      readings.push(read());
+      list.scrollTop = list.scrollHeight;
+      await frame();
+      await frame();
+      await frame();
+      readings.push(read());
+      return readings;
+    });
+    const present = (at, index) => {
+      const late = opened.times[index].seconds + at.passed - at.times[index].seconds;
+      return Math.abs(late) <= 1.5;
+    };
+    const seen = ticked.times.filter((time) => time.seen).length;
+    assert.ok(seen > 3 && seen < 40, `${seen} of 40 rows in sight`);
+    for (const [index, time] of ticked.times.entries()) {
+      if (time.seen) assert.ok(present(ticked, index), `row ${index}, in sight, ticks`);
+      else assert.equal(time.seconds, opened.times[index].seconds, `row ${index}, out of sight, waits`);
+    }
+    assert.ok(scrolled.times[39].seen && !ticked.times[39].seen, 'the last row came into sight');
+    for (const [index, time] of scrolled.times.entries()) {
+      if (time.seen) assert.ok(present(scrolled, index), `row ${index}, scrolled to, is right`);
+    }
   });
 
   test(`agents panel (${surface.name}): folding or unfolding a kind moves only the body's room: the foot and head ride the island's edges, the foot and the later kinds' rows never move`, async (t) => {
@@ -605,6 +658,8 @@ test('Git segment: a switch to a clean folder never shows the Git segment of the
   assert.ok(frames[0].git, 'the Git segment is shown in the folder with changes');
   const kept = frames.slice(1).filter((frame) => frame.git).length;
   assert.equal(kept, 0, `the clean folder showed a Git segment for ${kept} frames`);
+  const widths = widthRuns(frames);
+  assert.ok(widths.length === 2 && widths[1] < widths[0], `the pill did not close up once: ${widths.join(' -> ')}`);
 });
 
 test('Git segment: a switch to a folder with only commits to push keeps its room until its Git segment shows', async (t) => {
@@ -612,19 +667,20 @@ test('Git segment: a switch to a folder with only commits to push keeps its room
   await page.waitForSelector('.composer-island-pill > .composer-island-git');
   const ahead = '/repo/wt-ahead';
   await page.evaluate((folder) => window.__folderStatus(folder, { ahead: 1 }), ahead);
-  // There and back once, so the folder's changes (none) and its status are known when the switch is made again.
+  // There and back once, so the folder's changes (none) and its status are known when the switch is made again. The
+  // changed files' segment is the project's, not the checkout's: it stays through every switch.
   await page.evaluate(
     (folder) =>
       window.__watch(
         () => window.__checkout(folder),
-        (at) => at.git && !at.files
+        (at) => at.git
       ),
     ahead
   );
   await page.evaluate(() =>
     window.__watch(
       () => window.__checkout('/repo/wt'),
-      (at) => at.git && at.files
+      (at) => at.git
     )
   );
   const frames = await page.evaluate(
@@ -634,13 +690,15 @@ test('Git segment: a switch to a folder with only commits to push keeps its room
           window.__statusLatency(120);
           window.__checkout(folder);
         },
-        (at) => at.git && !at.files
+        (at) => at.git
       ),
     ahead
   );
   assert.ok(frames.at(-1).git, 'the folder with a commit to push shows the Git segment');
   const lost = frames.filter((frame) => !frame.gitRoom).length;
   assert.equal(lost, 0, `the Git segment and its room left for ${lost} of ${frames.length} frames`);
+  const widths = widthRuns(frames);
+  assert.equal(widths.length, 1, `the pill's width moved: ${widths.join(' -> ')}`);
 });
 
 test('Git segment: a commit while the Git tab is open keeps the segment and its tab in every frame', async (t) => {

@@ -48,6 +48,8 @@ const row = (attrs = '') =>
   `<div class="transcript-virtual-row" ${attrs}><div class="transcript-virtual-row-content" data-tag="Thinking">${band}${DOTS}</div></div>`;
 const dock = (active) =>
   `<aside class="utility-dock"><div class="utility-dock-pane stable-surface-layer" data-surface-active="${active}"><div class="agent-session-heading"><h2>${heading}</h2></div>${DOTS}</div></aside>`;
+const studio = (active) =>
+  `<div class="studio-root stable-surface-preserved" data-surface-active="${active}">${spinner}<div class="studio-tile studio-tile--pending" style="position:relative;width:200px;height:160px"><div class="studio-tile-open" style="position:relative;width:200px;height:160px"></div><div class="studio-pending-foot"><div class="studio-pending-bar studio-pending-bar--idle"><span></span></div></div></div></div>`;
 
 // Each context: its markup and whether its loops must run.
 const CONTEXTS = {
@@ -57,6 +59,8 @@ const CONTEXTS = {
   retained: { html: `<div data-retained="">${row()}</div>`, runs: false },
   'dock: open, agents view': { html: dock('true'), runs: true },
   'dock: closed or another view': { html: dock('false'), runs: false },
+  'Studio: shown': { html: studio('true'), runs: true },
+  'Studio: behind another tab': { html: studio('false'), runs: false },
 };
 const PAGE = Object.entries(CONTEXTS)
   .map(([name, context]) => `<section data-context="${name}">${context.html}</section>`)
@@ -77,6 +81,8 @@ function loopStates() {
     '.mx-bot-sent-dot',
     '.session-rail .sidebar-resource-icon::before',
     '.spin',
+    '.studio-tile--pending .studio-tile-open::after',
+    '.studio-pending-bar--idle > span',
   ];
   const result = {};
   for (const section of document.querySelectorAll('[data-context]')) {
@@ -173,6 +179,51 @@ test('every decorative loop holds still wherever it cannot be seen, desktop and 
     }
   }
   assert.deepEqual(failures, []);
+});
+
+test('running loops take no main-thread frame, though a React root listens for every event', async (t) => {
+  const page = await launch(t);
+  await addMotionSync(page);
+  const react = await build({
+    stdin: {
+      contents: "export { createRoot } from 'react-dom/client'; export { createElement } from 'react';",
+      resolveDir: import.meta.dirname,
+    },
+    bundle: true,
+    format: 'iife',
+    globalName: 'react',
+    define: { 'process.env.NODE_ENV': '"production"' },
+    write: false,
+  });
+  await page.addScriptTag({ content: react.outputFiles[0].text });
+  const loops = await page.evaluate(async () => {
+    window.motionSync.installDecorativeMotionSync();
+    const host = document.createElement('div');
+    document.body.append(host);
+    window.react.createRoot(host).render(window.react.createElement('i', { id: 'mounted' }));
+    while (!document.getElementById('mounted')) await new Promise(requestAnimationFrame);
+    const running = document.getAnimations().filter((animation) => animation.playState === 'running');
+    await Promise.all(running.map((animation) => animation.ready));
+    // The count starts on a still page: a loop's start delay ends once, with frames of its own, and so does the mount.
+    const started = Math.max(...running.map(({ startTime, effect }) => startTime + effect.getComputedTiming().delay));
+    while (document.timeline.currentTime <= started) await new Promise(requestAnimationFrame);
+    for (let left = 5; left > 0; left -= 1) await new Promise(requestAnimationFrame);
+    return running.map((animation) => animation.effect.getComputedTiming().duration);
+  });
+  assert.ok(loops.length > 10, `${loops.length} loops run`);
+  const cdp = await page.createCDPSession();
+  await cdp.send('Performance.enable');
+  const recalcs = async () =>
+    (await cdp.send('Performance.getMetrics')).metrics.find(({ name }) => name === 'RecalcStyleCount').value;
+  // Every loop passes the end of an iteration meanwhile.
+  const whileLooping = async () => {
+    const before = await recalcs();
+    await sleep(Math.max(...loops) + 200);
+    return (await recalcs()) - before;
+  };
+  // A loop's own frame comes back with every iteration; one the page still owed at the start of the count comes once.
+  const taken = (await whileLooping()) && (await whileLooping());
+  assert.equal(taken, 0, 'style recalculations while only loops ran');
 });
 
 test('the typing dots animate normally and run no animation under reduced motion', async (t) => {
@@ -687,7 +738,9 @@ test('a mark is on the shared clock from its first painted frame, however it cam
             const count = name.includes('dots') && !name.startsWith('phone') ? 3 : 1;
             const off = loops.filter(
               (loop) =>
-                loop.playState !== 'running' || loop.startTime !== 0 || loop.effect.getComputedTiming().progress === null
+                loop.playState !== 'running' ||
+                loop.startTime !== 0 ||
+                loop.effect.getComputedTiming().progress === null
             );
             if (loops.length !== count || off.length)
               late.push(`${name}, frame ${shown}: ${off.length} of ${loops.length} off the clock`);
@@ -727,7 +780,8 @@ test('an icon that starts turning from rest starts at its resting pose, and noth
     const frame = () => new Promise((resolve) => requestAnimationFrame(() => setTimeout(resolve)));
     const pause = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
     // Read in a frame: between two the browser only estimates its timeline, and the next frame can be stamped before that.
-    const frameTime = () => new Promise((resolve) => requestAnimationFrame(() => resolve(document.timeline.currentTime)));
+    const frameTime = () =>
+      new Promise((resolve) => requestAnimationFrame(() => resolve(document.timeline.currentTime)));
     // The browser stamps a loop's start with the time of its own drawing frame, up to one frame before the one the page
     // reads. The jump looked for, to the shared clock's pose, is the hundreds of milliseconds the page has run.
     const FRAME_MS = 1000 / 60;
@@ -1130,7 +1184,7 @@ test("phone: one write per step, on the running mark's beat, nothing while held"
   }
   // The mark's loops sit on the same grid: locked to the timeline origin,
   // one step per 1/24 s, on the clock the steps above count from.
-  const mark = await page.evaluate(() => {
+  const mark = await page.evaluate(async () => {
     const strip = document.querySelector('[data-context="visible"] .live-activity-arc-strip');
     const [animation] = strip.getAnimations();
     return {
@@ -1138,13 +1192,15 @@ test("phone: one write per step, on the running mark's beat, nothing while held"
       frame:
         animation.effect.getTiming().duration /
         Number(/steps\((\d+)/.exec(animation.effect.getKeyframes()[0].easing)[1]),
-      // The page's real clock (`performance.now` is the test's here).
-      clock: Math.abs(document.timeline.currentTime - window.__clock.real()),
+      // A frame callback's time is on the page's real clock (`performance.now` is the test's here).
+      clock: await new Promise((resolve) =>
+        requestAnimationFrame((time) => resolve(Math.abs(document.timeline.currentTime - time)))
+      ),
     };
   });
   assert.equal(mark.startTime, 0);
   assert.ok(Math.abs(mark.frame - FRAME) < 1e-9);
-  assert.ok(mark.clock < 100, `the timeline and the writes share an origin (${mark.clock}ms apart)`);
+  assert.ok(mark.clock < 1, `the timeline and the writes share an origin (${mark.clock}ms apart)`);
 });
 
 test('phone: every pause rule stops the writes and the resume lands on the beat', async (t) => {
@@ -1178,9 +1234,7 @@ test('phone: every pause rule stops the writes and the resume lands on the beat'
   };
   // A frame has run whole, including the lock pass the change just made asked for.
   const frame = () =>
-    page.evaluate(
-      () => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(() => resolve())))
-    );
+    page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(() => resolve()))));
   // Every wake comes late by 1-25ms (a slow machine's timers), never on time.
   const LATE = [1, 7, 15, 3, 25, 11];
   const visibleRow = '[data-context="visible"] .transcript-virtual-row';
@@ -1267,7 +1321,10 @@ test('phone: every pause rule stops the writes and the resume lands on the beat'
 
 test('phone: one step timer while a glint runs; the last glint unmounting leaves none', async (t) => {
   const { page, drain } = await drivenPage(t, { phone: true });
-  await sleep(300);
+  // A frame has run whole, including the lock pass the last change asked for.
+  const frame = () =>
+    page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(() => resolve()))));
+  await frame();
   // Held glints (offscreen, parked, ...) and the mark own no timer: count
   // the page's pending timeouts, which only the step timer uses. (The two
   // running glints are 'visible' and the open dock's.)
@@ -1293,11 +1350,11 @@ test('phone: one step timer while a glint runs; the last glint unmounting leaves
     // Pause and resume to re-arm the timer under the counting wrappers.
     document.documentElement.dataset.mixdogMotion = 'paused';
   });
-  await sleep(100);
+  await frame();
   await page.evaluate(() => {
     document.documentElement.dataset.mixdogMotion = 'running';
   });
-  await sleep(100);
+  await frame();
   const unmount = (context) =>
     page.evaluate((context) => {
       const glint = document.querySelector(`[data-context="${context}"] [data-slot="text-shimmer-glint"]`);

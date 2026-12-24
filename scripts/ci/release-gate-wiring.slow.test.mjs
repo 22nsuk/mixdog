@@ -3808,6 +3808,12 @@ test('kept build folders survive lockfile changes, libvpx builds in parallel, ma
   const graphRelease = parse(read('.github/workflows/graph-release.yml'));
   assert.doesNotMatch(JSON.stringify(graphRelease.jobs), /sccache/i);
   const graphBuildSteps = stepsOf(graphRelease.jobs.build);
+  // Cargo reads the root ignore rules to list the package's files, from the index when the file is not checked out, and a
+  // sparse checkout's clone holds no blob it did not check out.
+  for (const job of ['build', 'rebuild']) {
+    const inputs = stepsOf(graphRelease.jobs[job])[0].with['sparse-checkout'].split('\n');
+    assert.ok(inputs.includes('/.gitignore'), `graph-release.yml ${job} checks out the root .gitignore`);
+  }
   const graphDepsRestore = graphBuildSteps.find((s) => s.id === 'deps-cache');
   const graphDepsSave = graphBuildSteps.find((s) => s.uses?.startsWith('actions/cache/save@'));
   assert.match(graphDepsRestore.with.path, /native\/mixdog-graph\/target/);
@@ -3815,7 +3821,10 @@ test('kept build folders survive lockfile changes, libvpx builds in parallel, ma
     graphDepsRestore.with.key,
     /^graph-deps-v1-\$\{\{ matrix\.pkey \}\}-\$\{\{ env\.RUST_VERSION \}\}-\$\{\{ steps\.cargo-lock\.outputs\.key \}\}$/
   );
-  assert.equal(graphDepsSave.if, "steps.deps-cache.outputs.cache-hit != 'true'");
+  assert.equal(
+    graphDepsSave.if,
+    "runner.environment == 'github-hosted' && steps.deps-cache.outputs.cache-hit != 'true'"
+  );
   const graphPrimaryBuild = graphBuildSteps.find((s) => s.name === 'Build primary reproducible binary');
   assert.match(
     graphPrimaryBuild.run,
