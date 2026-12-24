@@ -13,7 +13,11 @@ import { measureRecovery, recoverySample } from './recovery.mjs';
 const astra = 'gpt-6.3-astra';
 const user = { role: 'user' };
 const call = (id, action) => ({ id, name: 'browser', arguments: { action, input: 'private' } });
-const batch = (...toolCalls) => ({ role: 'assistant', meta: { transcript: { provider: 'private', modelId: astra } }, toolCalls });
+const batch = (...toolCalls) => ({
+  role: 'assistant',
+  meta: { transcript: { provider: 'private', modelId: astra } },
+  toolCalls,
+});
 const result = (toolCallId, content) => ({ role: 'tool', toolCallId, toolKind: content ? 'error' : 'normal', content });
 const error = [batch(call('a', 'click')), result('a', 'private ref is stale or unknown; take a fresh snapshot first')];
 const snapshot = [batch(call('b', 'snapshot')), result('b')];

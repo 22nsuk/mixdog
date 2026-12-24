@@ -204,8 +204,22 @@ test('a user, intervening batch, page boundary or unmatched result prevents infe
 test('a page is the first 100 messages, or the last 100 after a count-only probe', async () => {
   for (const [length, position, expected] of [
     [106, 'first', [[0, 100]]],
-    [106, 'latest', [[0, 0], [6, 100]]],
-    [2, 'latest', [[0, 0], [0, 100]]],
+    [
+      106,
+      'latest',
+      [
+        [0, 0],
+        [6, 100],
+      ],
+    ],
+    [
+      2,
+      'latest',
+      [
+        [0, 0],
+        [0, 100],
+      ],
+    ],
     [0, 'latest', [[0, 0]]],
   ]) {
     const history = Array.from({ length }, (_, n) => ({ role: 'user', n }));

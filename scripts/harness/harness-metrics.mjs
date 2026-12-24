@@ -87,7 +87,8 @@ try {
         if (Number.isFinite(usage?.[key])) add(sessionTokens, key, usage[key]);
       }
     } catch {
-      if (values.strict) throw Error(collectingTokens ? 'Context token collection failed' : 'Model message sampling failed');
+      if (values.strict)
+        throw Error(collectingTokens ? 'Context token collection failed' : 'Model message sampling failed');
       metrics.unavailable++;
       if (collectingTokens) tokenUnavailable++;
       continue;
