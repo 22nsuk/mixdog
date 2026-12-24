@@ -72,6 +72,7 @@ pub struct TodoGuards {
     view: Arc<dyn TodoView>,
     /// Hidden roles define their own output contract.
     hidden_agent: bool,
+    todo_available: bool,
     check: Mutex<Check>,
 }
 
@@ -81,7 +82,12 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 
 impl TodoGuards {
     pub fn new(view: Arc<dyn TodoView>, hidden_agent: bool) -> Self {
-        Self { view, hidden_agent, check: Mutex::new(Check::default()) }
+        Self { view, hidden_agent, todo_available: true, check: Mutex::new(Check::default()) }
+    }
+
+    pub fn todo_available(mut self, available: bool) -> Self {
+        self.todo_available = available;
+        self
     }
 
     /// The cycle state the session record carries (`session.todoCheck`), when it has any.
@@ -156,14 +162,10 @@ impl TurnGuards for TodoGuards {
             return None;
         }
         check.audit_asked = true;
-        Some(
-            [
-                "<system-reminder>",
-                "Every todo item is closed but the Goal is still active. Audit each user condition of the Goal objective against current evidence: when all are proven met, call goal with action complete; otherwise set the remaining work in todo and continue.",
-                "</system-reminder>",
-            ]
-            .join("\n"),
-        )
+        let remaining = if self.todo_available { "set the remaining work in todo and continue" } else { "continue the remaining work" };
+        Some(format!(
+            "<system-reminder>\nEvery todo item is closed but the Goal is still active. Audit each user condition of the Goal objective against current evidence: when all are proven met, call goal with action complete; otherwise {remaining}.\n</system-reminder>"
+        ))
     }
 }
 
@@ -230,6 +232,14 @@ mod tests {
         assert!(next.completion_reminder(false).await.is_none(), "a continuation of the same cycle");
         next.start_turn(true).await;
         assert!(next.completion_reminder(false).await.is_some(), "a user prompt opens a new cycle");
+    }
+
+    #[tokio::test]
+    async fn the_goal_audit_without_the_todo_tool_does_not_ask_for_it() {
+        let audit = guards(AUDITED).todo_available(false).completion_reminder(false).await.expect("the audit");
+        assert!(audit.contains("Audit each user condition") && audit.contains("otherwise continue the remaining work."), "{audit}");
+        assert!(!audit.contains("in todo"), "{audit}");
+        assert!(guards(AUDITED).completion_reminder(false).await.unwrap().contains("otherwise set the remaining work in todo and continue."));
     }
 
     #[tokio::test]
