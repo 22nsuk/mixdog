@@ -283,7 +283,7 @@ jobs:
           # the parity data and the programs the npm package check starts (mixdogd-linux builds them), and the build's own inputs;
           # every standalone tool under native/ is theirs.
           RUNTIME_CORE='native/core/(Cargo\.(toml|lock)$|\.cargo/|\.config/|build-support/|fixtures/|vendor/|crates/(mixdog-app-protocol|mixdog-app-server-client|mixdog-askpass|mixdog-cli|mixdog-entry|mixdog-office-design|mixdog-testkit/parity)/|crates/mixdog-migrate/src/desktop_profile/supplement\.rs$)'
-          RUNTIME_RE="^(\.github/workflows/|native/[^c/][^/]*/|native/[^/]*$|${RUNTIME_CORE}|scripts/|src/|packages/|apps/mixdogd-npm/|bin/|benchmarks/harness/|benchmarks/terminal-bench-2\.1/analysis/|benchmarks/terminal-bench-2\.1/harness/score-grep-terminal\.|apps/mobile/fixtures/|${MANIFESTS})"
+          RUNTIME_RE="^(\.github/workflows/|native/[^c/][^/]*/|native/[^/]*$|${RUNTIME_CORE}|scripts/|src/|packages/|apps/mixdogd-npm/|bin/|benchmarks/terminal-bench-2\.1/analysis/|benchmarks/terminal-bench-2\.1/harness/score-grep-terminal\.|apps/mobile/fixtures/|${MANIFESTS})"
           # For the check that these two cover every core path the lanes' tests read (scripts/ci/lane-core-reads.mjs).
           printf 'desktop_re=%s\nruntime_re=%s\n' "$DESKTOP_RE" "$RUNTIME_RE" >> "$GITHUB_OUTPUT"
           # Native patch changes are tested from the checkout, not the published binary.

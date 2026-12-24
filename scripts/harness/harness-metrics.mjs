@@ -13,7 +13,7 @@ import {
   toolBucket,
 } from './usage-quality.ts';
 import { measureRecovery, recoverySample } from './recovery.mjs';
-import { attachCore } from '../../scripts/rust-core/lib/core-session.mjs';
+import { attachCore } from '../rust-core/lib/core-session.mjs';
 
 const { values } = parseArgs({
   options: {
@@ -87,7 +87,8 @@ try {
         if (Number.isFinite(usage?.[key])) add(sessionTokens, key, usage[key]);
       }
     } catch {
-      if (values.strict) throw Error(collectingTokens ? 'Context token collection failed' : 'Model message sampling failed');
+      if (values.strict)
+        throw Error(collectingTokens ? 'Context token collection failed' : 'Model message sampling failed');
       metrics.unavailable++;
       if (collectingTokens) tokenUnavailable++;
       continue;
