@@ -74,7 +74,6 @@ const ROOTS = [
   'scripts',
   'lib',
   'deploy',
-  'benchmarks/harness',
   'benchmarks/terminal-bench-2.1/analysis',
   'benchmarks/terminal-bench-2.1/harness',
   'apps/mixdogd-npm',

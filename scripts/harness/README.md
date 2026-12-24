@@ -5,8 +5,8 @@ Run from the repository root with Node 22.23 or newer and the existing test depe
 ## Sample tool use
 
 ```sh
-node --import tsx benchmarks/harness/harness-metrics.mjs --limit 10
-node --import tsx benchmarks/harness/harness-metrics.mjs --since 2026-12-18T12:20:00+09:00 --position latest
+node --import tsx scripts/harness/harness-metrics.mjs --limit 10
+node --import tsx scripts/harness/harness-metrics.mjs --since 2026-12-18T12:20:00+09:00 --position latest
 ```
 
 The CLI attaches to a running core. Use `--runtime <directory>` for another local runtime.
@@ -64,7 +64,7 @@ thread without printing a report.
 ## Check the sample and recovery metrics
 
 ```sh
-node --import tsx --test benchmarks/harness/*.test.mjs
+node --import tsx --test scripts/harness/*.test.mjs
 ```
 
 The metrics CLI also reports `recovery.context` for recorded notices, counting identical

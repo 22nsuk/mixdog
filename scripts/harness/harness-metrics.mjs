@@ -13,7 +13,7 @@ import {
   toolBucket,
 } from './usage-quality.ts';
 import { measureRecovery, recoverySample } from './recovery.mjs';
-import { attachCore } from '../../scripts/rust-core/lib/core-session.mjs';
+import { attachCore } from '../rust-core/lib/core-session.mjs';
 
 const { values } = parseArgs({
   options: {
