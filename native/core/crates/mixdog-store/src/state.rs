@@ -908,6 +908,8 @@ mod tests {
         state.write(|tx| tx.put_meta("seq:approval", "10")).await.unwrap();
         // This id starts the reservation that succeeds.
         assert_eq!(ids.next().await.unwrap(), 2);
+        // Read here, since the next call takes a block that is already in before it looks at an error.
+        assert!(ids.shared.blocks.lock().unwrap().failed.is_none());
         assert_eq!(ids.next().await.unwrap(), 10);
     }
 
