@@ -25,7 +25,5 @@
   "rules/shared/58-explore-scope.md": "c2e26ef546cc7f346b30fc5c3eb945c9befce34e9daf5730880ef19cd659f46d",
   "rules/shared/60-agents.md": "3a884c809a13eeae1c03b8ef257843ed9d69e86cffb456d169965ceac81080d8",
   "rules/shared/90-bot-mode.md": "046f1b59573689c3b7bbbee1ba4b5616835e3ab8cd0eb86b03c9adc4094b7053",
-  "skills/test-suite/SKILL.md": "837f566b1ffa8cef53e03c9b5093b8ad3fc1d2cc71c3189b76c7f295409eb4c3",
-  "skills/test-suite/references/write.md": "b95f956f57970679846916e6bf64cd0ed27a56a93b8c63199f6a8fce9de7a5f6",
   "workflows/default/WORKFLOW.md": "322b2a081fabe730643acb486bf133cdaac34e01986a914b98b4c96ee6da55fa"
 }
