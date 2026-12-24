@@ -31,6 +31,7 @@ const { addVisualizePin, requestVisualizePinOpen, resetVisualizeFeedback } = awa
   './visualize-feedback-store.ts'
 );
 const { IDLE_RELEASE_MS } = await import('../main/browser/tab-policy.ts');
+const { VISUALIZE_UNSEEN_MS } = await import('./visualize-live-frames.ts');
 const { readZoomBarVisible, setZoomBarVisible } = await import('./zoom-bar-pref.ts');
 const { BrowserZoomPill } = await import('./BrowserZoomPill.tsx');
 
@@ -672,6 +673,15 @@ const fromFrame = (frame, data) =>
     )
   );
 const wait = (ms) => act(async () => new Promise((resolve) => setTimeout(resolve, ms)));
+/** The pane's timeouts wait for the clock this returns. */
+function holdTimers(t) {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  t.mock.method(window, 'setTimeout', (...args) => globalThis.setTimeout(...args));
+  t.mock.method(window, 'clearTimeout', (id) => globalThis.clearTimeout(id));
+  return async (ms) => {
+    for (let at = 0; at < ms; at += 10) await act(async () => t.mock.timers.tick(10));
+  };
+}
 
 test('a reload loads into a hidden second frame and swaps in once loaded, with no remount', async () => {
   const sent = [];
@@ -803,7 +813,8 @@ test('an agent reopening a kept tab (moved last in the state) leaves every kept 
   }
 });
 
-test('a reload of the same page restores its scroll before the swap; another file just swaps', async () => {
+test('a reload of the same page restores its scroll before the swap; another file just swaps', async (t) => {
+  const pass = holdTimers(t);
   putTab({ id: 'b2', label: 'a.html', revision: 0, panes: [htmlPane] });
   const root = await mount();
   try {
@@ -820,7 +831,8 @@ test('a reload of the same page restores its scroll before the swap; another fil
       posted.map((message) => [message.type, message.x, message.y]),
       [['scroll-to', 5, 320]]
     );
-    await wait(100);
+    assert.equal(frames().length, 2, 'the restored scroll paints before the page shows');
+    await pass(100);
     assert.deepEqual(frames(), [pending]);
 
     // Another file: nothing to restore, the frame swaps at once.
@@ -834,7 +846,8 @@ test('a reload of the same page restores its scroll before the swap; another fil
   }
 });
 
-test('Elements and Comment bind to the swapped-in frame, even when its ready came before the swap', async () => {
+test('Elements and Comment bind to the swapped-in frame, even when its ready came before the swap', async (t) => {
+  const pass = holdTimers(t);
   putTab({ id: 'b3', label: 'a.html', revision: 0, panes: [htmlPane] });
   const root = await mount();
   try {
@@ -849,9 +862,9 @@ test('Elements and Comment bind to the swapped-in frame, even when its ready cam
     await act(async () => pending.dispatchEvent(new window.Event('load')));
     // The new page announces itself while it is still hidden (the scroll restore waits for it).
     await fromFrame(pending, { type: 'ready' });
-    // The swap commits when this wait ends (updates inside act flush on exit), then Elements' own delay runs.
-    await wait(150);
-    await wait(500);
+    // The swap, then Elements' own delay.
+    await pass(150);
+    await pass(500);
     assert.deepEqual(frames(), [pending]);
     assert.ok(posted.includes('scroll-to'));
     assert.ok(posted.includes('state'), `Comment's page state reaches the new page: ${posted}`);
@@ -865,7 +878,7 @@ test('Elements and Comment bind to the swapped-in frame, even when its ready cam
     await act(async () => next.dispatchEvent(new window.Event('load')));
     assert.deepEqual(frames(), [next]);
     await fromFrame(next, { type: 'ready' });
-    await wait(600);
+    await pass(600);
     assert.ok(later.includes('state') && later.includes('inspect'), `late ready: ${later}`);
   } finally {
     await act(async () => root.unmount());
@@ -1017,6 +1030,7 @@ async function keptPage(t) {
   const render = (shown) =>
     act(async () => root.render(React.createElement(VisualizePane, { sessionId: 's1', active: shown, onClose() {} })));
   t.mock.timers.enable({ apis: ['setTimeout'] });
+  t.mock.method(performance, 'now', () => 0);
   const frames = (id) => [...document.querySelectorAll(`iframe[src$="/${id}.html"]`)];
   return {
     publish,
@@ -1152,16 +1166,16 @@ test('a kept page whose file changes goes instead of loading it, and loads it wh
   );
 });
 
-test('a kept page goes after five minutes unseen; a return before that keeps it and starts them over', async (t) => {
+test('a kept page goes after a short while unseen; a return before that keeps it and starts it over', async (t) => {
   const pane = await keptPage(t);
   const [page] = pane.frames('q1');
   await pane.publish('q2');
-  await pane.tick(IDLE_RELEASE_MS - 1);
+  await pane.tick(VISUALIZE_UNSEEN_MS - 1);
   assert.deepEqual(pane.frames('q1'), [page]);
   await pane.publish('q1');
   assert.deepEqual(pane.frames('q1'), [page], 'the same page, not a reload');
   await pane.publish('q2');
-  await pane.tick(IDLE_RELEASE_MS - 1);
+  await pane.tick(VISUALIZE_UNSEEN_MS - 1);
   assert.deepEqual(pane.frames('q1'), [page]);
   await pane.tick(1);
   assert.deepEqual(pane.frames('q1'), []);
@@ -1170,16 +1184,16 @@ test('a kept page goes after five minutes unseen; a return before that keeps it 
   assert.equal(pane.frames('q1').length, 1);
 });
 
-test('the shown page goes once the pane was off screen for five minutes, and loads again with it', async (t) => {
+test('the shown page goes once the pane was off screen for a short while, and loads again with it', async (t) => {
   const pane = await keptPage(t);
   const [page] = pane.frames('q1');
   await pane.render(false);
-  await pane.tick(IDLE_RELEASE_MS - 1);
+  await pane.tick(VISUALIZE_UNSEEN_MS - 1);
   await pane.render(true);
-  await pane.tick(IDLE_RELEASE_MS);
+  await pane.tick(VISUALIZE_UNSEEN_MS);
   assert.deepEqual(pane.frames('q1'), [page], 'back in time: the same page');
   await pane.render(false);
-  await pane.tick(IDLE_RELEASE_MS);
+  await pane.tick(VISUALIZE_UNSEEN_MS);
   assert.deepEqual(pane.frames('q1'), []);
   await pane.render(true);
   assert.equal(pane.frames('q1').length, 1);
@@ -1256,7 +1270,7 @@ test('a static pane draws a new revision unseen, also once it went: the host wai
     return act(async () => applyVisualizeEvent({ sessionId: 's1', state: { sessionId: 's1', tabs, active } }));
   };
   const drawn = async (count) => {
-    for (let turn = 0; turn < 50 && reports.length < count; turn += 1) await act(async () => setImmediate(() => {}));
+    while (reports.length < count) await act(() => new Promise((resolve) => setImmediate(resolve)));
     return reports;
   };
   await show('n1', 0);
@@ -1268,6 +1282,75 @@ test('a static pane draws a new revision unseen, also once it went: the host wai
   assert.equal(document.querySelectorAll('.visualize-body').length, 1);
   await show('n2', 2);
   assert.deepEqual(await drawn(3), ['r0', 'r1', 'r2']);
+});
+
+test('a picture that moves is drawn in a frame without the app’s origin, a still one and Markdown in the window', async (t) => {
+  globalThis.getComputedStyle = window.getComputedStyle.bind(window);
+  t.after(() => delete globalThis.getComputedStyle);
+  const reports = [];
+  t.mock.method(window.mixdogDesktop, 'visualizeCommand', async (command) => {
+    if (command.action === 'render') reports.push(command.renderId);
+  });
+  const root = await mount();
+  t.after(() => act(async () => root.unmount()));
+  const show = async (renderId, kind, source) => {
+    const pane = { kind: 'inline', label: renderId, target: renderId, url: '', renderId, inline: { kind, source } };
+    await act(async () => putTab({ id: renderId, label: renderId, revision: 0, panes: [pane] }));
+    const frame = () => document.querySelector(`iframe[title="${renderId}"]`);
+    while (!frame()) await act(() => new Promise((resolve) => setImmediate(resolve)));
+    return frame();
+  };
+  const motion = '<style>@keyframes a{to{opacity:0}}*{animation:a 1s infinite}</style>';
+
+  const still = await show('still', 'svg', '<svg><path d="M0 0H9"/></svg>');
+  assert.equal(still.getAttribute('sandbox'), 'allow-same-origin');
+  assert.ok(still.hasAttribute('data-visualize-inline'));
+  assert.deepEqual(reports, ['still']);
+
+  const moving = await show('moving', 'svg', `<svg>${motion}<path d="M0 0H9"/></svg>`);
+  assert.equal(moving.getAttribute('sandbox'), 'allow-scripts');
+  // Its rest is the pages' one: hidden like a frame of this window, it would come back blank.
+  assert.equal(moving.hasAttribute('data-visualize-inline'), false);
+  assert.match(moving.getAttribute('srcdoc'), /default-src 'none'/);
+  await act(async () => moving.dispatchEvent(new window.Event('load')));
+  await act(async () => moving.dispatchEvent(new window.Event('load')));
+  assert.deepEqual(reports, ['still', 'moving'], 'one report, however often the frame loads');
+
+  const prose = await show('prose', 'markdown', `${motion}\n\n# Title`);
+  assert.equal(prose.getAttribute('sandbox'), 'allow-same-origin', 'Markdown stays where it is');
+});
+
+test('pictures drawn after their tab came up count toward the frames kept alive', async (t) => {
+  globalThis.getComputedStyle = window.getComputedStyle.bind(window);
+  t.after(() => delete globalThis.getComputedStyle);
+  t.mock.method(window.mixdogDesktop, 'visualizeCommand', async () => {});
+  const root = await mount();
+  t.after(() => act(async () => root.unmount()));
+  const motion = '<style>@keyframes a{to{opacity:0}}*{animation:a 1s infinite}</style>';
+  for (const [kind, style] of [
+    ['moving', motion],
+    ['still', ''],
+  ]) {
+    const tabs = [1, 2, 3].map((n) => ({
+      id: `${kind}${n}`,
+      label: `${kind}${n}`,
+      revision: 0,
+      panes: ['a', 'b'].map((side) => {
+        const label = `${kind}${n}${side}`;
+        const inline = { kind: 'svg', source: `<svg>${style}<text>${label}</text></svg>` };
+        return { kind: 'inline', label, target: label, url: '', renderId: label, inline };
+      }),
+    }));
+    const frames = () => [...document.querySelectorAll('.visualize-body iframe')].map(({ title }) => title);
+    for (const { id: active } of tabs) {
+      await act(async () => applyVisualizeEvent({ sessionId: 's1', state: { sessionId: 's1', tabs, active } }));
+      while (!frames().includes(`${active}a`) || !frames().includes(`${active}b`))
+        await act(() => new Promise((resolve) => setImmediate(resolve)));
+      assert.ok(frames().length <= 4, `${active}: ${frames()}`);
+    }
+    const latest = ['2a', '2b', '3a', '3b'].map((name) => kind + name);
+    assert.deepEqual(frames(), latest, 'the longest unseen went');
+  }
 });
 
 test('a file-change update marks a background tab with a dot and does not switch to it', async () => {

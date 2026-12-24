@@ -13,6 +13,7 @@ import {
 } from '../shared/core-src/runtime/visualize-bridge/tool-meta.mjs';
 import type { TranscriptItem } from './desktop-types';
 import { t } from './i18n';
+import { carriedFold } from './list-carry';
 import { isRemoteHostRenderer } from './remote-ui-projection';
 import { type SurfaceOwnerSources, surfaceOwnerChain } from './session-browser-policy';
 import { asRecord } from './text-format';
@@ -133,17 +134,35 @@ export function workerOpenOf(item: TranscriptItem | undefined): VisualizeOpener 
   return { callId: text(by.callId), tabs, launchCallId: text(by.launchCallId), ownerTurnId: text(by.ownerTurnId) };
 }
 
-/** The rows of other sessions' opens among `items`, by the list. */
-const workerOpenRows = new WeakMap<readonly TranscriptItem[], readonly TranscriptItem[]>();
-
-function workerOpensIn(items: readonly TranscriptItem[]): readonly TranscriptItem[] {
-  let opens = workerOpenRows.get(items);
-  if (!opens) {
-    opens = items.filter((item) => workerOpenOf(item) !== null);
-    workerOpenRows.set(items, opens);
-  }
-  return opens;
-}
+/** The rows of other sessions' opens among `items`: the same list while none came, went or changed. */
+const workerOpensIn = carriedFold<
+  TranscriptItem,
+  { places: number[]; opens: TranscriptItem[]; changed: boolean },
+  readonly TranscriptItem[]
+>({
+  make: () => ({ places: [], opens: [], changed: false }),
+  rewind(state, from) {
+    while ((state.places.at(-1) ?? -1) >= from) {
+      state.places.pop();
+      state.opens.pop();
+      state.changed = true;
+    }
+  },
+  read(state, items, from) {
+    for (let at = from; at < items.length; at += 1) {
+      const item = items[at] as TranscriptItem;
+      if (workerOpenOf(item) === null) continue;
+      state.places.push(at);
+      state.opens.push(item);
+      state.changed = true;
+    }
+  },
+  result(state, _items, held) {
+    if (held && !state.changed) return held;
+    state.changed = false;
+    return [...state.opens];
+  },
+});
 
 /** Whether `call` launched the work `opener` names: its call, in the turn the core names when both say one. */
 function launches(call: TranscriptItem, opener: VisualizeOpener): boolean {
@@ -322,14 +341,33 @@ function recordNewestTabCalls(
   if (changed) for (const listener of newestListeners) listener();
 }
 
+/** Conversations whose cards are remembered: more than a day's work goes through, a few KB each. The least recently
+ *  drawn go first, all their records together, as a restart leaves them (`resetVisualizeCardMemory`). */
+const CARD_SESSIONS_LIMIT = 64;
+/** Cards whose version is remembered, over all of them. */
+const CARD_VERSIONS_LIMIT = 2_000;
+
 /** Record `calls` as cards of `sessionId`; a later open of the same tab wins. */
 export function noteVisualizeCards(sessionId: string, calls: readonly VisualizeCardCall[]): void {
+  // Telling of it has every card on screen ask again, so what is shown is the most recently used by the time any goes.
   recordNewestTabCalls(newestCards, sessionId, calls);
+  while (newestCards.size > CARD_SESSIONS_LIMIT) {
+    releaseVisualizeSessionCards(newestCards.keys().next().value as string);
+  }
+}
+
+/** `map`'s entry of `key`, now its most recently used one. */
+function readRecent<V>(map: Map<string, V>, key: string): V | undefined {
+  const value = map.get(key);
+  if (value === undefined) return undefined;
+  map.delete(key);
+  map.set(key, value);
+  return value;
 }
 
 /** Whether `call` is its tab's newest card (a pending or unseen one is). */
 export function visualizeCardNewest(sessionId: string, call: VisualizeCardCall): boolean {
-  const known = call.tabId ? newestCards.get(sessionId)?.get(call.tabId) : undefined;
+  const known = call.tabId ? readRecent(newestCards, sessionId)?.get(call.tabId) : undefined;
   return !known || known.id === call.id;
 }
 
@@ -557,6 +595,19 @@ export function visualizeCardGone(goneOpens: VisualizeSessionState['goneOpens'],
 export function resetVisualizeCardMemory(): void {
   cardVersions.clear();
   newestCards.clear();
+  tabTitles.clear();
+  turnCards.clear();
+}
+
+/** Forgets the card records of every session `kept` does not name. */
+export function trimVisualizeCardMemory(kept: (sessionId: string) => boolean): void {
+  const sessions = new Set([...newestCards.keys(), ...tabTitles.keys()]);
+  for (const key of [...cardVersions.keys(), ...turnCards.keys()]) sessions.add(key.slice(0, key.indexOf('\0')));
+  for (const sessionId of sessions) if (!kept(sessionId)) releaseVisualizeSessionCards(sessionId);
+}
+
+export function visualizeCardMemoryStats(): { sessions: number; versions: number; titles: number; turns: number } {
+  return { sessions: newestCards.size, versions: cardVersions.size, titles: tabTitles.size, turns: turnCards.size };
 }
 
 /** A deleted session's card records. */
@@ -583,14 +634,17 @@ export function visualizeCardOwnVersion(
   if (newest) {
     const recordedNewest = newestCards.get(sessionId)?.get(call.tabId)?.id === call.id;
     const versionKey = `${sessionId}\0${call.id}`;
-    if (recordedNewest && live && !cardVersions.has(versionKey)) cardVersions.set(versionKey, live);
+    if (recordedNewest && live && !cardVersions.has(versionKey)) {
+      cardVersions.set(versionKey, live);
+      while (cardVersions.size > CARD_VERSIONS_LIMIT) cardVersions.delete(cardVersions.keys().next().value as string);
+    }
     // An open tab showing unkept live files has version 0: never fall back to a
     // remembered kept version (only a closed tab keeps the version it showed).
     if (tab && !live && tab.version == null && tab.liveUnkept) return 0;
-    return live || (cardVersions.get(versionKey) ?? call.version ?? 0);
+    return live || (readRecent(cardVersions, versionKey) ?? call.version ?? 0);
   }
   return (
-    versionProducedAt(tab?.versions, call.at) || (cardVersions.get(`${sessionId}\0${call.id}`) ?? call.version ?? 0)
+    versionProducedAt(tab?.versions, call.at) || (readRecent(cardVersions, `${sessionId}\0${call.id}`) ?? call.version ?? 0)
   );
 }
 // Tab titles as the agent gave them at open ("v1" → "요금제 배치 시안"), per
@@ -620,10 +674,11 @@ export function rememberVisualizeTabTitles(sessionId: string, items: readonly Tr
     const tabId = visualizeResultTabId(item);
     const title = openTitle(input);
     if (!tabId || !title) continue;
-    let titles = tabTitles.get(sessionId);
+    let titles = readRecent(tabTitles, sessionId);
     if (!titles) {
       titles = new Map();
       tabTitles.set(sessionId, titles);
+      while (tabTitles.size > CARD_SESSIONS_LIMIT) tabTitles.delete(tabTitles.keys().next().value as string);
     }
     titles.set(tabId, title);
   }
@@ -632,7 +687,7 @@ export function rememberVisualizeTabTitles(sessionId: string, items: readonly Tr
 /** The remembered title of the tab a visualize call acts on; '' when unknown. */
 export function visualizeCallTabTitle(sessionId: string, item: TranscriptItem): string {
   const tab = callArgs(item).input.tab;
-  return typeof tab === 'string' ? (tabTitles.get(sessionId)?.get(tab.trim()) ?? '') : '';
+  return typeof tab === 'string' ? (readRecent(tabTitles, sessionId)?.get(tab.trim()) ?? '') : '';
 }
 
 /** What an inline content is called on the tool row when it has no title. */

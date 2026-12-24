@@ -245,8 +245,9 @@ html[data-mixdog-mobile-tabs] .send-button > svg.lucide {
    button made its equal 36dp disc look smaller beside the recording disc.
    Disabled color still mutes the glyph; the plate keeps its full frame. */
 html[data-mixdog-mobile-tabs]
-  .composer:has(.composer-mic:is(.is-preparing, .is-recording, .is-transcribing))
-  .send-button:disabled {
+  .composer
+  .composer-mic:is(.is-preparing, .is-recording, .is-transcribing)
+  ~ .send-button:disabled {
   opacity: 1;
 }
 /* Both stop squares take the desktop 12/28 measure — the same 3:4 against the
@@ -1803,7 +1804,7 @@ html[data-mixdog-mobile-tabs] .attachment-card-edit {
    the box grows for the finger, the mark stays a mark. A message's meta-line actions (a sent message's Copy and Undo,
    a reply's Copy response) are the same kind of mark, beside its time: at the row tier their glyphs sat 38px apart and
    drifted off the time they belong to, so they take this tier too, 30px apart. The lines keep their height; the boxes
-   hang past them (12-transcript.css), and a bot chat's time makes room for them (agent-chat.css). */
+   hang past them (12-transcript.css). */
 html[data-mixdog-mobile-tabs] .tool-detail-copy,
 html[data-mixdog-mobile-tabs] .markdown-code-copy,
 html[data-mixdog-mobile-tabs] .markdown-code-run,
@@ -1815,11 +1816,7 @@ html[data-mixdog-mobile-tabs] :is(.message.assistant .response-footer, .response
   height: var(--mx-touch-fixed-main);
   flex-basis: var(--mx-touch-fixed-main);
 }
-html[data-mixdog-mobile-tabs] .message .response-footer,
-html[data-mixdog-mobile-tabs] .message.assistant .response-footer:has(.turn-status),
-html[data-mixdog-mobile-tabs] .response-footer-trailing:has(.turn-status),
-html[data-mixdog-mobile-tabs] .message.assistant .response-footer.response-footer-toolless,
-html[data-mixdog-mobile-tabs] .response-footer-trailing.response-footer-toolless,
+html[data-mixdog-mobile-tabs] .response-footer,
 html[data-mixdog-mobile-tabs] .live-activity-slot[data-busy="true"],
 html[data-mixdog-mobile-tabs] .transcript-virtual-row-content[data-band-seat="true"] .turn-status,
 html[data-mixdog-mobile-tabs] .transcript-virtual-row-content[data-band-seat="true"] .compaction-divider,

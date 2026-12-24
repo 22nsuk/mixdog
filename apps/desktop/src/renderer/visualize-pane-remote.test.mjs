@@ -20,6 +20,9 @@ window.HTMLElement.prototype.scrollIntoView = () => {};
 globalThis.requestAnimationFrame = (callback) => setTimeout(callback, 0);
 globalThis.cancelAnimationFrame = (handle) => clearTimeout(handle);
 globalThis.getComputedStyle = window.getComputedStyle.bind(window);
+// A page that keeps the pane waiting for seconds is shown another way: never here, however slow the machine.
+const realSetTimeout = globalThis.setTimeout;
+globalThis.setTimeout = (run, ms, ...args) => (ms >= 1_500 ? undefined : realSetTimeout(run, ms, ...args));
 URL.createObjectURL = () => 'blob:test/pane';
 URL.revokeObjectURL = () => {};
 
@@ -1332,8 +1335,9 @@ test('a remote inline pane files its render report with the id the host issued i
   });
   const root = await mount();
   try {
-    await settle();
-    const report = commands.find((command) => command.action === 'render');
+    const rendered = () => commands.find((command) => command.action === 'render');
+    while (!rendered()) await act(() => new Promise((resolve) => setImmediate(resolve)));
+    const report = rendered();
     assert.deepEqual(report && { ...report, error: undefined }, {
       sessionId: 's1',
       tabId: 'r5',
@@ -1344,6 +1348,39 @@ test('a remote inline pane files its render report with the id the host issued i
     });
   } finally {
     await act(async () => root.unmount());
+  }
+});
+
+test('a moving picture of a paired device goes to the relay’s preview frame only where frames have processes of their own', async (t) => {
+  t.after(() => delete navigator.userAgentData);
+  const source = '<svg><style>@keyframes a{to{opacity:0}}*{animation:a 1s infinite}</style><path d="M0 0H9"/></svg>';
+  const cases = [
+    ['Chrome', ['Chromium', 'Google Chrome'], true],
+    ['the phone app', ['Chromium', 'Android WebView'], false],
+    ['Safari', null, false],
+  ];
+  for (const [browser, names, apart] of cases) {
+    const userAgentData = names && { brands: names.map((brand) => ({ brand })) };
+    Object.defineProperty(navigator, 'userAgentData', { configurable: true, value: userAgentData ?? undefined });
+    putTab({
+      id: `moving ${browser}`,
+      label: 'flow',
+      revision: 0,
+      panes: [{ kind: 'inline', label: 'flow', target: 'flow', url: '', inline: { kind: 'svg', source } }],
+    });
+    const root = await mount();
+    try {
+      const frame = () => document.querySelector('.visualize-pane iframe');
+      while (!frame()) await act(() => new Promise((resolve) => setImmediate(resolve)));
+      const { src, srcdoc } = frame();
+      assert.deepEqual(
+        [src, frame().getAttribute('sandbox'), srcdoc.includes('@keyframes')],
+        apart ? ['https://relay.test/preview-frame', 'allow-scripts', false] : ['', 'allow-same-origin', true],
+        browser
+      );
+    } finally {
+      await act(async () => root.unmount());
+    }
   }
 });
 
@@ -1405,12 +1442,11 @@ test('a hidden kept remote live image revokes its blob URL when missing, does no
 
     const recoveredA = tabA({ revision: 1 });
     await show([recoveredA, tabB, tabC], 'rm-b');
-    assert.equal(loadsByTab.get('rm-a'), 2, 'recovering on a new revision fetches once');
-    assert.ok(document.querySelector('img[src="blob:test/rm-a-2"]'), 'recovered image renders');
-    assert.deepEqual(revoked, ['blob:test/rm-a-1'], 'recovered blob URL stays alive');
+    assert.equal(loadsByTab.get('rm-a'), 1, 'a new revision nobody sees is not fetched');
+    assert.deepEqual(revoked, ['blob:test/rm-a-1']);
 
     await show([recoveredA, tabB, tabC], 'rm-a');
-    assert.equal(loadsByTab.get('rm-a'), 2, 'switching to recovered tab reuses the loaded image');
+    assert.equal(loadsByTab.get('rm-a'), 2, 'switching to the recovered tab fetches it once');
     assert.ok(document.querySelector('[data-visualize-body][data-visualize-tab="rm-a"] img[src="blob:test/rm-a-2"]'));
     assert.equal(document.querySelector('[data-visualize-body] [role="status"]'), null);
   } finally {

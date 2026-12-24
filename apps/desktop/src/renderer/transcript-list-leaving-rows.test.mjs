@@ -90,14 +90,27 @@ function mountLeavingRows(t) {
   };
 }
 
-test("the band's room no turn came for goes eased, a band whose turn ended at once", async (t) => {
+test("the band's room goes eased where no row takes its place, and at once where one does", async (t) => {
   const { show, drawn } = mountLeavingRows(t);
+  const ended = { _tag: 'AssistantPart', key: 'd1', turnKey: 't1', item: { kind: 'turndone', id: 'd1' } };
   await show([reply, { ...band, active: true }]);
   await show([reply]);
+  assert.deepEqual([...drawn().leaving], [band.key]);
+  await show([reply, ended]);
+  assert.deepEqual([...drawn().leaving], [], 'a row that comes while it eases takes its place');
+  await show([reply, { ...band, active: true }]);
+  await show([reply, { ...ended, key: 'd2' }]);
   assert.deepEqual([...drawn().leaving], []);
   await show([reply, { ...band, active: false }]);
   await show([reply]);
   assert.deepEqual([...drawn().leaving], [band.key]);
+  await act(async () => drawn().leave(band.key));
+  const rest = { _tag: 'BandRest', key: 'rest', turnKey: 't1', under: reply.key };
+  await show([reply, rest]);
+  await show([reply]);
+  assert.deepEqual([...drawn().leaving], [rest.key]);
+  await show([reply, ended]);
+  assert.deepEqual([...drawn().leaving], [], 'the rest of it too');
 });
 
 test('a tool row goes eased when its started calls are withdrawn, and at once when another row shows them', async (t) => {

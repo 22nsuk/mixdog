@@ -22,17 +22,19 @@ import { requestOpenModelPicker } from './model-picker-event';
 import { quotaResetLabel } from './quota-continue';
 import { resumeFailedTurn } from './use-conversation-retry';
 import type { CommandSurface as CommandSurfaceName, SettingsSection } from './slash-commands';
-import type { LiveShellOutput } from './desktop-snapshot-store';
-import type { Snapshot, TranscriptItem } from './desktop-types';
+import type { ConversationView, LiveShellOutput } from './desktop-snapshot-store';
+import type { TranscriptItem } from './desktop-types';
 import { ImageRefusalActions } from './ImageRefusalActions';
 import { imageRefusalOf } from './image-refusal';
 import { TranscriptAssistantRow, type TranscriptAssistantRowProps } from './TranscriptAssistantRow';
 import { submissionIdentity, transcriptRowArchived, turnPromptText, type TranscriptRowModel } from './transcript-rows';
 import { showsResponseFooter, TranscriptResponseFooter, TranscriptRow } from './transcript-row';
-import { backgroundWorkCounts, completionActivityKey, LiveActivity } from './transcript-status';
+import { completionActivityKey, LiveActivity } from './transcript-status';
 import { dropTranscriptScrollDeviation } from './transcript-follow-rules';
 import { ToolActivityGroup } from './transcript-tool-ui';
 import { HeightSeat } from './transcript-height-motion';
+import { BAND_REST, fitBandRest } from './transcript-list-geometry';
+import { declareDrawnFromProps } from './transcript-list-row-equality';
 import {
   AskUserRecord,
   askUserCardKey,
@@ -46,6 +48,8 @@ import { ToolTurnProvider, TurnChangesFooterPill } from './TurnChangesCard';
 import { turnRecordOf, type TurnChangesRef } from './turn-changes-model';
 import { desktopPromptDisplayText, pendingPromptImages, type PendingPromptItem } from './conversation-prompt-items';
 import { nextComposerSubmissionId, trackSendingPrompt } from './composer-draft';
+
+declareDrawnFromProps(ToolTurnProvider, TranscriptAssistantRow);
 
 /** The pane-local actions the composer is handed. They are wired once and
  *  address the pane's own route through refs, so a prop change never
@@ -504,6 +508,7 @@ function errorRowNode(
   row: Extract<TranscriptRowModel, { _tag: 'Error' }>,
   {
     readOnly,
+    submitting,
     retryDisabled,
     settledItems,
     settledTurnKeys,
@@ -516,6 +521,8 @@ function errorRowNode(
     /** The session whose conversation the failure belongs to: the image fixes are made on it. */
     sessionId: string;
     readOnly: boolean;
+    /** A prompt sent while no turn ran is on its way: the turn it opens follows every failure shown. */
+    submitting: boolean;
     retryDisabled: boolean;
     settledItems: readonly TranscriptItem[];
     settledTurnKeys: readonly string[];
@@ -548,7 +555,7 @@ function errorRowNode(
   const failureKind = presentation.kind;
   // A refused image send names the images and offers the local fixes beside it (never a retry of the same refusal).
   const imageRefusal = imageRefusalOf(lastItem?.errorKind);
-  const superseded = laterTurnFollows(settledItems, row.item);
+  const superseded = submitting || laterTurnFollows(settledItems, row.item);
   const stopLabel = composerStopLabel(failureKind);
   const quota = stopQuota(row.item);
   let notice: ReactNode;
@@ -671,7 +678,7 @@ function toolActivityRowNode(
     settledItems: readonly TranscriptItem[];
     settledTurnKeys: readonly string[];
     liveItems: readonly TranscriptItem[];
-    snapshot: Snapshot;
+    snapshot: ConversationView;
     liveOutput?: LiveShellOutput;
     questionCard?: ReactNode;
     quietTools: boolean;
@@ -745,7 +752,6 @@ function assistantRowNode(
   {
     disclosureScope,
     renderAssistantRow,
-    latestCompletion,
     snapshot,
     quietTools,
     turnCards,
@@ -754,20 +760,13 @@ function assistantRowNode(
   }: {
     disclosureScope: string;
     renderAssistantRow?: (props: TranscriptAssistantRowProps) => ReactNode;
-    latestCompletion: TranscriptItem | undefined;
-    snapshot: Snapshot;
+    snapshot: ConversationView;
     quietTools: boolean;
     turnCards?: TurnCardsSeat;
     dayDividerAt?: number;
     tail: boolean;
   }
 ): ReactNode {
-  const completionRow = row.completion ?? (row.item?.kind === 'turndone' ? row.item : undefined);
-  const isLatestCompletion =
-    Boolean(completionRow) &&
-    !snapshot.busy &&
-    Boolean(latestCompletion) &&
-    (row.completion === latestCompletion || row.item === latestCompletion);
   const sessionId = String(snapshot.sessionId || '').trim();
   const turnIdentity = submissionIdentity(row.turnKey);
   const assistantProps: TranscriptAssistantRowProps = {
@@ -779,7 +778,6 @@ function assistantRowNode(
     // text shows whole in that commit and the row lands below it.
     followed: !tail,
     completion: row.completion,
-    backgroundWork: isLatestCompletion ? backgroundWorkCounts(snapshot) : undefined,
     completionActivityKey: completionActivityKey(sessionId, turnIdentity),
     disclosureScope,
     ...(row.copyText !== undefined ? { responseCopyText: row.copyText } : {}),
@@ -816,7 +814,6 @@ function assistantRowNode(
           item={row.item}
           completion={row.completion}
           completionActivityKey={assistantProps.completionActivityKey}
-          backgroundWork={assistantProps.backgroundWork}
           copyText={row.copyText}
           toolless={row.toolless}
           trailingAction={
@@ -843,7 +840,6 @@ export function transcriptRowNode(
     settledItems,
     settledTurnKeys,
     liveItems = settledItems,
-    latestCompletion,
     snapshot,
     liveOutput,
     onRetryTurn,
@@ -854,7 +850,8 @@ export function transcriptRowNode(
     dayDividerAt,
     tail = true,
   }: {
-    /** The row is the transcript's last but its working band (default): only its text reveals paced. */
+    /** The row, or the reply a `BandRest` row follows, is the transcript's last but its working band (default): only its
+     *  text reveals paced, and only its status line stands in the band's room. */
     tail?: boolean;
     /** The date shown above the row's message (transcriptDayDividerAt). */
     dayDividerAt?: number;
@@ -869,12 +866,10 @@ export function transcriptRowNode(
     retryDisabled: boolean;
     /** The rows shown and their own turn keys: a row's retry and turn record are read from them. */
     settledItems: readonly TranscriptItem[];
-    /** The last settled turndone; computed once per transcript, not per row. */
-    latestCompletion: TranscriptItem | undefined;
     settledTurnKeys: readonly string[];
     /** The live rows, when the rows shown are a history window: the pending question's call is among them. */
     liveItems?: readonly TranscriptItem[];
-    snapshot: Snapshot;
+    snapshot: ConversationView;
     /** What the running shell call prints, heard by its own row (desktop-snapshot-store.ts paneShellOutput). */
     liveOutput?: LiveShellOutput;
     onRetryTurn(turnKey: string): void;
@@ -886,9 +881,21 @@ export function transcriptRowNode(
   if (row._tag === 'TurnGap') {
     return <div className="transcript-turn-gap" aria-hidden="true" />;
   }
+  if (row._tag === 'BandRest') {
+    return (
+      <div
+        key={tail ? 'rest' : 'whole'}
+        ref={fitBandRest}
+        className={BAND_REST}
+        data-whole={tail ? undefined : 'true'}
+        aria-hidden="true"
+      />
+    );
+  }
   if (row._tag === 'Error') {
     return errorRowNode(row, {
       readOnly,
+      submitting: optimisticActivityStartedAt > 0,
       retryDisabled,
       settledItems,
       settledTurnKeys,
@@ -936,7 +943,6 @@ export function transcriptRowNode(
   return assistantRowNode(row, {
     disclosureScope,
     renderAssistantRow,
-    latestCompletion,
     snapshot,
     quietTools,
     turnCards,

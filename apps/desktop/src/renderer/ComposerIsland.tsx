@@ -1,8 +1,14 @@
-import { memo, useEffect, useMemo, useRef, useState, type ReactNode, type RefObject } from 'react';
+import { memo, useCallback, useEffect, useMemo, useRef, useState, type ReactNode, type RefObject } from 'react';
 import type { IslandAgentRow } from './agent-activity-model';
 import type { JobRow } from './background-jobs-model';
 import { useMobileBack } from './mobile-back';
-import { ComposerIslandContext, type ComposerIslandTab, type IslandSegmentReserves } from './composer-island-state';
+import {
+  ComposerIslandContext,
+  type ComposerIslandMode,
+  type ComposerIslandTab,
+  type IslandReservedSegment,
+  type IslandSegmentReserves,
+} from './composer-island-state';
 import { rememberedSegmentAdvances, useIslandFit, useIslandSlotPresence } from './composer-island-layout';
 import { t } from './i18n';
 import { MxIcon } from './MxIcon';
@@ -78,14 +84,14 @@ function useIslandTabDismiss(
   }, [expanded, surfaceActive, setExpanded, islandRef]);
 }
 
-function AgentsSegment({
+const AgentsSegment = memo(function AgentsSegment({
   agents,
   expanded,
-  onClick,
+  onToggle,
 }: {
   agents: IslandAgentRow[];
   expanded: boolean;
-  onClick(): void;
+  onToggle(tab: 'agents'): void;
 }) {
   const total = agents.length;
   const { running: working } = islandAgentCounts(agents);
@@ -104,7 +110,7 @@ function AgentsSegment({
       data-finished={active === 0 ? 'true' : undefined}
       aria-expanded={expanded}
       title={title}
-      onClick={onClick}
+      onClick={() => onToggle('agents')}
     >
       {active > 0 ? (
         <IslandSegLabel text={t('Island: {{count}} agents', { count: active })} count={active} icon="agent" />
@@ -118,21 +124,21 @@ function AgentsSegment({
       {jobsTabMark('agent', agents, 0)}
     </button>
   );
-}
+});
 
 /** The pill's shell segment counts running shells only. With only finished
  *  shells left (not yet dismissed) it reads "Shell", muted and without a
  *  number; with none it is gone. */
-function ShellsSegment({
+const ShellsSegment = memo(function ShellsSegment({
   runningCount,
   finishedCount,
   expanded,
-  onClick,
+  onToggle,
 }: {
   runningCount: number;
   finishedCount: number;
   expanded: boolean;
-  onClick(): void;
+  onToggle(tab: 'shells'): void;
 }) {
   const live = runningCount > 0;
   if (!live && finishedCount === 0) return null;
@@ -143,7 +149,7 @@ function ShellsSegment({
       data-finished={live ? undefined : 'true'}
       aria-expanded={expanded}
       title={live ? t('Shell {{shell}}', { shell: runningCount }) : t('Shell')}
-      onClick={onClick}
+      onClick={() => onToggle('shells')}
     >
       {live ? (
         <IslandSegLabel
@@ -160,7 +166,7 @@ function ShellsSegment({
       <StateMark working={live} />
     </button>
   );
-}
+});
 
 interface ComposerIslandProps {
   /** The pane's session ('' while hidden): background jobs read its lane. */
@@ -228,15 +234,21 @@ export const ComposerIsland = memo(function ComposerIsland({
   closeSnapKey,
   onCloseSnap,
 }: ComposerIslandProps) {
-  const { snapshot, jobRows, agentRows, poolRows, shellKeys, finishedShellCount, shellCount } =
-    useSessionJobs(sessionId);
+  const [expanded, setExpanded] = useState<ComposerIslandTab>('');
+  const { snapshot, jobRows, agentRows, poolRows, shellKeys, finishedShellCount, shellCount } = useSessionJobs(
+    sessionId,
+    expanded === 'agents'
+  );
   // Finished shells keep the shells panel open-able until dismissed.
   const shellTotal = shellCount + finishedShellCount;
   // No branch or worktree switch while anything of the session still works.
   const locked = workBusy || shellCount > 0 || agentRows.some((row) => !row.finished);
-  const [expanded, setExpanded] = useState<ComposerIslandTab>('');
   const [selectedShellJob, setSelectedShellJob] = useState<JobRow | null>(null);
-  const toggle = (tab: 'agents' | 'shells' | 'resume') => setExpanded(expanded === tab ? '' : tab);
+  const toggle = useCallback(
+    (tab: 'agents' | 'shells' | 'resume') => setExpanded((current) => (current === tab ? '' : tab)),
+    []
+  );
+  const branchSegment = useMemo(() => branch?.(locked), [branch, locked]);
   const usageSummary = useAgentsUsage({
     sessionId,
     agentRows,
@@ -282,7 +294,7 @@ export const ComposerIsland = memo(function ComposerIsland({
   }, [sessionId]);
   useIslandTabDismiss(expanded, setExpanded, islandRef);
 
-  let mode = 'pill';
+  let mode: ComposerIslandMode = 'pill';
   if (approval) mode = 'approval';
   else if (visibleFlash) mode = 'flash';
   else if (expanded) mode = 'panel';
@@ -290,6 +302,9 @@ export const ComposerIsland = memo(function ComposerIsland({
   const agentsPanel = mode === 'panel' && expanded === 'agents' && agentRows.length > 0;
   const shellsPanel = mode === 'panel' && expanded === 'shells' && (shellTotal > 0 || selectedShellJob !== null);
   const ownPanel = resumePanel || agentsPanel || shellsPanel;
+  // An own tab whose content went away shows the pill already, before the effect above closes it.
+  const emptied = !ownPanel && (expanded === 'resume' || expanded === 'agents' || expanded === 'shells');
+  const drawn = mode === 'panel' && emptied ? 'pill' : mode;
   useMobileBack(ownPanel, () => {
     if (expanded === 'shells' && selectedShellJob) {
       setSelectedShellJob(null);
@@ -298,11 +313,16 @@ export const ComposerIsland = memo(function ComposerIsland({
     }
     setExpanded('');
   });
-  const [reserves] = useState<IslandSegmentReserves>(() => {
-    const known = rememberedSegmentAdvances(routeSessionId) ?? carriedAdvances;
-    return { branch: known?.branch ?? [], files: known?.files ?? [], git: known?.git ?? [] };
-  });
-  const context = useMemo(() => ({ expanded, setExpanded, reserves }), [expanded, reserves]);
+  const [mountReserves] = useState<Partial<IslandSegmentReserves>>(
+    () => rememberedSegmentAdvances(routeSessionId) ?? carriedAdvances ?? {}
+  );
+  // What this island has measured since it mounted comes first: a segment it shows may go undecided again (its
+  // checkout changes) under the same mount.
+  const reserveOf = useCallback(
+    (kind: IslandReservedSegment) => rememberedSegmentAdvances(routeSessionId)?.[kind] ?? mountReserves[kind] ?? [],
+    [routeSessionId, mountReserves]
+  );
+  const context = useMemo(() => ({ expanded, mode: drawn, setExpanded, reserveOf }), [expanded, drawn, reserveOf]);
 
   return (
     <ComposerIslandContext.Provider value={context}>
@@ -326,18 +346,18 @@ export const ComposerIsland = memo(function ComposerIsland({
               )}
               {goal}
               {agentRows.length > 0 && (
-                <AgentsSegment agents={agentRows} expanded={expanded === 'agents'} onClick={() => toggle('agents')} />
+                <AgentsSegment agents={agentRows} expanded={expanded === 'agents'} onToggle={toggle} />
               )}
               <ShellsSegment
                 runningCount={shellCount}
                 finishedCount={finishedShellCount}
                 expanded={expanded === 'shells'}
-                onClick={() => toggle('shells')}
+                onToggle={toggle}
               />
               {/* Work (agents, shells) │ git (branch, files, git action); the
                   stylesheet shows the divider only between two groups. */}
               <span className="composer-island-divider" aria-hidden="true" />
-              {branch?.(locked)}
+              {branchSegment}
               {files}
               {git}
             </div>
