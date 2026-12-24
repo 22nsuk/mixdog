@@ -1,6 +1,6 @@
 import { displayModelName } from '../tool-surface.mjs';
 import { ENVELOPE_TAG_LINE_RE } from '../tool-result-summary.mjs';
-import { knownAgentName, titleWord } from '../tool-primitives.mjs';
+import { titleWord } from '../tool-primitives.mjs';
 import { backgroundTaskFailureStatusParts } from '../err-text.mjs';
 import { parseTaskNotification } from '../../shared/task-notification-envelope.mjs';
 import { leadingResultBlock } from '../tool-status.mjs';
@@ -11,11 +11,18 @@ export function isAgentTool(normalizedName) {
 
 export const SKILL_SURFACE_NAMES = new Set(['skill', 'skill_execute', 'skill_view', 'skills_list', 'use_skill']);
 
+const AGENT_DISPLAY_NAMES = new Map([
+  ['maintainer', 'Maintainer'],
+  ['worker', 'Worker'],
+  ['heavy-worker', 'Heavy Worker'],
+  ['reviewer', 'Reviewer'],
+]);
+
 export function titleizeAgentName(value) {
   const text = String(value || '').trim();
   if (!text) return '';
-  const name = knownAgentName(text);
-  if (name) return name;
+  const key = text.toLowerCase().replace(/[\s_]+/g, '-');
+  if (AGENT_DISPLAY_NAMES.has(key)) return AGENT_DISPLAY_NAMES.get(key);
   return text.replace(/[_-]+/g, ' ').split(/\s+/).filter(Boolean).map(titleWord).join(' ');
 }
 

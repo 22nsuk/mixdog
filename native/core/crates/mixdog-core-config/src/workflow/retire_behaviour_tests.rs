@@ -3,17 +3,12 @@
 //! backup move under a save equal to the shipped definition.
 
 use std::path::Path;
-use std::sync::Arc;
 
-use mixdog_core_api::mock::MockStatePublisher;
 use mixdog_rt::CancellationToken;
 
 use super::WorkflowPaths;
 use super::retire::HISTORY_MARKER_FILE;
 use super::retire::retire_seeded_copies;
-use crate::config::AgentRoutes;
-use crate::config::Config;
-use crate::config::ConfigLanes;
 
 const NOW: &str = "2026-01-01T00:00:00.000Z";
 const BACKUP: &str = "backups/defaults-separation-2026-01-01T00-00-00-000Z";
@@ -24,57 +19,13 @@ fn write(path: &Path, text: &str) {
 }
 
 async fn pass(root: &Path, data: &Path) {
-    assert!(!retire(root, data, false).await);
-}
-
-async fn retire(root: &Path, data: &Path, defer_workers: bool) -> bool {
     let paths = WorkflowPaths { root: root.to_owned(), data: data.to_owned() };
     mixdog_core_base::support::on_lane(mixdog_rt::testing::tokens().maintenance_io, &CancellationToken::new(), move |lane| {
-        retire_seeded_copies(lane, &paths, &|| NOW.to_owned(), defer_workers)
+        retire_seeded_copies(lane, &paths, &|| NOW.to_owned())
     })
     .await
     .expect("lane job")
-    .expect("the pass never throws here")
-}
-
-#[tokio::test]
-async fn imported_personal_workers_survive_a_failed_defaults_backup_until_the_roster_is_saved() {
-    let dir = tempfile::tempdir().unwrap();
-    let (root, data) = (dir.path().join("package"), dir.path().join("data"));
-    let worker = "agents/advanced-worker-2/AGENT.md";
-    let explorer = "agents/explore/AGENT.md";
-    for path in [worker, explorer] {
-        write(&root.join(path), "shipped");
-        write(&data.join(path), "shipped");
-    }
-    let path = data.join("mixdog-config.json");
-    let preimage = r#"{"defaultsVersion":2}"#;
-    write(&path, preimage);
-    let tokens = mixdog_rt::testing::tokens();
-    let lanes = ConfigLanes { read: tokens.interactive_io, write: tokens.durability_io };
-    let (config, _) = Config::open(path.clone(), Arc::new(MockStatePublisher::default()), lanes).await.unwrap();
-    let blocked = data.join("backups");
-    write(&blocked, "not a directory");
-    assert!(retire(&root, &data, true).await);
-    assert!(config.separate_defaults(1_710_000_000_000).await.is_err());
-    assert_eq!(mixdog_testkit::read_string(&path), preimage);
-    assert!(mixdog_testkit::exists(data.join(worker)));
-    assert!(!mixdog_testkit::exists(data.join(HISTORY_MARKER_FILE)));
-    assert!(AgentRoutes::new(config.clone(), &data).is_disabled("advanced-worker-2"));
-
-    mixdog_testkit::remove_file(blocked);
-    assert!(retire(&root, &data, true).await);
-    assert!(!mixdog_testkit::exists(data.join(explorer)));
-    assert!(mixdog_testkit::exists(data.join(worker)));
-    assert!(!mixdog_testkit::exists(data.join(HISTORY_MARKER_FILE)));
-    config.separate_defaults(1_710_000_000_000).await.unwrap();
-    config.separate_desktop_defaults(1_710_000_000_001).await.unwrap();
-    pass(&root, &data).await;
-    assert!(!mixdog_testkit::exists(data.join(worker)));
-    assert!(mixdog_testkit::exists(data.join(HISTORY_MARKER_FILE)));
-
-    let (reopened, _) = Config::open(path, Arc::new(MockStatePublisher::default()), lanes).await.unwrap();
-    assert!(!AgentRoutes::new(reopened, &data).is_disabled("advanced-worker-2"));
+    .expect("the pass never throws here");
 }
 
 fn sha32(text: &str) -> String {

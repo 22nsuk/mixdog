@@ -508,17 +508,13 @@ impl Shared {
             let base = baseline.doc;
             let separating = needs_separation(&base);
             let mut next = if separating { separate_defaults_in_config(&base, data_dir) } else { base.clone() };
-            // A version-only migration still needs no backup if adoption changed only its private marker.
-            let defaults_changed = separating && !js_deep_equal(&Value::Object(next.clone()), &Value::Object(base.clone()));
-            if separating || super::desktop_separation::marked_in(&base) {
-                super::agent_routes::adopt_worker_choices(lane, &base, &mut next, data_dir)?;
-            }
             if separating {
-                if defaults_changed || next.get("agent") != base.get("agent") {
+                if !js_deep_equal(&Value::Object(next.clone()), &Value::Object(base.clone())) {
                     backup(lane, &self.path, data_dir, now_ms)?;
                 }
                 next.insert(DEFAULTS_VERSION_KEY.into(), Value::from(DEFAULTS_VERSION_INT));
             }
+            super::agent_routes::settle_fork_workers(&base, &mut next);
             if let Some(Value::Object(agent)) = next.get("agent") {
                 let catalog = super::storage::saved_catalog(data_dir).unwrap_or_default();
                 if let Some(canonical) = super::storage::migrated_agent(agent, &catalog, now_ms) {

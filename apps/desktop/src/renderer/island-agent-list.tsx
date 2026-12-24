@@ -2,14 +2,7 @@ import { ChevronDown, ChevronRight } from 'lucide-react';
 import { Fragment, type ReactNode, type RefObject, useEffect, useMemo, useRef, useState } from 'react';
 import { AgentIslandRow } from './AgentIslandRow';
 import type { DesktopAgentPoolRow } from '../shared/contract';
-import {
-  agentKindPlace,
-  agentPlace,
-  agentRoleKey,
-  agentRoleLabel,
-  poolRowKey,
-  type IslandAgentRow,
-} from './agent-activity-model';
+import { agentKindPlace, agentPlace, agentRoleLabel, poolRowKey, type IslandAgentRow } from './agent-activity-model';
 import { agentStateWords } from './agent-row-meta';
 import { useSharedRouteText } from './agent-row-parts';
 import {
@@ -51,7 +44,7 @@ function agentKindGroups(sessionId: string, agents: readonly IslandAgentRow[]): 
   const groups = new Map<string, AgentKindGroup>();
   for (const row of agents) {
     const { agent } = row.node;
-    const kind = agentRoleKey(agent.agent || agent.tag);
+    const kind = agentRoleLabel(agent.agent || agent.tag);
     const group = groups.get(kind);
     if (group) group.rows.push(row);
     else groups.set(kind, { kind, rows: [row] });
@@ -83,8 +76,7 @@ function AgentKindFold({
   open: boolean;
   onToggle(): void;
 }) {
-  const { rows } = group;
-  const kind = agentRoleLabel(group.kind);
+  const { kind, rows } = group;
   const route = useSharedRouteText(rows.map(({ node }) => rememberedRoute(sessionId, node.agent)));
   const active = agentsInProgress(rows);
   const needs = rows.filter((row) => row.state === 'needs-user').length;

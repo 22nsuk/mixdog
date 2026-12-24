@@ -46,65 +46,6 @@ const MIXY_BOT_ID: &str = "mixy";
 /// `DEFAULT_MIXY_NAME` (mixy-name.mjs).
 pub const DEFAULT_MIXY_NAME: &str = "Mixy";
 
-pub(super) const WORKER_ROSTER_ADOPTED: &str = "personalWorkerRosterAdopted";
-pub(crate) const PERSONAL_WORKERS: [&str; 2] = ["advanced-worker-2", "senior-worker-2"];
-
-// Official builds can rewrite enabledAgents without the personal roles.
-const WORKER_OPT_INS: &str = "personalWorkerOptIns";
-
-pub(super) fn opted_in(root: &super::Doc) -> Vec<String> {
-    let mut ids = id_list(root.get("agent").and_then(|agent| agent.get("enabledAgents")));
-    ids.retain(|id| PERSONAL_WORKERS.contains(&id.as_str()));
-    ids
-}
-
-pub(super) fn remember_worker_choices(root: &mut super::Doc) {
-    if root.get(WORKER_ROSTER_ADOPTED) == Some(&Value::Bool(true)) {
-        let ids = opted_in(root);
-        if ids.is_empty() {
-            root.shift_remove(WORKER_OPT_INS);
-        } else {
-            root.insert(WORKER_OPT_INS.into(), ids.into());
-        }
-    }
-}
-
-/// Use the original roster: pre-v1 separation consumes explicit opt-outs while converting it to a delta.
-pub(super) fn adopt_worker_choices(lane: &InLane<DurabilityIo>, base: &super::Doc, next: &mut super::Doc, data_dir: &Path) -> Result<(), ConfigError> {
-    let adopted = base.get(WORKER_ROSTER_ADOPTED) == Some(&Value::Bool(true));
-    let saved = id_list(base.get(WORKER_OPT_INS));
-    let enabled = opted_in(base);
-    if adopted && saved == enabled {
-        return Ok(());
-    }
-    let agent = base.get("agent").and_then(Value::as_object);
-    let off = agent.map(disabled_ids).unwrap_or_default();
-    for id in PERSONAL_WORKERS {
-        let dir = data_dir.join("agents").join(id);
-        let metadata = |name| match mixdog_statefile::metadata(lane, &dir.join(name)) {
-            Ok(metadata) => Ok(Some(metadata)),
-            Err(error) if matches!(error.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory) => Ok(None),
-            Err(error) => Err(error),
-        };
-        if off.iter().any(|entry| entry == id) || metadata(".deleted")?.is_some() {
-            continue;
-        }
-        let retain = if adopted {
-            enabled.is_empty() && saved.iter().any(|entry| entry == id)
-        } else {
-            metadata("AGENT.md")?.is_some_and(|entry| entry.is_file())
-                || agent.and_then(|a| a.get("agents")).and_then(|routes| routes.get(id)).is_some_and(is_complete)
-        };
-        if retain {
-            super::ensure_section(next, "agent");
-            with_disabled(next["agent"].as_object_mut().expect("ensured agent"), id, false);
-        }
-    }
-    next.insert(WORKER_ROSTER_ADOPTED.into(), Value::Bool(true));
-    remember_worker_choices(next);
-    Ok(())
-}
-
 /// Where an agent's route lives.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RouteHome {
@@ -390,6 +331,33 @@ fn with_disabled(agent: &mut Map<String, Value>, key: &str, disabled: bool) {
         ids.sort();
     }
     store_roster(agent, &ids);
+}
+
+/// The workers this fork's builds shipped switched off, before they became user agents.
+const FORK_WORKERS: [&str; 2] = ["advanced-worker-2", "senior-worker-2"];
+const FORK_WORKERS_ADOPTED: &str = "personalWorkerRosterAdopted";
+const FORK_WORKERS_ON: &str = "personalWorkerOptIns";
+
+/// Stores the choice those builds kept of [`FORK_WORKERS`] as any user agent's: an off one is named in `disabledAgents`, an on
+/// one nowhere. They named only the on ones in `enabledAgents`, with a copy beside it for when an official build rewrote that
+/// list without them. The copy names both from here on, which those builds read as on unless `disabledAgents` says off.
+pub(super) fn settle_fork_workers(base: &super::Doc, next: &mut super::Doc) {
+    if base.get(FORK_WORKERS_ADOPTED) != Some(&Value::Bool(true)) {
+        return;
+    }
+    let agent = base.get("agent");
+    let list = |key: &str| id_list(agent.and_then(|agent| agent.get(key)));
+    let (mut on, off) = (list("enabledAgents"), list("disabledAgents"));
+    if !FORK_WORKERS.iter().any(|id| on.iter().any(|entry| entry == id)) {
+        on = id_list(base.get(FORK_WORKERS_ON));
+        on.retain(|id| !off.contains(id));
+    }
+    next.insert(FORK_WORKERS_ON.into(), json!(FORK_WORKERS));
+    super::ensure_section(next, "agent");
+    let agent = next["agent"].as_object_mut().expect("ensured agent section");
+    for id in FORK_WORKERS {
+        with_disabled(agent, id, !on.iter().any(|entry| entry == id));
+    }
 }
 
 /// The config file that holds `agent`, an in-memory agent config whose `disabledAgents` is the whole

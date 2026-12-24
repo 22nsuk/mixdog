@@ -1,0 +1,7 @@
+{
+  "id": "advisor",
+  "name": "Advisor",
+  "description": "Give an independent recommendation on an open contract, compatibility or recovery choice, a costly reversal, recurring defects or a requested second opinion.",
+  "entry": "AGENT.md",
+  "noFileEdits": true
+}
