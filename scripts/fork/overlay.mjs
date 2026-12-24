@@ -5,6 +5,7 @@ import { createHash } from 'node:crypto';
 import {
   cpSync,
   existsSync,
+  lstatSync,
   mkdirSync,
   readdirSync,
   readFileSync,
@@ -105,8 +106,8 @@ export function plan(dataDir, paths = DEFAULT_PATHS, files = wanted(paths)) {
 
 /** The user's versions of shipped rules that the overlay does not own. The app reads them first, so an old one hides every later change. */
 export function otherRules(dataDir, paths = DEFAULT_PATHS) {
-  return walk(join(dataDir, 'rules'), 'rules/').filter(
-    (path) => existsSync(join(paths.shipped, path)) && !existsSync(join(paths.overlay, path))
+  return walk(join(paths.shipped, 'rules'), 'rules/').filter(
+    (path) => existsSync(join(dataDir, path)) && !existsSync(join(paths.overlay, path))
   );
 }
 
@@ -116,8 +117,13 @@ function writeFile(file, content) {
   renameSync(`${file}.tmp`, file);
 }
 
+/** Removes `dir` and the folders above it as long as they are empty, up to `stop` or a link: a linked folder is the user's own. */
 function removeEmpty(dir, stop) {
-  for (let at = dir; at !== stop && existsSync(at) && readdirSync(at).length === 0; at = dirname(at)) rmdirSync(at);
+  for (let at = dir; at !== stop; at = dirname(at)) {
+    const found = lstatSync(at, { throwIfNoEntry: false });
+    if (!found || found.isSymbolicLink() || readdirSync(at).length) return;
+    rmdirSync(at);
+  }
 }
 
 /**
@@ -135,7 +141,7 @@ export function apply(
   for (const { unit, state, members } of units) {
     if (state === 'archived' || (state === 'edited' && !replace) || (state === 'deleted' && !restore.includes(unit)))
       continue;
-    if (state === 'edited') cpSync(join(dataDir, unit), join(backup, unit), { recursive: true });
+    if (state === 'edited') cpSync(join(dataDir, unit), join(backup, unit), { recursive: true, dereference: true });
     for (const path of members) {
       const file = join(dataDir, path);
       if (files.has(path)) {

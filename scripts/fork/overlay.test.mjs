@@ -5,7 +5,17 @@
 // @test-input ./overlay/
 // @test-input ./overlay-base.json
 import assert from 'node:assert/strict';
-import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import {
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  readdirSync,
+  readFileSync,
+  rmdirSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from 'node:fs';
 import { dirname, join } from 'node:path';
 import test from 'node:test';
 
@@ -163,6 +173,49 @@ test('uninstall takes out what install wrote and keeps edits and other files', (
   assert.equal(read(data, 'rules/lead/LEAD.md'), 'edited later');
   assert.equal(read(data, 'rules/shared/05-old.md'), 'an old copy');
   assert.deepEqual(Object.keys(JSON.parse(read(data, RECORD))), ['rules/lead/LEAD.md']);
+});
+
+// `junction` needs no privilege on Windows and is an ordinary link elsewhere.
+const link = (target, path) => symlinkSync(target, path, 'junction');
+
+test('uninstall through linked folders empties them and leaves the links', (t) => {
+  const { paths, data } = rig(t);
+  const kept = join(data, '../kept');
+  for (const dir of ['rules/lead', 'agents/mine']) {
+    mkdirSync(join(kept, dir), { recursive: true });
+    mkdirSync(dirname(join(data, dir)), { recursive: true });
+  }
+  rmdirSync(join(data, 'rules'));
+  link(join(kept, 'rules'), join(data, 'rules'));
+  link(join(kept, 'agents/mine'), join(data, 'agents/mine'));
+  apply(data, { paths });
+  assert.equal(read(kept, 'rules/lead/LEAD.md'), 'my lead');
+
+  apply(data, { paths, files: new Map() });
+  for (const path of ['rules', 'agents/mine']) assert.ok(lstatSync(join(data, path)).isSymbolicLink(), path);
+  assert.deepEqual(readdirSync(join(kept, 'rules')), []);
+  assert.deepEqual(readdirSync(join(kept, 'agents/mine')), []);
+  assert.equal(existsSync(join(data, RECORD)), false);
+});
+
+test('--replace backs up what a linked folder holds, not the link', (t) => {
+  const { paths, data } = rig(t);
+  const kept = join(data, '../kept');
+  put(kept, { 'AGENT.md': 'edited elsewhere' });
+  mkdirSync(join(data, 'agents'));
+  link(kept, join(data, 'agents/mine'));
+  const { backup } = apply(data, { paths, replace: true });
+  assert.equal(read(kept, 'AGENT.md'), 'my agent');
+  assert.equal(read(backup, 'agents/mine/AGENT.md'), 'edited elsewhere');
+});
+
+test('a rule in a linked folder is listed like any other', (t) => {
+  const { paths, data } = rig(t);
+  const kept = join(data, '../kept');
+  put(kept, { '05-old.md': 'an old copy' });
+  mkdirSync(join(data, 'rules'));
+  link(kept, join(data, 'rules/shared'));
+  assert.deepEqual(otherRules(data, paths), ['rules/shared/05-old.md']);
 });
 
 test('a file dropped from the overlay is removed by the next install', (t) => {

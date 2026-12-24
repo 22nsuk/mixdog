@@ -27,7 +27,7 @@ node scripts/fork/overlay.mjs install
 
 `install` records what it wrote in `fork-overlay.json` in the data directory. A file that was already there with the same
 content is recorded too, whoever put it there: later installs update it and `uninstall` deletes it. `uninstall` makes no
-backup, since the text is in `overlay/`. It leaves edited files alone and forgets what you had deleted, so an install after it
+backup, since the text is in `overlay/`. A linked folder is written and emptied through the link, which itself stays. It leaves edited files alone and forgets what you had deleted, so an install after it
 starts afresh.
 
 ## After merging upstream
