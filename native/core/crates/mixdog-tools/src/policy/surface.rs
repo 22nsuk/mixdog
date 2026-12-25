@@ -361,20 +361,19 @@ pub fn setting_disabled_in(name: &str, denied: &[String]) -> Option<&'static str
 }
 
 /// The listed tools a hidden tool does the work of: `bash` and `run` run their command in `shell`, `write` writes files as `edit`
-/// and `apply_patch` do, `local_fetch` and `image_fetch` fetch for `web_fetch`. No setting, definition or rule lists the hidden
-/// tool, so what is decided about any of these holds for it.
+/// and `apply_patch` do. No setting, definition or rule lists the hidden tool, so what is decided about any of these holds for it.
+/// The transports of `web_fetch` are not repeated here: [`setting_gated`] names their tool.
 fn stands_in_for(name: &str) -> &'static [&'static str] {
     match name {
         "bash" | "run" => &["shell"],
         "write" => &["edit", "apply_patch"],
-        "local_fetch" | "image_fetch" => &["web_fetch"],
         _ => &[],
     }
 }
 
-/// The names a call that runs the tool `name` is judged by: its own, then those of the tools it stands in for.
+/// The names a call that runs the tool `name` is judged by: its own, then those of the tools it stands in for or fetches for.
 pub fn judged_names(name: &str) -> impl Iterator<Item = &str> {
-    std::iter::once(name).chain(stands_in_for(name).iter().copied())
+    std::iter::once(name).chain(stands_in_for(name).iter().copied()).chain(setting_gated(name).filter(move |gate| *gate != name))
 }
 
 /// The in-memory projections of a call. Both file views of `write` need metadata on the hook I/O pool.
