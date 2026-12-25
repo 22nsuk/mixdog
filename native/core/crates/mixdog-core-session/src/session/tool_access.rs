@@ -8,6 +8,20 @@ use serde_json::Value;
 use super::session_options::header_profile_allowlist;
 use super::thread_settings::normalize_tool_mode;
 
+/// Whether the prompt and reminders of a thread treat it as read-only: its mode or its tool spec says so.
+///
+/// Other places ask the same of a header for other ends, and a header can answer them differently: `thread/setToolMode` moves
+/// `toolMode` on a conversation and leaves `toolSpec` and `deferredSurfaceMode` as its tools were built. Do not swap one for another.
+///
+/// | Judgement | Reads | Decides |
+/// | --- | --- | --- |
+/// | this one | `toolMode` or `toolSpec` | what the model is told |
+/// | [`has_todo_tool`] | this one or `deferredSurfaceMode` | whether `todo` is named |
+/// | [`SessionSurface`] | the three apart: `mode_readonly`, `readonly`, `deferred_readonly` | which calls are refused |
+/// | `tool_surface::bridge_readonly_session` | `deferredSurfaceMode` or `toolSpec`, not `toolMode` | which deferred tools a bridge session lists and runs |
+/// | `skill_session::readonly_selection` | a `toolSpec` that is `readonly` or names `tools:readonly`, even beside `full`; else a `deferredSurfaceMode` that is not empty; else read-only unless `toolSpec` is the string `full` or `mcp` | what a skill may load |
+/// | `deferred_select::scope_mode` | a `deferredSurfaceMode` that is not empty, whatever it says; else a `toolSpec` it can read (`readonly`, `full`, `mcp` or a list that is not empty); else `thread_mode` | what `load_tool` may load |
+/// | `surface_host::thread_mode` | `toolMode`; where there is none, whether `toolSpec` is exactly `["tools:readonly"]` | the mode a surface is built in |
 pub fn readonly_session(header: &Header) -> bool {
     header.get("toolMode").and_then(Value::as_str).is_some_and(|mode| normalize_tool_mode(mode) == "readonly") || readonly_tool_spec(header.get("toolSpec"))
 }
