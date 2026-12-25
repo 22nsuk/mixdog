@@ -19,7 +19,7 @@ use super::thread_settings::normalize_tool_mode;
 /// | [`has_todo_tool`] | this one or `deferredSurfaceMode` | whether `todo` is named |
 /// | [`SessionSurface`] | the three apart: `mode_readonly`, `readonly`, `deferred_readonly` | which calls are refused |
 /// | `tool_surface::bridge_readonly_session` | `deferredSurfaceMode` or `toolSpec`, not `toolMode` | which deferred tools a bridge session lists and runs |
-/// | `skill_session::readonly_selection` | a `toolSpec` naming `tools:readonly`, even beside `full`; else a `deferredSurfaceMode` that is not empty; else read-only unless `toolSpec` is the string `full` or `mcp` | what a skill may load |
+/// | `skill_session::readonly_selection` | a `toolSpec` that is `readonly` or names `tools:readonly`, even beside `full`; else a `deferredSurfaceMode` that is not empty; else read-only unless `toolSpec` is the string `full` or `mcp` | what a skill may load |
 /// | `deferred_select::scope_mode` | a `deferredSurfaceMode` that is not empty, whatever it says; else a `toolSpec` it can read (`readonly`, `full`, `mcp` or a list that is not empty); else `thread_mode` | what `load_tool` may load |
 /// | `surface_host::thread_mode` | `toolMode`; where there is none, whether `toolSpec` is exactly `["tools:readonly"]` | the mode a surface is built in |
 pub fn readonly_session(header: &Header) -> bool {
