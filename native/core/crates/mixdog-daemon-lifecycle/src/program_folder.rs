@@ -64,11 +64,17 @@ impl ProgramFolder {
     pub fn end_programs(&self) -> io::Result<()> {
         end_all(|| programs_in(self.path()), |program| terminate(program.identity, Duration::ZERO))
     }
+
+    /// Ends the programs of the folder and removes it; `refused` is told each refusal that another try follows.
+    fn clear(&self, refused: impl FnMut(&io::Error)) -> io::Result<()> {
+        self.end_programs()?;
+        remove(|| std::fs::remove_dir_all(self.path()), refused)
+    }
 }
 
 impl Drop for ProgramFolder {
     fn drop(&mut self) {
-        let Err(error) = self.end_programs().and_then(|()| remove(|| std::fs::remove_dir_all(self.path()), REMOVAL_PAUSE)) else { return };
+        let Err(error) = self.clear(|_| std::thread::sleep(REMOVAL_PAUSE)) else { return };
         let left = format!("{} is left behind with {:?}: {error}", self.path().display(), names_in(self.path()));
         if std::thread::panicking() {
             eprintln!("{left}");
@@ -78,13 +84,11 @@ impl Drop for ProgramFolder {
     }
 }
 
-/// Tries `removal` up to [`REMOVALS`] times; the error is that of the last try.
-fn remove(mut removal: impl FnMut() -> io::Result<()>, pause: Duration) -> io::Result<()> {
+/// Tries `removal` up to [`REMOVALS`] times, with `refused` between two tries; the error is that of the last try.
+fn remove(mut removal: impl FnMut() -> io::Result<()>, mut refused: impl FnMut(&io::Error)) -> io::Result<()> {
     for _ in 1..REMOVALS {
-        if removal().is_ok() {
-            return Ok(());
-        }
-        std::thread::sleep(pause);
+        let Err(error) = removal() else { return Ok(()) };
+        refused(&error);
     }
     removal()
 }
@@ -411,7 +415,7 @@ mod tests {
                     tries += 1;
                     if tries > refusals { Ok(()) } else { Err(io::Error::other(format!("refusal {tries}"))) }
                 },
-                Duration::ZERO,
+                |_| {},
             );
             (removed.map_err(|error| error.to_string()), tries)
         };
@@ -422,19 +426,20 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
-    fn a_folder_with_a_file_held_for_a_moment_is_removed_once_it_is_let_go() {
+    fn a_folder_with_a_held_file_is_removed_once_the_file_is_let_go_after_a_refusal() {
         use std::os::windows::fs::OpenOptionsExt;
         let parent = tempfile::tempdir().unwrap();
-        let folder = ProgramFolder::new(parent.path(), "programs-");
-        // Shared with nobody: every removal is refused with error 32 until it is closed.
-        let held = std::fs::OpenOptions::new().write(true).create_new(true).share_mode(0).open(folder.path().join("held")).unwrap();
-        assert_eq!(std::fs::remove_dir_all(folder.path()).unwrap_err().raw_os_error(), Some(32));
-        let holder = std::thread::spawn(move || {
-            std::thread::sleep(2 * REMOVAL_PAUSE);
-            drop(held);
+        // Cleared by hand, so not dropped: the drop would look for the folder again.
+        let folder = std::mem::ManuallyDrop::new(ProgramFolder::new(parent.path(), "programs-"));
+        // Shared with nobody, and let go by the first refusal alone: without another try the folder stays.
+        let mut held = Some(std::fs::OpenOptions::new().write(true).create_new(true).share_mode(0).open(folder.path().join("held")).unwrap());
+        let mut refusals = Vec::new();
+        let cleared = folder.clear(|error| {
+            refusals.push(error.raw_os_error());
+            drop(held.take());
         });
-        drop(folder);
-        holder.join().unwrap();
+        assert!(cleared.is_ok(), "{cleared:?} after {refusals:?}");
+        assert_eq!(refusals.first(), Some(&Some(32)), "the first try is refused as a sharing violation");
         assert_eq!(std::fs::read_dir(parent.path()).unwrap().count(), 0, "the folder is gone");
     }
 
