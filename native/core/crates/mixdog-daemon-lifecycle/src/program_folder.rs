@@ -20,6 +20,11 @@ use crate::verdict::terminate;
 /// helpers): a program found after that many rounds is started again by a process that is not of the folder.
 const ROUNDS: usize = 10;
 
+/// How often the removal of a folder is tried, and the wait between two tries: 3 s in all. Windows refuses it while anything still
+/// has a file of the folder open or works in it, also for a moment after the programs have ended.
+const REMOVALS: usize = 20;
+const REMOVAL_PAUSE: Duration = Duration::from_millis(150);
+
 /// The programs that run the script files the tests lay out, by the name of their own file.
 const SCRIPT_RUNNERS: [&str; 6] = ["sh", "bash", "dash", "zsh", "node", "cmd"];
 
@@ -63,14 +68,30 @@ impl ProgramFolder {
 
 impl Drop for ProgramFolder {
     fn drop(&mut self) {
-        let Err(error) = self.end_programs().and_then(|()| std::fs::remove_dir_all(self.path())) else { return };
-        let left = format!("{} is left behind: {error}", self.path().display());
+        let Err(error) = self.end_programs().and_then(|()| remove(|| std::fs::remove_dir_all(self.path()), REMOVAL_PAUSE)) else { return };
+        let left = format!("{} is left behind with {:?}: {error}", self.path().display(), names_in(self.path()));
         if std::thread::panicking() {
             eprintln!("{left}");
         } else {
             panic!("{left}");
         }
     }
+}
+
+/// Tries `removal` up to [`REMOVALS`] times; the error is that of the last try.
+fn remove(mut removal: impl FnMut() -> io::Result<()>, pause: Duration) -> io::Result<()> {
+    for _ in 1..REMOVALS {
+        if removal().is_ok() {
+            return Ok(());
+        }
+        std::thread::sleep(pause);
+    }
+    removal()
+}
+
+/// What is still in `folder`, for the failure that names it: nothing when only the folder itself is held.
+fn names_in(folder: &Path) -> Vec<std::ffi::OsString> {
+    std::fs::read_dir(folder).into_iter().flatten().flatten().map(|entry| entry.file_name()).collect()
 }
 
 /// A process, and the file of the folder it runs.
@@ -379,6 +400,42 @@ mod tests {
         .unwrap_err();
         assert!(error.to_string().ends_with(": mixdogd (process 4242)"), "{error}");
         assert_eq!(ended, ROUNDS);
+    }
+
+    #[test]
+    fn a_refused_removal_is_tried_again_and_fails_when_every_try_is_refused() {
+        let refused_times = |refusals: usize| {
+            let mut tries = 0;
+            let removed = remove(
+                || {
+                    tries += 1;
+                    if tries > refusals { Ok(()) } else { Err(io::Error::other(format!("refusal {tries}"))) }
+                },
+                Duration::ZERO,
+            );
+            (removed.map_err(|error| error.to_string()), tries)
+        };
+        assert_eq!(refused_times(0), (Ok(()), 1));
+        assert_eq!(refused_times(REMOVALS - 1), (Ok(()), REMOVALS));
+        assert_eq!(refused_times(REMOVALS), (Err(format!("refusal {REMOVALS}")), REMOVALS));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_folder_with_a_file_held_for_a_moment_is_removed_once_it_is_let_go() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let parent = tempfile::tempdir().unwrap();
+        let folder = ProgramFolder::new(parent.path(), "programs-");
+        // Shared with nobody: every removal is refused with error 32 until it is closed.
+        let held = std::fs::OpenOptions::new().write(true).create_new(true).share_mode(0).open(folder.path().join("held")).unwrap();
+        assert_eq!(std::fs::remove_dir_all(folder.path()).unwrap_err().raw_os_error(), Some(32));
+        let holder = std::thread::spawn(move || {
+            std::thread::sleep(2 * REMOVAL_PAUSE);
+            drop(held);
+        });
+        drop(folder);
+        holder.join().unwrap();
+        assert_eq!(std::fs::read_dir(parent.path()).unwrap().count(), 0, "the folder is gone");
     }
 
     #[test]
