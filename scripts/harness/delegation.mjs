@@ -71,8 +71,10 @@ const testHint =
 
 function dispatch(report, row, tags, waiting, args, result) {
   const { action, tag, agent } = args;
-  if (action === 'close' && result.toolKind === 'normal') tags.delete(tag);
-  if (action === 'cleanup' && result.toolKind === 'normal') tags.clear();
+  // Cleanup reports counts, not the tags removed. A normal close can also say "not closed".
+  if (action === 'close' && result.toolKind === 'normal' && /^agent close: ok(?:\r?\n|$)/.test(result.content)) {
+    tags.delete(tag);
+  }
   if (action !== 'spawn' && action !== 'send') return;
   if (result.toolKind !== 'normal') {
     if (row) report.failedDelegations++;
@@ -171,17 +173,23 @@ export function measureSession(report, events, since, before) {
     const b = e.body.inline;
     const selected = starts.has(e.turn);
     if (e.role === 'user') {
-      if (lead && e.op?.method === 'turn/start') {
+      const transcript = b.meta?.transcript;
+      const queuedPrompt = transcript?.fromQueue === true && transcript.typed === true && e.turn !== active;
+      if (lead && (e.op?.method === 'turn/start' || queuedPrompt)) {
         row = selected ? request() : null;
         if (row) report.requests.push(row);
         cancelled = false;
       }
-      const x = b.meta?.execution;
-      if (!x || !['completed', 'cancelled', 'failed'].includes(x.status)) continue;
-      if (x.surface === 'agent') waiting.delete(x.id);
-      if (x.surface === 'shell' && tests.delete(x.id) && x.status === 'cancelled') {
-        if (selected) stats.cancelledTests++;
-        cancelled = true;
+      // A wake batch includes the first execution again in its list of completion spans.
+      const batch = transcript?.completions;
+      for (const x of Array.isArray(batch) && batch.length ? batch : [b.meta?.execution]) {
+        if (!x || !['completed', 'cancelled', 'failed'].includes(x.status)) continue;
+        const id = x.executionId ?? x.id;
+        if (x.surface === 'agent') waiting.delete(id);
+        if (x.surface === 'shell' && tests.delete(id) && x.status === 'cancelled') {
+          if (selected) stats.cancelledTests++;
+          cancelled = true;
+        }
       }
     }
     if (e.role === 'assistant') {

@@ -71,6 +71,82 @@ test('bounds select requests and runs, carry tag and token state, and exclude au
   assert(!JSON.stringify(r).includes('private'));
 });
 
+test('a queued user prompt opens the same request as an immediate start, unlike steering or a wake', () => {
+  const queued = (turn, typed) => item(turn, 'user', { meta: { transcript: { fromQueue: true, typed } } });
+  const replay = (second) =>
+    measure(
+      user('a'),
+      run('a', 10),
+      batch('a', spawn('w', 'worker', 'impl')),
+      result('w'),
+      item('a', 'user', { meta: { source: 'steering', transcript: { typed: true } } }),
+      end('a', 14),
+      second,
+      run('b', 20),
+      batch('b', spawn('r', 'reviewer', 'read')),
+      result('r'),
+      end('b', 22),
+      notify('c', 'agent', 'review', 'completed'),
+      run('c', 25),
+      end('c', 27)
+    );
+  const r = replay(queued('b', true));
+  assert.equal(r.requests, 2);
+  assert.equal(r.reviewOnly, 1);
+  assert.deepEqual(
+    r.rows.map((row) => row.runs),
+    [1, 2]
+  );
+  assert.deepEqual(r, replay(user('b')));
+  assert.equal(replay(queued('b', false)).requests, 1);
+  assert.equal(measure(queued('a', true), run('a', 1), end('a', 5), queued('b', true), run('b', 10)).requests, 1);
+});
+
+test('aggregate cleanup leaves surviving reviewer tags usable until a new spawn replaces them', () => {
+  for (const removed of [0, 1]) {
+    const r = measure(
+      user('a'),
+      run('a', 10),
+      batch('a', spawn('r', 'reviewer', 'read')),
+      result('r'),
+      batch('a', call('c', 'agent', { action: 'cleanup' })),
+      result('c', { content: JSON.stringify({ agentsClosed: removed, tagsRemoved: removed, workers: 1 }) }),
+      batch('a', send('s', 'read')),
+      result('s'),
+      end('a', 15),
+      user('b'),
+      run('b', 20),
+      batch('b', spawn('w', 'worker', 'read')),
+      result('w'),
+      batch('b', send('t', 'read')),
+      result('t'),
+      end('b', 25)
+    );
+    assert.equal(r.repeatedReview, 1);
+    assert.equal(r.reviewerReuse, 1);
+    assert.equal(r.reviewOnly, 1);
+    assert.equal(r.roles.worker.send, 1);
+  }
+});
+
+test('only a confirmed tag close removes role attribution', () => {
+  for (const status of ['ok', 'not closed']) {
+    const r = measure(
+      user('a'),
+      run('a', 10),
+      batch('a', spawn('r', 'reviewer', 'read')),
+      result('r'),
+      batch('a', call('c', 'agent', { action: 'close', tag: 'read' })),
+      result('c', { content: `agent close: ${status}\ntag: read` }),
+      batch('a', send('s', 'read')),
+      result('s'),
+      end('a', 15)
+    );
+    assert.equal(r.reviewerReuse, Number(status === 'not closed'));
+    assert.equal(r.rows[0].other, Number(status === 'ok'));
+  }
+});
+
 test('provider attempts neither settle the run nor cut off its token deltas', () => {
   for (const phase of ['completed', 'interrupted', 'failed']) {
     const r = measure(user('a'), run('a', 10), run('a', 12, 'attempt'), tokens(4), run('a', 20, phase), tokens(9));
@@ -130,6 +206,44 @@ test('advice overlaps follow responses and notifications even when a batch retur
   assert.equal(r.rows[0].edits, 3);
   assert.equal(r.rows[0].writesAwaitingAdvice, 1);
   assert.equal(r.rows[0].shellHintsAwaitingAdvice, 0);
+});
+
+test('batched completions settle the same advice and tests as individual notices', () => {
+  const replay = (...notices) =>
+    measure(
+      user('a'),
+      run('a', 10),
+      batch('a', spawn('q', 'advisor', 'ask'), call('t', 'shell', { command: 'npm test' })),
+      result('q', { content: 'agent task: advice' }),
+      result('t', { toolMeta: { executionId: 'test' } }),
+      end('a', 12),
+      ...notices,
+      run('b', 20),
+      batch('b', call('e', 'edit'), call('s', 'shell', { command: 'npm test' })),
+      result('e'),
+      result('s'),
+      end('b', 22)
+    );
+  const notices = [
+    notify('b', 'shell', 'other', 'completed'),
+    notify('b', 'agent', 'advice', 'completed'),
+    notify('b', 'shell', 'test', 'cancelled'),
+  ];
+  const executions = notices.map((n) => n.body.inline.meta.execution);
+  const completions = executions.map(({ id, surface, status }) => ({ executionId: id, surface, status }));
+  const r = replay(
+    item('b', 'user', {
+      meta: {
+        source: 'task-notification',
+        execution: executions[0],
+        transcript: { completions, consumedExecutionIds: executions.map((x) => x.id) },
+      },
+    })
+  );
+  assert.equal(r.rows[0].writesAwaitingAdvice, 0);
+  assert.equal(r.roles.lead.cancelledTests, 1);
+  assert.equal(r.roles.lead.laterTests, 1);
+  assert.deepEqual(r, replay(...notices));
 });
 
 test('a cancellation preceding an automatic start belongs to the notifying run', () => {

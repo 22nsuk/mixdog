@@ -88,11 +88,14 @@ defaults to now. Run after work settles. Use the same windows and comparable pro
 rosters when comparing rule versions. Read-only, no core connection. Output contains counts and
 optional anonymous request rows in directory and log order. No prompts, paths, IDs or tool arguments.
 
-- One Lead user item with `turn/start` opens a request. Subsequent automatic continuations and
-  steering stay with it until another request. Runs continuing an earlier window contribute to
+- A direct Lead `turn/start` or a typed queued prompt starting its own run opens a request.
+  Queued starts carry both `typed` and `fromQueue` in the input transcript. Steering and automatic
+  continuations stay with the current request. Runs continuing an earlier window contribute to
   role totals and `outsideRequestRuns`, without inventing a request. Maintenance is excluded.
 - `spawn` and `send` count normal Lead dispatch responses in sampled requests. A send inherits
-  the role of the tag's last successful spawn in that session. Unresolved tags count as other.
+  the role of the tag's last successful spawn in that session until a confirmed close by tag.
+  Cleanup reports aggregate counts, so it cannot identify which tags to forget. Reuse measures
+  sends by tag and cannot prove the same worker process survived. Unresolved tags count as other.
   Child completions are counted independently. Dispatches and completed runs need not match.
   Worker counts include Front Worker and all four implementation tiers, even on investigation tasks.
 - `reviewOnly` means Reviewer was the only role dispatched. `repeatedReview` counts requests
@@ -104,7 +107,8 @@ optional anonymous request rows in directory and log order. No prompts, paths, I
   Shell write hints can include fixtures or commands quoted as text and miss indirect writes.
   The ten-edit bucket is for sampling, never a delegation rule.
 - Pending advice starts with a matched agent task response and ends with its terminal notification,
-  even across requests and window boundaries. Compare write and shell responses in log order.
+  even across requests and window boundaries. A batched wake delivers each recorded completion
+  for both agent and shell tasks. Compare write and shell responses in log order.
   Overlap warrants inspection as the work may be independent.
 - `cancelledTests` matches a test-like shell command by execution ID, including earlier launches.
   Count the cancellation in the notifying turn, even when logged before its automatic run starts.
