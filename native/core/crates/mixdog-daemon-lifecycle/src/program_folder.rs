@@ -20,9 +20,10 @@ use crate::verdict::terminate;
 /// helpers): a program found after that many rounds is started again by a process that is not of the folder.
 const ROUNDS: usize = 10;
 
-/// How often the removal of a folder is tried, and the wait between two tries: 3 s in all. Windows refuses it while anything still
-/// has a file of the folder open or works in it, also for a moment after the programs have ended.
-const REMOVALS: usize = 400; // DIAG
+/// How often the removal of a folder is tried, and the wait between two tries: 30 s in all. Windows refuses it while anything has
+/// a file of the folder open without sharing its deletion. On a GitHub-hosted runner its helper program `provjobd` kept
+/// `mixdogd.exe` that way for 9 s after the last process of the folder had ended.
+const REMOVALS: usize = 200;
 const REMOVAL_PAUSE: Duration = Duration::from_millis(150);
 
 /// The programs that run the script files the tests lay out, by the name of their own file.
@@ -74,31 +75,6 @@ impl ProgramFolder {
 
 impl Drop for ProgramFolder {
     fn drop(&mut self) {
-        #[cfg(windows)]
-        {
-            let began = std::time::Instant::now();
-            let mut seen = Vec::new();
-            let cleared = self.clear(|error| {
-                let now = diag::holders(self.path());
-                if seen.last().is_none_or(|(_, last)| *last != now) {
-                    eprintln!("DIAG {} ms {error}: {now}", began.elapsed().as_millis());
-                    if seen.is_empty() {
-                        eprintln!("DIAG processes:\n{}", diag::table());
-                    }
-                    seen.push((began.elapsed(), now));
-                }
-                std::thread::sleep(REMOVAL_PAUSE);
-            });
-            assert!(
-                seen.is_empty() || std::thread::panicking(),
-                "DIAG {} was held for {} ms, then {cleared:?}",
-                self.path().display(),
-                began.elapsed().as_millis()
-            );
-            if cleared.is_ok() {
-                return;
-            }
-        }
         let Err(error) = self.clear(|_| std::thread::sleep(REMOVAL_PAUSE)) else { return };
         let left = format!("{} is left behind with {:?}: {error}", self.path().display(), names_in(self.path()));
         if std::thread::panicking() {
@@ -121,105 +97,6 @@ fn remove(mut removal: impl FnMut() -> io::Result<()>, mut refused: impl FnMut(&
 /// What is still in `folder`, for the failure that names it: nothing when only the folder itself is held.
 fn names_in(folder: &Path) -> Vec<std::ffi::OsString> {
     std::fs::read_dir(folder).into_iter().flatten().flatten().map(|entry| entry.file_name()).collect()
-}
-
-#[cfg(windows)]
-#[allow(clippy::all, unsafe_code, non_snake_case, reason = "temporary diagnosis")]
-mod diag {
-    use super::*;
-    use std::os::windows::ffi::OsStrExt;
-    use std::os::windows::fs::OpenOptionsExt;
-
-    #[repr(C)]
-    #[derive(Clone, Copy)]
-    struct Info {
-        pid: u32,
-        start: [u32; 2],
-        name: [u16; 256],
-        service: [u16; 64],
-        kind: u32,
-        status: u32,
-        session: u32,
-        restartable: i32,
-    }
-
-    #[link(name = "rstrtmgr", kind = "raw-dylib")]
-    unsafe extern "system" {
-        fn RmStartSession(session: *mut u32, flags: u32, key: *mut u16) -> u32;
-        fn RmRegisterResources(
-            session: u32,
-            files: u32,
-            names: *const *const u16,
-            apps: u32,
-            app: *const core::ffi::c_void,
-            services: u32,
-            service: *const *const u16,
-        ) -> u32;
-        fn RmGetList(session: u32, needed: *mut u32, count: *mut u32, infos: *mut Info, reasons: *mut u32) -> u32;
-        fn RmEndSession(session: u32) -> u32;
-    }
-
-    fn text(wide: &[u16]) -> String {
-        String::from_utf16_lossy(&wide[..wide.iter().position(|unit| *unit == 0).unwrap_or(wide.len())])
-    }
-
-    fn of_file(file: &Path) -> String {
-        let wide: Vec<u16> = file.as_os_str().encode_wide().chain([0]).collect();
-        let names = [wide.as_ptr()];
-        let (mut session, mut key) = (0, [0u16; 64]);
-        unsafe {
-            let started = RmStartSession(&mut session, 0, key.as_mut_ptr());
-            if started != 0 {
-                return format!("RmStartSession {started}");
-            }
-            let registered = RmRegisterResources(session, 1, names.as_ptr(), 0, core::ptr::null(), 0, core::ptr::null());
-            let mut infos = vec![core::mem::zeroed::<Info>(); 64];
-            let (mut needed, mut count, mut reasons) = (0, 64, 0);
-            let listed = RmGetList(session, &mut needed, &mut count, infos.as_mut_ptr(), &mut reasons);
-            RmEndSession(session);
-            let mut out = format!("[register {registered} list {listed} needed {needed}]");
-            for info in &infos[..count as usize] {
-                let more = OsProcessTable.query(u64::from(info.pid)).ok().flatten();
-                out += &format!(
-                    "\n    pid {} {:?} service {:?} image {:?} line {:?}",
-                    info.pid,
-                    text(&info.name),
-                    text(&info.service),
-                    more.as_ref().and_then(|more| more.image.clone()),
-                    more.as_ref().and_then(|more| more.command_line.clone()),
-                );
-            }
-            out
-        }
-    }
-
-    pub fn holders(folder: &Path) -> String {
-        let mut out = String::new();
-        for name in names_in(folder) {
-            let file = folder.join(&name);
-            // DELETE access alone, shared with all: refused while another handle does not share deletion.
-            let delete = std::fs::OpenOptions::new().access_mode(0x0001_0000).share_mode(7).open(&file).map(drop).map_err(|error| error.raw_os_error());
-            // Whether the hold is on the file, not on this name of it.
-            let own = std::env::current_exe().unwrap();
-            let original = own.parent().and_then(Path::parent).unwrap().join(&name);
-            let other = std::fs::OpenOptions::new().access_mode(0x0001_0000).share_mode(7).open(&original).map(drop).map_err(|error| error.raw_os_error());
-            out += &format!("\n  {name:?} delete access {delete:?}, by its built name {other:?} {}", of_file(&file));
-        }
-        out
-    }
-
-    pub fn table() -> String {
-        let mut out = String::new();
-        for (pid, parent) in processes().unwrap_or_default() {
-            let info = OsProcessTable.query(u64::from(pid)).ok().flatten();
-            out += &format!(
-                "  {pid} <- {parent} {:?} {:?}\n",
-                info.as_ref().and_then(|info| info.image.clone()),
-                info.as_ref().and_then(|info| info.command_line.as_deref().map(|line| line.chars().take(200).collect::<String>())),
-            );
-        }
-        out
-    }
 }
 
 /// A process, and the file of the folder it runs.
