@@ -281,38 +281,63 @@ export function summarize({ requests, ...sample }, includeRows = false) {
 
 // Current session log frame: sequence, byte count, two checksums, then a UTF-8 JSON record.
 // Check framing and sequence. This is a sample reader, not the store's recovery or checksum verifier.
-async function readSession(dir, since, before) {
-  const parts = readdirSync(dir, { withFileTypes: true })
+function logParts(dir) {
+  return readdirSync(dir, { withFileTypes: true })
     .filter((f) => f.isFile() && /^log\.\d{6}$/.test(f.name))
     .map((f) => f.name)
     .sort();
+}
+
+async function readSession(dir, since, before) {
+  const parts = logParts(dir);
   const events = [];
+  let next,
+    previous = -1;
   for (const part of parts) {
+    const number = Number(part.slice(4));
+    const separate = number !== previous + 1;
+    if (separate && (previous < 0 || number !== previous + 2)) throw Error('Missing log');
+    previous = number;
     const path = join(dir, part);
     const size = statSync(path).size;
     let remaining = 0,
+      groupEnd = 0,
       bytes = 0;
     const lines = createInterface({ input: createReadStream(path), crlfDelay: Infinity });
     for await (const line of lines) {
+      const payload = line.slice(44);
       if (
         !/^[\da-f]{16} (?:[\da-f]{8} ){3}/.test(line) ||
-        Number.parseInt(line.slice(0, 16), 16) !== events.length ||
-        Number.parseInt(line.slice(17, 25), 16) !== Buffer.byteLength(line.slice(44))
+        Number.parseInt(line.slice(17, 25), 16) !== Buffer.byteLength(payload)
       )
         throw Error('Frame');
+      const ordinal = Number.parseInt(line.slice(0, 16), 16);
+      const head = separate && bytes === 0;
       bytes += Buffer.byteLength(line) + 1;
-      // A group marker shares its first member's ordinal. Reject a torn group as a unit.
-      const payload = line.slice(44);
-      if (payload.startsWith('#group ')) {
-        if (remaining || !/^#group [a-f0-9]{8} /.test(payload)) throw Error('Bad group');
-        remaining = Number.parseInt(payload.slice(7, 15), 16);
+      if (head || payload.startsWith('#')) {
+        // Inline markers share their first member's ordinal. A large group follows a file
+        // number gap and carries a checkpoint with its own ordinal (mixdog-store frame_batch).
+        const marker = /^#(group|gfile) ([a-f0-9]{8}) ([a-f0-9]{16}) [a-f0-9]{64}(?: (.+))?$/.exec(payload);
+        if (remaining || !marker || ordinal !== next || head !== (marker[1] === 'gfile')) throw Error('Bad group');
+        remaining = Number.parseInt(marker[2], 16);
+        groupEnd = bytes + Number.parseInt(marker[3], 16);
+        if (remaining < 2 || groupEnd > size) throw Error('Incomplete group');
+        if (head) {
+          if (groupEnd !== size || JSON.parse(marker[4]).k !== 'checkpoint') throw Error('Bad group file');
+          next++;
+        } else if (marker[4]) throw Error('Bad marker');
         continue;
       }
-      if (remaining) remaining--;
-      events.push(JSON.parse(payload));
+      const event = JSON.parse(payload);
+      if (!events.length) next = event.base?.end_ordinal_exclusive ?? 0;
+      if (!Number.isSafeInteger(next) || ordinal !== next) throw Error('Ordinal');
+      next++;
+      if (remaining && --remaining === 0 && bytes !== groupEnd) throw Error('Group size');
+      events.push(event);
     }
-    if (remaining || bytes !== size || statSync(path).size !== size) throw Error('Growing log');
+    if (!size || remaining || bytes !== size || statSync(path).size !== size) throw Error('Incomplete log');
   }
+  if (logParts(dir).join() !== parts.join()) throw Error('Rotated log');
   if (!events.length || !events.some((e) => e.k === 'run' && e.phase === 'started' && e.at >= since && e.at < before))
     return [];
   if (events[0].k !== 'session' || !events[0].header?.inline) throw Error('Missing header');

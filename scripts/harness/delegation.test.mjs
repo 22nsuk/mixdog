@@ -452,29 +452,62 @@ test('distinguish dispatches, automatic runs, test cancellation and later test c
   assert(!('rows' in summarize(report)));
 });
 
-test('multibyte frames, group ordinals and torn logs are handled without returning partial sessions', async (t) => {
-  const dir = tempDirFor(t, 'delegation');
-  const line = (n, body) => {
-    const payload = typeof body === 'string' ? body : JSON.stringify(body);
-    return (
-      n.toString(16).padStart(16, '0') +
-      ' ' +
-      Buffer.byteLength(payload).toString(16).padStart(8, '0') +
-      ' 00000000 00000000 ' +
-      payload +
-      '\n'
-    );
-  };
+function line(n, body) {
+  const payload = typeof body === 'string' ? body : JSON.stringify(body);
+  return (
+    n.toString(16).padStart(16, '0') +
+    ' ' +
+    Buffer.byteLength(payload).toString(16).padStart(8, '0') +
+    ' 00000000 00000000 ' +
+    payload +
+    '\n'
+  );
+}
+
+function grouped(n, first, second, separate = false) {
+  const members = line(n, first) + line(n + 1, second);
+  const size = Buffer.byteLength(members).toString(16).padStart(16, '0');
+  const marker = `00000002 ${size} ${'0'.repeat(64)}`;
+  return (separate ? line(n - 1, `#gfile ${marker} {"k":"checkpoint"}`) : line(n, `#group ${marker}`)) + members;
+}
+
+test('a fork starts at its declared base ordinal and counts only its own runs', async (t) => {
+  const dir = tempDirFor(t, 'fork');
   const path = join(dir, 'thread');
   mkdirSync(path);
-  writeFileSync(
-    join(path, 'log.000000'),
-    line(0, header()) + line(1, '#group 00000002 marker') + line(1, user('첫 요청')) + line(2, run('첫 요청', 10))
-  );
+  const fork = { ...header(), base: { session: 'parent', log_id: 'base', end_ordinal_exclusive: 8 } };
+  writeFileSync(join(path, 'log.000000'), line(8, fork) + grouped(9, user('a'), run('a', 10)) + line(11, end('a', 20)));
+  const r = await measureLogs(dir, 0, 40, true);
+  assert.equal(r.requests.length, 1);
+  assert.equal(r.roles.lead.elapsedMs, 10);
+  writeFileSync(join(path, 'log.000000'), line(0, fork) + grouped(1, user('a'), run('a', 10)));
+  await assert.rejects(measureLogs(dir, 0, 40, true), /unreadable/);
+});
+
+test('a separate group file consumes a checkpoint ordinal and rejects missing members', async (t) => {
+  const dir = tempDirFor(t, 'group');
+  const path = join(dir, 'thread');
+  mkdirSync(path);
+  writeFileSync(join(path, 'log.000000'), line(0, header()));
+  const file = join(path, 'log.000002');
+  const group = grouped(2, user('a'), run('a', 10), true);
+  writeFileSync(file, group);
+  writeFileSync(join(path, 'log.000003'), line(4, end('a', 20)));
+  assert.equal((await measureLogs(dir, 0, 40, true)).roles.lead.elapsedMs, 10);
+  writeFileSync(file, group.slice(0, -line(3, run('a', 10)).length));
+  assert.equal((await measureLogs(dir, 0, 40)).unavailable, 1);
+});
+
+test('multibyte frames, group ordinals and torn logs are handled without returning partial sessions', async (t) => {
+  const dir = tempDirFor(t, 'delegation');
+  const path = join(dir, 'thread');
+  mkdirSync(path);
+  writeFileSync(join(path, 'log.000000'), line(0, header()) + grouped(1, user('첫 요청'), run('첫 요청', 10)));
   writeFileSync(join(path, 'log.000001'), line(3, end('첫 요청', 30)));
   const r = await measureLogs(dir, 0, 40, true);
   assert.equal(r.roles.lead.elapsedMs, 20);
-  writeFileSync(join(path, 'log.000001'), line(3, '#group 00000002 marker') + line(3, end('첫 요청', 30)));
+  const complete = grouped(3, end('첫 요청', 30), tokens(1));
+  writeFileSync(join(path, 'log.000001'), complete.slice(0, -line(4, tokens(1)).length));
   assert.equal((await measureLogs(dir, 0, 40)).unavailable, 1);
   await assert.rejects(measureLogs(dir, 0, 40, true), /unreadable/);
 });

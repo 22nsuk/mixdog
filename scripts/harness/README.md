@@ -121,6 +121,10 @@ optional anonymous request rows in directory and log order. No prompts, paths, I
   within the same run.
   Tokens are positive deltas of the recorded cumulative uncached input, cached reads and output
   during selected runs. Missing counters contribute zero. These are not billing estimates.
-- Use `--strict` to fail on unreadable, truncated or changing logs or selected sessions with
-  external message bodies. Otherwise inspect `unavailable`. The reader checks record lengths
-  and ordering, not checksums. Check `unmatchedCalls` and `untrackedAdvice` for missing evidence.
+- Forks contribute only their own records, starting at the declared base ordinal. The reader
+  checks record order and byte lengths for inline and separate groups, without verifying
+  checksums. It does not reconstruct inherited tag history from a parent session.
+- Use `--strict` to fail on unreadable or incomplete logs, observed size changes or rotations,
+  or selected sessions with external message bodies. Otherwise inspect `unavailable`.
+  This is a live file scan without snapshot isolation. Check `unmatchedCalls` and
+  `untrackedAdvice` for missing evidence.
