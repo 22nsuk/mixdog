@@ -1,0 +1,226 @@
+import assert from 'node:assert/strict';
+import { mkdirSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import test from 'node:test';
+import { tempDirFor } from '../lib/scoped-temp.mjs';
+import { measureLogs, measureSession, sample, summarize } from './delegation.mjs';
+
+const header = (agent = 'lead') => ({
+  k: 'session',
+  header: { inline: { agent, parentSessionId: agent === 'lead' ? null : 'private' } },
+});
+const run = (rid, at, phase = 'started') => ({ k: 'run', rid, at, phase });
+const end = (rid, at) => run(rid, at, 'completed');
+const item = (turn, role, inline) => ({ k: 'item', turn, form: 'message', role, body: { inline } });
+const user = (turn) => ({ ...item(turn, 'user', { content: 'private' }), op: { method: 'turn/start' } });
+const notify = (turn, surface, id, status) => item(turn, 'user', { meta: { execution: { surface, id, status } } });
+const call = (id, name, args = {}) => ({ id, name, arguments: args });
+const spawn = (id, agent, tag) => call(id, 'agent', { action: 'spawn', agent, tag });
+const send = (id, tag) => call(id, 'agent', { action: 'send', tag });
+const batch = (turn, ...toolCalls) => item(turn, 'assistant', { toolCalls });
+const result = (id, opts = {}) => item('unused', 'tool', { toolCallId: id, toolKind: 'normal', ...opts });
+const tokens = (n) => ({
+  k: 'meta',
+  change: { inline: { set: { totalInputTokens: n, totalUncachedInputTokens: n, totalOutputTokens: n * 2 } } },
+});
+const measure = (...events) => {
+  const report = sample();
+  measureSession(report, [header(), ...events], 10, 40);
+  return summarize(report, true);
+};
+
+test('bounds select requests and runs, carry tag and token state, and exclude automation as a new request', () => {
+  const r = measure(
+    user('a'),
+    run('a', 1),
+    batch('a', spawn('x', 'reviewer', 'private'), spawn('err', 'worker', 'lost')),
+    result('err', { toolKind: 'error' }),
+    result('x'),
+    tokens(9),
+    end('a', 3),
+    user('b'),
+    run('b', 10),
+    batch('b', call('e', 'edit'), send('y', 'private')),
+    result('y'),
+    result('e'),
+    tokens(12),
+    end('b', 15),
+    notify('c', 'agent', 'abc', 'completed'),
+    run('c', 20),
+    batch('c', send('z', 'private')),
+    result('z'),
+    tokens(14),
+    end('c', 22),
+    user('d'),
+    run('d', 40),
+    batch('d', spawn('w', 'worker', 'other')),
+    result('w'),
+    end('d', 42)
+  );
+  assert.equal(r.requests, 1);
+  assert.equal(r.roles.lead.completed, 2);
+  assert.equal(r.roles.reviewer.send, 2);
+  assert.equal(r.roles.reviewer.spawn, 0);
+  assert.equal(r.failedDelegations, 0);
+  assert.equal(r.reviewOnly, 1);
+  assert.equal(r.repeatedReview, 1);
+  assert.equal(r.rows[0].editsBeforeReview, 1);
+  assert.equal(r.rows[0].elapsedMs, 7);
+  assert.equal(r.rows[0].output, 10);
+  assert.equal(r.rows[0].uncachedInput, 5);
+  assert(!JSON.stringify(r).includes('private'));
+});
+
+test('track only matched advisor notifications, not other tasks or the whole request', () => {
+  const r = measure(
+    user('a'),
+    run('a', 10),
+    batch('a', spawn('q', 'advisor', 'ask')),
+    result('q', { content: 'agent task: q1\nstatus: running' }),
+    notify('a', 'agent', 'q2', 'completed'),
+    batch('a', call('s', 'shell', { command: 'Path(p).write_text(value)' }), call('p', 'apply_patch')),
+    result('p'),
+    result('s'),
+    notify('a', 'agent', 'q1', 'completed'),
+    batch('a', call('w', 'write'), spawn('r', 'reviewer', 'read')),
+    result('w'),
+    result('r'),
+    end('a', 15)
+  );
+  const row = r.rows[0];
+  assert.equal(r.withAdvisor, 1);
+  assert.equal(r.reviewOnly, 0);
+  assert.equal(row.edits, 2);
+  assert.equal(row.writesAwaitingAdvice, 1);
+  assert.equal(row.shellHintsAwaitingAdvice, 1);
+  assert.equal(row.editsBeforeReview, 2);
+});
+
+test('failed and missing results do not create workers or count as successful edits', () => {
+  const r = measure(
+    user('a'),
+    run('a', 10),
+    batch('a', spawn('x', 'worker', 'w'), call('y', 'edit'), spawn('z', 'worker', 'w')),
+    result('x', { toolKind: 'error' }),
+    result('y', { toolKind: 'error' }),
+    end('a', 20)
+  );
+  assert.equal(r.unmatchedCalls, 1);
+  assert.equal(r.failedDelegations, 1);
+  assert.equal(r.withWorker, 0);
+  assert.equal(r.rows[0].edits, 0);
+});
+
+test('distinguish dispatches, automatic runs, test cancellation and later test calls', () => {
+  const report = sample();
+  measureSession(
+    report,
+    [
+      header(),
+      user('a'),
+      run('a', 1),
+      batch('a', call('e', 'edit'), spawn('x', 'senior-worker-2', 'w')),
+      result('x'),
+      result('e'),
+      end('a', 4),
+    ],
+    0,
+    10
+  );
+  measureSession(
+    report,
+    [
+      header('senior-worker-2'),
+      run('a', 2),
+      batch('a', call('s', 'shell', { command: 'npx playwright test' })),
+      result('s', { toolMeta: { executionId: 'bg' } }),
+      notify('a', 'shell', 'bg', 'cancelled'),
+      notify('a', 'shell', 'bg', 'cancelled'),
+      end('a', 5),
+      run('b', 6),
+      batch('b', call('t', 'shell', { command: 'npm test' })),
+      result('t'),
+      end('b', 8),
+    ],
+    0,
+    10
+  );
+  const r = summarize(report, true);
+  assert.equal(r.withWorker, 1);
+  assert.equal(r.implementationRuns, 2);
+  assert.equal(r.rows[0].firstWorkerCall, 2);
+  assert.equal(r.roles['senior-worker-2'].cancelledTests, 1);
+  assert.equal(r.roles['senior-worker-2'].laterTests, 1);
+  assert(!('rows' in summarize(report)));
+});
+
+test('multibyte frames, group ordinals and torn logs are handled without returning partial sessions', async (t) => {
+  const dir = tempDirFor(t, 'delegation');
+  const line = (n, body) => {
+    const payload = typeof body === 'string' ? body : JSON.stringify(body);
+    return (
+      n.toString(16).padStart(16, '0') +
+      ' ' +
+      Buffer.byteLength(payload).toString(16).padStart(8, '0') +
+      ' 00000000 00000000 ' +
+      payload +
+      '\n'
+    );
+  };
+  const path = join(dir, 'thread');
+  mkdirSync(path);
+  writeFileSync(
+    join(path, 'log.000000'),
+    line(0, header()) + line(1, '#group 00000002 marker') + line(1, user('첫 요청')) + line(2, run('첫 요청', 10))
+  );
+  writeFileSync(join(path, 'log.000001'), line(3, end('첫 요청', 30)));
+  const r = await measureLogs(dir, 0, 40, true);
+  assert.equal(r.roles.lead.elapsedMs, 20);
+  writeFileSync(join(path, 'log.000001'), line(3, '#group 00000002 marker') + line(3, end('첫 요청', 30)));
+  assert.equal((await measureLogs(dir, 0, 40)).unavailable, 1);
+  await assert.rejects(measureLogs(dir, 0, 40, true), /unreadable/);
+});
+test('parallel fresh reviewers are separate from reuse and tags cannot leak between sessions', () => {
+  const report = sample();
+  measureSession(
+    report,
+    [
+      header(),
+      user('a'),
+      run('a', 10),
+      batch('a', spawn('r', 'reviewer', 't'), spawn('s', 'reviewer', 's')),
+      result('r'),
+      result('s'),
+      end('a', 13),
+    ],
+    10,
+    40
+  );
+  measureSession(
+    report,
+    [header(), user('b'), run('b', 15), batch('b', send('x', 't')), result('x'), end('b', 16)],
+    10,
+    40
+  );
+  const r = summarize(report);
+  assert.equal(r.roles.other.send, 1);
+  assert.equal(r.repeatedReview, 1);
+  assert.equal(r.reviewerReuse, 0);
+  assert.equal(r.reviewOnly, 1);
+});
+
+test('an automatic continuation of an earlier request cannot create a review-only request', () => {
+  const r = measure(
+    user('a'),
+    run('a', 1),
+    end('a', 5),
+    run('b', 12),
+    batch('b', spawn('x', 'reviewer', 't')),
+    result('x'),
+    end('b', 20)
+  );
+  assert.equal(r.outsideRequestRuns, 1);
+  assert.equal(r.requests, 0);
+  assert.equal(r.roles.lead.tools, 1);
+  assert.equal(r.reviewOnly, 0);
+});

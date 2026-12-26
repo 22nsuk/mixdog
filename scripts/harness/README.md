@@ -75,3 +75,41 @@ ones and follows the next browser action within the same turn and recorded route
 same-action attempts, compare normal responses over completed attempts directly and after
 one normally returned snapshot. A missing follow-up contributes to neither denominator. These
 signals cannot establish the intended target, task completion or the effect of a rule.
+
+## Delegation across completed work
+
+```sh
+node scripts/harness/delegation-metrics.mjs --since 2026-12-20T00:00:00+09:00 --before 2026-12-21T00:00:00+09:00 --strict --requests
+```
+
+Sample one host's local sessions directory (override with `--sessions <directory>`). Use explicit offsets.
+The reader selects runs by start time in [since, before), including runs in older threads. The end
+defaults to now. Run after work settles. Use the same windows and comparable projects, modes and
+rosters when comparing rule versions. Read-only, no core connection. Output contains counts and
+optional anonymous request rows in directory and log order. No prompts, paths, IDs or tool arguments.
+
+- One Lead user item with `turn/start` opens a request. Subsequent automatic continuations and
+  steering stay with it until another request. Runs continuing an earlier window contribute to
+  role totals and `outsideRequestRuns`, without inventing a request. Maintenance is excluded.
+- `spawn` and `send` count normal Lead dispatch responses in sampled requests. A send inherits
+  the role of the tag's last successful spawn in that session. Unresolved tags count as other.
+  Child completions are counted independently. Dispatches and completed runs need not match.
+  Worker counts include Front Worker and all four implementation tiers, even on investigation tasks.
+- `reviewOnly` means Reviewer was the only role dispatched. `repeatedReview` counts requests
+  with multiple Reviewer dispatches. `reviewerReuse` counts requests with a Reviewer send,
+  including follow-ups to earlier requests. Neither establishes that the same defect recurred.
+- Request rows cover Lead work. `firstWorkerCall` is the one-based tool position. Edit counts
+  before first dispatch are null if absent. Count normal edit/write/apply_patch responses.
+  Shell write hints can include fixtures or commands quoted as text and miss indirect writes.
+  The ten-edit bucket is for sampling, never a delegation rule.
+- Pending advice starts with a matched agent task response and ends with its terminal notification.
+  Writes and shell hints in that interval warrant inspection. They can be independent work.
+  `cancelledTests` matches a test-like shell command to a cancellation by execution ID.
+  `laterTests` counts the next test-like call after cancellation in a session (reset at new
+  Lead requests). It cannot establish the same suite ran or why a task stopped.
+- Elapsed milliseconds sum recorded run intervals, including waits and overlapping agents.
+  Tokens are positive deltas of the recorded cumulative uncached input, cached reads and output
+  during selected runs. Missing counters contribute zero. These are not billing estimates.
+- Use `--strict` to fail on unreadable, truncated or changing logs or selected sessions with
+  external message bodies. Otherwise inspect `unavailable`. The reader checks record lengths
+  and ordering, not checksums. Check `unmatchedCalls` and `untrackedAdvice` for missing evidence.
