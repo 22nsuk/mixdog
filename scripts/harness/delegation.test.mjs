@@ -102,6 +102,103 @@ test('a queued user prompt opens the same request as an immediate start, unlike 
   assert.equal(measure(queued('a', true), run('a', 1), end('a', 5), queued('b', true), run('b', 10)).requests, 1);
 });
 
+test('same-tag spawn inherits the previous role across windows without changing the action counts', () => {
+  const replay = (agent) =>
+    measure(
+      user('a'),
+      run('a', 1),
+      batch('a', spawn('r', 'reviewer', 'Read')),
+      result('r'),
+      end('a', 4),
+      user('b'),
+      run('b', 10),
+      batch('b', spawn('reuse', agent, 'Read')),
+      result('reuse', { content: 'agent task: t2\nstatus: running\ntype: send\nreused: true\ntarget: Read sess_1' }),
+      batch('b', send('s', 'Read')),
+      result('s'),
+      end('b', 15)
+    );
+  const explicit = replay('reviewer');
+  assert.equal(explicit.rows[0].reviews, 2);
+  assert.equal(explicit.roles.reviewer.spawn, 1);
+  assert.equal(explicit.roles.reviewer.send, 1);
+  for (const agent of [undefined, '  ', 'review', ' REVIEW ']) assert.deepEqual(replay(agent), explicit);
+});
+
+test('role normalization agrees for dispatches and child runs and keeps custom ids private', () => {
+  for (const [name, role] of [
+    ['review', 'reviewer'],
+    ['heavy', 'heavy-worker'],
+    ['HeavyWorker', 'heavy-worker'],
+    [' FRONT _ Worker ', 'front-worker'],
+    ['senior_worker_2', 'senior-worker-2'],
+    ['Advanced Worker 2', 'advanced-worker-2'],
+    [' ADVISOR ', 'advisor'],
+    ['private-role', 'other'],
+  ]) {
+    const report = sample();
+    measureSession(
+      report,
+      [
+        header(),
+        user('a'),
+        run('a', 10),
+        batch('a', spawn('x', name, 't')),
+        result('x', { content: 'agent task: t1' }),
+        end('a', 15),
+      ],
+      10,
+      40
+    );
+    measureSession(report, [header(name), run('b', 11), end('b', 14)], 10, 40);
+    const r = summarize(report);
+    assert.equal(r.roles[role]?.spawn, 1, name);
+    assert.equal(r.roles[role].completed, 1);
+    assert.equal(r.implementationRuns, Number(role.endsWith('worker') || role.endsWith('worker-2')));
+    assert(!JSON.stringify(r).includes('private-role'));
+  }
+});
+
+test('resolve generated tags and supported action forms without guessing roles from tag names', () => {
+  const r = measure(
+    user('a'),
+    run('a', 10),
+    batch('a', call('x', 'agent', { agent: 'review', prompt: 'private' })),
+    result('x', { content: 'agent task: t1\nstatus: running\ntype: spawn\ntarget: reviewer1' }),
+    batch('a', call('y', 'agent', { type: 'send', tag: ' reviewer1 ' })),
+    result('y'),
+    batch('a', call('c', 'agent', { action: 'cancel', tag: 'reviewer1' })),
+    result('c', { content: 'agent close: ok\ntag: reviewer1' }),
+    batch('a', send('z', 'reviewer1')),
+    result('z'),
+    batch('a', send('q', 'reviewer2')),
+    result('q'),
+    end('a', 20)
+  );
+  assert.equal(r.rows[0].reviews, 2);
+  assert.equal(r.reviewerReuse, 1);
+  assert.equal(r.rows[0].other, 2);
+});
+
+test('a queued acknowledgement identifies its agent but a quoted target in a report cannot bind a tag', () => {
+  const r = measure(
+    user('a'),
+    run('a', 10),
+    batch('a', call('q', 'agent', { action: 'send', sessionId: 'sess_1' })),
+    result('q', { content: 'agent message queued\ntarget: read sess_1\nagent: reviewer\nqueueDepth: 1' }),
+    batch('a', send('s', 'read')),
+    result('s'),
+    batch('a', spawn('w', 'worker')),
+    result('w', { content: 'agent task: t\nstatus: completed\n\ntarget: read sess_2' }),
+    batch('a', send('t', 'read')),
+    result('t'),
+    end('a', 20)
+  );
+  assert.equal(r.roles.reviewer.send, 3);
+  assert.equal(r.roles.worker.spawn, 1);
+  assert(!JSON.stringify(r).includes('sess_1'));
+});
+
 test('aggregate cleanup leaves surviving reviewer tags usable until a new spawn replaces them', () => {
   for (const removed of [0, 1]) {
     const r = measure(

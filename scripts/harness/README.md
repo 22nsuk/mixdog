@@ -92,8 +92,10 @@ optional anonymous request rows in directory and log order. No prompts, paths, I
   Queued starts carry both `typed` and `fromQueue` in the input transcript. Steering and automatic
   continuations stay with the current request. Runs continuing an earlier window contribute to
   role totals and `outsideRequestRuns`, without inventing a request. Maintenance is excluded.
-- `spawn` and `send` count normal Lead dispatch responses in sampled requests. A send inherits
-  the role of the tag's last successful spawn in that session until a confirmed close by tag.
+- `spawn` and `send` count successful Lead calls by requested action. A same-tag spawn with
+  no role inherits the role like a send, even when its response reports reuse. Role names
+  follow core normalization, including `review`, `heavy` and `heavyworker`. Acknowledgements can
+  supply generated tags and queued roles. Tag history is session-local until a confirmed close.
   Cleanup reports aggregate counts, so it cannot identify which tags to forget. Reuse measures
   sends by tag and cannot prove the same worker process survived. Unresolved tags count as other.
   Child completions are counted independently. Dispatches and completed runs need not match.

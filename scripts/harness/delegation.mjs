@@ -4,7 +4,15 @@ import { join } from 'node:path';
 import { createInterface } from 'node:readline';
 
 const workers = new Set(['worker', 'advanced-worker-2', 'senior-worker-2', 'heavy-worker', 'front-worker']);
-function roleOf(id) {
+const clean = (value) => (typeof value === 'string' ? value.trim() : '');
+
+// Match mixdog-agent's scope::normalize_agent_name for the roles reported here.
+function roleOf(name) {
+  const id = clean(name)
+    .toLowerCase()
+    .replace(/[\s_]+/g, '-');
+  if (id === 'review') return 'reviewer';
+  if (id === 'heavy' || id === 'heavyworker') return 'heavy-worker';
   return workers.has(id) || id === 'reviewer' || id === 'advisor' ? id : 'other';
 }
 
@@ -69,21 +77,39 @@ const writeHint =
 const testHint =
   /\b(?:playwright\s+test|(?:npm|pnpm|cargo|node)\s+(?:run\s+)?(?:--)?test\b|pytest|unittest|nextest)\b/i;
 
+// mixdog-tools accepts legacy type and infers spawn for an agent with a brief.
+function agentAction(args) {
+  if (args.action != null || args.type != null) return args.action ?? args.type;
+  if (clean(args.agent) && [args.prompt, args.message, args.file].some(clean)) return 'spawn';
+}
+
 function dispatch(report, row, tags, waiting, args, result) {
-  const { action, tag, agent } = args;
+  const action = agentAction(args);
+  const namedTag = clean(args.tag);
   // Cleanup reports counts, not the tags removed. A normal close can also say "not closed".
-  if (action === 'close' && result.toolKind === 'normal' && /^agent close: ok(?:\r?\n|$)/.test(result.content)) {
-    tags.delete(tag);
+  if (
+    (action === 'close' || action === 'cancel') &&
+    result.toolKind === 'normal' &&
+    /^agent close: ok(?:\r?\n|$)/.test(result.content)
+  ) {
+    tags.delete(namedTag);
   }
   if (action !== 'spawn' && action !== 'send') return;
   if (result.toolKind !== 'normal') {
     if (row) report.failedDelegations++;
     return;
   }
-  const role = roleOf(action === 'spawn' ? agent : tags.get(tag));
-  if (action === 'spawn' && tag) tags.set(tag, role);
+  // A spawn may omit either the tag (auto-assigned) or the role (same-tag reuse).
+  // Read only the tool's acknowledgement, never a worker report after the blank line.
+  const ack = typeof result.content === 'string' ? result.content.split(/\r?\n\r?\n/, 1)[0] : '';
+  const queued = ack.startsWith('agent message queued');
+  const target = queued || ack.startsWith('agent task: ') ? /^target: (\S+)/m.exec(ack)?.[1] : undefined;
+  const tag = namedTag || (target !== '-' ? target : undefined);
+  const agent = (queued && /^agent: (.+)$/m.exec(ack)?.[1]) || (action === 'spawn' && clean(args.agent));
+  const role = agent ? roleOf(agent) : (tags.get(tag) ?? 'other');
+  if (agent && tag) tags.set(tag, role);
   if (role === 'advisor') {
-    const id = /^agent task: (\S+)/.exec(result.content)?.[1];
+    const id = /^agent task: (\S+)/.exec(ack)?.[1];
     if (id) waiting.add(id);
     else if (row) report.untrackedAdvice++;
   }
