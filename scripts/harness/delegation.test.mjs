@@ -71,6 +71,92 @@ test('bounds select requests and runs, carry tag and token state, and exclude au
   assert(!JSON.stringify(r).includes('private'));
 });
 
+test('provider attempts neither settle the run nor cut off its token deltas', () => {
+  for (const phase of ['completed', 'interrupted', 'failed']) {
+    const r = measure(user('a'), run('a', 10), run('a', 12, 'attempt'), tokens(4), run('a', 20, phase), tokens(9));
+    for (const stats of [r.roles.lead, r.rows[0]]) {
+      assert.equal(stats.elapsedMs, 10);
+      assert.equal(stats.uncachedInput, 4);
+      assert.equal(stats.output, 8);
+    }
+    assert.equal(r.roles.lead.completed, Number(phase === 'completed'));
+    assert.equal(r.roles.lead.interrupted, Number(phase === 'interrupted'));
+  }
+});
+
+test('advice survives the lower bound without importing earlier dispatches or resolved tasks', () => {
+  const r = measure(
+    user('a'),
+    run('a', 1),
+    batch('a', spawn('q', 'advisor', 'ask')),
+    result('q', { content: 'agent task: q1' }),
+    end('a', 3),
+    user('b'),
+    run('b', 10),
+    batch('b', call('e', 'edit')),
+    result('e'),
+    notify('b', 'agent', 'q1', 'completed'),
+    batch('b', call('w', 'write')),
+    result('w'),
+    end('b', 14)
+  );
+  assert.equal(r.requests, 1);
+  assert.equal(r.withAdvisor, 0);
+  assert.equal(r.roles.advisor, undefined);
+  assert.equal(r.rows[0].writesAwaitingAdvice, 1);
+  assert.equal(r.rows[0].edits, 2);
+});
+
+test('advice overlaps follow responses and notifications even when a batch returns out of order', () => {
+  const r = measure(
+    user('a'),
+    run('a', 10),
+    batch(
+      'a',
+      spawn('q', 'advisor', 'ask'),
+      call('early', 'edit'),
+      call('middle', 'write'),
+      call('s', 'shell', { command: 'git apply patch' }),
+      call('late', 'apply_patch')
+    ),
+    result('early'),
+    result('q', { content: 'agent task: q1' }),
+    result('middle'),
+    notify('a', 'agent', 'q1', 'failed'),
+    result('s'),
+    result('late'),
+    end('a', 20)
+  );
+  assert.equal(r.rows[0].edits, 3);
+  assert.equal(r.rows[0].writesAwaitingAdvice, 1);
+  assert.equal(r.rows[0].shellHintsAwaitingAdvice, 0);
+});
+
+test('a cancellation preceding an automatic start belongs to the notifying run', () => {
+  const history = [
+    user('a'),
+    run('a', 10),
+    batch('a', call('s', 'shell', { command: 'npm test' })),
+    result('s', { toolMeta: { executionId: 'bg' } }),
+    end('a', 12),
+    notify('b', 'shell', 'bg', 'cancelled'),
+    run('b', 20),
+    batch('b', call('t', 'shell', { command: 'npm test' })),
+    result('t'),
+    end('b', 25),
+  ];
+  for (const [since, before, expected] of [
+    [10, 40, 1],
+    [20, 40, 1],
+    [10, 20, 0],
+  ]) {
+    const report = sample();
+    measureSession(report, [header(), ...history], since, before);
+    assert.equal(report.roles.lead.cancelledTests, expected);
+    assert.equal(report.roles.lead.laterTests, expected);
+  }
+});
+
 test('track only matched advisor notifications, not other tasks or the whole request', () => {
   const r = measure(
     user('a'),
@@ -149,6 +235,7 @@ test('distinguish dispatches, automatic runs, test cancellation and later test c
   assert.equal(r.withWorker, 1);
   assert.equal(r.implementationRuns, 2);
   assert.equal(r.rows[0].firstWorkerCall, 2);
+  assert.equal(r.rows[0].editsBeforeWorker, 1);
   assert.equal(r.roles['senior-worker-2'].cancelledTests, 1);
   assert.equal(r.roles['senior-worker-2'].laterTests, 1);
   assert(!('rows' in summarize(report)));

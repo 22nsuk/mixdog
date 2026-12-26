@@ -98,16 +98,21 @@ optional anonymous request rows in directory and log order. No prompts, paths, I
 - `reviewOnly` means Reviewer was the only role dispatched. `repeatedReview` counts requests
   with multiple Reviewer dispatches. `reviewerReuse` counts requests with a Reviewer send,
   including follow-ups to earlier requests. Neither establishes that the same defect recurred.
-- Request rows cover Lead work. `firstWorkerCall` is the one-based tool position. Edit counts
-  before first dispatch are null if absent. Count normal edit/write/apply_patch responses.
+- Request rows cover Lead work. `firstWorkerCall` is the one-based tool position. Positions
+  and edits before first dispatch use call order, even when results arrive out of order.
+  Counts before a missing dispatch are null. Count normal edit/write/apply_patch responses.
   Shell write hints can include fixtures or commands quoted as text and miss indirect writes.
   The ten-edit bucket is for sampling, never a delegation rule.
-- Pending advice starts with a matched agent task response and ends with its terminal notification.
-  Writes and shell hints in that interval warrant inspection. They can be independent work.
-  `cancelledTests` matches a test-like shell command to a cancellation by execution ID.
-  `laterTests` counts the next test-like call after cancellation in a session (reset at new
+- Pending advice starts with a matched agent task response and ends with its terminal notification,
+  even across requests and window boundaries. Compare write and shell responses in log order.
+  Overlap warrants inspection as the work may be independent.
+- `cancelledTests` matches a test-like shell command by execution ID, including earlier launches.
+  Count the cancellation in the notifying turn, even when logged before its automatic run starts.
+  `laterTests` counts the next test-like call in its own run after cancellation (reset at new
   Lead requests). It cannot establish the same suite ran or why a task stopped.
 - Elapsed milliseconds sum recorded run intervals, including waits and overlapping agents.
+  Only completed, failed or interrupted runs contribute elapsed time. Provider attempts stay
+  within the same run.
   Tokens are positive deltas of the recorded cumulative uncached input, cached reads and output
   during selected runs. Missing counters contribute zero. These are not billing estimates.
 - Use `--strict` to fail on unreadable, truncated or changing logs or selected sessions with

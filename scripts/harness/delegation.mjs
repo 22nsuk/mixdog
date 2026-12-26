@@ -80,77 +80,81 @@ function dispatch(report, row, tags, waiting, args, result) {
   }
   const role = roleOf(action === 'spawn' ? agent : tags.get(tag));
   if (action === 'spawn' && tag) tags.set(tag, role);
+  if (role === 'advisor') {
+    const id = /^agent task: (\S+)/.exec(result.content)?.[1];
+    if (id) waiting.add(id);
+    else if (row) report.untrackedAdvice++;
+  }
   if (!row) return;
   report.roles[role] ??= counters();
   report.roles[role][action]++;
-  if (workers.has(role)) {
-    row.workerCalls++;
-    row.firstWorkerCall ??= row.tools;
-    row.editsBeforeWorker ??= row.edits;
-  } else if (role === 'reviewer') {
+  if (workers.has(role)) row.workerCalls++;
+  else if (role === 'reviewer') {
     row.reviews++;
     if (action === 'send') row.reviewerFollowups++;
-    row.editsBeforeReview ??= row.edits;
-  } else if (role === 'advisor') {
-    row.advice++;
-    const id = /^agent task: (\S+)/.exec(result.content)?.[1];
-    if (id) waiting.add(id);
-    else report.untrackedAdvice++;
-  } else row.other++;
+  } else if (role === 'advisor') row.advice++;
+  else row.other++;
+  return role;
 }
 
-// A run can be an automatic continuation. A new turn/start user item alone opens a request.
-// Keep tag mappings across requests, including those before the window. Resolve tools in dispatch
-// order, even if parallel results are logged in reverse order.
+// First dispatch positions depend on call order, even when parallel results arrive in reverse.
+function measurePositions(calls) {
+  for (const { row, edit, role } of calls) {
+    row.tools++;
+    if (edit) row.edits++;
+    if (workers.has(role)) {
+      row.firstWorkerCall ??= row.tools;
+      row.editsBeforeWorker ??= row.edits;
+    } else if (role === 'reviewer') row.editsBeforeReview ??= row.edits;
+  }
+}
+
 export function measureSession(report, events, since, before) {
   const tags = new Map(),
     waiting = new Set(),
     tests = new Set(),
-    starts = new Map(),
-    results = new Map();
+    pending = new Map(),
+    requestCalls = [];
   const header = events[0].header.inline;
   const lead = header.agent === 'lead';
   if (!lead && !header.parentSessionId) return;
+  // User items (including execution notifications) can precede their run's start record.
+  const starts = new Map();
+  for (const e of events) {
+    if (e.k === 'run' && e.phase === 'started' && e.at >= since && e.at < before) starts.set(e.rid, e.at);
+  }
+  if (!starts.size) return;
   report.sessions++;
   const role = lead ? 'lead' : roleOf(header.agent);
+  report.roles[role] ??= counters();
+  const stats = report.roles[role];
   let totals = header;
-  let active = false;
+  let active;
   let row;
   let cancelled = false;
   for (const e of events) {
-    if (e.k === 'run' && e.phase === 'started') starts.set(e.rid, e.at);
-    if (e.k === 'item' && e.form === 'message' && e.role === 'tool') {
-      const b = e.body.inline;
-      results.set(b.toolCallId, b);
-    }
-  }
-  const inside = (t) => t >= since && t < before;
-  for (const e of events) {
     if (e.k === 'run') {
       if (e.phase === 'started') {
-        active = inside(e.at);
+        active = starts.has(e.rid) ? e.rid : undefined;
         if (!active) continue;
-        report.roles[role] ??= counters();
-        report.roles[role].runs++;
+        stats.runs++;
         if (lead) {
           if (row) row.runs++;
           else report.outsideRequestRuns++;
         }
-      } else if (inside(starts.get(e.rid))) {
-        const stats = report.roles[role];
+      } else if (active === e.rid && ['completed', 'failed', 'interrupted'].includes(e.phase)) {
         if (e.phase === 'completed') stats.completed++;
         if (e.phase === 'interrupted') stats.interrupted++;
         const elapsed = Math.max(0, e.at - starts.get(e.rid));
         stats.elapsedMs += elapsed;
         if (row) row.elapsedMs += elapsed;
-        active = false;
+        active = undefined;
       }
     }
     if (e.k === 'meta') {
       const m = e.change?.inline?.set;
       if (m?.totalInputTokens === undefined) continue;
       if (active) {
-        const stats = report.roles[role];
         for (const [key, field] of [
           ['uncachedInput', 'totalUncachedInputTokens'],
           ['cachedRead', 'totalCachedReadTokens'],
@@ -165,52 +169,59 @@ export function measureSession(report, events, since, before) {
     }
     if (e.k !== 'item' || e.form !== 'message') continue;
     const b = e.body.inline;
+    const selected = starts.has(e.turn);
     if (e.role === 'user') {
       if (lead && e.op?.method === 'turn/start') {
-        row = inside(starts.get(e.turn)) ? request() : null;
+        row = selected ? request() : null;
         if (row) report.requests.push(row);
         cancelled = false;
       }
       const x = b.meta?.execution;
-      if (x?.surface === 'agent' && ['completed', 'cancelled', 'failed'].includes(x.status)) waiting.delete(x.id);
-      if (x?.surface === 'shell' && x.status === 'cancelled' && tests.delete(x.id) && active) {
-        report.roles[role].cancelledTests++;
+      if (!x || !['completed', 'cancelled', 'failed'].includes(x.status)) continue;
+      if (x.surface === 'agent') waiting.delete(x.id);
+      if (x.surface === 'shell' && tests.delete(x.id) && x.status === 'cancelled') {
+        if (selected) stats.cancelledTests++;
         cancelled = true;
       }
     }
-    if (e.role !== 'assistant') continue;
-    const selected = inside(starts.get(e.turn));
-    for (const c of b.toolCalls ?? []) {
-      const args = c.arguments ?? {},
-        result = results.get(c.id);
-      const current = selected ? row : null;
-      const stats = report.roles[role];
-      if (selected) {
-        stats.tools++;
-        if (current) current.tools++;
-        if (!result) report.unmatchedCalls++;
-      }
-      if (!result) continue;
-      if (lead && c.name === 'agent') dispatch(report, current, tags, waiting, args, result);
-      if (!selected) continue;
-      if (c.name === 'shell' && testHint.test(args.command)) {
-        if (cancelled) {
-          stats.laterTests++;
+    if (e.role === 'assistant') {
+      for (const call of b.toolCalls ?? []) {
+        const entry = { call, selected, row: selected ? row : null };
+        pending.set(call.id, entry);
+        if (entry.row) requestCalls.push(entry);
+        if (selected) stats.tools++;
+        if (call.name === 'shell' && testHint.test(call.arguments?.command)) {
+          entry.test = true;
+          if (cancelled && selected) stats.laterTests++;
           cancelled = false;
         }
-        if (result.toolMeta?.executionId) tests.add(result.toolMeta.executionId);
       }
-      const edit = ['edit', 'write', 'apply_patch'].includes(c.name) && result.toolKind === 'normal';
-      const hint = c.name === 'shell' && writeHint.test(args.command);
-      if (!edit && !hint) continue;
-      const key = edit ? 'edits' : 'shellWriteHints';
-      stats[key]++;
+    }
+    // Replay task state across the whole session. Only charge the originating call's window.
+    if (e.role !== 'tool') continue;
+    const entry = pending.get(b.toolCallId);
+    if (!entry) continue;
+    pending.delete(b.toolCallId);
+    const { call, row: current } = entry;
+    if (lead && call.name === 'agent') {
+      entry.role = dispatch(report, current, tags, waiting, call.arguments ?? {}, b);
+    }
+    if (entry.test && b.toolMeta?.executionId) tests.add(b.toolMeta.executionId);
+    if (!entry.selected) continue;
+    entry.edit = ['edit', 'write', 'apply_patch'].includes(call.name) && b.toolKind === 'normal';
+    if (entry.edit) {
+      stats.edits++;
+      if (current && waiting.size) current.writesAwaitingAdvice++;
+    } else if (call.name === 'shell' && writeHint.test(call.arguments?.command)) {
+      stats.shellWriteHints++;
       if (current) {
-        current[key]++;
-        if (waiting.size) current[edit ? 'writesAwaitingAdvice' : 'shellHintsAwaitingAdvice']++;
+        current.shellWriteHints++;
+        if (waiting.size) current.shellHintsAwaitingAdvice++;
       }
     }
   }
+  for (const entry of pending.values()) if (entry.selected) report.unmatchedCalls++;
+  measurePositions(requestCalls);
 }
 
 export function summarize({ requests, ...sample }, includeRows = false) {
