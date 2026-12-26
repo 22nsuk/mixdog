@@ -69,7 +69,7 @@ impl ProgramFolder {
     /// Ends the programs of the folder and removes it; `refused` is told each refusal that another try follows.
     fn clear(&self, refused: impl FnMut(&io::Error)) -> io::Result<()> {
         self.end_programs()?;
-        remove(|| std::fs::remove_dir_all(self.path()), refused)
+        remove(|| std::fs::remove_dir_all(self.path()), passes, refused)
     }
 }
 
@@ -85,13 +85,23 @@ impl Drop for ProgramFolder {
     }
 }
 
-/// Tries `removal` up to [`REMOVALS`] times, with `refused` between two tries; the error is that of the last try.
-fn remove(mut removal: impl FnMut() -> io::Result<()>, mut refused: impl FnMut(&io::Error)) -> io::Result<()> {
+/// Tries `removal` up to [`REMOVALS`] times while its error is one that `passes`, with `refused` between two tries; the error is
+/// that of the last try.
+fn remove(mut removal: impl FnMut() -> io::Result<()>, passes: impl Fn(&io::Error) -> bool, mut refused: impl FnMut(&io::Error)) -> io::Result<()> {
     for _ in 1..REMOVALS {
-        let Err(error) = removal() else { return Ok(()) };
-        refused(&error);
+        match removal() {
+            Err(error) if passes(&error) => refused(&error),
+            done => return done,
+        }
     }
     removal()
+}
+
+/// Whether a refused removal may succeed later without a change to the folder. Only Windows has such refusals: access denied (5)
+/// for a program that is still mapped or a file whose deletion is pending, a sharing violation (32), and a folder that is not empty
+/// (145) until the pending deletions in it are done.
+fn passes(error: &io::Error) -> bool {
+    cfg!(windows) && matches!(error.raw_os_error(), Some(5 | 32 | 145))
 }
 
 /// What is still in `folder`, for the failure that names it: nothing when only the folder itself is held.
@@ -416,6 +426,7 @@ mod tests {
                     tries += 1;
                     if tries > refusals { Ok(()) } else { Err(io::Error::other(format!("refusal {tries}"))) }
                 },
+                |_| true,
                 |_| {},
             );
             (removed.map_err(|error| error.to_string()), tries)
@@ -423,6 +434,21 @@ mod tests {
         assert_eq!(refused_times(0), (Ok(()), 1));
         assert_eq!(refused_times(REMOVALS - 1), (Ok(()), REMOVALS));
         assert_eq!(refused_times(REMOVALS), (Err(format!("refusal {REMOVALS}")), REMOVALS));
+    }
+
+    #[test]
+    fn a_removal_is_not_tried_again_after_an_error_that_lasts() {
+        let mut tries = 0;
+        let removal = || {
+            tries += 1;
+            Err(io::Error::other("lasts"))
+        };
+        let removed = remove(removal, passes, |error| panic!("another try follows {error}"));
+        assert_eq!((removed.unwrap_err().to_string().as_str(), tries), ("lasts", 1));
+        let passing = |code| passes(&io::Error::from_raw_os_error(code));
+        assert_eq!([5, 32, 145].map(passing), [cfg!(windows); 3]);
+        // Not found (2) and, on Unix, permission denied (13) and a read-only file system (30).
+        assert_eq!([2, 13, 30].map(passing), [false; 3]);
     }
 
     #[cfg(windows)]
