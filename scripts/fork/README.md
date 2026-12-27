@@ -34,9 +34,11 @@ distinct labels count as the same source.
 An older hash-only record has an unknown source. If `status` reports a source change, first check that
 the selected overlay contains the updates you want to keep. Run `install --switch-source` to migrate.
 The installer backs up the previous record and affected files under `backups/` before writing anything.
-The same protection applies to `uninstall`. Switching sources leaves edits, deletions and archives alone
-unless you separately select an edit or deletion with `--replace` or `--restore`. Use the updated installer
-on both sides. Older versions do not check sources.
+This check includes edited, archived and deleted units, even when none of their files will be written.
+A switch keeps those units and remembers deletions even if the new overlay omits the path. Later replacing
+or restoring a unit kept from another source requires `--switch-source` again along with `--replace` or
+`--restore`. Archives stay untouched. The same source check applies to `uninstall`, which explicitly forgets
+deletions. Use the updated installer on both sides. Older versions do not check sources.
 
 ## Which files are the installer's
 

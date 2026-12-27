@@ -119,6 +119,54 @@ test('a different overlay must switch explicitly before any writes, removals or 
   assert.equal(read(data, 'rules/new.md'), 'new');
 });
 
+test('a protected last unit still guards the entire installation before a source switch', (t) => {
+  for (const state of ['deleted', 'archived', 'edited']) {
+    const { data, paths } = rig(t);
+    const agent = 'agents/mine/AGENT.md';
+    apply(data, { paths, files: new Map([[agent, 'original']]) });
+    if (state === 'deleted') rmSync(join(data, 'agents'), { recursive: true });
+    if (state === 'archived') put(data, { 'agents/mine/.deleted': '' });
+    if (state === 'edited') put(data, { [agent]: 'user edit' });
+    const next = { ...paths, overlay: join(data, '../new') };
+    put(next.overlay, { [agent]: 'replacement', 'rules/new.md': 'new', 'rules/adopt.md': 'present' });
+    put(data, { 'rules/adopt.md': 'present' });
+    const record = read(data, RECORD);
+    const run = (command) => main([command, '--data-dir', data], { paths: next, log() {} });
+    for (const command of ['status', 'install', 'uninstall']) {
+      assert.equal(run(command), 1, state);
+      assert.equal(read(data, RECORD), record);
+      assert.equal(existsSync(join(data, 'rules/new.md')), false);
+      assert.equal(existsSync(join(data, 'backups')), false);
+    }
+    const { backup } = apply(data, { paths: next, switchSource: true });
+    assert.equal(read(backup, RECORD), record);
+    assert.equal(read(data, 'rules/new.md'), 'new');
+    assert.equal(states(plan(data, next))['agents/mine'], state);
+    assert.equal(apply(data, { paths: next }).backup, null);
+    put(next.overlay, { 'rules/new.md': 'updated' });
+    apply(data, { paths: next });
+    assert.equal(read(data, 'rules/new.md'), 'updated');
+  }
+});
+
+test('a deleted rule survives a round trip through an overlay without that path until restored', (t) => {
+  const { data, paths } = rig(t);
+  const rule = 'rules/lead/LEAD.md';
+  apply(data, { paths });
+  rmSync(join(data, rule));
+  const next = { ...paths, overlay: join(data, '../new') };
+  put(next.overlay, { 'rules/other.md': 'other' });
+  apply(data, { paths: next, switchSource: true });
+  apply(data, { paths, switchSource: true });
+  assert.equal(existsSync(join(data, rule)), false);
+  assert.equal(states(plan(data, paths))[rule], 'deleted');
+  apply(data, { paths, restore: [rule] });
+  assert.equal(read(data, rule), 'my lead');
+  rmSync(join(data, rule));
+  main(['uninstall', '--data-dir', data], { paths, log() {} });
+  assert.equal(existsSync(join(data, RECORD)), false);
+});
+
 test('a legacy hash cannot authorize another source or override edits and deletions', (t) => {
   const { paths, data } = rig(t);
   apply(data, { paths });

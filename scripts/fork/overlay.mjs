@@ -93,11 +93,11 @@ const wanted = (paths) => new Map(walk(paths.overlay).map((path) => [path, text(
  * - `archived`: an agent deleted once in the app
  * - `remove`: no longer in the overlay
  */
-export function plan(dataDir, paths = DEFAULT_PATHS, files = wanted(paths)) {
-  return compare(dataDir, files, readJson(join(dataDir, RECORD), {}), sourceId(paths));
+export function plan(dataDir, paths = DEFAULT_PATHS, files = wanted(paths), options = {}) {
+  return compare(dataDir, files, readJson(join(dataDir, RECORD), {}), sourceId(paths), options);
 }
 
-function compare(dataDir, files, recorded, source) {
+function compare(dataDir, files, recorded, source, { replace = false, restore = [], uninstall = false }) {
   const units = new Map();
   for (const path of new Set([...files.keys(), ...Object.keys(recorded)])) {
     const unit = unitOf(path);
@@ -108,16 +108,23 @@ function compare(dataDir, files, recorded, source) {
     const goal = (path) => (files.has(path) ? hash(files.get(path)) : null);
     const installed = members.filter((path) => path in recorded);
     // Older records contain just a hash. They prove content, never provenance.
-    const sourceChanged = installed.some((path) => recorded[path]?.source !== source);
     const untouched = (path) =>
       now.get(path) === goal(path) || now.get(path) === (recorded[path]?.hash ?? recorded[path] ?? null);
     let state = 'write';
     if (existsSync(join(dataDir, unit, '.deleted'))) state = 'archived';
+    else if (!uninstall && installed.length && members.every((path) => now.get(path) === null)) state = 'deleted';
     else if (members.every((path) => now.get(path) === goal(path))) state = installed.length ? 'same' : 'adopt';
-    else if (installed.length && members.every((path) => now.get(path) === null)) state = 'deleted';
     else if (!members.every(untouched)) state = 'edited';
     else if (members.every((path) => !files.has(path))) state = 'remove';
-    return { unit, state, members, sourceChanged };
+    const keep =
+      state === 'archived' || (state === 'edited' && !replace) || (state === 'deleted' && !restore.includes(unit));
+    // Even a skipped unit identifies the installation. Keeping it across a switch
+    // never grants the new source permission to replace its content later.
+    const sourceChanged = installed.some((path) => {
+      const entry = recorded[path];
+      return (entry.keptBy ?? entry.source) !== source || (!keep && entry.source !== source);
+    });
+    return { unit, state, members, sourceChanged, keep };
   });
 }
 
@@ -143,10 +150,6 @@ function removeEmpty(dir, stop) {
   }
 }
 
-function selected({ unit, state }, replace, restore) {
-  return state !== 'archived' && (state !== 'edited' || replace) && (state !== 'deleted' || restore.includes(unit));
-}
-
 /**
  * Brings the data directory in line with `files`. What the user edited stays unless `replace`, and is then backed up first. What
  * the user deleted stays away unless `restore` names it.
@@ -159,17 +162,18 @@ export function apply(
     replace = false,
     restore = [],
     switchSource = false,
+    uninstall = false,
     now = new Date(),
   } = {}
 ) {
   const recordFile = join(dataDir, RECORD);
   const recorded = readJson(recordFile, {});
   const source = sourceId(paths);
-  const units = compare(dataDir, files, recorded, source);
-  const changes = units.filter((unit) => selected(unit, replace, restore));
-  const switching = changes.some(({ sourceChanged }) => sourceChanged);
+  const units = compare(dataDir, files, recorded, source, { replace, restore, uninstall });
+  const switching = units.some(({ sourceChanged }) => sourceChanged);
   if (switching && !switchSource) return { units, blocked: true, backup: null };
 
+  const changes = units.filter(({ keep }) => !keep);
   // Finish every backup before the first write, including units dropped by the new source.
   let backup = null;
   if (switching || changes.some(({ state }) => state === 'edited')) {
@@ -183,6 +187,15 @@ export function apply(
     }
   }
 
+  if (switching) {
+    for (const { keep, members } of units) {
+      if (!keep) continue;
+      for (const path of members) {
+        const entry = recorded[path];
+        if (entry) recorded[path] = { hash: entry.hash ?? entry, source: entry.source, keptBy: source };
+      }
+    }
+  }
   for (const { state, members } of changes) {
     for (const path of members) {
       const file = join(dataDir, path);
@@ -273,8 +286,8 @@ export function main(argv, { env = process.env, log = console.log, paths = DEFAU
   }
   const { units, backup, blocked } =
     command === 'status'
-      ? { units: plan(dataDir, paths, files) }
-      : apply(dataDir, { paths, files, replace, restore, switchSource });
+      ? { units: plan(dataDir, paths, files, { replace, restore }) }
+      : apply(dataDir, { paths, files, replace, restore, switchSource, uninstall: command === 'uninstall' });
   const done = command !== 'status' && !blocked;
   log(dataDir);
   for (const { unit, state, sourceChanged } of units) {
@@ -286,7 +299,7 @@ export function main(argv, { env = process.env, log = console.log, paths = DEFAU
   }
   if (backup) log(`Backup: ${backup}`);
   for (const path of otherRules(dataDir, paths)) log(`  ${path}: not from the overlay, and hides the shipped rule`);
-  if (blocked || (!done && units.some((unit) => unit.sourceChanged && selected(unit, replace, restore)))) {
+  if (!done && units.some(({ sourceChanged }) => sourceChanged)) {
     log('No changes made. Check the overlay source before using --switch-source.');
     return 1;
   }
