@@ -19,7 +19,6 @@ const URGENT_SNAPSHOT_FIELDS: ReadonlyArray<keyof Snapshot> = [
   'toolApproval',
   'queued',
   'toasts',
-  'uiOpenRequest',
   'setupUiRequest',
   'setupChanged',
 ];
@@ -55,7 +54,6 @@ const CHROME_SNAPSHOT_FIELDS: ReadonlyArray<keyof Snapshot> = [
   'busy',
   'commandBusy',
   'toasts',
-  'uiOpenRequest',
   'setupUiRequest',
   'setupChanged',
 ];
@@ -252,7 +250,6 @@ const CONVERSATION_FIELDS = [
   'sessionModel',
   'turnEffort',
   'commandStatus',
-  'thinking',
 ] as const;
 // The open turn loop (turn-loop.ts liveLoopOf), compared by value: a publication may carry a fresh copy of the same loop.
 const TURN_LOOP_FIELDS = ['startedAt'] as const;

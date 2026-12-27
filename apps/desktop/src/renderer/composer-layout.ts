@@ -295,7 +295,7 @@ export function idleSeparators(capsule: Capsule, isShown: (id: string) => boolea
 }
 
 /** What is drawn of a place: the elements that show, the separators between them, no empty capsule. */
-export function drawnCapsules(capsules: Capsule[], isShown: (id: string) => boolean): Capsule[] {
+function drawnCapsules(capsules: Capsule[], isShown: (id: string) => boolean): Capsule[] {
   return capsules
     .map((capsule) => {
       const idle = idleSeparators(capsule, isShown);
@@ -304,11 +304,14 @@ export function drawnCapsules(capsules: Capsule[], isShown: (id: string) => bool
     .filter((capsule) => capsule.length > 0);
 }
 
-/** The middle dot that travels with an element: the one ahead of it, else the one behind it. */
+/** The middle dot that travels with an element: the one ahead of it, else the one behind it. One that parts its
+ *  neighbours without it stays. */
 function dotOf(capsule: Capsule, id: string): string | null {
   if (isSeparator(id)) return null;
   const at = capsule.indexOf(id);
-  return [capsule[at - 1], capsule[at + 1]].find((other) => other && separatorKind(other) === 'dot') ?? null;
+  const beside = [capsule[at - 1], capsule[at + 1]].filter(Boolean);
+  if (!beside.every(isSeparator)) return null;
+  return beside.find((other) => separatorKind(other) === 'dot') ?? null;
 }
 
 /** A place while `id` is held: without it and its dot. The indices of a `DropTarget` count in this. */
@@ -389,6 +392,10 @@ function alike(some: Places, others: Places): boolean {
     JSON.stringify(PLACES.map((place) => places[place].map((capsule) => capsule.map((id) => separatorKind(id) ?? id))));
   return text(some) === text(others);
 }
+
+/** Whether a scene still has the places it starts with. */
+export const hasFirstPlaces = (layout: ComposerLayout, scene: LayoutScene, phone = false) =>
+  alike(firstPlaces(scene, phone), layout.places);
 
 /** The preset whose places these are. */
 export function presetOf(layout: ComposerLayout, scene: LayoutScene = 'conversation', phone = false): PresetId | null {

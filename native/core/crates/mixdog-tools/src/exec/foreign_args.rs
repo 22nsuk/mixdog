@@ -21,7 +21,7 @@ impl ForeignShellTool {
     pub(crate) fn shell_input(args: &mut JsonValue) {
         Self::name_command(args);
         if let Some(fields) = args.as_object_mut() {
-            fields.shift_remove("description");
+            super::shell::normalize_description(fields);
         }
     }
 
@@ -36,7 +36,7 @@ impl ForeignShellTool {
     }
 }
 
-/// `adaptBash`: only the command is required (`refusal` words a call without one) and a description is dropped. `workdir`
+/// `adaptBash`: only the command is required (`refusal` words a call without one). `workdir`
 /// reaches the shell's guard so it is refused rather than silently running in the session directory; any other key `shell`
 /// does not take is refused here.
 #[allow(clippy::result_large_err, reason = "Preserve the canonical structured ToolError and ToolOutcome contract without per-error boxing.")]

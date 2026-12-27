@@ -11,6 +11,7 @@ import { PlanFlow, Rod, Spark } from './stats-charts';
 import { CurveChart, spanOf, stepOf } from './stats-curves';
 import {
   byLead,
+  endsToday,
   evenedOf,
   hasDays,
   type ModelFilter,
@@ -58,7 +59,8 @@ export interface StatsView {
   filter?: ModelFilter;
   /** `all`, or the id of an agent. */
   agent: string;
-  sort: SpeedSort;
+  /** `null` until a column is chosen. */
+  sort: SpeedSort | null;
   onSort(sort: SpeedSort): void;
   routes: StatsRoutes;
   onConnectProvider(): void;
@@ -118,25 +120,26 @@ export function PicksPage({ view }: { view: StatsView }) {
   );
 }
 
-const ModelCell = ({ row, opens }: { row: { model: string; maker: string; effort?: string }; opens?: boolean }) => (
+/** Without the effort most run the model with: the figures beside it are of all its efforts together. */
+const ModelCell = ({ row, opens }: { row: { model: string; maker: string }; opens?: boolean }) => (
   <Cell className="pubstats-who">
     <ModelMark maker={row.maker} model={row.model} />
-    <ModelName model={row.model} effort={row.effort} opens={opens} />
+    <ModelName model={row.model} opens={opens} />
   </Cell>
 );
 
 export function SharePage({ view }: { view: StatsView }) {
-  const { phone, tight } = useStatsLayout();
+  const { phone, small, tight } = useStatsLayout();
   const all = sharesOf(view.figures, view.filter);
   if (!all.length) return nothing(view);
-  const wide = phone ? 32 : tight ? 88 : 168;
+  const wide = small ? 28 : phone ? 32 : tight ? 88 : 168;
   // A single day has no course.
-  const course = all.some((row) => row.course);
+  const course = all.some((row) => (row.course ?? []).filter((day) => day !== null).length > 1);
   return (
     <div className="pubstats-page">
       <StatsList
         label={t('Model share')}
-        cols={`${phone ? 54 : 64}px minmax(0,1fr) ${course ? `${wide}px ` : ''}${phone ? 60 : tight ? 96 : 104}px`}
+        cols={`${small ? 32 : phone ? 54 : 64}px minmax(0,1fr) ${course ? `${wide}px ` : ''}${small ? 50 : phone ? 60 : tight ? 96 : 104}px`}
         heads={
           <>
             <Head>{t('Rank')}</Head>
@@ -259,9 +262,19 @@ function AllSpeeds({ view, onOpen }: { view: StatsView; onOpen(model: string): v
   // What none of them has a figure for is no column: kept code comes a week after the first reports.
   const facts = SPEED_FACTS.filter(({ key }) => rows.some((row) => row[key] !== undefined));
   const shown = phone ? facts.slice(0, 3) : facts;
-  const sort = speedSort(rows, shown.some(({ key }) => key === wanted.key) ? wanted : { key: 'kept', turned: false });
+  const sort = speedSort(
+    rows,
+    wanted,
+    shown.map(({ key }) => key)
+  );
   const all = speedsOf(figures, agent, sort, filter);
   if (!all.length) return nothing(view);
+  // By the sorted column, best first whichever way it is turned; without a figure in it a model has no place.
+  const ranks = new Map(
+    speedsOf(figures, agent, { ...sort, turned: false }, filter)
+      .filter((row) => row[sort.key] !== undefined)
+      .map(({ model }, index) => [model, index + 1])
+  );
   const leads = new Set((figures.speed.get('lead') ?? []).map(({ model }) => model));
   const words = speedFacts();
   const wide = SPEED_WIDE[phone ? 'phone' : tight ? 'tight' : slim ? 'slim' : 'full'];
@@ -270,9 +283,10 @@ function AllSpeeds({ view, onOpen }: { view: StatsView; onOpen(model: string): v
     <div className="pubstats-page pubstats-speed" data-folded={folded ? '' : undefined}>
       <StatsList
         label={t('Model performance')}
-        cols={`minmax(0,1fr) ${cols}`}
+        cols={`${phone ? '' : tight ? '40px ' : '64px '}minmax(0,1fr) ${cols}`}
         heads={
           <>
+            {!phone && <Head>{t('Rank')}</Head>}
             <Head className="pubstats-in">{t('Model')}</Head>
             {shown.map(({ key, low = false }) => {
               const { name, folded: twoLines, tip } = words[key];
@@ -305,9 +319,11 @@ function AllSpeeds({ view, onOpen }: { view: StatsView; onOpen(model: string): v
         }}
         row={(index) => {
           const row = all[index];
+          const rank = row && ranks.get(row.model);
           return (
             row && (
               <>
+                {!phone && <Cell>{rank ? <Rank rank={rank} /> : <span className="pubstats-none">—</span>}</Cell>}
                 <ModelCell row={row} opens={leads.has(row.model)} />
                 {shown.map(({ key }, at) => (
                   <Cell key={key} className={at ? 'pubstats-end' : 'pubstats-end pubstats-big'}>
@@ -395,38 +411,35 @@ const roundTime = (ms: number) => {
 /** 성능 추이: one figure of the most used Lead models over the days; the one that was pressed stands in front. */
 export function SpeedTrendPage({
   figures,
+  days,
   fact,
   opened,
 }: {
   figures: StatsFigures;
+  /** How far back the curves begin. */
+  days: number;
   fact: TrendFact;
   opened: string | null;
 }) {
   const { tight, height } = useStatsLayout();
   const [front, setFront] = useState(opened ?? undefined);
   const [day, setDay] = useState<number | null>(null);
-  const all = figures.trend
-    .filter((row) => hasDays(row[fact]))
-    .sort(byLead(figures))
-    .filter(({ model }, index) => index < TREND_MODELS || model === front);
-  if (!all.length) return collecting();
+  if (!figures.trend.some((row) => hasDays(row[fact]))) return collecting();
   const words = speedFacts();
   const say = { kept: percent, taskMs: (value: number) => words.taskMs.say(roundTime(value)), tokS: words.tokS.say }[
     fact
   ];
-  const last = fact === 'kept' ? KEPT_LATER : 0;
-  const curves = all.map((row) => {
-    const line = evenedOf(row[fact] ?? []).map(({ ago, value }) => ({ ago: ago + last, value }));
-    const end = line.at(-1)?.value ?? 0;
-    return {
-      id: row.model,
-      name: statsModelName(row.model),
-      ink: statsInk(row.maker),
-      days: line,
-      end,
-      said: say(end),
-    };
-  });
+  const curves = [...figures.trend]
+    .sort(byLead(figures))
+    .flatMap((row) => {
+      const line = evenedOf(row[fact] ?? [], endsToday(figures)).filter(({ ago }) => ago <= days);
+      const end = line.at(-1)?.value;
+      if (end === undefined) return [];
+      const name = statsModelName(row.model);
+      return [{ id: row.model, name, ink: statsInk(row.maker), days: line, end, said: say(end) }];
+    })
+    .filter(({ id }, index) => index < TREND_MODELS || id === front);
+  if (!curves.length) return <Empty text={t('No data in this period')} />;
   const values = curves.flatMap(({ days: line }) => line.map(({ value }) => value));
   const top = Math.max(...values) * 1.12 || 1;
   const scale = {
@@ -452,7 +465,7 @@ export function SpeedTrendPage({
           label={words[fact].name}
           figures={figures}
           span={spanOf(curves.map(({ days }) => days))}
-          last={last}
+          later={fact === 'kept' ? KEPT_LATER : 0}
           curves={curves}
           scale={scale}
           side={tight ? 0 : 212}
@@ -488,7 +501,7 @@ export function PlansPage({ view: { figures } }: { view: StatsView }) {
 }
 
 export function MixPage({ view: { figures } }: { view: StatsView }) {
-  const { phone, tight } = useStatsLayout();
+  const { phone, small, tight } = useStatsLayout();
   const all = figures.mix;
   if (!all.length) return collecting();
   const providers = [
@@ -499,13 +512,13 @@ export function MixPage({ view: { figures } }: { view: StatsView }) {
     <div className="pubstats-page pubstats-mix">
       <StatsList
         label={t('Plan combinations')}
-        cols={`${phone ? 52 : 64}px repeat(${providers.length},minmax(0,1fr)) ${phone ? 60 : 76}px`}
+        cols={`${small ? 32 : phone ? 52 : 64}px repeat(${providers.length},minmax(0,1fr)) ${small ? 50 : phone ? 60 : 76}px`}
         heads={
           <>
             <Head>{t('Rank')}</Head>
             {providers.map((id) => {
               const { name, icon } = subscriptionOf(id);
-              const size = named ? 14 : 18;
+              const size = named || small ? 14 : 18;
               return (
                 <Head key={id} className="pubstats-mix-head">
                   {icon && <ProviderIcon provider={icon} width={size} height={size} />}

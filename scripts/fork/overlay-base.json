@@ -9,7 +9,7 @@
   "agents/reviewer/agent.json": "e823159d39f218a9286c1255b4e9f9396cb92481d6081694141b7bad07413059",
   "agents/senior-worker-2/AGENT.md": null,
   "agents/senior-worker-2/agent.json": null,
-  "agents/worker/AGENT.md": "4312a66832f139951a17daa6dc208ba3d5204f19db853051706786bf18cafb93",
+  "agents/worker/AGENT.md": "0a2c1361f3071073630fc4b48c8ff1f4f0b67e3590abada0fc479031d727e262",
   "agents/worker/agent.json": "cb56cc7e124485828b2d3a90e3e0c48f6f26be65b4425bac8c56406ae782f440",
   "orchestration/balanced.md": "e17c96ebe74b352d799ced7d0d5b22f3dcfdc7533961933f1df0ee2f91c53760",
   "orchestration/focused.md": "fe167ba1ba23cc33031538e4c565ccfa0b1f8272b08cba55444311f3471ee366",
@@ -19,11 +19,11 @@
   "rules/shared/05-tool-calls.md": "bfe4e98e6dbdd395401642267ae8804d4c3bc422f3ea2a5506baabebc2c86645",
   "rules/shared/10-tool-workflow.md": "2f5f8eddfb635af26e434ff7e6fa8cd0e3910d3a62665fe13b2e350c63649cd3",
   "rules/shared/20-implementation.md": "903807f2acda26d1657f71c15e801d30ca710e3bc4e5f8aeedff48475cd2811a",
-  "rules/shared/40-verification.md": "fe90fddfb764df854df44b39c8afbd032b76cb6d9275657203ee32a4dbda2db9",
+  "rules/shared/40-verification.md": "f0b3e249bea1606d25b03e2d5e33ff6d71a0f08b4bdd34893ae8dec6fdd092f0",
   "rules/shared/50-skills.md": "4eb7fd040fd206bbe5bd685ebefa569fcec8a74d12d036319306b948d6e0c98d",
-  "rules/shared/52-plan.md": "db57dc7b1dc89eac34f7929d4b848a1b7ce1f0a9b15d4343e807bf2a2d6ec184",
+  "rules/shared/52-plan.md": "76550645d7ebe521fa8c2417607542a0f2a4b6684a7a062891e3f31a6204ebf1",
   "rules/shared/58-explore-scope.md": "c2e26ef546cc7f346b30fc5c3eb945c9befce34e9daf5730880ef19cd659f46d",
-  "rules/shared/60-agents.md": "6c4fda7a0313c9ef6e1dd1f88813ebbe03c08c7148e34559d2849b4c7047154a",
+  "rules/shared/60-agents.md": "11c4091024c40297190ba09335172fe036a8c9c1312e8317f3c6cf5197105035",
   "rules/shared/90-bot-mode.md": "046f1b59573689c3b7bbbee1ba4b5616835e3ab8cd0eb86b03c9adc4094b7053",
-  "workflows/default/WORKFLOW.md": "322b2a081fabe730643acb486bf133cdaac34e01986a914b98b4c96ee6da55fa"
+  "workflows/default/WORKFLOW.md": "d2ceb51f7e51ff64646c4949dc169a8754a984b401fa3a17ae5a15624e30bf41"
 }

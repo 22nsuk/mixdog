@@ -6,6 +6,7 @@ import { ProviderIcon } from '../provider-display';
 import { cut } from './stats-charts';
 import { CurveChart, dated, PointCard, type PointedRow, spanOf, stepOf } from './stats-curves';
 import {
+  latelyOf,
   levelOn,
   planName,
   type PlanValue,
@@ -51,13 +52,13 @@ const LIST_LINE = 51;
 
 /** 효율: a tile for each provider, what its best plan gives as a column, its plans beneath. */
 export function ValuePage({ figures, onOpen }: { figures: StatsFigures; onOpen(opened: OpenedValue): void }) {
-  const { phone, tight, width, height } = useStatsLayout();
+  const { phone, small, tight, width, height } = useStatsLayout();
   const scroller = useContext(ScrollerContext);
   const page = useRef<HTMLDivElement>(null);
   const [door, setDoor] = useState<HTMLElement | null>(null);
   const all = valuesOf(figures);
   if (!all.length) return collecting();
-  const across = tight ? 3 : 6;
+  const across = small ? 2 : tight ? 3 : 6;
   const stacked = tight || all.length > across;
   const most = all[0]?.plans[0]?.factor || 1;
   // As wide as a full line has them, however few there are.
@@ -197,9 +198,12 @@ interface Probe {
 /** 효율 추이: a chart per provider. */
 export function ValueTrendPage({
   figures,
+  days,
   opened,
 }: {
   figures: StatsFigures;
+  /** How far back the curves begin. */
+  days: number;
   /** Pressed among the columns: the page stands at that provider, with the plan in front. */
   opened: OpenedValue | null;
 }) {
@@ -220,7 +224,7 @@ export function ValueTrendPage({
     box.scrollTop += field.getBoundingClientRect().top - box.getBoundingClientRect().top;
     field.querySelector<HTMLElement>('[data-front] button')?.focus({ preventScroll: true });
   }, []);
-  const all = valuesOf(figures);
+  const all = valuesOf(figures).map((one) => ({ ...one, plans: one.plans.map((plan) => latelyOf(plan, days)) }));
   if (!all.length) return collecting();
   const span = spanOf(all.flatMap(({ plans }) => plans.map(({ days }) => days)));
   return (

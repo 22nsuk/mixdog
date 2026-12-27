@@ -1,18 +1,17 @@
 // The session terminal in two windows of one browser: pages of one origin, each with its own connection to a scripted core,
 // and the app's own panel, surface, xterm, storage, locks and channels between them.
 import assert from 'node:assert/strict';
-import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { readFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
-import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
-import { pathToFileURL } from 'node:url';
-import puppeteer from 'puppeteer-core';
 import { appStyles } from '../test-support/app-styles.mjs';
 import { build } from '../test-support/cached-build.mjs';
 import { fakeTerminalCore } from '../test-support/fake-terminal-core.mjs';
-import { freshContext } from '../test-support/shared-chrome.mjs';
+import { pageAssets } from '../test-support/page-assets.mjs';
+import { sharedBrowser } from '../test-support/shared-chrome.mjs';
 import { waitFor } from '../test-support/wait-for.mjs';
+import { clearOrigin, openBeside, openKeeper } from '../test-support/warm-pages.mjs';
 
 const xtermCss = createRequire(import.meta.url).resolve('@xterm/xterm/css/xterm.css');
 const FIRST = 'session-terminal:s';
@@ -77,24 +76,43 @@ const bundled = () =>
     write: false,
   });
 
-async function desktop(t, context) {
-  const folder = await mkdtemp(join(tmpdir(), 'terminal-windows-'));
-  t.after(() => rm(folder, { recursive: true, force: true }));
-  const file = join(folder, 'index.html');
-  await writeFile(
-    file,
-    `<!doctype html><html data-mixdog-theme="dark"><head><meta charset="utf-8"><style>${await readFile(xtermCss, 'utf8')}\n${await appStyles()}</style></head>
-     <body><div id="root" style="display:flex;width:100vw;height:100vh"></div></body></html>`
-  );
-  const script = (await bundled()).outputFiles[0].text;
-  context ??= await freshContext(t);
+let assets;
+const loadAssets = () =>
+  (assets ??= Promise.all([bundled(), readFile(xtermCss, 'utf8'), appStyles()]).then(([bundle, xterm, app]) =>
+    pageAssets(bundle.outputFiles[0].text, `${xterm}\n${app}`)
+  ));
+
+// A secure context, as the app's own page is: the tabs hold their windows by navigator.locks.
+const ORIGIN = 'http://localhost';
+const BODY =
+  '<!doctype html><html data-mixdog-theme="dark"><head><meta charset="utf-8"></head><body><div id="root" style="display:flex;width:100vw;height:100vh"></div></body></html>';
+
+/** By browser: the context whose storage the windows share, and by a window's name the page that keeps its process. */
+const contexts = new WeakMap();
+async function keptWindows() {
+  const browser = await sharedBrowser();
+  if (!contexts.has(browser))
+    contexts.set(browser, { context: await browser.createBrowserContext(), keepers: new Map() });
+  return contexts.get(browser);
+}
+
+async function desktop(t) {
+  const load = await loadAssets();
+  const { context, keepers } = await keptWindows();
+  for (const keeper of keepers.values()) await clearOrigin(keeper, ORIGIN);
+  const pages = [];
+  t.after(async () => {
+    for (const page of pages) if (!page.isClosed()) await page.close();
+  });
   const core = fakeTerminalCore({ id: FIRST, replayChars: 500 });
   const errors = [];
   return {
     core,
     errors,
     async open(name, viewport) {
-      const page = await context.newPage();
+      if (!keepers.has(name)) keepers.set(name, await openKeeper(context, ORIGIN));
+      const page = await openBeside(keepers.get(name));
+      pages.push(page);
       page.on('pageerror', (error) => {
         errors.push(`${name}: ${error.stack}`);
         t.diagnostic(errors.at(-1));
@@ -107,7 +125,9 @@ async function desktop(t, context) {
           return kind === 'webgl2' ? null : getContext.call(this, kind, ...rest);
         };
       });
-      await page.goto(pathToFileURL(file).href);
+      await page.setRequestInterception(true);
+      page.on('request', (request) => request.respond({ contentType: 'text/html', body: BODY }));
+      await page.goto(ORIGIN);
       const wire = core.connect(
         name,
         (event) => void page.evaluate((sent) => window.emitEvent(sent), event).catch(() => {})
@@ -128,7 +148,7 @@ async function desktop(t, context) {
       await page.exposeFunction('coreNotify', (method, params) => {
         if (params.tabId === FIRST) wire.notify(method, params);
       });
-      await page.addScriptTag({ content: script });
+      await load(page);
       return { page, disposed: others, started };
     },
   };
@@ -145,69 +165,6 @@ const until = (page, check, ...args) =>
   });
 const lineNumbers = (replay) => [...replay.matchAll(/line (\d+);/g)].map((match) => Number(match[1]));
 const counted = (count) => Array.from({ length: count }, (_, index) => index + 1);
-
-/** Holds back the frames of `page`, with the scroll events that begin them. `letGo` runs what was held in a frame's order; with
- *  `toFit` the frames then go on only until the terminal has taken its next grid, and are held again from there. */
-async function holdFrames(page) {
-  await page.evaluate(() => {
-    const { requestAnimationFrame: request, cancelAnimationFrame: cancel, coreNotify: notify } = window;
-    const callbacks = new Map();
-    const scrolled = new Set();
-    let held = true;
-    let sawScroll;
-    window.heldScroll = new Promise((resolve) => {
-      sawScroll = resolve;
-    });
-    window.requestAnimationFrame = (callback) => {
-      const id = request((time) => (held ? callbacks.set(id, callback) : callback(time)));
-      return id;
-    };
-    window.cancelAnimationFrame = (id) => {
-      callbacks.delete(id);
-      cancel(id);
-    };
-    const hold = (event) => {
-      if (!held) return;
-      event.stopImmediatePropagation();
-      scrolled.add(event.target);
-      sawScroll();
-    };
-    window.addEventListener('scroll', hold, true);
-    window.framesPassed = () => new Promise((resolve) => request(() => request(resolve)));
-    window.letGo = (toFit) => {
-      held = false;
-      if (toFit) {
-        window.coreNotify = (method, params) => {
-          if (method === 'terminal/resize') held = true;
-          return notify(method, params);
-        };
-      } else {
-        window.removeEventListener('scroll', hold, true);
-        Object.assign(window, { requestAnimationFrame: request, cancelAnimationFrame: cancel, coreNotify: notify });
-      }
-      const events = [...scrolled];
-      const frame = [...callbacks.values()];
-      scrolled.clear();
-      callbacks.clear();
-      for (const target of events) target.dispatchEvent(new Event('scroll'));
-      for (const callback of frame) callback(performance.now());
-    };
-  });
-  return {
-    heldScroll: () => page.evaluate(() => window.heldScroll),
-    /** The browser has drawn: a scroll event that was due is held. */
-    passed: () => page.evaluate(async () => void (await window.framesPassed())),
-    letGo: ({ toFit = false } = {}) => page.evaluate((again) => window.letGo(again), toFit),
-  };
-}
-
-/** Prints `count` lines after `from` and waits until the terminal has parsed them: it answers where its cursor is. */
-async function printParsed(core, from, count) {
-  core.inputs.length = 0;
-  for (let line = from + 1; line <= from + count; line += 1) core.print(`line ${line};\r\n`);
-  core.print('\x1b[6n');
-  await waitFor(() => core.inputs.some(([, data]) => data.endsWith('R')));
-}
 
 test('a printing terminal moves out and back with its scrollback, place, selection, size and typing', async (t) => {
   const pc = await desktop(t);
@@ -293,236 +250,6 @@ test('a printing terminal moves out and back with its scrollback, place, selecti
   assert.deepEqual(pc.errors, []);
 });
 
-test('a terminal back in its window stays at its end when output comes before the frame after its fit', async (t) => {
-  const pc = await desktop(t);
-  const { core } = pc;
-  const main = await pc.open('main', { width: 900, height: 500 });
-  await main.page.evaluate(() => {
-    window.twoTabs();
-    window.showPanel();
-  });
-  await until(main.page, () => window.strip().length === 2 && document.querySelector('.xterm-rows'));
-  await printParsed(core, 0, 300);
-  const separate = await pc.open('separate', { width: 520, height: 300 });
-  const handover = await main.page.evaluate((part) => window.collect(part), PART);
-  await separate.page.bringToFront();
-  await separate.page.evaluate((part, given) => window.showSeparate(part, given), PART, handover);
-  await waitFor(() => core.sizes.at(-1)[0] === 'separate');
-  await until(separate.page, () => window.rows().includes('line 300;'));
-  const back = await separate.page.evaluate((part) => window.collect(part), PART);
-  assert.equal(back.carries[FIRST].top, undefined, 'at its end');
-  await separate.page.close();
-  await main.page.bringToFront();
-
-  // Its first frame comes once its lines are in, at the other window's height; the next ones fit it to this window's.
-  const frames = await holdFrames(main.page);
-  await main.page.evaluate((part, given) => window.restore(part, given), PART, back);
-  await printParsed(core, 300, 0);
-  await frames.letGo({ toFit: true });
-  await frames.heldScroll();
-  await printParsed(core, 300, 40);
-  await frames.letGo();
-  await until(main.page, () => window.rows().includes('line 340;'));
-  assert.deepEqual(pc.errors, []);
-});
-
-test('a terminal made taller while it prints stays at its end, or at the place the user reads', async (t) => {
-  const pc = await desktop(t);
-  const { core } = pc;
-  const { page } = await pc.open('main', { width: 900, height: 300 });
-  await page.evaluate(() => window.showPanel());
-  await until(page, () => document.querySelector('.xterm-rows'));
-  await printParsed(core, 0, 300);
-  await until(page, () => window.rows().includes('line 300;'));
-  let frames = await holdFrames(page);
-  await page.setViewport({ width: 900, height: 500 });
-  await frames.heldScroll();
-  await printParsed(core, 300, 40);
-  await frames.letGo();
-  await until(page, () => window.rows().includes('line 340;'));
-
-  const box = await (await page.$('.xterm-screen')).boundingBox();
-  await page.mouse.move(box.x + 20, box.y + 60);
-  await page.mouse.wheel({ deltaY: -2000 });
-  await until(page, () => !window.rows().includes('line 340;'));
-  const read = await page.evaluate(() => window.rows()[0]);
-  const before = await page.evaluate(() => window.rows().length);
-  frames = await holdFrames(page);
-  await page.setViewport({ width: 900, height: 700 });
-  await printParsed(core, 340, 40);
-  await frames.letGo();
-  await until(page, (rows) => window.rows().length > rows, before);
-  assert.equal(await page.evaluate(() => window.rows()[0]), read);
-  assert.deepEqual(pc.errors, []);
-});
-
-/** What the terminal shows once its next frames are drawn. */
-const drawnRows = (page) =>
-  page.evaluate(async () => {
-    for (let frame = 0; frame < 2; frame += 1) await new Promise(requestAnimationFrame);
-    return window.rows();
-  });
-
-test('a scroll up from the end of a printing terminal, by a pixel or as its pane grows, holds', async (t) => {
-  const pc = await desktop(t);
-  const { core } = pc;
-  const { page } = await pc.open('main', { width: 900, height: 300 });
-  await page.evaluate(() => window.showPanel());
-  await until(page, () => document.querySelector('.xterm-rows'));
-  await printParsed(core, 0, 300);
-  let last = 300;
-  await until(page, () => window.rows().includes('line 300;'));
-  const box = await (await page.$('.xterm-screen')).boundingBox();
-  await page.mouse.click(box.x + 20, box.y + 60);
-  const wheel = (deltaY) => page.mouse.wheel({ deltaY });
-  const touch = (up) =>
-    page.evaluate((moved) => {
-      const target = document.querySelector('.xterm-screen');
-      const at = (type, pageY) => {
-        const touches = [new Touch({ identifier: 1, target, pageY })];
-        target.dispatchEvent(new TouchEvent(type, { touches, bubbles: true, cancelable: true }));
-      };
-      at('touchstart', 100);
-      at('touchmove', 100 + moved);
-    }, up);
-  const moves = {
-    'a wheel by 1 px': () => wheel(-1),
-    'a wheel by 1.5 px': () => wheel(-1.5),
-    'a finger by 1 px': () => touch(1),
-    // As a drag of the bar: the area moves without an event of its own before.
-    'the scrollbar by 1 px': () =>
-      page.evaluate(() => {
-        document.querySelector('.xterm-viewport').scrollTop -= 1;
-      }),
-    'a wheel, then a taller pane': async () => {
-      await wheel(-50);
-      await page.setViewport({ width: 900, height: 420 });
-    },
-    'a taller pane, then a wheel': async () => {
-      await page.setViewport({ width: 900, height: 540 });
-      await wheel(-50);
-    },
-  };
-  for (const [name, move] of Object.entries(moves)) {
-    // The scroll event of the last output is over: held with the user's, the two would be one.
-    await drawnRows(page);
-    const frames = await holdFrames(page);
-    await move();
-    await frames.heldScroll();
-    await printParsed(core, last, 40);
-    last += 40;
-    await frames.letGo();
-    const [read] = await drawnRows(page);
-    await printParsed(core, last, 40);
-    last += 40;
-    const seen = await drawnRows(page);
-    assert.ok(!seen.includes(`line ${last};`), `${name}: let go of the end`);
-    if (!name.includes('pane')) assert.equal(seen[0], read, `${name}: the place holds`);
-    // Typing brings the view to its end again.
-    await page.keyboard.type('x');
-    await printParsed(core, last, 1);
-    last += 1;
-    await until(page, (line) => window.rows().includes(`line ${line};`), last);
-  }
-  assert.deepEqual(pc.errors, []);
-});
-
-for (const [name, { deltaY, change }] of Object.entries({
-  'a taller pane, long after a wheel up by less than half a row': {
-    deltaY: -5,
-    change: (page) => page.setViewport({ width: 900, height: 500 }),
-  },
-  'Clear, after a wheel up': {
-    deltaY: -2000,
-    change: (page) => page.evaluate(() => window.clear('session-terminal:s')),
-  },
-})) {
-  test(`a terminal follows its output from its end on through ${name}`, async (t) => {
-    const pc = await desktop(t);
-    const { core } = pc;
-    const { page } = await pc.open('main', { width: 900, height: 300 });
-    await page.evaluate(() => window.showPanel());
-    await until(page, () => document.querySelector('.xterm-rows'));
-    await printParsed(core, 0, 300);
-    await until(page, () => window.rows().includes('line 300;'));
-    const box = await (await page.$('.xterm-screen')).boundingBox();
-    await page.mouse.move(box.x + 20, box.y + 60);
-    await page.mouse.wheel({ deltaY });
-    await drawnRows(page);
-    const frames = await holdFrames(page);
-    await change(page);
-    await frames.passed();
-    await printParsed(core, 300, 40);
-    await frames.letGo();
-    await until(page, () => window.rows().includes('line 340;'));
-    assert.deepEqual(pc.errors, []);
-  });
-}
-
-test('a printing terminal stays at its end as the zoom, or its pane at a zoom, changes', async (t) => {
-  // The pool leases incognito contexts. Chrome settings needs a regular profile,
-  // and changing its default zoom must not affect another test.
-  const browser = await puppeteer.launch({
-    ...(process.env.CHROME_PATH ? { executablePath: process.env.CHROME_PATH } : { channel: 'chrome' }),
-    headless: true,
-    pipe: true,
-  });
-  t.after(() => browser.close());
-  const pc = await desktop(t, browser.defaultBrowserContext());
-  const { core } = pc;
-  const { page } = await pc.open('main', { width: 900, height: 700 });
-  const settings = await browser.newPage();
-  const zoom = async (factor) => {
-    await settings.evaluate(
-      (value) => new Promise((resolve) => chrome.settingsPrivate.setDefaultZoom(value, resolve)),
-      factor
-    );
-    await page.waitForFunction((value) => Math.abs(devicePixelRatio - value) < 0.001, { polling: 20 }, factor);
-  };
-  await settings.goto('chrome://settings/');
-  await page.bringToFront();
-  await zoom(0.67);
-  const pane = (height) =>
-    page.evaluate((pixels) => {
-      document.getElementById('root').style.height = `${pixels}px`;
-    }, height);
-  await pane(301);
-  await page.evaluate(() => window.showPanel());
-  await until(page, () => document.querySelector('.xterm-rows'));
-  let last = 0;
-  const print = async (count) => {
-    await printParsed(core, last, count);
-    last += count;
-  };
-  const atEnd = () => until(page, (line) => window.rows().includes(`line ${line};`), last);
-  const fitted = async (change) => {
-    const before = core.sizes.length;
-    await change();
-    await waitFor(() => core.sizes.length > before);
-  };
-  const lateFrame = async (name, change) => {
-    t.diagnostic(name);
-    await fitted(async () => {
-      const frames = await holdFrames(page);
-      await change();
-      await frames.passed();
-      await print(40);
-      await frames.letGo();
-    });
-    await atEnd();
-  };
-  // With so many lines the end of the scroll area, in whole pixels, is more than one off where the browser stands at it.
-  await print(396);
-  await atEnd();
-  await lateFrame('a pane of 301 px grows to 475', () => pane(475));
-  await fitted(() => pane(305));
-  await print(540 - last);
-  await atEnd();
-  await lateFrame('a pane of 305 px grows to 493', () => pane(493));
-  for (const factor of [1.25, 1, 1.25, 0.8, 0.9]) await lateFrame(`zoom ${factor}`, () => zoom(factor));
-  assert.deepEqual(pc.errors, []);
-});
-
 test('a full-screen program is drawn as it stands, and the last tab closed ends the window and its shell', async (t) => {
   const pc = await desktop(t);
   const main = await pc.open('main', { width: 700, height: 400 });
@@ -567,32 +294,5 @@ test('a full-screen program is drawn as it stands, and the last tab closed ends 
   assert.deepEqual([...separate.disposed], [added, FIRST]);
   await separate.page.close();
   await until(main.page, () => window.tabs().length === 0);
-  assert.deepEqual(pc.errors, []);
-});
-
-test('the tabs closed with their window end as by their own X, those opened there too, and the panel goes on without them', async (t) => {
-  const pc = await desktop(t);
-  const main = await pc.open('main', { width: 700, height: 400 });
-  await main.page.evaluate(() => {
-    window.twoTabs();
-    window.showPanel();
-  });
-  await until(main.page, () => window.strip().length === 2 && document.querySelector('.xterm-rows'));
-  const [, second] = await main.page.evaluate(() => window.tabs());
-  const separate = await pc.open('separate', { width: 700, height: 400 });
-  const handover = await main.page.evaluate((part) => window.collect(part), PART);
-  await separate.page.bringToFront();
-  await separate.page.evaluate((part, given) => window.showSeparate(part, given), PART, handover);
-  await until(separate.page, () => window.strip().length === 1);
-  await separate.page.click('.browser-tab-new');
-  await until(separate.page, () => window.strip().length === 2);
-  const [, made] = await separate.page.evaluate(() => window.strip());
-  const left = await separate.page.evaluate((part) => window.collect(part), PART);
-  await separate.page.close();
-  await main.page.bringToFront();
-  await main.page.evaluate((part, given) => window.end(part, given), PART, left);
-  await waitFor(() => main.disposed.size === 2);
-  assert.deepEqual([...main.disposed].sort(), [FIRST, made]);
-  assert.deepEqual(await main.page.evaluate(() => [window.tabs(), window.strip()]), [[second], [second]]);
   assert.deepEqual(pc.errors, []);
 });

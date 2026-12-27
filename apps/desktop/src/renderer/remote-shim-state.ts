@@ -15,10 +15,11 @@ import type { BrowserApprovalAnswer } from './browser-approval-protocol';
 import type { ReleaseOffer } from './remote-pairing-recovery';
 import type { RelayE2EEChannel, RelayE2EEDeviceKey, RelayE2EEPairingMaterial } from '../shared/remote-e2ee';
 import type { RemoteWebrtcDesktopSignal } from '../shared/remote-webrtc';
-import type { ActivityRailPinsState } from '../shared/activity-rail-pins';
+import type { ActivityRailState } from '../shared/activity-rail-layout';
 import type { ProviderModelsChange } from '../shared/provider-models';
 import type { DesktopNotice } from '../shared/desktop-notice';
 import type { SettingsChange } from '../shared/settings-changed';
+import type { SetupOpenRequest } from '../shared/setup-open-request';
 import type { OrchestrationModeChange } from '../shared/orchestration-mode';
 import type { DesktopVisualizeEvent } from '../shared/visualize';
 import type { DesktopTerminalRunRequest } from '../shared/terminal-command';
@@ -223,10 +224,11 @@ export interface RemoteShimCollaborators {
   termSizeOwnerListeners: Set<(event: TerminalSizeOwnerEvent) => void>;
   termActivityListeners: Set<(event: TerminalActivityEvent) => void>;
   folderChangeListeners: Set<(dir: string) => void>;
-  activityRailPinsListeners: Set<(state: ActivityRailPinsState) => void>;
+  activityRailPinsListeners: Set<(state: ActivityRailState) => void>;
   providerModelsListeners: Set<(change: ProviderModelsChange) => void>;
   desktopNoticeListeners: Set<(notice: DesktopNotice) => void>;
   settingsChangedListeners: Set<(change: SettingsChange) => void>;
+  setupOpenListeners: Set<(request: SetupOpenRequest) => void>;
   turnReviewChangedListeners: Set<() => void>;
   orchestrationModeListeners: Set<(change: OrchestrationModeChange) => void>;
   updaterListeners: Set<(state: DesktopUpdaterState) => void>;
@@ -517,6 +519,7 @@ export const createRemoteShimContext = (): RemoteShimContext => {
     providerModelsListeners: new Set(),
     desktopNoticeListeners: new Set(),
     settingsChangedListeners: new Set(),
+    setupOpenListeners: new Set(),
     turnReviewChangedListeners: new Set(),
     orchestrationModeListeners: new Set(),
     updaterListeners: new Set(),

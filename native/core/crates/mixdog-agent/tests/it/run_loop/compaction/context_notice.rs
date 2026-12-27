@@ -60,11 +60,13 @@ async fn a_stale_rewrite_retires_the_unanswered_estimate_too() {
 #[tokio::test]
 async fn context_reading_shares_the_tail_and_leaves_the_cached_prefix_unchanged() {
     for hidden in [false, true] {
-        let h = Harness::new(vec![turn(vec![text("ok"), done(StopReason::EndTurn)])]).with_tail(mixdog_agent::tail_rules::TailContext {
+        let mut h = Harness::new(vec![turn(vec![text("ok"), done(StopReason::EndTurn)])]);
+        let context = mixdog_agent::tail_rules::TailContext {
             provider: "anthropic-oauth".into(),
             language: Some(mixdog_agent::tail_rules::TailLanguage { id: "ko".into(), name: "Korean".into() }),
             role: mixdog_agent::tail_rules::TailRole::Lead,
-        });
+        };
+        h.tail = Some(Arc::new(mixdog_agent::tail_rules::RuleTailReminder { context, rules: crate::feature_rules::KOREAN_ON_OPUS }));
         let mut cfg = config();
         cfg.model = "claude-opus-5-5".into();
         cfg.hidden_agent = hidden;
@@ -83,7 +85,8 @@ async fn context_reading_shares_the_tail_and_leaves_the_cached_prefix_unchanged(
 /// The Antigravity CLI gets no notice, neither of a measured context nor of a compaction: its replay is cut to a byte limit.
 #[tokio::test]
 async fn the_antigravity_cli_gets_no_notice() {
-    for (messages, last_context_tokens) in [(eleven_messages(), None), (three_messages(), Some(850))] {
+    let short = vec![AgentMessage::user("a"), AgentMessage::assistant("b", Vec::new()), AgentMessage::user("c")];
+    for (messages, last_context_tokens) in [(eleven_messages(), None), (short, Some(850))] {
         let mut provider = Scripted::new(vec![turn(vec![text("ok"), done(StopReason::EndTurn)])]);
         Arc::get_mut(&mut provider).unwrap().id = ProviderId::from(mixdog_ai::providers::antigravity_cli::PROVIDER_ID);
         let mut h = Harness::with_adapter(provider.clone());

@@ -56,6 +56,7 @@ import { findToolRecord, remoteToolOutput, remoteTranscriptSnapshot } from '../m
 import { approvalAllowIsPointerOnly } from '../shared/approval-enter-rule';
 import { normalizedProviderModels } from '../shared/desktop-transcript-limits';
 import { outputCutByCore, readWholeToolOutput, type WholeOutputReader } from './remote-item-output';
+import { unscoped } from '../../../mobile/src/phone-send-scope';
 import { record } from './record-utils';
 import { createRosterFeed, type RosterTimers, type ThreadRow } from './remote-roster-feed';
 import type { PhoneProtocolAdapter, PhoneProtocolHost } from './remote-shim-protocol';
@@ -115,7 +116,7 @@ export interface ChatShared {
   /** The lane of capability-route.ts, built on the connection this client is. */
   lane: ChatLane;
   coreErrorForWindow(error: unknown): unknown;
-  /** `normalizedProviderModels` (main/desktop-support.ts): Node's host shaped the daemon's catalog rows with it. */
+  /** `normalizedProviderModels` (shared/desktop-transcript-limits.ts): Node's host shaped the daemon's catalog rows with it. */
   normalizedProviderModels(rows: unknown): DesktopModelOption[];
   /** `sessionStateOf` (protocol-client): the `SessionSnapshot` of a thread this client folds. */
   sessionStateOf(threadId: string): SessionSnapshot | undefined;
@@ -776,7 +777,11 @@ export const sharedFor = (scoped: ChatClient): ChatHostShared => {
       return asked ? String(asked.id) : cardId;
     },
     transcript: foldTranscript(client),
-    moveWindow: (threadId, move) => moveTranscriptWindow(client, threadId, move),
+    moveWindow: (threadId, move) => {
+      // Every pane's moves of a thread are in one line, which is kept by the connection's client and not by the call's.
+      const { client: connection, claim } = unscoped(client);
+      return moveTranscriptWindow(connection, threadId, move, claim);
+    },
     // The client's own fold of thread items into transcript rows (`rowsOf`: a row and the compaction dividers after it, then `mergeToolRows`).
     foldRows: (items) => mergeToolRows(items.flatMap((item) => rowsOf(item as never))),
   };

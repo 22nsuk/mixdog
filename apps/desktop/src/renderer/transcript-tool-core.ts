@@ -40,22 +40,6 @@ export {
   type ToolOutputBasics,
 };
 
-export interface ToolCardModel {
-  pending: boolean;
-  labelText: string;
-  summaryText: string;
-  headerFailure?: ToolHeaderFailure | null;
-  failureInfo?: ToolHeaderFailure | null;
-  headerFailureText: string;
-  detailLine: string;
-  detailIsPlaceholder: boolean;
-  terminalStatus: string;
-}
-
-export function isHookApprovalDenialToolItem(item: TranscriptItem) {
-  return Boolean(item.isError) && toolOutputBasics(item).hookDenied;
-}
-
 /** The output facts of `toolOutputFacts` that tone and summary read: from the
  *  row's own output, with the whole output's where a phone's cut copy carries them. */
 function toolOutputBasics(item: TranscriptItem): ToolOutputBasics {
@@ -113,7 +97,7 @@ export interface ToolCallOutcome {
   tone: ToolCallTone;
 }
 
-const COMMAND_TOOLS = /^(?:shell|bash|bash_session|shell_command|job_wait)$/;
+export const COMMAND_TOOLS = /^(?:shell|bash|bash_session|shell_command|job_wait)$/;
 
 /** A call's outcome. A stop is its own outcome, never a failure: a call whose
  *  result says "cancelled" was stopped unless the word is a cancel action's
@@ -157,14 +141,10 @@ export function toolCallOutcome(item: TranscriptItem): ToolCallOutcome {
   return { state: 'done', tone };
 }
 
-export function toolActivityItemTone(item: TranscriptItem): ToolCallTone {
-  return toolCallOutcome(item).tone;
-}
-
 function localizedToolActivityCategory(category: string): string {
   if (category === 'Read') return t('File reading');
   if (category === 'Search') return t('Search');
-  if (category === 'Load') return t('Tools');
+  if (category === 'Load') return t('Load tools');
   if (category === 'MCP') return t('MCP tools');
   if (category === 'Skill') return t('Skills');
   if (category === 'Web Research') return t('Web research');
@@ -715,69 +695,69 @@ export function desktopToolComputerWindowSuccessAt(items: readonly TranscriptIte
   }
   return at;
 }
-function toolActivitySummaryPhrase(unit: SummaryUnit, count: number): string {
-  const singular = count === 1 && uiFormatLocale() !== 'ko';
-  switch (unit.unitKey) {
-    case 'Read|Read|file':
-      return singular ? t('Read file') : t('Read {{count}} files', { count });
-    // The figure joins the title: "2 patterns" in place of "code" would be another one.
-    case 'Search|Searched|pattern':
-      return singular ? t('Search code') : t('Search code {{count}} times', { count });
-    // A glob call counts its patterns: how many files they matched is the row's outcome.
-    case 'Search|Found|glob':
-      return singular ? t('Find files') : t('Find files for {{count}} patterns', { count });
-    case 'Search|Found|query':
-      return singular ? t('Find path') : t('Find {{count}} paths', { count });
-    case 'Search|Listed|directory':
-      return singular ? t('List directory') : t('List {{count}} directories', { count });
-    // File changes always carry their count ("파일 1개 수정"), as commands do.
-    case 'Patch|Edited|file':
-      return t('Edit {{count}} files', { count });
-    case 'Web Research|Researched|query':
-      return singular ? t('Search web') : t('Search web {{count}} times', { count });
-    case 'Web Research|Fetched|URL':
-      return singular ? t('Fetch page') : t('Fetch {{count}} pages', { count });
-    case 'Web Research|Fetched|message':
-      return singular ? t('Fetch message') : t('Fetch {{count}} messages', { count });
-    case 'Explore|Explored|query':
-      return singular ? t('Explore code') : t('Explore code {{count}} times', { count });
-    case 'Shell|Ran|command':
-      return t('Run {{count}} commands', { count });
-    case 'Git|Ran|Git command':
-      return singular ? t('Run Git command') : t('Run {{count}} Git commands', { count });
-    case 'Git|Staged|change':
-      return count === 1 ? t('Stage changes') : t('Stage {{count}} changes', { count });
-    // Browser and Computer calls are one unit keyed by the category itself
-    // (namedToolActivityUnit).
-    case 'Browser':
-      return singular ? t('Browser action') : t('Browser {{count}} actions', { count });
-    case 'Computer':
-      return singular ? t('Computer action') : t('Computer {{count}} actions', { count });
-    case 'Office|Edited|document action':
-      return count === 1 ? t('Office action') : t('Office {{count}} actions', { count });
-    case AGENT_CALL_UNIT:
-      return count === 1 ? unit.label : t('{{count}} agent calls', { count });
-    case AGENT_REPLY_UNIT:
-      return count === 1 ? unit.label : t('{{count}} agent replies', { count });
-    case COMMAND_REPORT_UNIT:
-      return t('{{count}} commands finished', { count });
-    default:
-      return countedUnitLabel(unit.label, count);
-  }
+/** What a group says of a kind of work, and how much of it there was: files where it is about files, else calls. A kind
+ *  without words here counts with the rest. */
+const WORK_WORDS: Readonly<Record<string, (count: number) => string>> = {
+  'Patch|Edited|file': (count) => t('edited {{count}} files', { count }),
+  'Shell|Ran|command': (count) => t('ran {{count}} commands', { count }),
+  'Git|Ran|Git command': (count) => t('ran {{count}} Git commands', { count }),
+  'Read|Read|file': (count) => t('read {{count}} files', { count }),
+  'Search|Searched|pattern': (count) => t('searched code {{count}} times', { count }),
+  'Search|Found|glob': (count) => t('looked for files {{count}} times', { count }),
+  'Search|Found|query': (count) => t('looked for paths {{count}} times', { count }),
+  'Search|Listed|directory': (count) => t('listed folders {{count}} times', { count }),
+  'Explore|Explored|query': (count) => t('explored code {{count}} times', { count }),
+  code_graph: (count) => t('used the code graph {{count}} times', { count }),
+  'Web Research|Researched|query': (count) => t('searched the web {{count}} times', { count }),
+  'Web Research|Fetched|URL': (count) => t('fetched web pages {{count}} times', { count }),
+  'Web Research|Fetched|message': (count) => t('fetched messages {{count}} times', { count }),
+  'Git|Staged|change': (count) => t('staged changes {{count}} times', { count }),
+  'Git|Managed|worktree': (count) => t('managed worktrees {{count}} times', { count }),
+  Browser: (count) => t('used the browser {{count}} times', { count }),
+  Computer: (count) => t('used the computer {{count}} times', { count }),
+  Terminal: (count) => t('used the terminal {{count}} times', { count }),
+  Office: (count) => t('worked on documents {{count}} times', { count }),
+  Media: (count) => t('worked on media {{count}} times', { count }),
+  Tidy: (count) => t('tidied code {{count}} times', { count }),
+  Memory: (count) => t('used memory {{count}} times', { count }),
+  Skill: (count) => t('used skills {{count}} times', { count }),
+  [AGENT_CALL_UNIT]: (count) => t('called agents {{count}} times', { count }),
+  [AGENT_REPLY_UNIT]: (count) => t('{{count}} agent replies', { count }),
+  [COMMAND_REPORT_UNIT]: (count) => t('{{count}} commands finished', { count }),
+};
+
+/** The kinds a summary begins with, in this order: edits, commands, reads, searches. The others follow as they came. */
+const FIRST_KINDS = [
+  'Patch|Edited|file',
+  'Shell|Ran|command',
+  'Git|Ran|Git command',
+  'Read|Read|file',
+  'Search|Searched|pattern',
+  'Search|Found|glob',
+  'Search|Found|query',
+  'Search|Listed|directory',
+  'Explore|Explored|query',
+  'code_graph',
+];
+const kindRank = (kind: string): number => {
+  const at = FIRST_KINDS.indexOf(kind);
+  return at < 0 ? FIRST_KINDS.length : at;
+};
+
+function workWords({ unit, kind, calls, files, unnamed }: Work): string {
+  const count = Math.max(1, files.size + unnamed || calls);
+  // A connector, and a tool known by its name, is called what its rows are.
+  if (/^(?:MCP\||github$|Visualize$)/.test(kind))
+    return t('used {{name}} {{count}} times', { name: unit.label, count });
+  return WORK_WORDS[kind]?.(count) ?? '';
 }
 
-/** A unit without a count phrase of its own: its name, then how many it covers
- *  ("Visualize ×3", Korean "워크트리 관리 4회" like the other counted labels).
- *  A bare trailing number read as part of the name. */
-function countedUnitLabel(label: string, count: number): string {
-  if (count <= 1) return label;
-  return t('{{label}} ×{{count}}', { label, count });
-}
+/** Categories whose calls are one kind of work, whatever each does. */
+const WHOLE_KINDS = new Set(['Terminal', 'Office', 'Media', 'Tidy', 'Memory', 'Skill']);
 
-/** Units that read as one phrase share one summary entry: a viewed image and a
- *  read MCP resource are files read, so they join "Read N files" instead of
- *  repeating it. */
-function summaryUnitKey(unitKey: string): string {
+/** Units that read as one phrase are one kind of work: a viewed image and a read MCP resource are files read. */
+function workKind({ category, unitKey }: SummaryUnit): string {
+  if (WHOLE_KINDS.has(category)) return category;
   return unitKey === 'Read|Read|image' || unitKey === 'Read|Read|resource' ? 'Read|Read|file' : unitKey;
 }
 
@@ -807,84 +787,85 @@ function changedFiles(name: unknown, args: unknown): string[] {
     );
 }
 
+/** The files a read names. */
+function readFiles(name: unknown, args: unknown): string[] {
+  const surface = desktopToolActivitySurface(name, args).args;
+  const named = surface.file_path ?? surface.filePath ?? surface.path ?? surface.paths ?? surface.file ?? surface.uri;
+  return [named]
+    .flat()
+    .map((entry) => String(asRecord(entry)?.file_path ?? asRecord(entry)?.path ?? entry ?? '').trim())
+    .filter(Boolean);
+}
+
 /** A plain enumeration comma; Japanese and Chinese write theirs as "、". */
 function summaryListSeparator(): string {
   return /^(?:ja|zh)/.test(uiFormatLocale()) ? '、' : ', ';
 }
 
-interface WorkTally {
-  /** What the calls cover. */
-  count: number;
-  /** A change unit's distinct files. */
+/** The work of one kind in a group. */
+interface Work {
+  kind: string;
+  unit: SummaryUnit;
+  /** The calls its rows stand for: a row of an imported conversation stands for as many as it counts. */
+  calls: number;
+  /** The files read or changed, each once. */
   files: Set<string>;
-  /** Units of change calls that name no file. */
+  /** The files of calls that name none. */
   unnamed: number;
 }
 
-/** How many of a unit a tally covers: a change counts the files it names. */
-function workCount(unit: SummaryUnit, tally: WorkTally): number {
-  return unit.category === 'Patch' && tally.files.size ? tally.files.size + tally.unnamed : tally.count;
-}
-
-interface SummaryEntry {
-  unit: SummaryUnit;
-  /** What the calls set out to do. */
-  asked: WorkTally;
-}
-
-/** The arguments of a call still being written do not say yet how many it covers: it joins a known count once they do. */
-function pendingLookupCount(item: TranscriptItem, unitKey: string): boolean {
-  if (item.provisional !== true) return false;
-  const { args } = desktopToolActivitySurface(item.name, item.args);
-  switch (unitKey) {
-    case 'Search|Found|glob':
-      return !args.pattern && !args.glob;
-    case 'Search|Searched|pattern':
-      return !args.pattern && !args.query;
-    case 'Read|Read|file':
-      return !args.file_path && !args.path;
-    case 'Explore|Explored|query':
-    case 'Web Research|Researched|query':
-      return !args.query;
-    default:
-      return false;
-  }
-}
-
-/** The group summary in first-call order. It names what the calls set out to
- *  do and reads the same while they run and after they end, whatever their
- *  outcome: failures and stops show on the calls' own rows. */
-export function toolActivitySummaryParts(
-  items: readonly TranscriptItem[],
+function workOf(
+  rows: readonly TranscriptItem[],
   startedKindOf?: (item: TranscriptItem) => StartedTaskKind | undefined
-) {
-  const groups = new Map<string, SummaryEntry>();
-  for (const row of flattenedToolActivityItems(items)) {
+): Work[] {
+  const kinds = new Map<string, Work>();
+  for (const row of rows) {
     const item = reportedGeneration(row);
     const task = desktopToolActivityCategory(item.name, item.args) === 'Task';
-    const kind = task ? namedTask({ kind: startedKindOf?.(item) }, item.result).kind : undefined;
-    const unit = summaryUnit(item, kind);
-    const unitKey = summaryUnitKey(unit.unitKey);
-    let entry = groups.get(unitKey);
-    if (!entry) {
-      entry = { unit: { ...unit, unitKey }, asked: { count: 0, files: new Set(), unnamed: 0 } };
-      groups.set(unitKey, entry);
+    const unit = summaryUnit(item, task ? namedTask({ kind: startedKindOf?.(item) }, item.result).kind : undefined);
+    const kind = workKind(unit);
+    let work = kinds.get(kind);
+    if (!work) {
+      work = { kind, unit, calls: 0, files: new Set(), unnamed: 0 };
+      kinds.set(kind, work);
     }
-    if (pendingLookupCount(item, unitKey)) continue;
-    const files = unit.category === 'Patch' ? changedFiles(item.name, item.args).filter(Boolean) : [];
-    entry.asked.count += Math.max(1, Math.round(Number(item.count || 1))) * unit.count;
-    for (const file of files) entry.asked.files.add(file);
-    // Sections whose path could not be read still change a file each.
-    if (unit.category === 'Patch') entry.asked.unnamed += Math.max(0, unit.count - files.length);
+    const calls = Math.max(1, Math.round(Number(item.count || 1)));
+    work.calls += calls;
+    const edits = kind === 'Patch|Edited|file';
+    if (!edits && kind !== 'Read|Read|file') continue;
+    const files = edits ? changedFiles(item.name, item.args).filter(Boolean) : readFiles(item.name, item.args);
+    for (const file of files) work.files.add(file.replaceAll('\\', '/'));
+    // Sections whose path could not be read still change a file each. A call still being written names its file later.
+    if (item.provisional !== true) work.unnamed += Math.max(0, calls * (edits ? unit.count : 1) - files.length);
   }
-  const phrases: { key: string; text: string }[] = [];
-  const separator = summaryListSeparator();
-  for (const entry of groups.values()) {
-    // Every call covers one at least: the line opens on it, and a later figure takes its place.
-    const text = toolActivitySummaryPhrase(entry.unit, workCount(entry.unit, entry.asked) || 1);
-    if (text) phrases.push({ key: entry.unit.unitKey, text: phrases.length ? separator + text : text });
-  }
-  return { phrases, label: phrases.map((phrase) => phrase.text).join('') };
+  return [...kinds.values()];
+}
+
+/** What a group of calls did, the kinds of work in a fixed order and three of them at most, then how many more calls there
+ *  were: what the calls set out to do, whatever became of them, which their own rows show. `total`: how many calls it
+ *  stands for, where not all of them are here. */
+export function toolWorkSummary(
+  items: readonly TranscriptItem[],
+  {
+    startedKindOf,
+    total = 0,
+  }: { startedKindOf?: (item: TranscriptItem) => StartedTaskKind | undefined; total?: number } = {}
+): string {
+  const works = workOf(flattenedToolActivityItems(items), startedKindOf);
+  const count = Math.max(
+    total,
+    works.reduce((sum, { calls }) => sum + calls, 0)
+  );
+  const told = works
+    .map((work) => ({ work, words: workWords(work) }))
+    .filter(({ words }) => words)
+    .sort((a, b) => kindRank(a.work.kind) - kindRank(b.work.kind))
+    .slice(0, 3);
+  if (told.length === 0) return t('{{count}} tools used', { count });
+  const phrases = told.map(({ words }) => words).join(summaryListSeparator());
+  const more = count - told.reduce((sum, { work }) => sum + work.calls, 0);
+  const said = more > 0 ? t('{{phrases}} and made {{count}} more tool calls', { phrases, count: more }) : phrases;
+  return said.charAt(0).toLocaleUpperCase(uiFormatLocale()) + said.slice(1);
 }
 
 /** What runs of each unit, for one call and for several at the same time. */
@@ -901,6 +882,8 @@ const RUNNING_UNITS: Readonly<Record<string, 'read' | 'edit' | 'command' | 'sear
   'Web Research|Researched|query': 'search',
   'Web Research|Fetched|URL': 'fetch',
 };
+/** Lookups whose own name says more of what goes on than "searching for" what they name. */
+const NAMED_LOOKUPS = new Set(['Explore|Explored|query', 'Search|Listed|directory']);
 const TARGET = '\u0000';
 
 function runningOne(kind: string): string {
@@ -925,22 +908,19 @@ function runningMany(kind: string | undefined, count: number): string {
  *  words around it), several of a kind by their number, several kinds by theirs. `kind`: the sentence, whatever its number. */
 export function runningCallWords(
   calls: readonly TranscriptItem[],
-  present: (call: TranscriptItem) => { verb: string; headerSubject: string }
+  present: (call: TranscriptItem) => { verb: string; headerSubject: string; subjectKind: string }
 ): { text: string; detail?: string; after?: string; kind?: string } {
-  const kinds = new Set(
-    calls.map((call) => RUNNING_UNITS[summaryUnitKey(desktopToolActivityUnit(call.name, call.args).unitKey)])
-  );
+  const units = calls.map((call) => workKind(desktopToolActivityUnit(call.name, call.args)));
+  const kinds = new Set(units.map((unit) => RUNNING_UNITS[unit]));
   const kind = kinds.size === 1 ? [...kinds][0] : undefined;
   if (calls.length > 1) return { text: runningMany(kind, calls.length), kind: `many ${kind ?? ''}` };
-  const { verb, headerSubject } = present(calls[0] as TranscriptItem);
+  const { verb, headerSubject, subjectKind } = present(calls[0] as TranscriptItem);
   if (!headerSubject) return { text: verb };
-  if (!kind) return { text: verb, detail: headerSubject };
+  // A command's description says what goes on by itself.
+  if (kind === 'command' && subjectKind === 'text') return { text: headerSubject };
+  if (!kind || NAMED_LOOKUPS.has(units[0] ?? '')) return { text: verb, detail: headerSubject };
   const [text = '', after = ''] = runningOne(kind).split(TARGET);
   return { text: text.trim(), detail: headerSubject, after: after.trim() };
-}
-
-export function desktopToolActivitySummary(items: readonly TranscriptItem[]): string {
-  return toolActivitySummaryParts(items).label;
 }
 
 /** The work-unit name a call is counted under. */

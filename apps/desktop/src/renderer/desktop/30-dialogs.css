@@ -613,7 +613,7 @@ html:not([data-mixdog-mobile-tabs])
     :is(.workbench-side-panel[data-side="left"], .side-panel-part)
     .sidebar.session-sidebar
     > .session-sidebar-panels {
-    min-width: calc(var(--session-sidebar-width, 260px) - 8px);
+    min-width: calc(var(--workbench-side-panel-width, var(--session-sidebar-width, 260px)) - 8px);
   }
 }
 /* Card rows (Projects, Workflow, Extensions): the hover fill reaches 8px past
@@ -811,16 +811,10 @@ html:not([data-mixdog-mobile-tabs])
    tool outcomes that actually differ (red / amber) — but it is not switched
    off either. The phrase and ◈ rest one step under full ink and the clock
    takes the muted tier under them (never --mx-text-faint, the weakest ink). Completed rows stay static across focus changes. */
-.turn-status.complete,
-.turn-status.success {
+.turn-status.complete {
   color: var(--mx-text-muted);
 }
-.turn-status.complete::before,
-.turn-status.success::before {
-  color: var(--mx-text-muted);
-}
-.turn-status.complete small,
-.turn-status.success small {
+.turn-status.complete small {
   color: var(--mx-text-muted);
 }
 /* A failed turn IS the outcome worth a color. */
@@ -832,14 +826,6 @@ html:not([data-mixdog-mobile-tabs])
    and usage warnings). */
 .turn-status.interrupted {
   color: var(--mx-text-muted);
-}
-/* Context compaction is a timeline event, not an action. */
-.compaction-divider {
-  color: var(--mx-text-muted);
-}
-.compaction-divider svg {
-  color: var(--mx-text-muted);
-  filter: none;
 }
 
 /* ── Route menu drill-down (narrow surfaces) ────────────────────────────────

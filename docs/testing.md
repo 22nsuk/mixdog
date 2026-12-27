@@ -1,7 +1,8 @@
 # Testing
 
 Repository mechanics for contributors and CI. Judgement on what and how to
-test lives in the built-in `test-suite` skill, not here.
+test lives in the built-in `test-suite` skill, and on clearing out tests in
+`code-tidy`, not here.
 
 ## Discovery and lanes
 
@@ -20,7 +21,7 @@ run in the root fast and slow lanes. The lane comes from the file name:
 | `*.electron.test.mjs` | electron | `npm run test:electron` (apps/desktop); needs a real Electron and window-capture surface, never two runs at once |
 
 A file over ~10s alone is renamed `*.slow.test.mjs`; nothing else changes. The
-desktop fast lane is split four ways and the slow lane seven ways, one machine
+desktop fast lane is split four ways and the slow lane six ways, one machine
 per shard. `scripts/test.mjs` assigns files using `scripts/ci/desktop-shard-weights.json`
 before calling `node --test`. The root default lane is sharded by
 `scripts/ci/node-shards.mjs`, which sizes the count from the files
@@ -37,7 +38,9 @@ Each rule below was a slow or intermittent test in this repository. The general 
 - Dial the address the test server bound (`127.0.0.1` and the port it reported), never `localhost`:
   Windows tries `::1` first and spends the test's budget there.
 - Start a browser, server or process once per file. Give each test a fresh context, page or data
-  directory instead of a fresh launch.
+  directory instead of a fresh launch. A page that draws a bundled part of the app costs about two
+  seconds in a context of its own, and under a tenth of one from `warmPage`
+  (`test-support/shared-chrome.mjs`) with its script and styles through `pageAssets`.
 - A page a test opens loads only what the test reaches. The session-switch rig leaves out the editor,
   terminal, diagram, chart and PDF libraries, and a test that reaches one fails at once with its name.
 - In the Rust core, a test of public behaviour goes in the crate's replay `it` target
@@ -52,6 +55,9 @@ Each rule below was a slow or intermittent test in this repository. The general 
 
 ## Runner flags
 
+- One case instead of a whole file, while editing: name the file and part of the case's title (a regular expression):
+  `npm run test:slow --silent -- src/renderer/approval-prompt-layout.slow.test.mjs --test-name-pattern="narrow pane"`.
+  A pattern that matches no case fails the run. Run the file once at the end.
 - `npm test -- src/runtime/office` narrows to a path substring; `--test-*`
   flags forward to `node --test`. Every run ends with the slowest files.
 - `npm test -- --changed [filter...]` runs only discovered files whose relative
@@ -185,14 +191,14 @@ without them, so run `npm ci` at the root before a run you want to count.
 
 The list at the top of `native/core/.config/nextest.toml` is the one place that says where every test runs. In short:
 
-| Profile                                                                   | Tests                                                                                | Where                    |
-| ------------------------------------------------------------------------- | ------------------------------------------------------------------------------------ | ------------------------ |
-| `default`                                                                 | every test that is not `#[ignore]`d                                                  | locally; the merge check |
-| `ci`                                                                      | `default` with no retries and a log that names slow and failing tests                | CI `core-tests-*`        |
-| `agent`                                                                   | the build gate's profile; runs what `default` runs                                   | locally                  |
-| `pg`                                                                      | `#[ignore]`d composed-core tests of `mixdog-app-server-daemon` (needs Postgres)      | CI `core-pg*`, locally   |
-| `services-pg`                                                             | `#[ignore]`d memory tests of `mixdog-services` (needs Postgres)                      | CI `core-pg*`, locally   |
-| `services-models`, `migration-corpus`, `office-throughput`, `pwsh-50-mib` | `#[ignore]`d tests that need models, a user's data, LibreOffice or a 414 MiB command | by hand only             |
+| Profile                                              | Tests                                                                           | Where                    |
+| ---------------------------------------------------- | ------------------------------------------------------------------------------- | ------------------------ |
+| `default`                                            | every test that is not `#[ignore]`d                                             | locally; the merge check |
+| `ci`                                                 | `default` with no retries and a log that names slow and failing tests           | CI `core-tests-*`        |
+| `agent`                                              | the build gate's profile; runs what `default` runs                              | locally                  |
+| `pg`                                                 | `#[ignore]`d composed-core tests of `mixdog-app-server-daemon` (needs Postgres) | CI `core-pg*`, locally   |
+| `services-pg`                                        | `#[ignore]`d memory tests of `mixdog-services` (needs Postgres)                 | CI `core-pg*`, locally   |
+| `services-models`, `migration-corpus`, `pwsh-50-mib` | `#[ignore]`d tests that need models, a user's data or a 414 MiB command         | by hand only             |
 
 ### The Postgres profiles
 
@@ -592,11 +598,10 @@ consumes it (the test runs the selection over a table of paths).
   -DevDrive` needs build 22621). A crate links one integration-test binary, `tests/it/main.rs` (or its `tests/features/main.rs`), with
   `autotests = false`: each `tests/<suite>.rs` is a `#[path]` module of it, because every test binary is one more link of
   the whole dependency graph, and nextest runs each test in a process of its own whatever binary holds it. A test's name
-  carries its suite (`perf_pty::first_frame_is_not_slower_than_node`), and a test that starts its own executable on
+  carries its suite (`app_screens::a_conversation_reads_top_down_and_the_caret_follows_the_last_line_of_the_draft`), and a test that starts its own executable on
   another test names that test with the path. A new suite file is a module of the root: the inventory fails a file no
-  target reaches. `mixdog-workspace`'s `tests/read_admission.rs` (it boots and fills the process-wide executors) and
-  `tests/no_polling.rs` (it counts every lane job of its process) stay binaries of their own, which
-  need a process of their own under a plain `cargo test` too. The development `mixdogd` (dev controls, with the `mixdog` terminal
+  target reaches. `mixdog-workspace`'s `tests/no_polling.rs` (it counts every lane job of its process) stays a binary of its own, which
+  needs a process of its own under a plain `cargo test` too. The development `mixdogd` (dev controls, with the `mixdog` terminal
   program and the ssh helper) is built by `mixdogd-linux` when a slow Node lane or the entry scenarios need it, and by
   `mixdogd-windows` for the app boot in `desktop-computer-boot`: runners of their own beside the archive builds, checking their
   checkout the same way, so `desktop-slow`, `runtime-slow` and `core-entry` start when the Linux daemon is done and
@@ -615,8 +620,8 @@ consumes it (the test runs the selection over a table of paths).
   rename. Core-real builds the shipping profile in every full run.
   The legs of `core-tests-linux` and `core-tests-macos` each need their own system's archive alone: they
   download it (on Linux over eight connections, `scripts/ci/fetch-artifact.mjs`, unpacked while it arrives and beside the rest of
-  the leg's setup, and checked against the sha256 GitHub recorded at the upload before a test starts) and run `--profile ci --partition slice:k/N` (N from `scripts/ci/core-select.mjs`: on Linux one leg per 3,000
-  tests, at most six; on macOS one per 4,000 tests, at most three, whose five concurrent hosted macOS jobs per account the legs
+  the leg's setup, and checked against the sha256 GitHub recorded at the upload before a test starts) and run `--profile ci --partition slice:k/N` (N from `scripts/ci/core-select.mjs`: on Linux the six legs
+  `plan.json` names when every crate runs, else one per 3,000 tests, at most six; on macOS one per 4,000 tests, at most three, whose five concurrent hosted macOS jobs per account the legs
   share with `core-pg-macos` and `core-lint` with no second queue wave); `core-tests-windows` runs every test of its build in
   one leg (`windows/core-tests/1of1`, slot `ci`). The listings of each build (the unfiltered list and one per profile that runs ignored tests, with their binding,
   and on Linux the lane-filter check) are produced by `core-list-linux` on Linux, `core-tests-windows` on Windows and
@@ -735,9 +740,8 @@ third only points.
 - `npm run test:bench-tools` runs the two terminal-bench harness suites for
   the Rust core (`benchmarks/terminal-bench-2.1/harness/anthropic_oauth_preflight_rust.test.mjs`
   and `prebake-rust.test.mjs`); the release gate core-real job runs the same two.
-- The desktop live lane is `packaging-artifact.live.test.mjs` only in CI
-  (`verify:packaging-artifact`); the cursor-theme and clipboard live tests are
-  manual Windows checks, and the `*:integration` desktop harnesses
+- The desktop live lane is `packaging-artifact.live.test.mjs`
+  (`verify:packaging-artifact`); the `*:integration` desktop harnesses
   (`browser-host`, `browser-profile-import`, `remote-webrtc-sender`,
   `computer-host`) are manual with no CI owner.
 - `suite-health.yml` runs every `test:*`/`smoke:*` script weekly through the
@@ -761,32 +765,21 @@ A test reads product source text only when the code has no surface a test can
 run. Each such file carries a why-comment at its source read. A new one needs a
 reason below, or a different test.
 
-**Original four** (Electron main modules a renderer test cannot import, where
-they pin ordering invariants):
-`apps/desktop/src/shared/remote-payload-limit.test.mjs`,
-`apps/desktop/src/renderer/side-surface-background-errors.test.mjs`,
-`apps/desktop/src/main/packaging.test.mjs` and
-`src/runtime/office/office-live-runtime.test.mjs`.
+**An Electron main module a renderer test cannot import** (it pins ordering
+invariants): `apps/desktop/src/main/packaging.test.mjs`.
 
 **GitHub workflow YAML and release shell scripts** (run only on GitHub runners
 or a release host):
 `scripts/post-release-check.test.mjs`, `scripts/mobile-release.test.mjs`,
 `scripts/release-guard.test.mjs` and `scripts/linux-verify-graph.test.mjs`.
 
-**Native code a test cannot run** (PowerShell host, C#, Rust; needs a real
-desktop or the native toolchain):
-`apps/desktop/src/main/computer/host/host-source-pins.test.mjs`,
-`apps/desktop/src/main/computer/host/action-coverage.test.mjs`,
-`apps/desktop/src/main/computer/overlay/cursor-glide.test.mjs`,
-`apps/desktop/src/main/computer/backend/shared-input-observation.slow.test.mjs`
-(asserts the C# declarations it patches before compiling the source) and
-`apps/desktop/src/shared/secure-desktop-grant.test.mjs`.
+**Native code a test cannot run** (needs a real desktop or the native
+toolchain): `apps/desktop/src/shared/secure-desktop-grant.test.mjs`.
 
 **Electron main, entry or build modules that cannot be imported** (`index.ts`,
 `electron.vite.config.ts`, an injected script string):
 `apps/desktop/src/main/remote-access-window.test.mjs`,
 `apps/desktop/src/main/desktop-pet-window.test.mjs`,
-`apps/desktop/src/main/ssh/remote-bootstrap.test.mjs`,
 `apps/desktop/src/renderer/monaco-setup.test.mjs` (the Vite config lines),
 `apps/desktop/src/main/packaging-artifact.live.test.mjs` (the built `daemon.cjs`
 is checked for an `electron` import before it is loaded).
@@ -796,43 +789,23 @@ is checked for an `electron` import before it is loaded).
 source carries the CSP placeholder the build stamps).
 
 **Renderer surfaces that need Monaco, xterm or bundler-only modules:**
-`apps/desktop/src/renderer/editor-format-document.test.mjs`,
-`apps/desktop/src/renderer/editor-top-row.test.mjs`,
 `apps/desktop/src/renderer/monaco-setup.test.mjs` (the `?worker` switch),
 `apps/desktop/src/renderer/terminal-local-echo.test.mjs` and
 `apps/desktop/src/renderer/remote-screen-helper.test.mjs` (a private copy table
 inside a pane that needs the whole remote-screen stack to mount).
 
-**Document-to-source audits:**
-`src/runtime/office/pptx-skill-kit.slow.test.mjs` (every hard rule in the skill
-documents names a review code that appears in the runtime sources).
-
-**TypeScript tables and private literals Node cannot import:**
-`apps/desktop/src/renderer/transcript-tool-row-pairs.test.mjs` (guidance
-sentences private to runtime tool modules).
-
-**Office COM:** `src/runtime/office/office-runtime-com.test.mjs` (the
-PowerShell COM host runs only against installed Microsoft Office).
-
 **Cross-stylesheet invariants and rules jsdom cannot cascade** (the sheets are
 parsed, not rendered):
 `apps/desktop/src/renderer/appearance/theme-file.test.mjs`,
-`apps/desktop/src/renderer/pane-cover-mark.test.mjs`,
-`apps/desktop/src/renderer/pane-dock-chrome.test.mjs`,
-`apps/desktop/src/renderer/side-panel-position.test.mjs`,
-`apps/desktop/src/renderer/skin-transparency.slow.test.mjs`,
 `apps/desktop/src/renderer/skin-companion.slow.test.mjs`,
 `apps/desktop/src/renderer/mobile-surface.test.mjs` (the phone pill height is a
 custom property that jsdom leaves as an unresolved `var()`),
 `apps/desktop/src/renderer/connect-copy.test.mjs` (one rule text shared by
-three surfaces), `apps/desktop/src/renderer/edge-swipe.test.mjs` (jsdom does
+three surfaces) and `apps/desktop/src/renderer/edge-swipe.test.mjs` (jsdom does
 not expose `touch-action`, so the absence of a blanket rule is read from the
-sheet) and `apps/desktop/src/renderer/mobile-chrome-layout.test.mjs` (the
-address-field `min-width` sits inside `@media (max-width: 640px)`, which jsdom's
-`getComputedStyle` does not evaluate).
+sheet).
 
 ## Published packages carry no tests
 
 `package.json` `files` excludes `src/**/*.test.mjs`, `src/**/*.test.jsx` and
-`scripts/*.test.mjs`; test sources are also excluded from the prepared-runtime
-cache key in `desktop-runtime.yml`.
+`scripts/*.test.mjs`.

@@ -1,6 +1,6 @@
 import type { TranscriptItem } from './desktop-types';
 import { toolCallsOf } from './ask-user-record';
-import { CarriedFacts, carriedState, keptFrom, noteCarried } from './list-carry';
+import { CarriedFacts, carriedLast, carriedState, keptFrom, noteCarried } from './list-carry';
 import type { TurnChangesRef } from './turn-changes-model';
 import { completionTone, isTakenOverTurnEnd } from './transcript-primitives';
 import { isVisibleTranscriptItem, showsResponseFooter } from './transcript-row';
@@ -15,6 +15,9 @@ import {
 // biome-ignore format: @ts-expect-error must precede the specifier
 // @ts-expect-error The shared runtime module is plain ESM and has no declaration file.
 import { isProcessRestartStatusText, isTranscriptCancelledStatusText } from '../../../../packages/protocol-client/src/shared/tool-execution-contract.mjs';
+
+/** Where a transcript's last turn's end is (-1: none), carried on from the list a frame made it from. */
+export const lastTurnEnd = carriedLast<TranscriptItem>((item) => item?.kind === 'turndone');
 
 /** Where the turn end `items` close with is (-1: they close with none): their last item, or the one before it when the
  *  last is the reply that end names (`finalAssistantId`; an end can settle before its reply does). */
@@ -38,7 +41,6 @@ export type TranscriptRowModel =
       key: string;
       turnKey: string;
       item: TranscriptItem;
-      attachedUser: boolean;
     }
   | {
       _tag: 'AssistantPart';
@@ -46,15 +48,15 @@ export type TranscriptRowModel =
       turnKey: string;
       item: TranscriptItem;
       completion?: TranscriptItem;
-      /** With `completion`: the turn's visible replies in order, what its response footer copies. */
+      /** With `completion`: the turn's visible replies in order, what its response footer copies; folded, those that stand
+       *  under the line of its work. */
       copyText?: string;
       /** With `completion`: the turn did no tool work (its ends' `toolCount`), so its end reads no "Worked for". */
       toolless?: true;
-      active?: boolean;
       live?: boolean;
       /** This row holds the last turndone of a checkpoint: its changed-files card follows. */
       turnChanges?: TurnChangesRef;
-      /** The row stands in the turn's work opened over its line (`TurnWork`). */
+      /** The row stands in the turn's work opened under its line (`TurnWork`). */
       inside?: true;
     }
   | {
@@ -67,17 +69,15 @@ export type TranscriptRowModel =
       /** The keys of those that show whole under the closed line. */
       shown?: readonly string[];
       open: boolean;
-      /** The turn is at work in it: its working line stands here. */
+      /** The turn is at work in it: the line tells what it works on. */
       line?: true;
       /** With `line`: the calls and thoughts it tells of, whether words came after them, and whether they still come. */
       work?: ToolActivityRow;
       over?: true;
       writing?: true;
-      /** Once over: the turn's end where the turn ended in it, else how long the turn had worked by then. */
-      end?: TranscriptItem;
-      ms?: number;
-      /** How many calls it made, and whether it held thoughts alone. */
+      /** Once over: how many calls it made. */
       tools?: number;
+      /** It held thoughts alone. */
       thoughts?: true;
       /** What the runtime sent that woke the turn. */
       woke?: WokenBy;
@@ -99,8 +99,9 @@ export type TranscriptRowModel =
       line?: boolean;
       /** Reports of what failed in the background, which stand in a row of their own whatever comes around them. */
       apart?: true;
-      /** The row stands in the turn's work opened over its line (`TurnWork`), as its thoughts alone where they are all of it. */
+      /** The row stands in the turn's work opened under its line (`TurnWork`). */
       inside?: true;
+      /** It has no header of its own: what it holds stands open. */
       bare?: true;
       /** The work is folded: the row shows only what its calls made for the person. */
       made?: true;
@@ -116,8 +117,8 @@ export type TranscriptRowModel =
       /** What the turn does now, for a line of the band's own: the group it ends in, or the text it is writing. */
       work?: ToolActivityRow;
       writing?: true;
-      /** The working line stands over the turn's folded work (`TurnWork`): under its words the band keeps its room alone. */
-      above?: true;
+      /** The line of the turn's folded work, which tells what goes on there: the band has the mark, the time and the tokens. */
+      fold?: TurnWorkRow;
     }
   | {
       /** The working band's room once no turn runs, at the transcript's live end alone: what the status line of the last
@@ -207,7 +208,6 @@ function groupIdsOf(item: TranscriptItem | undefined): string[] {
 interface TranscriptRowBuilder {
   rows: TranscriptRowModel[];
   currentTurnKey: string;
-  previousRowWasUser: boolean;
   /** Tool group keys already used in this projection. */
   toolGroupKeys: Set<string>;
   /** Whether a tool group placed before this builder started carries the key. */
@@ -271,7 +271,6 @@ function beginBuilderTurn(builder: TranscriptRowBuilder, sessionKey: string, tur
       held && held.key === key && held.turnKey === turnKey ? held : { _tag: 'TurnGap', key, turnKey };
     if (anchor && gap !== held) gapRows.set(anchor, gap);
     builder.rows.push(gap);
-    builder.previousRowWasUser = false;
   }
   builder.currentTurnKey = turnKey;
 }
@@ -293,14 +292,12 @@ function pushBuilderItem(
   beginBuilderTurn(builder, sessionKey, turnKey, item);
   const held = messageRows.get(item);
   if (item.kind === 'user') {
-    const attachedUser = builder.previousRowWasUser;
     const row: TranscriptRowModel =
-      held?._tag === 'UserMessage' && held.key === key && held.turnKey === turnKey && held.attachedUser === attachedUser
+      held?._tag === 'UserMessage' && held.key === key && held.turnKey === turnKey
         ? held
-        : { _tag: 'UserMessage', key, turnKey, item, attachedUser };
+        : { _tag: 'UserMessage', key, turnKey, item };
     if (row !== held) messageRows.set(item, row);
     builder.rows.push(row);
-    builder.previousRowWasUser = true;
     return;
   }
   let row: TranscriptRowModel;
@@ -328,7 +325,6 @@ function pushBuilderItem(
   }
   if (row !== held) messageRows.set(item, row);
   builder.rows.push(row);
-  builder.previousRowWasUser = false;
 }
 
 /** The names a background task's report card takes (protocol-client `taskNotificationCard`). */
@@ -480,7 +476,6 @@ function pushToolGroup(
     ({ ...groupRow(key, first.turnKey, steps), ...(apart ? { apart } : {}) } as ToolActivityRow);
   groupRows.set(first.item, row);
   builder.rows.push(row);
-  builder.previousRowWasUser = false;
 }
 
 /** `held` when it is the group of `steps`, item for item. */
@@ -505,12 +500,7 @@ function groupRow(key: string, turnKey: string, steps: readonly TranscriptItem[]
 interface SettledTranscriptProjection {
   rows: readonly TranscriptRowModel[];
   currentTurnKey: string;
-  previousRowWasUser: boolean;
   itemCount: number;
-  /** The settled items close with a successful completion (`closingEnd`)
-   *  folded into its assistant row: that row's footer now stands where the
-   *  live band was. */
-  endsWithFoldedCompletion: boolean;
   /** The settled items close with a successful completion (`closingEnd`),
    *  either folded into its assistant row or standing alone after a tool round. */
   endsWithCompletion: boolean;
@@ -549,7 +539,6 @@ function pushFailureRow(
       ...(turnChanges ? { turnChanges } : {}),
     };
     builder.currentTurnKey = turnKey;
-    builder.previousRowWasUser = false;
     return;
   }
   beginBuilderTurn(builder, sessionKey, turnKey);
@@ -561,7 +550,6 @@ function pushFailureRow(
     failures: [{ turnKey, item }],
     ...(turnChanges ? { turnChanges } : {}),
   });
-  builder.previousRowWasUser = false;
 }
 
 /** A turn end that folds into the reply it closes: a finished one. A turn a message took over did not close its reply; its
@@ -601,7 +589,6 @@ function pushCancelledPromptRow(
   }
   if (row !== held) cancelledRows.set(item, row);
   builder.rows.push(row);
-  builder.previousRowWasUser = false;
 }
 
 interface SettledTranscriptInput {
@@ -650,7 +637,6 @@ export function createSettledProjector(): { project(input: SettledTranscriptInpu
   let markItems: number[] = [];
   let markRows: number[] = [];
   let markTurns: string[] = [];
-  let markAfterUser: boolean[] = [];
   let turns = new CarriedFacts<string, TurnFacts>();
   /** Per checkpoint, the last end that carries it: where its changed-files card sits. */
   let cardOwners = new CarriedFacts<string, number>();
@@ -672,7 +658,6 @@ export function createSettledProjector(): { project(input: SettledTranscriptInpu
     markItems = [];
     markRows = [];
     markTurns = [];
-    markAfterUser = [];
     turns = new CarriedFacts();
     cardOwners = new CarriedFacts();
     promptCheckpoints = new CarriedFacts();
@@ -870,12 +855,10 @@ export function createSettledProjector(): { project(input: SettledTranscriptInpu
     markItems.length = mark + 1;
     markRows.length = mark + 1;
     markTurns.length = mark + 1;
-    markAfterUser.length = mark + 1;
     for (const id of groupKeyMemory.leaving) groupKeyMemory.keys.delete(id);
     const builder: TranscriptRowBuilder = {
       rows: priorRows.slice(0, rowsKept),
       currentTurnKey: mark >= 0 ? (markTurns[mark] as string) : '',
-      previousRowWasUser: mark >= 0 ? (markAfterUser[mark] as boolean) : false,
       toolGroupKeys,
       groupKeyMemory,
       rowKeys,
@@ -892,7 +875,7 @@ export function createSettledProjector(): { project(input: SettledTranscriptInpu
         if (isCompletionTranscriptItem(items[index])) lastCompletionByTurn.set(turnKey, index);
       }
     }
-    /** A successful turn's "Thought for …" completion belongs to the assistant row it closes, not to a row of its own;
+    /** A finished turn's end ("Worked for …") belongs to the assistant row it closes, not to a row of its own;
      *  earlier superseded completions in the same turn stay folded even when the final completion follows a tool round. */
     const folded = (item: TranscriptItem | undefined, index: number, turnKey: string): boolean => {
       if (item?.kind !== 'turndone' || failed(turnKey) || !closesReply(item)) return false;
@@ -1037,7 +1020,6 @@ export function createSettledProjector(): { project(input: SettledTranscriptInpu
         markItems.push(index);
         markRows.push(builder.rows.length);
         markTurns.push(builder.currentTurnKey);
-        markAfterUser.push(builder.previousRowWasUser);
       }
       const item = items[index] as TranscriptItem;
       const turnKey = keyAt(index);
@@ -1070,9 +1052,7 @@ export function createSettledProjector(): { project(input: SettledTranscriptInpu
     const output: SettledTranscriptProjection = {
       rows,
       currentTurnKey: builder.currentTurnKey,
-      previousRowWasUser: builder.previousRowWasUser,
       itemCount: items.length,
-      endsWithFoldedCompletion: last >= 0 && folded(lastItem, last, lastTurnKey),
       endsWithCompletion: last >= 0 && lastItem?.kind === 'turndone' && !failed(lastTurnKey) && closesReply(lastItem),
       openTurnKey: last < 0 && items.length > 0 ? keyAt(items.length - 1) : '',
       afterEndTurnKey: afterEndKey && builder.rows.at(-1)?.turnKey === afterEndKey ? afterEndKey : '',
@@ -1174,7 +1154,6 @@ export function appendLiveTranscriptRows({
   const builder: TranscriptRowBuilder = {
     rows: settled.rows.slice(),
     currentTurnKey: settled.currentTurnKey,
-    previousRowWasUser: settled.previousRowWasUser,
     toolGroupKeys: new Set(),
     priorGroupKey: (key) => settled.hasGroupKey(key),
     groupKeyMemory: settled.groupKeyMemory,
@@ -1346,10 +1325,9 @@ function pushLiveAssistantRow(
   const row: TranscriptRowModel =
     held && held.key === key && held.turnKey === activeTurnKey
       ? held
-      : { _tag: 'AssistantPart', key, turnKey: activeTurnKey, item: liveItem, active: true, live: true };
+      : { _tag: 'AssistantPart', key, turnKey: activeTurnKey, item: liveItem, live: true };
   if (row !== held) liveRows.set(liveItem, row);
   builder.rows.push(row);
-  builder.previousRowWasUser = false;
 }
 
 /** Of the settled rows: where each run of rows of one turn begins, and, per turn, the turn the run it is of began under,
@@ -1424,7 +1402,6 @@ function pushThinkingRow(
       ? held
       : { _tag: 'Thinking', key, turnKey, ...shows }
   );
-  builder.previousRowWasUser = false;
 }
 
 const bandRestKey = (above: string): string => `${above}:band-rest`;

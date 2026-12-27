@@ -26,16 +26,14 @@ fn render(row: usize, old: &str, new: &str, label: &str) -> Option<String> {
     (block.len() <= LIMIT).then_some(block)
 }
 
-pub(super) fn replacement(
-    path: &str,
-    before: &str,
-    after: &str,
-    splices: &[(usize, usize, usize)],
-    requested_old: &str,
-    requested_new: &str,
-) -> Option<String> {
+pub(super) fn replacement(path: &str, before: &str, replaced: &super::edit_plan::Replaced, requested_old: &str, requested_new: &str) -> Option<String> {
+    let splices = &replaced.splices;
+    // Composing sequential edits can merge their ranges. Only report positions with one range per match.
+    if splices.len() != replaced.count {
+        return None;
+    }
     let &(start, end, len) = splices.first()?;
-    if splices.len() > 1 {
+    if replaced.count > 1 {
         if mixdog_workspace::sensitive::matches_sensitive_path(path, &[]) {
             return None;
         }
@@ -50,7 +48,7 @@ pub(super) fn replacement(
         return Some(super::edit_plan::format_line_hint(&lines, splices.len()));
     }
     let old = before.get(start..end)?;
-    let new = after.get(start..start.checked_add(len)?)?;
+    let new = replaced.text.get(start..start.checked_add(len)?)?;
     // A rendered diff cannot convey line-ending normalization or an absorbed final line break.
     if old.lines().eq(requested_old.lines()) && new.lines().eq(requested_new.lines()) {
         return None;

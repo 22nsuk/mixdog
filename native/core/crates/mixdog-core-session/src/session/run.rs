@@ -532,6 +532,7 @@ mod cancel_tests {
         let port = RunPort {
             thread: ThreadId::from("t"),
             turn: TurnId::from("r"),
+            prompt: Arc::new(super::super::stop::PromptState::new(Default::default())),
             tx,
             input: watch::channel(InputState::Pending).1,
             cancel: cancel.clone(),
@@ -563,27 +564,6 @@ mod cancel_tests {
         }
     }
 
-    fn compaction() -> Compaction {
-        Compaction { replacement: Vec::new(), at: 0, dropped_count: 0, dropped: None }
-    }
-
-    /// A hop to another provider mid-run moves the thread's provider: the next report is prepared for the new
-    /// one, so its pressure is recorded (`books()` finds the meters of the provider the header names).
-    #[tokio::test]
-    async fn a_report_after_a_provider_switch_prepares_the_meters_of_the_new_provider() {
-        let (mut port, _actor, _ctl, _cancel) = port(8);
-        let meters = Arc::new(crate::session::testing::TestCompaction::default());
-        let provider = Arc::new(std::sync::Mutex::new("first".to_owned()));
-        let live = provider.clone();
-        port.meters = meters.clone();
-        port.meters_provider = Arc::new(move || live.lock().unwrap().clone());
-        let check = || SendCheck { messages: Vec::new().into(), tools: Vec::new(), reactive: false };
-        port.send_check(check()).await.unwrap();
-        *provider.lock().unwrap() = "second".to_owned();
-        port.send_check(check()).await.unwrap();
-        assert_eq!(*meters.prepared.lock().unwrap(), vec![("first".to_owned(), 0), ("second".to_owned(), 0)]);
-    }
-
     #[tokio::test]
     async fn a_send_blocked_on_a_full_lane_ends_at_cancel() {
         let (port, _actor, _ctl, cancel) = port(1);
@@ -597,14 +577,23 @@ mod cancel_tests {
     }
 
     #[tokio::test]
-    async fn an_ack_the_actor_never_sends_ends_at_cancel() {
-        let (port, _actor, _ctl, cancel) = port(4);
-        let compacting = tokio::spawn({
-            let port = port.clone();
-            async move { port.compacted(compaction()).await }
-        });
+    async fn a_cancelled_handoff_does_not_commit_the_prompt() {
+        let (port, _actor, _ctl, cancel) = port(1);
+        port.notice("fills the lane".into(), mixdog_agent::env::Tone::Info).await.expect("room for one");
+        let row = ItemCommit {
+            iid: new_item_id(),
+            role: Some("assistant".into()),
+            model: true,
+            visible: true,
+            body: serde_json::json!({"role":"assistant","content":"reply"}),
+            prompt: None,
+        };
+        let queued = port.queue_item(row);
+        tokio::pin!(queued);
+        assert!(futures::poll!(queued.as_mut()).is_pending());
         cancel.cancel();
-        assert_eq!(compacting.await.unwrap(), Err(RunError::Cancelled));
+        assert!(matches!(queued.await, Err(RunError::Cancelled)));
+        assert!(!port.prompt.snapshot().committed);
     }
 
     #[tokio::test]
@@ -1351,6 +1340,7 @@ impl UsageReport {
 pub struct RunPort {
     pub(crate) thread: ThreadId,
     pub(crate) turn: TurnId,
+    pub(crate) prompt: Arc<super::stop::PromptState>,
     pub(crate) tx: mpsc::Sender<ProducerMsg>,
     pub(crate) input: watch::Receiver<InputState>,
     /// The run's token: it ends every wait of the port except the commits, whose rows an abort
@@ -1689,16 +1679,7 @@ impl RunPort {
         self.shown(RunShown::ToolStream).await
     }
 
-    /// A stage of the compaction pass before a send.
-    pub async fn compact_pass(&self, pass: Box<mixdog_agent::env::CompactPass>) -> Result<(), RunError> {
-        self.prepare_meters(&pass.request).await;
-        if let mixdog_agent::env::PassStage::Done { after, .. } = &pass.stage {
-            self.prepare_meters(after).await;
-        }
-        self.compact_pass_prepared(pass).await
-    }
-
-    /// [`Self::compact_pass`] whose [`Self::prepare_report`] is done (for its request, and for what a finished pass left).
+    /// A stage of the compaction pass before a send, whose [`Self::prepare_report`] is done (for its request, and for what a finished pass left).
     pub async fn compact_pass_prepared(&self, pass: Box<mixdog_agent::env::CompactPass>) -> Result<(), RunError> {
         self.shown(RunShown::Pass(pass)).await
     }
@@ -1798,7 +1779,13 @@ impl RunPort {
             mark_final_reply(&mut item.body);
         }
         let (ack, rx) = oneshot::channel();
-        self.send(ProducerMsg::Commit { turn: self.turn.clone(), item, turn_final, ack }).await?;
+        // A tool can start as soon as this handoff returns. Stop runs on a separate lane and can
+        // overtake the actor's read of the row's facts. Commit the prompt before releasing the tool.
+        let slot = self.scoped(async { self.tx.reserve().await.map_err(|_| RunError::Closed) }).await?;
+        if item.role.as_deref() == Some("assistant") {
+            self.prompt.commit();
+        }
+        slot.send(ProducerMsg::Commit { turn: self.turn.clone(), item, turn_final, ack });
         Ok(Queued { rx, scoped: false })
     }
 

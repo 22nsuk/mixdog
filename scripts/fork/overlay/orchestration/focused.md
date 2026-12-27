@@ -15,7 +15,7 @@ When two ready supporting tasks are independent, send them together, but keep
 total fan-out minimal.
 
 Run heavy builds and tests one at a time across agents, and give timing or
-performance checks the machine to themselves. Share the tree unless writers
-edit the same files concurrently, and name one owner per shared file. Lead
+performance checks the machine to themselves. Share the session checkout and
+name one owner per shared file. Sequence edits to the same file. Lead
 integrates isolated work before reviewing it. If no available agent fits a
 role, Lead does the work itself without changing settings.

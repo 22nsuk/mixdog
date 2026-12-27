@@ -1,20 +1,4 @@
-import {
-  AppWindow,
-  Bot,
-  Brain,
-  Brush,
-  ChevronRight,
-  Code2,
-  FileSpreadsheet,
-  GitBranch,
-  Globe,
-  Layers3,
-  Monitor,
-  PackageOpen,
-  Plug,
-  ScrollText,
-  Settings2,
-} from 'lucide-react';
+import { ChevronRight, Globe } from 'lucide-react';
 import React, {
   Suspense,
   lazy,
@@ -49,14 +33,9 @@ import {
   terminalRunsVersion,
   type TerminalRunState,
 } from './terminal-run-status';
-import {
-  desktopToolActivityTerminalRuns,
-  toolActivitySummaryParts,
-  type ToolActivityTerminalRun,
-} from './transcript-tool-core';
+import { desktopToolActivityTerminalRuns, toolWorkSummary, type ToolActivityTerminalRun } from './transcript-tool-core';
 import { t } from './i18n';
 import { registerIdleReclaim } from './idle-reclaim';
-import { localizeToolHeaderFailure } from './transcript-tool-result';
 import { preloadMarkdownBody } from './markdown-body-loader';
 import { LocalPathMention, openWebLinkInSystemBrowser, webLinkMenu } from './MarkdownLink';
 import {
@@ -70,13 +49,14 @@ import { ToolComputerReadinessCard } from './transcript-computer-card';
 import { usePersistedThumbnail } from './persisted-thumbnail';
 import { rememberVisualizeTabTitles, visualizeCallTabTitle } from './visualize-card-model';
 import { useToolOutcomeUnknown } from './connection-link-store';
-import { MxIcon } from './MxIcon';
 import { formatElapsed } from './text-format';
+import { type LineCounts, lineCountsOf, ToolDiffCounts } from './tool-line-counts';
 import { useClock } from './use-clock';
 import { CodeDiff } from './transcript-diff';
 import { TurnChangesContext, useToolTurn } from './TurnChangesCard';
 import { requestSessionDiffTurn } from './session-diff-focus';
 import { CopyControl, TextShimmer } from './transcript-primitives';
+import { ChangingSlot, ChangingWords } from './transcript-word-change';
 import { StreamingMarkdownFallbackContext } from './StreamingMarkdownBody';
 import {
   capPresentation,
@@ -129,18 +109,15 @@ import {
   subscribeStartedTasks,
   diffTargetPath,
   flattenedToolActivityItems,
-  isHookApprovalDenialToolItem,
   shortMachineId,
   TOOL_DETAIL_LABELS,
   toolActivityIsCompleted,
   toolItemDone,
-  toolItemHasDiff,
   type ToolActivityBrowserPage,
-  type ToolCardModel,
 } from './transcript-tool-model';
 // biome-ignore format: @ts-expect-error must precede the specifier
 // @ts-expect-error The shared runtime module is plain ESM and has no declaration file.
-import { deriveToolCardModel, deriveToolOutcomeTone, splitLineDeltaTokens } from '../../../../packages/protocol-client/src/rows/tool-card-model.mjs';
+import { splitLineDeltaTokens } from '../../../../packages/protocol-client/src/rows/tool-card-model.mjs';
 
 interface DetailLinePart {
   text: string;
@@ -149,11 +126,6 @@ interface DetailLinePart {
 
 const TOOL_DISCLOSURE_LIMIT = 1_000;
 const toolDisclosureStates = new Map<string, boolean>();
-
-function toolDisclosureKey(item: TranscriptItem, scope: string): string {
-  const id = String(item.id ?? '').trim();
-  return id ? `${scope}:${id}` : '';
-}
 
 function rememberToolDisclosure(key: string, open: boolean): void {
   if (!key) return;
@@ -224,10 +196,6 @@ registerIdleReclaim(() => {
   }
   leftDisclosureScopes.clear();
 });
-
-export function toolDisclosureCount(): number {
-  return toolDisclosureStates.size;
-}
 
 /** Open state remembered per disclosure key across virtualized remounts. The
  *  transcript row's ResizeObserver picks up the height a flip changes.
@@ -337,9 +305,12 @@ interface ToolActivityGroupProps {
   goesOn?: boolean;
   /** Its turn's work is folded: only what its calls made for the person shows. */
   made?: boolean;
-  /** Its thoughts stand open with no header, right under the line that says how long they took. */
+  /** What it holds stands open with no header, under its turn's line. */
   bare?: boolean;
 }
+
+/** The arrow of a group's or a row's own header. */
+const HEADER_ARROW = ':scope > .tool-header > .tool-chevron > svg';
 
 const NO_OUTPUT: LiveShellOutput = { get: () => '', subscribe: () => () => undefined };
 
@@ -387,131 +358,41 @@ function toolItemStartedAt(item: TranscriptItem): number {
   return Number.isFinite(value) && value > 0 ? value : 0;
 }
 
-function ToolSummaryTitle({ summary }: { summary: ReturnType<typeof toolActivitySummaryParts> }) {
-  const title = useRef<HTMLElement>(null);
-  const previous = useRef<Set<string> | null>(null);
-  useLayoutEffect(() => {
-    if (previous.current) {
-      for (const [index, { key }] of summary.phrases.entries()) {
-        if (!previous.current.has(key)) title.current?.children[index]?.classList.add('tool-summary-arrival');
-      }
-    }
-    previous.current = new Set(summary.phrases.map(({ key }) => key));
-  }, [summary.phrases]);
-  const label = summary.label || t('Tool use');
-  return (
-    <span className="tool-title tool-activity-title" title={label}>
-      <b ref={title}>
-        {summary.phrases.length ? summary.phrases.map(({ key, text }) => <span key={key}>{text}</span>) : label}
-      </b>
-    </span>
-  );
-}
-
-/** Elapsed (from 5s) while the work is pending, so the one-second tick stops
- *  with it. */
-function ToolWorkingStatus({ startedAt, counts }: { startedAt: number; counts?: LineCounts }) {
+/** How long work that began at `startedAt` has gone on, from 5s; '' for none (0), so the one-second tick stops with it. */
+function useElapsed(startedAt: number): string {
   const now = useClock(startedAt > 0);
   const elapsedMs = startedAt ? now - startedAt : 0;
-  const elapsed = elapsedMs >= 5_000 ? formatElapsed(elapsedMs) : '';
-  const timer = elapsed ? (
+  return elapsedMs >= 5_000 ? formatElapsed(elapsedMs) : '';
+}
+
+const workingTime = (elapsed: string): ReactNode =>
+  elapsed && (
     <span className="tool-working">
       <span className="tool-working-elapsed">{elapsed}</span>
     </span>
-  ) : null;
-  if (!counts) return timer;
+  );
+
+/** What stands after a group's words: how long it has run while a call of it does, the lines its edits changed once the
+ *  turn is at work in it no more (`counts`). */
+function ToolGroupTail({ startedAt, counts }: { startedAt: number; counts: LineCounts | null }) {
+  const elapsed = useElapsed(startedAt);
   return (
-    <ToolSummaryTail hasDiff={Boolean(counts.additions || counts.deletions)} hasTime={Boolean(elapsed)}>
-      <ToolDiffCounts counts={counts} />
-      {timer}
-    </ToolSummaryTail>
+    <ChangingSlot of={elapsed ? 'time' : counts ? 'end' : ''}>
+      <ToolDiffCounts counts={counts} total />
+      {workingTime(elapsed)}
+    </ChangingSlot>
   );
 }
 
-type ToolSummaryTailProps = { hasDiff: boolean; hasTime: boolean; children: ReactNode };
-
-/** The timer can leave in the same commit that the diff arrives. Ease their combined width once. */
-class ToolSummaryTail extends React.Component<ToolSummaryTailProps> {
-  private readonly box = React.createRef<HTMLSpanElement>();
-  private motion?: Animation;
-
-  override getSnapshotBeforeUpdate(before: ToolSummaryTailProps) {
-    if (before.hasDiff === this.props.hasDiff && before.hasTime === this.props.hasTime) return null;
-    return this.box.current?.getBoundingClientRect().width ?? null;
-  }
-
-  override componentDidUpdate(_before: ToolSummaryTailProps, _state: unknown, width: number | null) {
-    const box = this.box.current;
-    if (width === null || !box) return;
-    this.motion?.cancel();
-    const end = box.getBoundingClientRect().width;
-    if (width === end || box.ownerDocument.defaultView?.matchMedia?.('(prefers-reduced-motion: reduce)').matches)
-      return;
-    this.motion = box.animate([{ width: `${width}px` }, { width: `${end}px` }], {
-      duration: 180,
-      easing: 'cubic-bezier(0.2, 0.8, 0.2, 1)',
-    });
-  }
-
-  override render() {
-    return (
-      <span ref={this.box} className="tool-summary-tail">
-        {this.props.children}
-      </span>
-    );
-  }
-}
-
-/** Live elapsed text since `startedAt` (from `minMs`), ticking on its own so
- *  only this leaf re-renders each second. */
-const Elapsed = React.memo(function Elapsed({
-  startedAt,
-  prefix = '',
-  minMs = 1_000,
-}: {
-  startedAt: number;
-  prefix?: string;
-  minMs?: number;
-}) {
-  const elapsedMs = Math.max(0, useClock(true) - startedAt);
-  return elapsedMs >= minMs ? (
-    <>
-      {prefix}
-      {formatElapsed(elapsedMs)}
-    </>
-  ) : null;
-});
-
-type LineCounts = { additions: number; deletions: number };
-
-/** Lines a change adds and removes as one split pill ("+12 −3"). Both halves
- *  show once either is non-zero, so a row of pills lines up; nothing changed
- *  draws nothing. */
-function ToolDiffCounts({ counts }: { counts: LineCounts | null }) {
-  if (!counts || (counts.additions === 0 && counts.deletions === 0)) return null;
+/** What stands after a row's words: how long the call has run, then how it ended. */
+function ToolRowTail({ startedAt, children }: { startedAt: number; children: ReactNode }) {
+  const elapsed = useElapsed(startedAt);
   return (
-    <span
-      className="tool-diff-counts"
-      role="img"
-      aria-label={t('Lines changed: +{{additions}} −{{deletions}}', counts)}
-    >
-      <i aria-hidden="true">+{counts.additions}</i>
-      <em aria-hidden="true">−{counts.deletions}</em>
-    </span>
+    <ChangingSlot of={elapsed ? 'time' : startedAt ? '' : 'end'}>
+      {children}
+      {workingTime(elapsed)}
+    </ChangingSlot>
   );
-}
-
-/** The lines every file change of a group adds and removes. */
-function groupLineCounts(calls: readonly TranscriptItem[]): LineCounts {
-  const total: LineCounts = { additions: 0, deletions: 0 };
-  for (const item of calls) {
-    if (desktopToolActivityCategory(item.name, item.args) !== 'Patch') continue;
-    const counts = desktopToolActivityItemPresentation(item).diffCounts;
-    if (!counts) continue;
-    total.additions += counts.additions;
-    total.deletions += counts.deletions;
-  }
-  return total;
 }
 
 /** Memoized: every TranscriptList render re-invokes renderRow for each row. */
@@ -565,6 +446,15 @@ export const ToolActivityGroup = React.memo(function ToolActivityGroup({
     announce();
     toggleOpen();
   };
+  // Of the two bodies the header opens, the one that changes its state turns its arrow.
+  const stoodOpen = useRef(open || workOpen);
+  const arrow = () =>
+    stoodOpen.current === (open || workOpen)
+      ? null
+      : (groupRef.current?.querySelector<SVGElement>(HEADER_ARROW) ?? null);
+  useLayoutEffect(() => {
+    stoodOpen.current = open || workOpen;
+  });
   const handleToggleWork = () => {
     work.announce();
     // Safari leaves the focus where it was as a button is pressed.
@@ -588,16 +478,15 @@ export const ToolActivityGroup = React.memo(function ToolActivityGroup({
   const summary = useMemo(
     () =>
       items.length > 0
-        ? toolActivitySummaryParts(items, (item) => startedTask(disclosureScope, item)?.kind)
-        : { label: thoughtSummary(steps), phrases: [] },
+        ? toolWorkSummary(items, { startedKindOf: (item) => startedTask(disclosureScope, item)?.kind })
+        : thoughtSummary(steps),
     [items, steps, disclosureScope, startedKinds]
   );
   const lineSaid = useRef<HTMLSpanElement | null>(null);
   const lineSaidId = useId();
   const lineState = useLineState(line);
-  // Settled changes count as soon as they land; a call still running (or
-  // failed) has no counts yet, and the running readout stays its own.
-  const lineCounts = useMemo(() => groupLineCounts(calls), [calls]);
+  const over = !pending && !running && line === undefined;
+  const lineCounts = useMemo(() => (over ? lineCountsOf(calls) : null), [over, calls]);
   const browserPage = useMemo(() => desktopToolActivityBrowserPage(items), [items]);
   const openedPage = useMemo(() => browserOpenedPage(items), [items]);
   // An older group on a phone holds cut outputs: read them while the reader
@@ -613,18 +502,22 @@ export const ToolActivityGroup = React.memo(function ToolActivityGroup({
     />
   );
   const lastKey = lastShown && activityItemKey(lastShown, shown.length - 1);
-  // History can prepend calls without changing the row key. Only additions after the same first call animate.
+  // History can prepend calls without changing the row key: what those did joins the words at once.
   const title = line ? (
     line(lineSaid)
   ) : (
     <React.Fragment key={calls[0] && activityItemKey(calls[0], 0)}>
-      <ToolSummaryTitle summary={summary} />
+      <span className="tool-title tool-activity-title" title={summary}>
+        <ChangingWords as="b" said={[{ text: summary }]}>
+          <span>{summary}</span>
+        </ChangingWords>
+      </span>
       {pending && (
         <span className="sr-only" role="status">
           {t('Running')}
         </span>
       )}
-      <ToolWorkingStatus startedAt={startedAt} counts={lineCounts} />
+      <ToolGroupTail startedAt={startedAt} counts={lineCounts} />
     </React.Fragment>
   );
 
@@ -671,6 +564,7 @@ export const ToolActivityGroup = React.memo(function ToolActivityGroup({
           motionKey={lastKey}
           collapsed={!workOpen}
           appear={work.appear}
+          arrow={arrow}
           onLanded={work.onLanded}
         >
           <div className="tool-activity-work-steps" id={workId} ref={workRef}>
@@ -709,6 +603,7 @@ export const ToolActivityGroup = React.memo(function ToolActivityGroup({
           motionKey={lastKey}
           collapsed={!open}
           appear={appear}
+          arrow={arrow}
           lastPart=".tool-activity-details > .tool-activity-item:last-child"
           onLanded={onLanded}
         >
@@ -887,7 +782,7 @@ let toolMarkdownWarm: Promise<void> | null = null;
 /** Loads the rich renderer once, when a transcript starts, and keeps the
  *  component: a body mounted afterwards draws rendered at once instead of
  *  showing its raw text for the first time and swapping. */
-export function warmToolMarkdownBody(): Promise<void> {
+function warmToolMarkdownBody(): Promise<void> {
   toolMarkdownWarm ||= preloadMarkdownBody().then(
     (module) => {
       loadedToolMarkdownBody = module.default;
@@ -909,7 +804,7 @@ function structuredKindLabel(kind: string): string {
   return kind === 'todos' ? TOOL_DETAIL_LABELS.todos : TOOL_DETAIL_LABELS.plan;
 }
 
-export function ToolActivityRichBody({ text, fallbackClassName }: { text: string; fallbackClassName: string }) {
+function ToolActivityRichBody({ text, fallbackClassName }: { text: string; fallbackClassName: string }) {
   const fallback = (
     <pre className={fallbackClassName} data-transcript-pending="">
       {text}
@@ -931,9 +826,12 @@ function ToolActivityBody({ text, className }: { text: string; className: string
   return <ToolActivityRichBody text={text} fallbackClassName={className} />;
 }
 
-/** The closed row already carries this outcome as +/- chips. */
+/** The closed row already carries this outcome: what a search found, or +/- chips. */
 function rowShowsOutcome(presentation: ToolActivityPresentation): boolean {
-  return (splitLineDeltaTokens(presentation.resultLabel) as DetailLinePart[]).some((part) => part.delta);
+  return (
+    presentation.category === 'Search' ||
+    (splitLineDeltaTokens(presentation.resultLabel) as DetailLinePart[]).some((part) => part.delta)
+  );
 }
 
 function verbMetaLine(presentation: ToolActivityPresentation): string {
@@ -948,7 +846,7 @@ export function toolActivityMetaLine(presentation: ToolActivityPresentation): st
     const text = part.toLocaleLowerCase();
     return Boolean(verb) && (text === verb || text.startsWith(`${verb} `));
   };
-  // A non-neutral outcome carries the meta's status and id itself
+  // A non-neutral outcome carries the meta's status itself
   // (toolActivityOutcomeText); the meta line keeps only what is left.
   const outcomeShown = presentation.tone !== 'neutral' && Boolean(presentation.resultLabel);
   const parts = [
@@ -958,13 +856,13 @@ export function toolActivityMetaLine(presentation: ToolActivityPresentation): st
   ]
     .filter(Boolean)
     .map(shortMachineId);
-  // The subject already says what a part repeats ("대기 · 971b88" + "971b88").
+  // The subject already says what a part repeats.
   const subject = shortMachineId(presentation.subject).toLocaleLowerCase();
   const inSubject = new Set([subject, ...subject.split(' · ')]);
   return [...new Set(parts)].filter((part) => !inSubject.has(part.toLocaleLowerCase())).join(' · ');
 }
 
-/** A failed row reads outcome first, then the id: "실패 · 종료 1 · 711cd8". */
+/** A failed row reads outcome first, then the time it took: "실패 · 종료 1 · 4.6초". */
 export function toolActivityOutcomeText(presentation: ToolActivityPresentation): string {
   const outcome = shortMachineId(presentation.resultLabel);
   const verb = presentation.verb.trim().toLocaleLowerCase();
@@ -985,7 +883,7 @@ export function ToolRowOutcome({
   metaBesideVerb?: boolean;
 }) {
   // A row that cannot open, or names no subject, has nowhere else to keep its
-  // status and id: they ride here, beside the verb ("실행 · 완료 · 971b88").
+  // status: it rides here, beside the verb ("실행 · 완료").
   if ((metaBesideVerb || presentation.metaOnRow) && presentation.tone === 'neutral' && presentation.metaText) {
     const meta = verbMetaLine(presentation);
     if (meta) return <span className="tool-activity-item-result">{meta}</span>;
@@ -1003,7 +901,7 @@ export function ToolRowOutcome({
     const text = toolActivityOutcomeText(presentation);
     const reason = presentation.outcomeReason;
     const at = reason ? text.indexOf(reason) : -1;
-    // The status, exit and id stay whole; only the reason gives way.
+    // The status, exit and time stay whole; only the reason gives way.
     if (at < 0) return <span className="tool-activity-item-result">{text}</span>;
     return (
       <span className="tool-activity-item-result" data-reason="true">
@@ -1013,6 +911,8 @@ export function ToolRowOutcome({
       </span>
     );
   }
+  if (presentation.category === 'Search')
+    return <span className="tool-activity-item-result">{presentation.resultLabel}</span>;
   const deltas = (splitLineDeltaTokens(presentation.resultLabel) as DetailLinePart[]).filter((part) => part.delta);
   if (!deltas.length) return null;
   return (
@@ -1027,9 +927,9 @@ export function ToolRowOutcome({
   );
 }
 
-/** A `terminal` run's row (option A of the terminal mockup): the verb shines
- *  while the command runs, "Done" once it ended, and the row ends with the
- *  state's dot and "View", which opens the dock on the run's tab. */
+/** A `terminal` run's row: the verb shines while the command runs, "Done"
+ *  once it ended, and the row ends with the state's dot and "View", which
+ *  opens the dock on the run's tab. */
 function TerminalRunHeader({
   terminalRun: run,
   sessionId,
@@ -1105,8 +1005,7 @@ function renderToolActivityHeader({
   const metaLine = presentation.hasDetails ? toolActivityMetaLine(presentation) : '';
   let outcome: ReactNode;
   if (run?.state === 'finished') outcome = <span className="tool-activity-item-result">{t('Done')}</span>;
-  else if (run?.state === 'running') outcome = <ToolWorkingStatus startedAt={startedAt} />;
-  else {
+  else if (run?.state !== 'running') {
     outcome = (
       <ToolRowOutcome
         presentation={presentation}
@@ -1151,9 +1050,10 @@ function renderToolActivityHeader({
           </small>
         )}
       </span>
-      <ToolDiffCounts counts={presentation.diffCounts} />
-      {outcome}
-      {presentation.pending && <ToolWorkingStatus startedAt={startedAt} />}
+      <ToolRowTail startedAt={presentation.pending || run?.state === 'running' ? startedAt : 0}>
+        <ToolDiffCounts counts={presentation.diffCounts} />
+        {outcome}
+      </ToolRowTail>
       {presentation.pending && (
         <span className="sr-only" role="status">
           {t('Running')}
@@ -1207,6 +1107,9 @@ function renderToolActivityTerminal(
             {shownOutput}
           </pre>
         ))}
+      {!shownOutput && !presentation.pending && presentation.tone === 'neutral' && !presentation.taskId && (
+        <p className="tool-activity-item-note">{t('No output')}</p>
+      )}
     </section>
   );
 }
@@ -1320,8 +1223,8 @@ function renderToolActivityFields(presentation: ToolActivityPresentation) {
 }
 
 /** A file change: its full path on one quiet line (copy at the far right; the
- *  path opens the side diff pane where there is one), then the diff in its
- *  own outlined frame that scrolls under the fixed path line. */
+ *  path opens the side diff pane where there is one), then the diff, edge to
+ *  edge, scrolling under the fixed path line. */
 function renderToolActivityDiff(patch: string, full: ToolActivityPresentation, onOpenDiff: (() => void) | null) {
   const path = full.targetPath || diffTargetPath(full.diffPatch);
   return (
@@ -1360,18 +1263,21 @@ function renderToolActivityDetails(
   richOutput: boolean,
   liveTail: string,
   /** How the body's height eases: opened or closed in place, and as what it shows changes. */
-  seat: Pick<HeightSeatProps, 'motionKey' | 'collapsed' | 'appear' | 'onLanded'>
+  seat: Pick<HeightSeatProps, 'motionKey' | 'collapsed' | 'appear' | 'arrow' | 'onLanded'>
 ) {
   const capped = mode === 'height' ? capPresentation(full) : null;
   const presentation = capped ? capped.view : full;
   const output = mode === 'lines' ? previewOutputLines(full.outputText) : { text: presentation.outputText, hidden: 0 };
-  const rawMetaLine = toolActivityMetaLine(full);
+  // What a command printed stands right under it: the row's outcome only repeats a line of that.
+  const repeated =
+    full.command && full.tone === 'neutral' && full.outputText.replace(/\s+/g, ' ').includes(full.resultLabel);
+  const rawMetaLine = toolActivityMetaLine(repeated ? { ...full, resultLabel: '' } : full);
   const headerAlreadyShowsMeta =
     (full.metaOnRow || !full.headerSubject) &&
     full.tone === 'neutral' &&
     Boolean(full.metaText) &&
     rawMetaLine === verbMetaLine(full);
-  const metaLine = headerAlreadyShowsMeta ? '' : rawMetaLine;
+  const metaLine = [headerAlreadyShowsMeta ? '' : rawMetaLine, full.taskId].filter(Boolean).join(' · ');
   return (
     <HeightSeat
       className="tool-activity-item-body"
@@ -1513,7 +1419,7 @@ function ToolActivityPreview({
 /** A call a server window lost the result of with its link: it says so
  *  instead of running forever, and is never run again. Unknown is not failed:
  *  the row takes the warning tone. */
-export function outcomeUnknownPresentation(base: ToolActivityPresentation): ToolActivityPresentation {
+function outcomeUnknownPresentation(base: ToolActivityPresentation): ToolActivityPresentation {
   return { ...base, pending: false, tone: 'warning', resultLabel: t('Interrupted'), outcomeReason: '' };
 }
 
@@ -1899,170 +1805,15 @@ function ToolActivityItemRow({
             resolvedPreview.mode,
             resolvedPreview.richOutput,
             liveTail,
-            { motionKey: bodyKey, collapsed: !panelOpen, appear, onLanded }
+            {
+              motionKey: bodyKey,
+              collapsed: !panelOpen,
+              appear,
+              arrow: () => itemRef.current?.querySelector<SVGElement>(HEADER_ARROW) ?? null,
+              onLanded,
+            }
           )}
       </ToolCopyGateContext.Provider>
     </article>
   );
-}
-
-export function ToolCard({ item, disclosureScope = '' }: { item: TranscriptItem; disclosureScope?: string }) {
-  const disclosureKey = toolDisclosureKey(item, disclosureScope);
-  const [open, toggleOpen] = useRememberedDisclosure(disclosureKey);
-  const contentId = useId();
-  const done = toolItemDone(item);
-  const startedAt = Number(item.startedAt || 0);
-  const callFailedCount = Math.max(0, Number(item.callErrorCount || 0));
-  const exitFailedCount = Math.max(0, Number(item.exitErrorCount || 0));
-  const denied = isHookApprovalDenialToolItem(item);
-  const category = desktopToolActivityCategory(item.name, item.args);
-  const rawResult = item.result ?? item.rawResult;
-  const count = Math.max(1, Math.round(Number(item.count || 1)));
-  const model = useMemo(
-    () =>
-      deriveToolCardModel(
-        {
-          name: item.name,
-          args: item.args,
-          result: item.result,
-          rawResult: item.rawResult,
-          isError: item.isError,
-          errorCount: item.errorCount,
-          callErrorCount: item.callErrorCount,
-          exitErrorCount: item.exitErrorCount,
-          count: item.count,
-          completedCount: done ? count : 0,
-          startedAt: item.startedAt,
-          completedAt: item.completedAt,
-          aggregate: Boolean(item.aggregate),
-          categories: item.categories,
-          doneCategories: item.doneCategories,
-          headerFinalized: item.headerFinalized,
-          startedTask: item.startedTask,
-          // A pending card is derived at zero elapsed ("Running"); the ticking
-          // `<Elapsed>` leaf appends the live time, so the card never re-renders
-          // per second.
-          nowMs: done ? undefined : startedAt || undefined,
-        },
-        { formatElapsed }
-      ) as ToolCardModel,
-    [item, done, startedAt, count]
-  );
-  const hasResult = typeof rawResult === 'string' ? Boolean(rawResult.trim()) : rawResult != null;
-  const hasDetails = Boolean(model.detailLine);
-  const partialMutation = callFailedCount > 0 && toolItemHasDiff(item);
-  const outcomeTone = deriveToolOutcomeTone({
-    pending: model.pending,
-    groupCount: count,
-    callFailedCount,
-    exitFailedCount,
-    terminalStatus: denied ? 'denied' : model.terminalStatus,
-    partialMutation,
-  });
-  const failure = outcomeTone === 'error';
-  const warning = outcomeTone === 'warning';
-  const previousFailure = useRef(failure);
-  const failureArrived = failure && !previousFailure.current;
-  useEffect(() => {
-    previousFailure.current = failure;
-  }, [failure]);
-  const errorCard = (failure || warning) && hasResult;
-  const detailRowVisible = Boolean(model.detailLine) && open;
-  const localizedFailure = model.headerFailureText ? localizeToolHeaderFailure(model.headerFailure) || t('Failed') : '';
-  return (
-    <article
-      className={`tool-card ${failure ? 'failed' : ''} ${warning ? 'warning' : ''} ${failureArrived ? 'failure-arrived' : ''} ${done ? 'settled' : ''}`}
-      data-category={category}
-      data-kind={errorCard ? 'tool-error-card' : undefined}
-      data-open={open ? 'true' : 'false'}
-      aria-live={isProvisionalCall(item) ? 'off' : undefined}
-    >
-      <button
-        type="button"
-        className="tool-header"
-        disabled={!hasDetails}
-        onPointerDown={(event) => event.stopPropagation()}
-        onClick={toggleOpen}
-        aria-expanded={hasDetails ? open : undefined}
-        aria-controls={hasDetails ? contentId : undefined}
-      >
-        <span className="tool-icon">{toolIcon(category)}</span>
-        <span
-          className="tool-title"
-          title={[model.labelText, model.summaryText ? `(${model.summaryText})` : ''].filter(Boolean).join(' ')}
-        >
-          <b
-            data-component={item.aggregate ? 'tool-count-summary' : 'tool-status-title'}
-            data-active={!done ? 'true' : 'false'}
-          >
-            {model.labelText}
-          </b>
-        </span>
-        {model.headerFailureText && (
-          <span
-            className={`tool-state ${warning ? 'warning' : 'failed'}`}
-            role="status"
-            title={localizedFailure !== model.headerFailureText ? model.headerFailureText : undefined}
-          >
-            {localizedFailure}
-          </span>
-        )}
-        {!done && (
-          <span className="sr-only" role="status">
-            {t('Running')}
-          </span>
-        )}
-        <FoldedFindHint folded={!open} text={() => toolItemsFindText([item])} />
-        {hasDetails && (
-          <span className="tool-chevron" aria-hidden="true">
-            <ChevronRight size={16} />
-          </span>
-        )}
-      </button>
-      {detailRowVisible && (
-        <div className="tool-detail-line" id={contentId} data-component="tool-collapsed-summary">
-          <span className="tool-detail-text" data-placeholder={model.detailIsPlaceholder || undefined}>
-            {(splitLineDeltaTokens(model.detailLine) as DetailLinePart[]).map((part, index) =>
-              part.delta ? (
-                // biome-ignore lint/suspicious/noArrayIndexKey: tokens of one detail line; the position is the identity.
-                <em key={index} data-delta={part.delta}>
-                  {part.text}
-                </em>
-              ) : (
-                // biome-ignore lint/suspicious/noArrayIndexKey: tokens of one detail line; the position is the identity.
-                <React.Fragment key={index}>{part.text}</React.Fragment>
-              )
-            )}
-            {model.detailIsPlaceholder && !done && startedAt > 0 && <Elapsed startedAt={startedAt} prefix=" · " />}
-          </span>
-        </div>
-      )}
-      <TranscriptArtifacts items={[item]} />
-    </article>
-  );
-}
-
-const TOOL_CATEGORY_ICONS: Record<string, React.ReactNode> = {
-  Patch: <Code2 size={16} />,
-  Read: <MxIcon name="open-file" size={16} />,
-  Search: <MxIcon name="magnifying-glass" size={16} />,
-  'Web Research': <Globe size={16} />,
-  Shell: <MxIcon name="terminal" size={16} />,
-  Git: <GitBranch size={16} />,
-  Agent: <Bot size={16} />,
-  Task: <MxIcon name="tasks" size={16} />,
-  Memory: <Brain size={16} />,
-  MCP: <Plug size={16} />,
-  Skill: <ScrollText size={16} />,
-  Load: <PackageOpen size={16} />,
-  Setup: <Settings2 size={16} />,
-  Browser: <AppWindow size={16} />,
-  Computer: <Monitor size={16} />,
-  Office: <FileSpreadsheet size={16} />,
-  Media: <MxIcon name="photo" size={16} />,
-  Tidy: <Brush size={16} />,
-};
-
-function toolIcon(category: unknown) {
-  return TOOL_CATEGORY_ICONS[String(category)] ?? <Layers3 size={16} />;
 }
