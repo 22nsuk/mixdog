@@ -60,8 +60,8 @@ function request() {
   };
 }
 
-export function sample() {
-  return {
+export function sample({ details = false } = {}) {
+  const report = {
     sessions: 0,
     unavailable: 0,
     outsideRequestRuns: 0,
@@ -71,6 +71,11 @@ export function sample() {
     roles: {},
     requests: [],
   };
+  if (details)
+    report.details = {
+      incompleteRequests: 0,
+    };
+  return report;
 }
 
 // These can include a test fixture, a dry run, or a quoted command. Never count them as edits.
@@ -282,6 +287,25 @@ function measurePositions(calls) {
   }
 }
 
+// Runs can overlap. Keep the summed counter, but subtract the union from the
+// observed request span. Missing terminals cannot give a reliable last end.
+function requestTiming(row, intervals, before, details) {
+  let first,
+    last,
+    union = 0;
+  const complete = intervals.length === row.runs && row.runs > 0;
+  for (const [start, end] of intervals.sort(([a], [b]) => a - b)) {
+    first ??= start;
+    union += Math.max(0, end - Math.max(start, last ?? start));
+    last = Math.max(last ?? end, end);
+  }
+  row.leadRunUnionMs = union;
+  row.requestSpanMs = complete ? last - first : null;
+  row.betweenLeadRunsMs = complete ? row.requestSpanMs - union : null;
+  row.crossesBefore = !!row.crossesBefore || last >= before;
+  if (!complete) details.incompleteRequests++;
+}
+
 export function measureSession(report, events, since, before) {
   const tests = new Set(),
     pending = new Map(),
@@ -303,6 +327,8 @@ export function measureSession(report, events, since, before) {
   const stats = report.roles[role];
   let totals = header;
   let active;
+  const running = new Map();
+  const timings = new Map();
   let row;
   let cancelled = false;
 
@@ -321,25 +347,36 @@ export function measureSession(report, events, since, before) {
     if (e.k === 'run') {
       if (e.phase === 'started') {
         active = starts.has(e.rid) ? e.rid : undefined;
-        if (!active) continue;
+        if (!active) {
+          if (report.details && row && e.at >= before) row.crossesBefore = true;
+          continue;
+        }
+        running.set(active, row);
         stats.runs++;
         if (lead) {
           if (row) row.runs++;
           else report.outsideRequestRuns++;
         }
-      } else if (active === e.rid && ['completed', 'failed', 'interrupted'].includes(e.phase)) {
+      } else if (running.has(e.rid) && ['completed', 'failed', 'interrupted'].includes(e.phase)) {
+        const owner = running.get(e.rid);
+        running.delete(e.rid);
         if (e.phase === 'completed') stats.completed++;
         if (e.phase === 'interrupted') stats.interrupted++;
-        const elapsed = Math.max(0, e.at - starts.get(e.rid));
+        const start = starts.get(e.rid);
+        const elapsed = Math.max(0, e.at - start);
         stats.elapsedMs += elapsed;
-        if (row) row.elapsedMs += elapsed;
-        active = undefined;
+        if (owner) {
+          owner.elapsedMs += elapsed;
+          if (report.details && e.at >= start) timings.get(owner).push([start, e.at]);
+        }
+        if (active === e.rid) active = running.size ? [...running.keys()].at(-1) : undefined;
       }
     }
     if (e.k === 'meta') {
       const m = e.change.inline.set;
       if (m?.totalInputTokens === undefined) continue;
       if (active) {
+        const owner = running.get(active);
         for (const [key, field] of [
           ['uncachedInput', 'totalUncachedInputTokens'],
           ['cachedRead', 'totalCachedReadTokens'],
@@ -347,7 +384,7 @@ export function measureSession(report, events, since, before) {
         ]) {
           const delta = Math.max(0, (m[field] ?? 0) - (totals[field] ?? 0));
           stats[key] += delta;
-          if (row) row[key] += delta;
+          if (owner) owner[key] += delta;
         }
       }
       totals = m;
@@ -360,7 +397,10 @@ export function measureSession(report, events, since, before) {
       const queuedPrompt = transcript?.fromQueue === true && transcript.typed === true && e.turn !== active;
       if (lead && (e.op?.method === 'turn/start' || queuedPrompt)) {
         row = selected ? request() : null;
-        if (row) report.requests.push(row);
+        if (row) {
+          report.requests.push(row);
+          if (report.details) timings.set(row, []);
+        }
         cancelled = false;
       }
       // A wake batch includes the first execution again in its list of completion spans.
@@ -413,6 +453,7 @@ export function measureSession(report, events, since, before) {
     }
   }
   for (const entry of pending.values()) if (entry.selected) report.unmatchedCalls++;
+  for (const [request, intervals] of timings) requestTiming(request, intervals, before, report.details);
   measurePositions(requestCalls);
 }
 
@@ -532,8 +573,8 @@ async function readSession(dir, since, before) {
   return events;
 }
 
-export async function measureLogs(root, since, before, strict = false) {
-  const report = sample();
+export async function measureLogs(root, since, before, strict = false, options) {
+  const report = sample(options);
   for (const d of readdirSync(root, { withFileTypes: true })) {
     if (!d.isDirectory()) continue;
     let events;

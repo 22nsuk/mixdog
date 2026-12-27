@@ -156,3 +156,22 @@ optional anonymous request rows in directory and log order. No prompts, paths, I
   Otherwise these sessions are excluded in full and counted in `unavailable`.
   This is a live file scan without snapshot isolation. Check `unmatchedCalls` and
   `untrackedAdvice` for missing evidence.
+
+## Optional delegation details
+
+```sh
+node scripts/harness/delegation-metrics.mjs --since 2026-12-20T00:00:00+09:00 --strict --requests --details
+```
+
+`--details` adds aggregate diagnostics. Combine it with `--requests` for timing on
+each anonymous row. The selection still uses run start times. No task IDs,
+commands, directories or absolute request times are emitted.
+
+- `requestSpanMs` runs from the first selected Lead start to the last selected
+  Lead end for that request. `elapsedMs` sums intervals. `leadRunUnionMs` covers
+  their union and `betweenLeadRunsMs` is the difference between span and union.
+  Gaps can contain child runs, shell work or waits. These times cannot establish
+  when the user saw an answer. A missing or reversed end makes span and gap
+  null and increments `details.incompleteRequests`. The union still covers valid
+  intervals. `crossesBefore` marks an observed end at or beyond the upper
+  bound or a continuation starting there or later. That continuation is excluded.

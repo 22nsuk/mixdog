@@ -30,6 +30,55 @@ const measure = (...events) => {
   return summarize(report, true);
 };
 
+const detailed = (...events) => {
+  const report = sample({ details: true });
+  measureSession(report, [header(), ...events], 10, 40);
+  return summarize(report, true);
+};
+
+test('request timing separates overlapping runs, gaps and clipped or unfinished work', () => {
+  const history = [
+    user('a'),
+    run('a', 10),
+    run('a', 11, 'attempt'),
+    run('b', 12),
+    end('b', 15),
+    end('a', 17),
+    run('c', 20),
+    run('c', 24, 'interrupted'),
+    user('d'),
+    run('d', 25),
+    run('d', 28, 'failed'),
+    user('e'),
+    run('e', 30),
+    end('e', 44),
+    run('f', 45),
+    end('f', 48),
+  ];
+  const r = detailed(...history);
+  assert.equal(r.rows[0].elapsedMs, 14);
+  assert.equal(r.rows[0].requestSpanMs, 14);
+  assert.equal(r.rows[0].leadRunUnionMs, 11);
+  assert.equal(r.rows[0].betweenLeadRunsMs, 3);
+  assert.equal(r.rows[1].requestSpanMs, 3);
+  assert.equal(r.rows[2].requestSpanMs, 14);
+  assert.equal(r.rows[2].crossesBefore, true);
+  const open = detailed(user('a'), run('a', 10), end('a', 15), run('b', 18));
+  assert.equal(open.details.incompleteRequests, 1);
+  assert.equal(open.rows[0].requestSpanMs, null);
+  assert.equal(open.rows[0].betweenLeadRunsMs, null);
+  assert.equal(open.rows[0].leadRunUnionMs, 5);
+  assert.equal(measure(...history).details, undefined);
+  assert.equal(measure(...history).rows[0].requestSpanMs, undefined);
+});
+
+test('a reversed clock cannot turn a completed run into a negative gap', () => {
+  const r = detailed(user('a'), run('a', 15), end('a', 14));
+  assert.equal(r.rows[0].elapsedMs, 0);
+  assert.equal(r.rows[0].requestSpanMs, null);
+  assert.equal(r.details.incompleteRequests, 1);
+});
+
 test('bounds select requests and runs, carry tag and token state, and exclude automation as a new request', () => {
   const r = measure(
     user('a'),
