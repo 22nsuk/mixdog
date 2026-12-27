@@ -1184,6 +1184,64 @@ test('a send uses the requested role only when the core actually respawns the ta
   }
 });
 
+test('a tag close cancels earlier deferred jobs without claiming their tag or settling a replacement', () => {
+  for (const replay of [measure, detailed]) {
+    for (const includeCard of [true, false]) {
+      const runCase = (target) =>
+        replay(
+          user('a'),
+          run('a', 10),
+          batch('a', spawn('p', 'advisor', 'plan')),
+          result('p', { toolKind: 'error', agentTaskIds: ['old'] }),
+          ...(includeCard
+            ? [
+                batch('a', call('v', 'agent', { action: 'status', task_id: 'old' })),
+                result('v', { content: 'agent task: old\nstatus: running\ntype: spawn\ntarget: plan\nagent: advisor' }),
+              ]
+            : []),
+          batch('a', call('end', 'agent', { action: 'close', ...target }), spawn('q', 'advisor', 'plan')),
+          result('q', { content: 'agent task: next\ntype: spawn\ntarget: plan' }),
+          result('end', { content: 'agent close: ok\ntag: plan\nsessionId: sess_new' }),
+          batch('a', call('e', 'edit')),
+          result('e'),
+          notify('a', 'agent', 'next', 'completed'),
+          batch('a', call('w', 'write'), call('h', 'shell', { command: 'git apply patch' })),
+          result('w'),
+          result('h'),
+          end('a', 18)
+        );
+      const closed = runCase({ tag: 'plan' });
+      assert.equal(closed.failedDelegations, 1);
+      assert.equal(closed.roles.advisor.spawn, 1);
+      assert.equal(closed.rows[0].writesAwaitingAdvice, 1);
+      assert.equal(closed.rows[0].shellHintsAwaitingAdvice, 0);
+      assert.equal(runCase({ sessionId: 'sess_new' }).rows[0].writesAwaitingAdvice, 2);
+    }
+  }
+});
+
+test('a later card can link a deferred start to an earlier session close without another terminal', () => {
+  for (const session of ['sess_closed', 'sess_other']) {
+    const r = detailed(
+      user('a'),
+      run('a', 10),
+      batch('a', spawn('s', 'advisor', 'plan')),
+      result('s', { toolKind: 'error', agentTaskIds: ['deferred'] }),
+      batch('a', call('c', 'agent', { action: 'close', sessionId: 'sess_closed' })),
+      result('c', { content: 'agent close: ok\ntag: plan\nsessionId: sess_closed' }),
+      batch('a', call('v', 'agent', { action: 'read', task_id: 'deferred' })),
+      result('v', {
+        content: `agent task: deferred\nstatus: running\ntype: spawn\ntarget: plan ${session}\nagent: advisor`,
+      }),
+      batch('a', call('e', 'write')),
+      result('e'),
+      end('a', 17)
+    );
+    assert.equal(r.rows[0].writesAwaitingAdvice, Number(session !== 'sess_closed'));
+    assert.equal(r.details.agentTasks.terminal, 0);
+  }
+});
+
 test('a fresh job with the same role still belongs to its newly confirmed session', () => {
   const card = 'agent task: next\nstatus: running\ntype: spawn\nrespawned: true\ntarget: plan sess_new\nagent: advisor';
   for (const action of ['spawn', 'send']) {
@@ -1248,6 +1306,18 @@ test('a unique task read supersedes an old tag collision until a new candidate a
       end('a', 19)
     ).details.testCancellations;
   assert.deepEqual(replay(), { requests: 1, confirmed: 1, followedByTest: 1, sameBatch: 1, sameCommand: 1 });
+  const bySession = (label, session) =>
+    replay(
+      batch('a', call('s', 'agent', { action: 'send', sessionId: 'sess_worker' })),
+      result('s', { toolKind: 'error', agentTaskIds: ['sent'] }),
+      batch('a', call('view', 'agent', { action: 'status', task_id: 'sent' })),
+      result('view', {
+        content: `agent task: sent\nstatus: running\ntype: send\ntarget: ${label} ${session}\nagent: worker`,
+      })
+    ).requests;
+  assert.equal(bySession(tag, 'sess_worker'), 0);
+  assert.equal(bySession(tag, 'sess_unrelated'), 1);
+  assert.equal(bySession('other', 'sess_worker'), 1);
   assert.equal(
     replay(batch('a', spawn('new', 'worker', tag)), result('new', { agentTaskIds: ['new-job'] })).requests,
     0

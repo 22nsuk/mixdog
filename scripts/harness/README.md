@@ -134,9 +134,10 @@ optional anonymous request rows in directory and log order. No prompts, paths, I
   as a failed dispatch and cannot claim a tag. A terminal notification, a terminal
   task read, a matching terminal agent card or a confirmed close or cancel ends the
   wait, even across requests and window boundaries.
-  A successful close settles its reported task ID and session. For a close by tag, also
-  settle the assignment that held the tag at call time if its session is still unknown
-  or matches the reply. A later assignment can reuse that tag. An owner close can suppress
+  A successful close settles its reported task ID and session. When a close by
+  tag resolves a session, it also cancels earlier jobs with that tag, even if
+  they have no session ID yet. Use call order to protect later jobs that reuse
+  the tag. A label echoed by a session close is insufficient. An owner close can suppress
   cancellation notices. A batched wake delivers each recorded completion for both agent and
   shell tasks. Compare write and shell responses in log order.
   Overlap warrants inspection as the work may be independent.
@@ -195,7 +196,8 @@ commands, directories or absolute request times are emitted.
   when available. Otherwise match the displayed short ID against observed
   execution IDs in the same session using the protocol's naming rules. Skip
   ambiguous matches, including collisions with non-tests or recorded agent
-  job tags. Closing a worker releases its binding but does not prove the job
+  job tags, including tags learned from matching agent cards. Closing a
+  worker releases its binding but does not prove the job
   was pruned from the task board. A later resolved lookup establishes which job
   that name identifies until a new conflicting job or an explicit lookup failure.
   `confirmed` counts distinct targeted jobs later observed as

@@ -141,7 +141,7 @@ function indexResults(events) {
   return results;
 }
 
-function agentRequest(args, tags, batch, result) {
+function agentRequest(args, tags, batch, result, order) {
   const action = agentAction(args);
   const ack = acknowledgement(result?.content);
   const success = result?.toolKind === 'normal';
@@ -163,6 +163,7 @@ function agentRequest(args, tags, batch, result) {
   if (closed) batch.delete(tag);
   return {
     action,
+    order,
     tag,
     session,
     owner,
@@ -193,19 +194,20 @@ function agentReceipt(request, content, tasks) {
   const queued = /^agent message queued(?:\r?\n|$)/.test(ack);
   const target = task || queued ? /^target: (.+)$/m.exec(ack)?.[1] : undefined;
   const split = target?.lastIndexOf(' ') ?? -1;
-  const knownTag = tasks.get(task)?.assignment.tag ?? tag;
+  const knownTag = tasks.get(task)?.tag || tag;
   const suffix = split > 0 && target !== knownTag ? target.slice(split + 1) : '';
   const id = suffix.startsWith('sess_') ? suffix : '';
   const reportedAgent = clean(/^agent: (.+)$/m.exec(ack)?.[1]);
   // A job view reports the original operation (even "type: spawn").
   // A known ID can settle the job. Learning its session also requires a target line.
   const label = id ? target.slice(0, split) : target;
+  const reportedTag = label && label !== '-' ? label : '';
   if (action === 'status' || action === 'read') {
     if (!task || !tasks.has(task) || (request.task && request.task !== task)) return;
-    return { observed: true, task, session: id, tag: label, agent: reportedAgent, operation: request.operation };
+    return { observed: true, task, session: id, tag: reportedTag, agent: reportedAgent, operation: request.operation };
   }
   return {
-    tag: tag || (label && label !== '-' ? label : ''),
+    tag: tag || reportedTag,
     session: session || id,
     agent: (queued && reportedAgent) || ((action === 'spawn' || request.fresh) && request.agent),
   };
@@ -218,6 +220,7 @@ class Assignments {
   sessionRoles = new Map();
   tasks = new Map();
   pending = new Set();
+  closedThrough = new Map();
   terminal = new Set();
   started = new Set();
 
@@ -248,17 +251,29 @@ class Assignments {
 
   observe({ task, session, tag, agent, operation }) {
     const job = this.tasks.get(task);
-    // A respawn card can correct just this job without mutating the previous
-    // session or a later owner of the tag.
-    if (job.provisional && operation) {
-      if (!session || tag !== job.assignment.tag) return;
-      if (operation === 'spawn' && session !== job.assignment.session) {
-        if (!agent) return;
-        job.assignment = { tag };
-      }
-      if (!job.assignment.session || job.assignment.session === session) job.provisional = false;
+    if (tag && job.tag && job.tag !== tag) return;
+    // A fresh job can have a tag and a role before it has a session. Keep
+    // its identity separate from the previous assignment throughout setup.
+    if (job.provisional && operation === 'spawn' && tag && agent && (!session || session !== job.assignment.session)) {
+      job.assignment = { tag, role: roleOf(agent) };
+      job.provisional = false;
     }
+    if (session && job.assignment.session && session !== job.assignment.session) return;
+    if (session && operation) job.provisional = false;
     this.identify(job.assignment, session, agent);
+    this.indexJob(task, job, !job.assignment.session || session ? tag : '');
+  }
+
+  // Task names outlive live bindings. A late card may supply either part
+  // of the identity of a job which a previous close already cancelled.
+  indexJob(task, job, tag) {
+    if (tag) job.tag = tag;
+    this.names?.register(task, tag);
+    if (this.wasClosed(job)) this.pending.delete(task);
+  }
+
+  wasClosed({ tag, assignment, order }) {
+    return this.closedThrough.get(tag) > order || this.closedThrough.get(assignment.session) > order;
   }
 
   identify(assignment, session, agent) {
@@ -288,15 +303,16 @@ class Assignments {
     return role ?? 'other';
   }
 
-  track({ starts, tag, card, operation }, assignment, reportedSession) {
+  track({ starts, tag, card, operation, order }, assignment, reportedSession) {
     for (const task of starts.tasks) {
       if (this.tasks.has(task)) continue;
       // A role match does not establish session identity. A hook can erase
       // the actual operation of either a spawn or a send.
       const provisional = !!tag && (card.task !== task || (!operation && !reportedSession));
-      this.tasks.set(task, { assignment, provisional });
-      this.names?.register(task, assignment.tag);
+      const job = { assignment, provisional, order };
+      this.tasks.set(task, job);
       if (!assignment.released && !this.terminal.has(task)) this.pending.add(task);
+      this.indexJob(task, job, assignment.tag);
     }
   }
 
@@ -329,7 +345,17 @@ class Assignments {
       assignment.released = true;
       this.tags.delete(tag);
     }
-    for (const id of this.pending) if (released(this.tasks.get(id).assignment)) this.pending.delete(id);
+    // cancel_session_tasks matches the requested tag independently of the
+    // resolved session. A later call can reuse the tag before this reply.
+    if (session) {
+      for (const key of [session, request.tag]) {
+        if (key) this.closedThrough.set(key, Math.max(request.order, this.closedThrough.get(key) ?? 0));
+      }
+    }
+    for (const id of this.pending) {
+      const job = this.tasks.get(id);
+      if (released(job.assignment) || this.wasClosed(job)) this.pending.delete(id);
+    }
   }
 }
 
@@ -530,6 +556,7 @@ export function measureSession(report, events, since, before) {
   report.roles[role] ??= counters();
   const stats = report.roles[role];
   let totals = header;
+  let agentOrder = 0;
   let active;
   const running = new Map();
   const timings = new Map();
@@ -616,7 +643,7 @@ export function measureSession(report, events, since, before) {
         const call = effectiveCall(wire);
         const entry = { call, selected, row: selected ? row : null };
         if (lead && call.name === 'agent')
-          entry.agent = agentRequest(call.arguments ?? {}, agents.tags, batch, results.get(wire));
+          entry.agent = agentRequest(call.arguments ?? {}, agents.tags, batch, results.get(wire), ++agentOrder);
         pending.set(call.id, entry);
         if (entry.row) requestCalls.push(entry);
         if (selected) stats.tools++;
