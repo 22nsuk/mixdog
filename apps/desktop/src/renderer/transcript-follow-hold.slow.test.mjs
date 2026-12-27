@@ -333,7 +333,7 @@ async function buildAssets() {
 let assets;
 let launched;
 /** Input that must land while a motion or a gesture runs is sent with the page's clock held. */
-async function openPage(t, { scale = 1 } = {}) {
+async function openPage(t, { scale = 1, motion = false } = {}) {
   assets ??= buildAssets();
   launched ??= launchPuppeteerBrowser(puppeteer, {
     ...(process.env.CHROME_PATH ? { executablePath: process.env.CHROME_PATH } : { channel: 'chrome' }),
@@ -342,6 +342,8 @@ async function openPage(t, { scale = 1 } = {}) {
   });
   const [installAssets, browser] = await Promise.all([assets, launched]);
   const { page, close } = await openWarmPage(browser);
+  // Cases that inspect a running animation need its intermediate frames even on a reduced-motion host.
+  if (motion) await page.emulateMediaFeatures([{ name: 'prefers-reduced-motion', value: 'no-preference' }]);
   await pageHearsReplyStyle(page);
   t.after(close);
   const errors = [];
@@ -422,6 +424,16 @@ async function mountedAtEnd(t, options) {
   return { page, errors };
 }
 
+// Let the browser deliver the reader's scroll before streaming the next change.
+// The next step still checks every frame, including its first.
+async function returnToEnd(page) {
+  await page.evaluate(() => {
+    const view = document.querySelector('.transcript');
+    view.scrollTop = view.scrollHeight;
+  });
+  await page.waitForFunction(() => window.fixture.sample().armed);
+}
+
 /** `released`: the releases traced before these samples. */
 function assertHeld(samples, label, released = []) {
   for (const [at, sample] of samples.entries()) {
@@ -440,7 +452,7 @@ test('follow holds through a long turn: streaming, tool groups growing and foldi
 });
 
 test('a tool group or tool row the reader toggles at the followed end keeps follow: the end stays in view every frame', async (t) => {
-  const { page, errors } = await openPage(t);
+  const { page, errors } = await openPage(t, { motion: true });
   const settled = { items: [...history, prompt, reply('r0', 90, 2_000), ...tools('t0-', 5, 2_010)], busy: false };
   const mounted = await page.evaluate((s) => window.fixture.mount(s), settled);
   assert.ok(mounted.at(-1).following, 'mounted at the end, following');
@@ -642,10 +654,7 @@ test("a click on a reply's text keeps follow while the turn streams; a selection
   }
   assert.equal(after.at(-1).jump, true, 'the jump control shows');
   // The reader comes back to the end: follow is taken up again.
-  await page.evaluate(() => {
-    const view = document.querySelector('.transcript');
-    view.scrollTop = view.scrollHeight;
-  });
+  await returnToEnd(page);
   assertHeld(await page.evaluate((s) => window.fixture.step(s), states[8]), 'back at the end', after.at(-1).releases);
   assert.deepEqual(errors, []);
 });
@@ -709,10 +718,7 @@ test('a selection inside the reply that is still streaming holds follow: the sel
   }
   assert.equal(after.at(-1).jump, true, 'the jump control stays');
   // The reader comes back to the end: follow is taken up again.
-  await page.evaluate(() => {
-    const view = document.querySelector('.transcript');
-    view.scrollTop = view.scrollHeight;
-  });
+  await returnToEnd(page);
   assertHeld(
     await page.evaluate((s) => window.fixture.step(s), streaming(240)),
     'back at the end',
@@ -805,10 +811,7 @@ test('a press on a held selection keeps the view where it is until the press res
     assert.ok(!sample.armed, `released as a click, frame ${at}: follow is on above the end`);
   }
   // The reader comes back to the end, and follow with them.
-  await page.evaluate(() => {
-    const view = document.querySelector('.transcript');
-    view.scrollTop = view.scrollHeight;
-  });
+  await returnToEnd(page);
   assertHeld(
     await page.evaluate((s) => window.fixture.step(s), streaming(110)),
     'back at the end',
@@ -872,7 +875,7 @@ test('held at the end, a row that shrinks never drops the scroll extent under th
 });
 
 test('a press on a word still fading in, held while its fade ends, drags a selection from that word', async (t) => {
-  const { page, errors } = await mountedAtEnd(t);
+  const { page, errors } = await mountedAtEnd(t, { motion: true });
   // The reply's last word arrives once the rest has shown and faded in, and then nothing more: once the reveal has
   // written it, only its fade changes the reply. Revealed on with the rest, it would join a phrase that opened before it
   // and show past the first half of that phrase's fade.
