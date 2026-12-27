@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { mkdirSync, writeFileSync } from 'node:fs';
+import { mkdirSync, unlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import test from 'node:test';
 import { tempDirFor } from '../lib/scoped-temp.mjs';
@@ -560,7 +560,7 @@ test('a tag close settles both deferred and session advice without waiting for a
 });
 
 test('a delayed tag close settles the original advice and preserves the replacement and unrelated advice', () => {
-  const replay = (first, last) =>
+  const replay = (first, last, ...followup) =>
     measure(
       user('a'),
       run('a', 10),
@@ -569,6 +569,7 @@ test('a delayed tag close settles the original advice and preserves the replacem
       result('q', { content: 'agent task: other\ntype: spawn\ntarget: check' }),
       batch('a', call('s', 'agent', { action: 'send', sessionId: 'sess_old' })),
       result('s', { content: 'agent message queued\ntarget: plan sess_old\nagent: advisor\nqueueDepth: 1' }),
+      ...followup,
       batch('a', call('c', 'agent', { action: 'cancel', tag: 'plan' }), spawn('n', 'advisor', 'plan')),
       result('n', { content: 'agent task: new\ntype: spawn\ntarget: plan' }),
       result('c', { content: 'agent close: ok\ntag: plan\nsessionId: sess_old' }),
@@ -583,6 +584,19 @@ test('a delayed tag close settles the original advice and preserves the replacem
     );
   const r = replay('other', 'new');
   assert.deepEqual(replay('new', 'other'), r);
+  for (const [first, last] of [
+    ['other', 'new'],
+    ['new', 'other'],
+  ]) {
+    const linked = replay(
+      first,
+      last,
+      batch('a', send('link', 'plan')),
+      result('link', { content: 'agent message queued\ntarget: plan sess_old\nagent: advisor\nqueueDepth: 2' })
+    );
+    assert.equal(linked.rows[0].writesAwaitingAdvice, 1);
+    assert.equal(linked.roles.advisor.send, 3);
+  }
   assert.equal(r.rows[0].writesAwaitingAdvice, 1);
   assert.equal(r.roles.advisor.send, 2);
 });
@@ -836,6 +850,104 @@ test('external usage before and inside the window counts the same deltas as inli
   assert.deepEqual(await replay(before, tokens(105)), expected);
   assert.deepEqual(await replay(tokens(100), after), expected);
   assert.deepEqual(await replay(before, after), expected);
+});
+
+test('unreadable metadata excludes the whole selected session or fails strict sampling', async (t) => {
+  const data = tempDirFor(t, 'bad-meta');
+  const root = join(data, 'sessions');
+  mkdirSync(join(root, 'thread'), { recursive: true });
+  const { event, path, bytes } = externalMeta(data, 100);
+  const check = async (meta) => {
+    const events = [header(), user('a'), run('a', 1), tokens(2), meta, end('a', 4)];
+    writeFileSync(join(root, 'thread', 'log.000000'), events.map((e, i) => line(i, e)).join(''));
+    assert.deepEqual(await measureLogs(root, 0, 10), { ...sample(), unavailable: 1 });
+    await assert.rejects(measureLogs(root, 0, 10, true), /unreadable/);
+    assert.deepEqual(await measureLogs(root, 10, 20, true), sample());
+  };
+  for (const invalid of [{ bytes: bytes.length - 1 }, { digest: 'sha256:invalid' }, { mediaType: 'text/plain' }]) {
+    await check({ k: 'meta', change: { blob: { ...event.change.blob, ...invalid } } });
+  }
+  // Keep the JSON valid and the size unchanged to isolate digest verification.
+  writeFileSync(path, bytes.toString().replace('"v":5', '"v":4'));
+  await check(event);
+  unlinkSync(path);
+  await check(event);
+});
+
+test('queued send order does not affect released advice across windows and close selectors', async (t) => {
+  const data = tempDirFor(t, 'advice');
+  const root = join(data, 'sessions');
+  mkdirSync(join(root, 'thread'), { recursive: true });
+  const baseline = externalMeta(data, 100).event;
+  // Match render_task, render_queued and render_closed, including the automatic notification text.
+  const spawnAck = (task, tag, session) =>
+    `agent task: ${task}\nstatus: running\ntype: spawn\ntarget: ${tag}${session}\nnotification: completion will be delivered automatically.`;
+  const replay = async (order, initial, selector, status) => {
+    const events = [
+      header(),
+      user('a'),
+      run('a', 1),
+      baseline,
+      batch('a', spawn('p', 'advisor', 'plan review'), spawn('q', 'advisor', 'other')),
+      result('p', { content: spawnAck('original', 'plan review', initial) }),
+      result('q', { content: spawnAck('other', 'other', ' sess_other') }),
+    ];
+    for (const [i, target] of order.entries()) {
+      const id = String(i + 1);
+      events.push(
+        batch('a', call(id, 'agent', { action: 'send', message: 'follow up', ...target })),
+        result(id, {
+          content: `agent message queued\ntarget: plan review sess_plan\nagent: advisor\nqueueDepth: ${id}\nnotification: completion of the turn that takes this message will be delivered automatically.`,
+        })
+      );
+    }
+    events.push(
+      end('a', 4),
+      user('b'),
+      run('b', 10),
+      tokens(105),
+      batch('b', call('c', 'agent', { action: 'close', ...selector })),
+      result('c', {
+        content: `agent close: ${status}\ntag: plan review\nsessionId: sess_plan${selector.task_id ? '\ntask_id: original' : ''}`,
+      }),
+      batch('b', call('e', 'edit')),
+      result('e'),
+      notify('b', 'agent', 'other', 'completed'),
+      batch('b', call('w', 'write'), call('s', 'shell', { command: 'git apply patch' })),
+      result('w'),
+      result('s'),
+      notify('b', 'agent', 'original', 'cancelled'),
+      notify('b', 'agent', 'original', 'cancelled'),
+      batch('b', call('last', 'edit')),
+      result('last'),
+      end('b', 18)
+    );
+    writeFileSync(join(root, 'thread', 'log.000000'), events.map((e, i) => line(i, e)).join(''));
+    return (await measureLogs(root, 10, 20, true)).requests[0];
+  };
+  const tag = { tag: 'plan review' };
+  const direct = { sessionId: 'sess_plan' };
+  const expected = await replay([tag], '', tag, 'ok');
+  assert.equal(expected.edits, 3);
+  assert.equal(expected.writesAwaitingAdvice, 1);
+  assert.equal(expected.shellWriteHints, 1);
+  assert.equal(expected.shellHintsAwaitingAdvice, 0);
+  assert.equal(expected.uncachedInput, 5);
+  assert.equal(expected.output, 10);
+  for (const initial of ['', ' sess_plan']) {
+    for (const order of [
+      [direct, tag],
+      [tag, direct],
+      [direct, tag, tag, direct],
+    ]) {
+      for (const selector of [tag, direct, { task_id: 'original' }]) {
+        assert.deepEqual(await replay(order, initial, selector, 'ok'), expected);
+      }
+    }
+  }
+  const failed = await replay([direct, tag], '', tag, 'not closed');
+  assert.equal(failed.writesAwaitingAdvice, 2);
+  assert.equal(failed.shellHintsAwaitingAdvice, 1);
 });
 
 test('a fork starts at its declared base ordinal and counts only its own runs', async (t) => {
