@@ -98,7 +98,9 @@ optional anonymous request rows in directory and log order. No prompts, paths, I
   no role inherits the role like a send, even when its response reports reuse. Role names
   follow core normalization, including `review`, `heavy` and `heavyworker`. Acknowledgements can
   supply generated tags and queued roles. Within a Lead session, match the full tag, worker
-  session ID and task IDs from acknowledgements. A confirmed close or cancel releases the
+  session ID and task IDs from acknowledgements. A `status` or `read` card that reports
+  a known task and its session together can identify a deferred assignment without
+  counting another dispatch or taking back a tag. A confirmed close or cancel releases the
   tag but retains the session's role. A successful send directly to that session counts toward
   its role even when the receipt echoes a tag now owned by another agent. It cannot displace
   that agent. For a direct session send, use the known session role or the role supplied

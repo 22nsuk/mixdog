@@ -113,6 +113,12 @@ function agentReceipt(request, content) {
   const split = target?.lastIndexOf(' ') ?? -1;
   const suffix = split > 0 && target !== tag ? target.slice(split + 1) : '';
   const id = suffix.startsWith('sess_') ? suffix : '';
+  // A job view reports the original operation (even "type: spawn").
+  // Only the task and session printed together identify an existing assignment.
+  if (action === 'status' || action === 'read') {
+    if (task && id) return { observed: true, task, session: id };
+    return;
+  }
   const label = id ? target.slice(0, split) : target;
   return {
     tag: tag || (label && label !== '-' ? label : ''),
@@ -131,6 +137,12 @@ class Assignments {
   tasks = new Map();
   waiting = new Set();
 
+  identify(assignment, session) {
+    if (!assignment || !session || (assignment.session && assignment.session !== session)) return;
+    assignment.session = session;
+    if (assignment.role && !this.sessionRoles.has(session)) this.sessionRoles.set(session, assignment.role);
+  }
+
   assign(request, { tag, session, task, fresh, agent }) {
     const owner = request.owner;
     const role = agent ? roleOf(agent) : (this.sessionRoles.get(session) ?? owner?.role);
@@ -142,11 +154,8 @@ class Assignments {
       (!owner.session || !session || owner.session === session) &&
       (!owner.role || owner.role === role);
     const assignment = same ? owner : {};
-    if (session) {
-      assignment.session = session;
-      if (role) this.sessionRoles.set(session, role);
-    }
     if (role) assignment.role = role;
+    this.identify(assignment, session);
     // A direct receipt may supply a missing label, never replace a live owner.
     const canBind = request.session ? role && !this.tags.has(tag) : fresh || this.tags.get(tag) === owner;
     if (tag && canBind) this.tags.set(tag, assignment);
@@ -162,10 +171,7 @@ class Assignments {
     if (task) this.waiting.delete(task);
     const owner = request.tag || request.session ? request.owner : this.tasks.get(task);
     const resolved = session || owner?.session;
-    if (owner && resolved && !owner.session) {
-      owner.session = resolved;
-      if (owner.role && !this.sessionRoles.has(resolved)) this.sessionRoles.set(resolved, owner.role);
-    }
+    this.identify(owner, resolved);
     // cancel_session_tasks covers both the requested assignment and confirmed
     // session work. JobBoard can suppress cancellation notices on an owner close.
     const released = (assignment) => (resolved ? assignment.session === resolved : assignment === owner);
@@ -177,13 +183,14 @@ class Assignments {
 function dispatch(report, entry, agents, result) {
   const { action } = entry.agent;
   const assigning = action === 'spawn' || action === 'send';
-  if (!assigning && action !== 'close' && action !== 'cancel') return;
+  if (!assigning && !['close', 'cancel', 'status', 'read'].includes(action)) return;
   if (result.toolKind !== 'normal') {
     if (assigning && entry.selected) report.failedDelegations++;
     return;
   }
   const receipt = agentReceipt(entry.agent, result.content);
   if (!receipt) return;
+  if (receipt.observed) return agents.identify(agents.tasks.get(receipt.task), receipt.session);
   if (receipt.closed) return agents.close(entry.agent, receipt);
   const role = agents.assign(entry.agent, receipt);
   if (role === 'advisor' && !receipt.task && entry.selected) report.untrackedAdvice++;

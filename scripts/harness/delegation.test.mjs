@@ -559,6 +559,57 @@ test('a tag close settles both deferred and session advice without waiting for a
   }
 });
 
+test('read and status can identify a deferred task without dispatching or rebinding its tag', () => {
+  const replay = (action, card, replace = false) =>
+    measure(
+      user('a'),
+      run('a', 1),
+      batch('a', spawn('p', 'advisor', 'plan review')),
+      result('p', { content: 'agent task: one\nstatus: running\ntype: spawn\ntarget: plan review' }),
+      end('a', 4),
+      user('b'),
+      run('b', 10),
+      batch('b', call('v', 'agent', { action, task_id: 'one' })),
+      result('v', card),
+      batch('b', call('c', 'agent', { action: 'close', sessionId: 'sess_plan' })),
+      result('c', { content: 'agent close: ok\ntag: plan review\nsessionId: sess_plan' }),
+      batch('b', call('e', 'edit'), call('h', 'shell', { command: 'git apply patch' })),
+      result('e'),
+      result('h'),
+      ...(replace
+        ? [
+            batch('b', spawn('w', 'worker', 'plan review')),
+            result('w', { content: 'agent task: two\ntype: spawn\ntarget: plan review' }),
+            batch('b', call('again', 'agent', { action, task_id: 'one' })),
+            result('again', { content: card.content.replace('running', 'cancelled') }),
+            batch('b', send('s', 'plan review')),
+            result('s', { content: 'agent task: next\ntype: send\ntarget: plan review sess_worker' }),
+          ]
+        : []),
+      end('b', 18)
+    );
+  const content = 'agent task: one\nstatus: running\ntype: spawn\ntarget: plan review sess_plan\nagent: advisor';
+  for (const action of ['status', 'read']) {
+    const r = replay(action, { content });
+    assert.equal(r.rows[0].writesAwaitingAdvice, 0);
+    assert.equal(r.rows[0].shellHintsAwaitingAdvice, 0);
+    assert.equal(r.roles.advisor, undefined);
+    assert.equal(r.untrackedAdvice, 0);
+    const replaced = replay(action, { content }, true);
+    assert.equal(replaced.roles.worker.send, 1);
+    assert.equal(replaced.roles.advisor, undefined);
+    for (const card of [
+      { content, toolKind: 'error' },
+      { content: content.replace('one', 'different') },
+      { content: 'agent task: one\nstatus: running\ntarget: plan review\n\ntarget: plan review sess_plan' },
+    ]) {
+      const row = replay(action, card).rows[0];
+      assert.equal(row.writesAwaitingAdvice, 1);
+      assert.equal(row.shellHintsAwaitingAdvice, 1);
+    }
+  }
+});
+
 test('a delayed tag close settles the original advice and preserves the replacement and unrelated advice', () => {
   const replay = (first, last, ...followup) =>
     measure(
