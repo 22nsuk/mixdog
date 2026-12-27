@@ -74,6 +74,7 @@ struct TurnLaunch {
     token: CancellationToken,
     cancel: mixdog_agent::cancel::Cancel,
     shown: Arc<watch::Sender<bool>>,
+    prompt_state: Arc<PromptState>,
     review: super::super::turn_snapshot::TurnSnapshot,
     agent_turn: Option<super::super::seams::AgentTurn>,
     skill_selection: Option<String>,
@@ -863,7 +864,7 @@ impl SessionActor {
             turn: turn.clone(),
             cancel: cancel.clone(),
             steers: Default::default(),
-            prompt: prompt_state,
+            prompt: prompt_state.clone(),
             unsaved_messages: Default::default(),
             signals: Arc::default(),
             admitted_pick: admitted_pick.clone(),
@@ -890,6 +891,7 @@ impl SessionActor {
         self.announce_turn_start(&turn, &input_body, prompt, admitted_pick.as_ref());
         self.spawn_turn_run(TurnLaunch {
             turn,
+            prompt_state,
             admitted_pick,
             input,
             input_iid,
@@ -935,6 +937,7 @@ impl SessionActor {
     fn spawn_turn_run(&mut self, launch: TurnLaunch) {
         let TurnLaunch {
             turn,
+            prompt_state,
             admitted_pick,
             input,
             input_iid,
@@ -972,6 +975,7 @@ impl SessionActor {
         let port = RunPort {
             thread: self.id.clone(),
             turn: turn.clone(),
+            prompt: prompt_state,
             tx: self.ch.prod_tx.clone(),
             input: input_rx,
             cancel: token.clone(),

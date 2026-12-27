@@ -319,7 +319,10 @@ async fn cut_then_restarted(
         By::Core => lock(&stop.0).iter().for_each(|abort| abort()),
         By::User => {
             let ctx = CallContext::connection(ConnectionId(1), mixdog_protocol::Origin::Local, mixdog_rt::CancellationToken::new());
-            handle.stop(mixdog_core_api::thread::Stop { turn: None, restore_prompt: None, submission_id: None, ctx }).await.expect("stop");
+            let stopped = handle.stop(mixdog_core_api::thread::Stop { turn: None, restore_prompt: None, submission_id: None, ctx }).await.expect("stop");
+            if in_tool {
+                assert_eq!(stopped["restoreText"], "", "the tool already started: {stopped}");
+            }
         }
     }
     eventually_on_awaiting(|| "the cut turn's end".to_owned(), &[handle.stepped()], || (!handle.turn_busy()).then_some(())).await;

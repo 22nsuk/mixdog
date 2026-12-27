@@ -532,6 +532,7 @@ mod cancel_tests {
         let port = RunPort {
             thread: ThreadId::from("t"),
             turn: TurnId::from("r"),
+            prompt: Arc::new(super::super::stop::PromptState::new(Default::default())),
             tx,
             input: watch::channel(InputState::Pending).1,
             cancel: cancel.clone(),
@@ -573,6 +574,26 @@ mod cancel_tests {
         });
         cancel.cancel();
         assert_eq!(blocked.await.unwrap(), Err(RunError::Cancelled));
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_handoff_does_not_commit_the_prompt() {
+        let (port, _actor, _ctl, cancel) = port(1);
+        port.notice("fills the lane".into(), mixdog_agent::env::Tone::Info).await.expect("room for one");
+        let row = ItemCommit {
+            iid: new_item_id(),
+            role: Some("assistant".into()),
+            model: true,
+            visible: true,
+            body: serde_json::json!({"role":"assistant","content":"reply"}),
+            prompt: None,
+        };
+        let queued = port.queue_item(row);
+        tokio::pin!(queued);
+        assert!(futures::poll!(queued.as_mut()).is_pending());
+        cancel.cancel();
+        assert!(matches!(queued.await, Err(RunError::Cancelled)));
+        assert!(!port.prompt.snapshot().committed);
     }
 
     #[tokio::test]
@@ -1319,6 +1340,7 @@ impl UsageReport {
 pub struct RunPort {
     pub(crate) thread: ThreadId,
     pub(crate) turn: TurnId,
+    pub(crate) prompt: Arc<super::stop::PromptState>,
     pub(crate) tx: mpsc::Sender<ProducerMsg>,
     pub(crate) input: watch::Receiver<InputState>,
     /// The run's token: it ends every wait of the port except the commits, whose rows an abort
@@ -1757,7 +1779,13 @@ impl RunPort {
             mark_final_reply(&mut item.body);
         }
         let (ack, rx) = oneshot::channel();
-        self.send(ProducerMsg::Commit { turn: self.turn.clone(), item, turn_final, ack }).await?;
+        // A tool can start as soon as this handoff returns. Stop runs on a separate lane and can
+        // overtake the actor's read of the row's facts. Commit the prompt before releasing the tool.
+        let slot = self.scoped(async { self.tx.reserve().await.map_err(|_| RunError::Closed) }).await?;
+        if item.role.as_deref() == Some("assistant") {
+            self.prompt.commit();
+        }
+        slot.send(ProducerMsg::Commit { turn: self.turn.clone(), item, turn_final, ack });
         Ok(Queued { rx, scoped: false })
     }
 

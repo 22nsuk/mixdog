@@ -304,7 +304,6 @@ impl SessionActor {
         if item.role.as_deref() != Some("assistant") || !self.active(turn) {
             return;
         }
-        self.prompt_committed();
         let marker = self.run.as_mut().and_then(|run| {
             let marker = run
                 .journal

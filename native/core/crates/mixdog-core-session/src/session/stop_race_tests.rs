@@ -431,6 +431,47 @@ async fn a_stop_during_the_settlement_freezes_the_queued_completion_and_a_later_
     assert!(handle.cell.queued.load().is_empty());
 }
 
+/// The tool may run as soon as its assistant row is queued. Stop can overtake the read of that row's facts.
+#[tokio::test(start_paused = true)]
+async fn a_stop_after_tool_dispatch_keeps_the_prompt_while_the_call_row_is_pending() {
+    let rig = Rig::new();
+    let emit = Arc::new(Notify::new());
+    let dispatched = Arc::new(Notify::new());
+    let (go, started) = (emit.clone(), dispatched.clone());
+    rig.set_script(Arc::new(move |run| {
+        let (go, started) = (go.clone(), started.clone());
+        Box::pin(async move {
+            run.port.input_durable().await.expect("input durable");
+            go.notified().await;
+            let item = super::run::ItemCommit {
+                iid: ItemId::from("a-1"),
+                role: Some("assistant".into()),
+                model: true,
+                visible: true,
+                body: json!({"role":"assistant", "toolCalls":[{"id":"c1","name":"read","arguments":{"file_path":"a.txt"}}]}),
+                prompt: None,
+            };
+            let _queued = run.port.queue_item(item).await.expect("call queued");
+            started.notify_one();
+            run.cancel.cancelled().await;
+            RunOutcome::Interrupted
+        })
+    }));
+    let directory = SessionDirectory::new(rig.deps());
+    let handle = start_thread(&directory).await;
+    start(&handle).await;
+    let active = eventually_on!(&[&handle.cell.stepped], || handle.cell.run.load_full()).await;
+    let io = mixdog_rt::testing::hold_full(mixdog_rt::LaneKind::InteractiveIo);
+    emit.notify_one();
+    awaiting(|| "the call row queued".to_owned(), dispatched.notified()).await;
+    io.met_by_a_submit().await;
+    let stopped = stop(&handle);
+    awaiting(|| "the Stop to cancel the tool".to_owned(), active.cancel.token().cancelled()).await;
+    drop(io);
+    let reply = awaiting(|| "the Stop's reply".to_owned(), stopped).await.expect("stop task");
+    stop_answered(&reply, "", &[]);
+}
+
 /// A Stop while the run's end is parked behind a row whose facts are being read: the run is over, so the Stop aborts no finished
 /// token and rewrites no outcome; it is the settlement's Stop (nothing queued for a wake: nothing frozen).
 #[tokio::test(start_paused = true)]
