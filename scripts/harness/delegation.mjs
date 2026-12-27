@@ -97,10 +97,17 @@ function acknowledgement(content) {
   return typeof content === 'string' ? content.split(/\r?\n\r?\n/, 1)[0] : '';
 }
 
+const terminalStatus = (status) => ['completed', 'cancelled', 'failed'].includes(status);
+
+// render_task puts the status directly below the ID, before diagnostics and quoted results.
+function taskCard(ack) {
+  const match = /^agent task: (\S+)(?:\r?\nstatus: (\S+)(?=\r?\n|$))?/.exec(ack);
+  return { task: match?.[1], status: match?.[2] };
+}
+
 // Only older records lack agentTaskIds. An empty list is affirmative evidence
 // that this call started no jobs, even if it sent an accepted message.
-function agentStarts(body, ack) {
-  const printed = /^agent task: (\S+)/.exec(ack)?.[1];
+function agentStarts(body, printed) {
   const structured = Array.isArray(body.agentTaskIds);
   const ids = structured ? body.agentTaskIds : [printed];
   const tasks = [...new Set(ids.map(clean).filter(Boolean))];
@@ -136,8 +143,9 @@ function indexResults(events) {
 function agentRequest(args, tags, batch, result) {
   const action = agentAction(args);
   const ack = acknowledgement(result?.content);
-  const starts = (action === 'spawn' || action === 'send') && result ? agentStarts(result, ack) : undefined;
   const success = result?.toolKind === 'normal';
+  const card = taskCard(ack);
+  const starts = (action === 'spawn' || action === 'send') && result ? agentStarts(result, card.task) : undefined;
   const fresh = success && starts?.tasks.length > 0 && !starts.conflict && /^type: spawn$/m.test(ack);
   const closed = success && (action === 'close' || action === 'cancel') && /^agent close: ok(?:\r?\n|$)/.test(ack);
   // resolve_bound checks the selected value for a session ID before looking up a tag.
@@ -159,6 +167,7 @@ function agentRequest(args, tags, batch, result) {
     assignment,
     fresh,
     closed,
+    card,
     starts,
     task: clean(args.task_id),
     agent: clean(args.agent),
@@ -177,7 +186,7 @@ function agentReceipt(request, content, tasks) {
     };
   }
   // render_task / render_queued append an optional session ID to a free-form tag.
-  const task = /^agent task: (\S+)/.exec(ack)?.[1];
+  const task = request.starts?.conflict ? undefined : request.card.task;
   const queued = /^agent message queued(?:\r?\n|$)/.test(ack);
   const target = task || queued ? /^target: (.+)$/m.exec(ack)?.[1] : undefined;
   const split = target?.lastIndexOf(' ') ?? -1;
@@ -186,9 +195,10 @@ function agentReceipt(request, content, tasks) {
   const id = suffix.startsWith('sess_') ? suffix : '';
   const reportedAgent = clean(/^agent: (.+)$/m.exec(ack)?.[1]);
   // A job view reports the original operation (even "type: spawn").
-  // Only the task and session printed together identify an existing assignment.
+  // A known ID can settle the job. Learning its session also requires a target line.
   if (action === 'status' || action === 'read') {
-    if (task && id) return { observed: true, task, session: id, agent: reportedAgent };
+    if (task && tasks.has(task) && (!request.task || request.task === task))
+      return { observed: true, task, session: id, agent: reportedAgent };
     return;
   }
   const label = id ? target.slice(0, split) : target;
@@ -248,11 +258,24 @@ class Assignments {
     // A direct receipt may supply a missing label, never replace a live owner.
     const canBind = request.session ? role && !this.tags.has(tag) : fresh || this.tags.get(tag) === owner;
     if (tag && canBind) this.tags.set(tag, assignment);
-    for (const task of request.starts.tasks) {
-      this.tasks.set(task, assignment);
-      if (role === 'advisor' && !this.terminal.has(task)) this.waiting.add(task);
-    }
+    this.track(request.starts.tasks, assignment);
     return role ?? 'other';
+  }
+
+  track(tasks, assignment) {
+    if (assignment.released) return;
+    for (const task of tasks) {
+      this.tasks.set(task, assignment);
+      if (assignment.role === 'advisor' && !this.terminal.has(task)) this.waiting.add(task);
+    }
+  }
+
+  // A post-tool hook can turn a real start into an error. Keep its job evidence
+  // without letting the failed acknowledgement acquire or replace a tag.
+  failedStart({ starts, assignment, session, tag, action, agent }) {
+    if (!starts.structured || !starts.tasks.length) return;
+    const role = action === 'spawn' && agent ? roleOf(agent) : (this.sessionRoles.get(session) ?? assignment?.role);
+    this.track(starts.tasks, assignment && assignment.role === role ? assignment : { tag, session, role });
   }
 
   close(request, { session, task }) {
@@ -275,7 +298,7 @@ class Assignments {
 }
 
 function dispatch(report, entry, agents, result) {
-  const { action } = entry.agent;
+  const { action, card } = entry.agent;
   const assigning = action === 'spawn' || action === 'send';
   if (!assigning && !['close', 'cancel', 'status', 'read'].includes(action)) return;
   if (
@@ -287,14 +310,22 @@ function dispatch(report, entry, agents, result) {
     agents.record(entry.agent.starts, report.details.agentTasks);
   }
   if (result.toolKind !== 'normal') {
-    if (assigning && entry.selected) report.failedDelegations++;
+    if (assigning) {
+      agents.failedStart(entry.agent);
+      if (entry.selected) report.failedDelegations++;
+    }
     return;
   }
   const receipt = agentReceipt(entry.agent, result.content, agents.tasks);
   if (!receipt) return;
-  if (receipt.observed) return agents.identify(agents.tasks.get(receipt.task), receipt.session, receipt.agent);
+  if (receipt.observed) {
+    agents.identify(agents.tasks.get(receipt.task), receipt.session, receipt.agent);
+    if (terminalStatus(card.status)) agents.settle(receipt.task);
+    return;
+  }
   if (receipt.closed) return agents.close(entry.agent, receipt);
   const role = agents.assign(entry.agent, receipt);
+  if (terminalStatus(card.status) && entry.agent.starts.tasks.includes(card.task)) agents.settle(card.task);
   if (role === 'advisor' && !entry.agent.starts.tasks.length && entry.selected) report.untrackedAdvice++;
   if (!entry.selected) return;
   report.roles[role] ??= counters();
@@ -427,7 +458,7 @@ export function measureSession(report, events, since, before) {
   // A terminal task read consumes the same completion as a wake. It has no
   // surface, so match its full execution ID against the outstanding tasks.
   function settle(id, status, selected, surface) {
-    if (!id || !['completed', 'cancelled', 'failed'].includes(status)) return;
+    if (!id || !terminalStatus(status)) return;
     if (!surface || surface === 'agent') agents.settle(id);
     if (!surface || surface === 'shell') tests.settle(id, status, selected);
   }

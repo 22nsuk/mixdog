@@ -251,6 +251,97 @@ test('structured starts survive bounds and later notifications without importing
   assert.equal(r.details.agentTasks.terminal, 1);
 });
 
+test('a failed send can start real advice without becoming a successful dispatch', () => {
+  for (const replay of [measure, detailed]) {
+    for (const target of [{ sessionId: 'sess_plan' }, { tag: 'plan' }, { sessionId: 'sess_unknown' }]) {
+      const args = { action: 'send', ...target };
+      const r = replay(
+        user('old'),
+        run('old', 1),
+        batch('old', spawn('s', 'advisor', 'plan')),
+        result('s', { content: 'agent task: first\ntype: spawn\ntarget: plan sess_plan' }),
+        notify('old', 'agent', 'first', 'completed'),
+        end('old', 4),
+        user('a'),
+        run('a', 10),
+        batch('a', target.tag ? call('f', 'agent', args) : call('f', 'call_tool', { name: 'agent', arguments: args })),
+        result('f', { toolKind: 'error', agentTaskIds: ['real'], content: 'Error: rewritten' }),
+        batch('a', call('e', 'write'), call('h', 'shell', { command: 'git apply patch' })),
+        result('e'),
+        result('h'),
+        notify('a', 'agent', 'real', 'completed'),
+        batch('a', call('after', 'edit')),
+        result('after'),
+        end('a', 16)
+      );
+      const expected = Number(target.sessionId !== 'sess_unknown');
+      assert.equal(r.failedDelegations, 1);
+      assert.equal(r.withAdvisor, 0);
+      assert.equal(r.roles.advisor, undefined);
+      assert.equal(r.rows[0].writesAwaitingAdvice, expected);
+      assert.equal(r.rows[0].shellHintsAwaitingAdvice, expected);
+      if (r.details) assert.equal(r.details.agentTasks.terminal, 1);
+    }
+  }
+});
+
+test('only the matching terminal agent card settles a job at the time of the read', () => {
+  for (const action of ['read', 'status']) {
+    const replay = (content, task_id = 'job', toolKind = 'normal', late = false) =>
+      detailed(
+        user('a'),
+        run('a', 10),
+        batch('a', spawn('s', 'advisor', 'plan')),
+        result('s', { agentTaskIds: ['job'] }),
+        batch('a', call('v', 'agent', { action, task_id })),
+        result('v', { content, toolKind, agentTaskIds: [] }),
+        batch('a', call('e', 'edit'), call('h', 'shell', { command: 'git apply patch' })),
+        result('e'),
+        result('h'),
+        ...(late ? [notify('a', 'agent', 'job', 'completed')] : []),
+        end('a', 19)
+      );
+    const card = 'agent task: job\r\nstatus: completed\r\ntype: spawn\r\ntarget: plan\r\n\r\nreport';
+    for (const r of [
+      replay(card),
+      replay(card, 'job', 'normal', true),
+      replay(card.replace('completed', 'failed')),
+      replay(card.replace('completed', 'cancelled')),
+    ]) {
+      assert.equal(r.details.agentTasks.terminal, 1);
+      assert.equal(r.rows[0].writesAwaitingAdvice, 0);
+      assert.equal(r.rows[0].shellHintsAwaitingAdvice, 0);
+    }
+    for (const r of [
+      replay(card, 'another'),
+      replay(card.replace('job', 'other')),
+      replay(card, 'job', 'error'),
+      replay(`agent task: job\nstatus: running\n\n${card}`),
+      replay('agent task: job\ntype: spawn\nstatus: completed'),
+    ]) {
+      assert.equal(r.details.agentTasks.terminal, 0);
+      assert.equal(r.rows[0].writesAwaitingAdvice, 1);
+    }
+  }
+});
+
+test('an already finished start card settles only its own structured job', () => {
+  for (const printed of ['first', 'unrelated']) {
+    const r = detailed(
+      user('a'),
+      run('a', 10),
+      batch('a', spawn('s', 'advisor', 'plan')),
+      result('s', { agentTaskIds: ['first', 'second'], content: `agent task: ${printed}\nstatus: completed` }),
+      notify('a', 'agent', 'second', 'failed'),
+      batch('a', call('e', 'edit')),
+      result('e'),
+      end('a', 12)
+    );
+    assert.equal(r.details.agentTasks.terminal, printed === 'first' ? 2 : 1);
+    assert.equal(r.rows[0].writesAwaitingAdvice, Number(printed !== 'first'));
+  }
+});
+
 test('a failed dispatch cannot invent a job from text or hide a recorded start', () => {
   const r = detailed(
     user('a'),

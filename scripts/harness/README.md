@@ -126,9 +126,11 @@ optional anonymous request rows in directory and log order. No prompts, paths, I
   Counts before a missing dispatch are null. Count normal edit/write/apply_patch responses.
   Shell write hints can include fixtures or commands quoted as text and miss indirect writes.
   The ten-edit bucket is for sampling, never a delegation rule.
-- Pending advice starts with a matched agent task response and ends with its terminal notification,
-  a terminal task read, or a confirmed close or cancel of that assignment, even across requests
-  and window boundaries.
+- Pending advice starts with a matched agent task response. A failed dispatch with a
+  structured start and a known Advisor role can still leave work pending. It counts
+  as a failed dispatch and cannot claim a tag. A terminal notification, a terminal
+  task read, a matching terminal agent card or a confirmed close or cancel ends the
+  wait, even across requests and window boundaries.
   A successful close settles its reported task ID and session. For a close by tag, also
   settle the assignment that held the tag at call time if its session is still unknown
   or matches the reply. A later assignment can reuse that tag. An owner close can suppress
@@ -181,8 +183,8 @@ commands, directories or absolute request times are emitted.
   message that starts no job. Only a missing field allows a successful text
   acknowledgement to supply an ID (`fromText`). A printed ID outside the list
   counts as a conflict. Structured IDs also govern pending advice. Task cards
-  never create starts. `terminal` counts these jobs with a terminal notification
-  or terminal read anywhere in the log, once per job. A silent close can settle
+  never create starts. `terminal` counts these jobs with a terminal notification,
+  task read or matching agent card header anywhere in the log, once per job. A silent close can settle
   advice without such a receipt. A job ID alone cannot identify a child session.
 - `details.testCancellations` covers all sampled roles. `requests` counts selected
   task cancel calls against outstanding test-like jobs in the same session,
