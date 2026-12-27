@@ -83,39 +83,89 @@ function agentAction(args) {
   if (clean(args.agent) && [args.prompt, args.message, args.file].some(clean)) return 'spawn';
 }
 
-function dispatch(report, row, tags, waiting, args, result) {
-  const action = agentAction(args);
-  const namedTag = clean(args.tag);
-  // Cleanup reports counts, not the tags removed. A normal close can also say "not closed".
-  if (
-    (action === 'close' || action === 'cancel') &&
-    result.toolKind === 'normal' &&
-    /^agent close: ok(?:\r?\n|$)/.test(result.content)
-  ) {
-    tags.delete(namedTag);
+// mixdog-tools render_task / render_queued append an optional session ID to a free-form tag.
+// Only the acknowledgement before the blank line belongs to the tool.
+function agentReceipt(args, content) {
+  const ack = typeof content === 'string' ? content.split(/\r?\n\r?\n/, 1)[0] : '';
+  const tag = clean(args.tag);
+  const session = clean(args.sessionId);
+  if (/^agent close: ok(?:\r?\n|$)/.test(ack)) {
+    return {
+      closed: true,
+      tag: /^tag: (.+)$/m.exec(ack)?.[1] || tag,
+      session: /^sessionId: (\S+)/m.exec(ack)?.[1] || session,
+      task: /^task_id: (\S+)/m.exec(ack)?.[1] || clean(args.task_id),
+    };
   }
-  if (action !== 'spawn' && action !== 'send') return;
-  if (result.toolKind !== 'normal') {
-    if (row) report.failedDelegations++;
+  const task = /^agent task: (\S+)/.exec(ack)?.[1];
+  const queued = /^agent message queued(?:\r?\n|$)/.test(ack);
+  const target = task || queued ? /^target: (.+)$/m.exec(ack)?.[1] : undefined;
+  const split = target?.lastIndexOf(' ') ?? -1;
+  const suffix = split > 0 && target !== tag ? target.slice(split + 1) : '';
+  const id = suffix.startsWith('sess_') || suffix === session ? suffix : '';
+  const label = id ? target.slice(0, split) : target;
+  return {
+    tag: label && label !== '-' ? label : tag,
+    session: id || session,
+    task,
+    fresh: Boolean(task && /^type: spawn$/m.test(ack)),
+    agent: queued && /^agent: (.+)$/m.exec(ack)?.[1],
+  };
+}
+
+// A deferred spawn can acquire a session ID on a later send. Keep the same binding for
+// all of its tasks, so closing an old task cannot delete a newer owner of the tag.
+function trackAgent({ tags, sessions, tasks }, { tag, session, task, closed, fresh }, agent) {
+  const existing = sessions.get(session) ?? (closed ? tasks.get(task) : undefined) ?? tags.get(tag);
+  const differentSession = session && existing?.session && session !== existing.session;
+  if (closed) {
+    if (!existing || differentSession) return;
+    if (tags.get(existing.tag) === existing) tags.delete(existing.tag);
+    if (sessions.get(existing.session) === existing) sessions.delete(existing.session);
     return;
   }
-  // A spawn may omit either the tag (auto-assigned) or the role (same-tag reuse).
-  // Read only the tool's acknowledgement, never a worker report after the blank line.
-  const ack = typeof result.content === 'string' ? result.content.split(/\r?\n\r?\n/, 1)[0] : '';
-  const queued = ack.startsWith('agent message queued');
-  const target = queued || ack.startsWith('agent task: ') ? /^target: (\S+)/m.exec(ack)?.[1] : undefined;
-  const tag = namedTag || (target !== '-' ? target : undefined);
-  const agent = (queued && /^agent: (.+)$/m.exec(ack)?.[1]) || (action === 'spawn' && clean(args.agent));
-  const role = agent ? roleOf(agent) : (tags.get(tag) ?? 'other');
-  if (agent && tag) tags.set(tag, role);
-  if (role === 'advisor') {
-    const id = /^agent task: (\S+)/.exec(ack)?.[1];
-    if (id) waiting.add(id);
-    else if (row) report.untrackedAdvice++;
+  const role = agent ? roleOf(agent) : existing?.role;
+  if (!role) return 'other';
+  // A real spawn starts a new binding, even before its session ID is available.
+  // A same-tag spawn that reuses a live session is acknowledged as a send or queued message.
+  const binding = fresh || differentSession || existing?.role !== role ? { role } : existing;
+  if (tag) {
+    if (binding.tag !== tag && tags.get(binding.tag) === binding) tags.delete(binding.tag);
+    binding.tag = tag;
+    tags.set(tag, binding);
   }
-  if (!row) return;
+  if (session) {
+    binding.session = session;
+    sessions.set(session, binding);
+  }
+  if (task) tasks.set(task, binding);
+  return role;
+}
+
+function dispatch(report, entry, agents, result) {
+  const args = entry.call.arguments ?? {};
+  const action = agentAction(args);
+  const assigning = action === 'spawn' || action === 'send';
+  if (!assigning && action !== 'close' && action !== 'cancel') return;
+  if (result.toolKind !== 'normal') {
+    if (assigning && entry.selected) report.failedDelegations++;
+    return;
+  }
+  const receipt = agentReceipt(args, result.content);
+  // Aggregate cleanup has no identities. A normal close can also report "not closed".
+  if (!assigning && !receipt.closed) return;
+  const agent = receipt.agent || (action === 'spawn' && clean(args.agent));
+  const role = trackAgent(agents, receipt, agent);
+  if (!role) return;
+  if (role === 'advisor') {
+    if (receipt.task) agents.waiting.add(receipt.task);
+    else if (entry.selected) report.untrackedAdvice++;
+  }
+  if (!entry.selected) return;
   report.roles[role] ??= counters();
   report.roles[role][action]++;
+  const { row } = entry;
+  if (!row) return;
   if (workers.has(role)) row.workerCalls++;
   else if (role === 'reviewer') {
     row.reviews++;
@@ -138,11 +188,11 @@ function measurePositions(calls) {
 }
 
 export function measureSession(report, events, since, before) {
-  const tags = new Map(),
-    waiting = new Set(),
+  const waiting = new Set(),
     tests = new Set(),
     pending = new Map(),
     requestCalls = [];
+  const agents = { tags: new Map(), sessions: new Map(), tasks: new Map(), waiting };
   const header = events[0].header.inline;
   const lead = header.agent === 'lead';
   if (!lead && !header.parentSessionId) return;
@@ -238,7 +288,7 @@ export function measureSession(report, events, since, before) {
     pending.delete(b.toolCallId);
     const { call, row: current } = entry;
     if (lead && call.name === 'agent') {
-      entry.role = dispatch(report, current, tags, waiting, call.arguments ?? {}, b);
+      entry.role = dispatch(report, entry, agents, b);
     }
     if (entry.test && b.toolMeta?.executionId) tests.add(b.toolMeta.executionId);
     if (!entry.selected) continue;

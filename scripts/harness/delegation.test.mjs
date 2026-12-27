@@ -226,6 +226,30 @@ test('aggregate cleanup leaves surviving reviewer tags usable until a new spawn 
   }
 });
 
+test('a session send resolves the whole target tag even when another agent owns its first word', () => {
+  const replay = (target) =>
+    measure(
+      user('a'),
+      run('a', 1),
+      batch('a', spawn('w', 'worker', 'code'), spawn('r', 'reviewer', 'code review')),
+      result('w', { content: 'agent task: first\ntarget: code sess_worker' }),
+      result('r', { content: 'agent task: second\ntarget: code review' }),
+      end('a', 5),
+      user('b'),
+      run('b', 10),
+      batch('b', call('s', 'agent', { action: 'send', ...target })),
+      result('s', { content: 'agent task: followup\r\ntarget: code review sess_read' }),
+      batch('b', call('t', 'agent', { action: 'send', sessionId: 'sess_read' })),
+      result('t', { content: 'agent task: next\ntarget: - sess_read' }),
+      end('b', 20)
+    );
+  const byTag = replay({ tag: 'code review' });
+  assert.deepEqual(replay({ sessionId: 'sess_read' }), byTag);
+  assert.equal(byTag.roles.reviewer.send, 2);
+  assert.equal(byTag.reviewOnly, 1);
+  assert(!JSON.stringify(byTag).includes('sess_read'));
+});
+
 test('only a confirmed tag close removes role attribution', () => {
   for (const status of ['ok', 'not closed']) {
     const r = measure(
@@ -242,6 +266,49 @@ test('only a confirmed tag close removes role attribution', () => {
     assert.equal(r.reviewerReuse, Number(status === 'not closed'));
     assert.equal(r.rows[0].other, Number(status === 'ok'));
   }
+});
+
+test('confirmed closes release the same binding by tag, session or task, even across the lower bound', () => {
+  const replay = (target, fields) =>
+    measure(
+      user('a'),
+      run('a', 1),
+      batch('a', spawn('r', 'reviewer', 'code review')),
+      result('r', { content: 'agent task: job\ntarget: code review sess_read' }),
+      batch('a', call('c', 'agent', { action: 'cancel', ...target })),
+      result('c', { content: `agent close: ok\n${fields}` }),
+      end('a', 5),
+      user('b'),
+      run('b', 10),
+      batch('b', send('s', 'code review'), call('t', 'agent', { action: 'send', sessionId: 'sess_read' })),
+      result('s'),
+      result('t', { content: 'agent task: next\ntarget: - sess_read' }),
+      end('b', 20)
+    );
+  const closed = replay({ tag: 'code review' }, 'tag: code review');
+  assert.equal(closed.reviewerReuse, 0);
+  assert.equal(closed.roles.other.send, 2);
+  assert.deepEqual(replay({ sessionId: 'sess_read' }, 'tag: code review\nsessionId: sess_read'), closed);
+  assert.deepEqual(replay({ sessionId: 'sess_read' }, 'sessionId: sess_read'), closed);
+  assert.deepEqual(replay({ task_id: 'job' }, 'tag: code review\ntask_id: job'), closed);
+  assert.deepEqual(replay({ task_id: 'job' }, 'task_id: job'), closed);
+});
+
+test('late closes cannot release a replacement with the same tag and role', () => {
+  const r = measure(
+    user('a'),
+    run('a', 10),
+    batch('a', spawn('r', 'reviewer', 'read')),
+    result('r', { content: 'agent task: old\ntype: spawn\ntarget: read sess_old' }),
+    batch('a', call('c', 'agent', { action: 'close', task_id: 'old' }), spawn('n', 'reviewer', 'read')),
+    result('n', { content: 'agent task: new\ntype: spawn\ntarget: read' }),
+    result('c', { content: 'agent close: ok\ntag: read\nsessionId: sess_old\ntask_id: old' }),
+    batch('a', send('s', 'read')),
+    result('s', { content: 'agent task: followup\ntype: send\ntarget: read sess_new' }),
+    end('a', 20)
+  );
+  assert.equal(r.roles.reviewer.send, 1);
+  assert.equal(r.reviewerReuse, 1);
 });
 
 test('provider attempts neither settle the run nor cut off its token deltas', () => {
@@ -554,4 +621,32 @@ test('an automatic continuation of an earlier request cannot create a review-onl
   assert.equal(r.requests, 0);
   assert.equal(r.roles.lead.tools, 1);
   assert.equal(r.reviewOnly, 0);
+  assert.equal(r.roles.reviewer?.spawn, 1);
+});
+
+test('an automatic run counts sends and diagnostics without requiring a request row', () => {
+  const r = measure(
+    user('a'),
+    run('a', 1),
+    batch('a', spawn('r', 'reviewer', 'read')),
+    result('r'),
+    end('a', 5),
+    run('b', 10),
+    batch('b', send('s', 'read'), spawn('err', 'worker', 'w'), spawn('q', 'advisor', 'ask')),
+    end('b', 15),
+    run('c', 40),
+    result('s'),
+    result('err', { toolKind: 'error' }),
+    result('q', { content: 'agent message queued\ntarget: ask sess_advice\nagent: advisor' }),
+    batch('c', send('later', 'read')),
+    result('later'),
+    end('c', 45)
+  );
+  assert.equal(r.failedDelegations, 1);
+  assert.equal(r.untrackedAdvice, 1);
+  assert.equal(r.roles.reviewer.spawn, 0);
+  assert.equal(r.roles.reviewer.send, 1);
+  assert.equal(r.roles.advisor.spawn, 1);
+  assert.equal(r.reviewerReuse, 0);
+  assert.deepEqual(r.rows, []);
 });

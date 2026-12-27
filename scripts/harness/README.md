@@ -91,13 +91,17 @@ optional anonymous request rows in directory and log order. No prompts, paths, I
 - A direct Lead `turn/start` or a typed queued prompt starting its own run opens a request.
   Queued starts carry both `typed` and `fromQueue` in the input transcript. Steering and automatic
   continuations stay with the current request. Runs continuing an earlier window contribute to
-  role totals and `outsideRequestRuns`, without inventing a request. Maintenance is excluded.
+  role totals (including dispatches), delegation diagnostics and `outsideRequestRuns` without
+  opening a request. Charge calls to the run that issued them, even for later results.
+  Maintenance is excluded.
 - `spawn` and `send` count successful Lead calls by requested action. A same-tag spawn with
   no role inherits the role like a send, even when its response reports reuse. Role names
   follow core normalization, including `review`, `heavy` and `heavyworker`. Acknowledgements can
-  supply generated tags and queued roles. Tag history is session-local until a confirmed close.
-  Cleanup reports aggregate counts, so it cannot identify which tags to forget. Reuse measures
-  sends by tag and cannot prove the same worker process survived. Unresolved tags count as other.
+  supply generated tags and queued roles. Within a Lead session, match the full tag, worker
+  session ID and task IDs from acknowledgements. A confirmed close or cancel releases the
+  matching assignment. Cleanup reports aggregate counts, so it cannot identify which tags to
+  forget. Sends by tag or session ID cannot prove the same worker process survived.
+  Unresolved targets count as other.
   Child completions are counted independently. Dispatches and completed runs need not match.
   Worker counts include Front Worker and all four implementation tiers, even on investigation tasks.
 - `reviewOnly` means Reviewer was the only role dispatched. `repeatedReview` counts requests
