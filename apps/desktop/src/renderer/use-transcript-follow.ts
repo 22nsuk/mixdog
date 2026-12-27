@@ -86,8 +86,9 @@ interface TranscriptFollow {
   arm(): void;
   /** Whether newer history rows lie below the rendered stretch (its bottom is not the live end). */
   setHasNewer(hasNewer: boolean): void;
-  /** Reported by the virtual timeline for every offset IT writes. */
-  markProgrammaticScroll(top: number, intended?: number): void;
+  /** Reported by the virtual timeline for every offset IT writes. `from`: the offset before it, for one that keeps the
+   *  reader's rows where they are. */
+  markProgrammaticScroll(top: number, intended?: number, from?: number): void;
 }
 
 /** A row's laid-out height; nothing once it left the page. */
@@ -214,15 +215,16 @@ export function useTranscriptFollow({
     forgetWrites,
   } = useProgrammaticWrites();
   // A write while following is where follow holds the view from now on: what the reader moves before the write's
-  // own scroll event is judged from there, its direction too.
+  // own scroll event is judged from there, its direction too. One that keeps the reader's rows takes the place follow
+  // holds along: how far the reader has gone from it stays what it was.
   const markProgrammaticScroll = useCallback(
-    (top: number, intended?: number) => {
+    (top: number, intended?: number, from?: number) => {
       markWrite(top, intended);
       if (!followingRef.current) return;
       const element = viewport.current;
+      keptTop.current = from === undefined ? top : (keptTop.current ?? lastNativeTop.current) + top - from;
       lastNativeTop.current = top;
       lastTop.current = top + (element ? transcriptScrollDeviation(element) : 0);
-      keptTop.current = lastTop.current;
     },
     [keptTop, lastNativeTop, lastTop, markWrite, viewport]
   );
@@ -245,6 +247,9 @@ export function useTranscriptFollow({
   const hasNewer = useCallback(() => hasNewerRef.current, []);
   const arrived = useCallback(() => signals.current.arrived, [signals]);
   const session = useCallback(() => sessionKeyRef.current, []);
+  const active = useSurfaceActive();
+  const activeRef = useRef(active);
+  activeRef.current = active;
   const { showJump, scheduleScrollState } = useJumpButtonState({
     followingRef,
     holds: endHeld,
@@ -252,6 +257,7 @@ export function useTranscriptFollow({
     session,
     atEnd: settleAtEnd,
     hasNewer,
+    shown: activeRef,
   });
   const setHasNewer = useCallback(
     (next: boolean) => {
@@ -349,7 +355,9 @@ export function useTranscriptFollow({
     // A new press takes the place of one whose release never came.
     forgetPress.current();
     const wasHeld = endHeld();
+    const element = viewport.current;
     barPressed.current = true;
+    element?.setAttribute('data-bar-held', '');
     nativeAt.current = Date.now();
     nativeMotionAt.current = 0;
     if (followingRef.current && !wasHeld) {
@@ -359,6 +367,7 @@ export function useTranscriptFollow({
     }
     const forget = (): void => {
       unlisten();
+      element?.removeAttribute('data-bar-held');
       releasePress.current = () => undefined;
       forgetPress.current = () => undefined;
     };
@@ -671,9 +680,6 @@ export function useTranscriptFollow({
   // being opened at or still owes), a view with follow off that stands at the end takes follow back. A surface off
   // screen waits.
   const pane = useReaderPane();
-  const active = useSurfaceActive();
-  const activeRef = useRef(active);
-  activeRef.current = active;
   settleAtEnd.current = () => {
     if (!activeRef.current || hasNewerRef.current) return false;
     if (

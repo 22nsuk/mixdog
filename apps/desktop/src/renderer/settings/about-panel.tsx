@@ -1,13 +1,17 @@
 import { useEffect, useState, type ComponentType } from 'react';
 import { t } from '../i18n';
-import { ActionButton, Group, ResourceRow } from './capability-controls';
+import { ResourceRow } from './capability-controls';
+import { SPONSOR_URL } from './credits-panel';
 import { FeedbackDialog } from './feedback-dialog';
 import { rememberGithubStarred } from './github-star-storage';
 import { desktopBridge } from './desktop-bridge';
+import { Group } from '../ui/group';
+import { Button } from '../ui/primitives';
 
 const MIXDOG_REPO_URL = 'https://github.com/tribgames/mixdog';
 const MIXDOG_ISSUES_URL = 'https://github.com/tribgames/mixdog/issues';
-const MIXDOG_SPONSOR_URL = 'https://github.com/sponsors/JYP8877';
+// The sentence Hancom's published format asks of a product built from it (NOTICE.md), in its own words.
+const HANCOM_FORMAT_NOTICE = '본 제품은 한글과컴퓨터의 한글 문서 파일(.hwp) 공개 문서를 참고하여 개발하였습니다.';
 type ChangelogDialogComponent = ComponentType<{ onClose(): void }>;
 
 export function AboutPanel({ active = true }: { active?: boolean } = {}) {
@@ -80,54 +84,52 @@ export function AboutPanel({ active = true }: { active?: boolean } = {}) {
       <ResourceRow
         title={t('GitHub')}
         className="settings-about-row"
-        description={t('Source, releases, and discussions — a star helps Mixdog grow.')}
         actions={
           <>
-            <ActionButton disabled={busy || starred} onClick={star}>
+            <Button disabled={busy || starred} onClick={star}>
               {starLabel}
-            </ActionButton>
-            <ActionButton disabled={busy} onClick={() => open(MIXDOG_REPO_URL)}>
+            </Button>
+            <Button disabled={busy} onClick={() => open(MIXDOG_REPO_URL)}>
               {t('Open ↗')}
-            </ActionButton>
+            </Button>
           </>
         }
       />
       <ResourceRow
         title={t('Sponsor')}
         className="settings-about-row"
-        description={t('Help make Mixdog better.')}
-        actions={<ActionButton onClick={() => open(MIXDOG_SPONSOR_URL)}>{`${t('Sponsor')} ↗`}</ActionButton>}
+        actions={<Button onClick={() => open(SPONSOR_URL)}>{`${t('Sponsor')} ↗`}</Button>}
       />
       <ResourceRow
         title={t('Report an issue')}
         className="settings-about-row"
-        description={t('Bug reports and feature requests.')}
         actions={
-          <ActionButton disabled={busy} onClick={() => open(MIXDOG_ISSUES_URL)}>
+          <Button disabled={busy} onClick={() => open(MIXDOG_ISSUES_URL)}>
             {t('Issues ↗')}
-          </ActionButton>
+          </Button>
         }
       />
       <ResourceRow
         title={t('Feedback')}
         className="settings-about-row"
-        description={t('Send a bug report or suggestion to the Mixdog team.')}
         actions={
-          <ActionButton disabled={busy} onClick={() => setFeedbackOpen(true)}>
+          <Button disabled={busy} onClick={() => setFeedbackOpen(true)}>
             {t('Give feedback')}
-          </ActionButton>
+          </Button>
         }
       />
       <ResourceRow
         title={t('Changelog')}
         className="settings-about-row"
-        description={t('See what changed in each version.')}
         actions={
-          <ActionButton disabled={busy} onClick={openChangelog}>
+          <Button disabled={busy} onClick={openChangelog}>
             {t('View changelog')}
-          </ActionButton>
+          </Button>
         }
       />
+      <p className="settings-connection-note" lang="ko">
+        {HANCOM_FORMAT_NOTICE}
+      </p>
       {actionError && <p role="alert">{actionError}</p>}
       {ChangelogDialog && <ChangelogDialog onClose={() => setChangelogDialog(null)} />}
       {feedbackOpen && (

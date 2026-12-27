@@ -1,6 +1,7 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type RefObject } from 'react';
 import type { DesktopSettingKey } from '../shared/contract-settings';
 import { beginBootSurface, reportBootSurfaceReady } from './boot-metrics';
+import { useBotOrder } from './bot-order-store';
 import { REMOTE_CONNECTION_READY_EVENT } from './remote-connection-state';
 import { usagePinRowHeight, usagePinVisibleCount } from './rail-usage-pin-room';
 import { useUsageAccountPools } from './usage-account-pools';
@@ -17,9 +18,11 @@ import {
 } from './usage-pin-entries';
 import { readGlobalCapabilities } from './global-capability-reads';
 import { subscribeSetupChanges } from './setup-change-refresh';
+import { useStoreWhile } from './use-store-while';
 
 const USAGE_RAIL_PIN_KEY = 'mixdog.desktop.usage-rail-pin.v1';
 const USAGE_RAIL_PREFS_KEY = 'mixdog.desktop.usage-rail-prefs.v2';
+const USAGE_RAIL_PREFS_CHANGED = 'mixdog:usage-rail-prefs-changed';
 
 // A stable empty list, so memoized rows do not change identity while unpinned.
 const NO_ENTRIES: ReturnType<typeof usagePinEntries> = [];
@@ -89,9 +92,23 @@ function writeRailRoster(roster: UsagePinRosterEntry[]): void {
 function writeRailPrefs(prefs: RailPrefs): void {
   try {
     window.localStorage.setItem(USAGE_RAIL_PREFS_KEY, JSON.stringify(prefs));
+    window.dispatchEvent(new window.Event(USAGE_RAIL_PREFS_CHANGED));
   } catch {
     /* storage-less host */
   }
+}
+
+function subscribeRailPrefs(listener: () => void): () => void {
+  window.addEventListener(USAGE_RAIL_PREFS_CHANGED, listener);
+  return () => window.removeEventListener(USAGE_RAIL_PREFS_CHANGED, listener);
+}
+
+const hiddenRowsText = () => JSON.stringify(readRailPrefs().hidden);
+
+/** The usage panel's rows the user unchecked (`usageRowKey`), live while `active`, for surfaces outside the rail. */
+export function useHiddenUsageRows(active: boolean): ReadonlySet<string> {
+  const text = useStoreWhile(active, subscribeRailPrefs, hiddenRowsText);
+  return useMemo(() => new Set<string>(JSON.parse(text)), [text]);
 }
 
 type SidebarUsageModule = typeof import('./SidebarUsage');
@@ -304,14 +321,17 @@ export function useUsageRailPin(
     };
   }, [rosterWanted]);
   const liveResult = snapshot.status === 'ready';
+  const providerOrder = useBotOrder();
   const providerRows = useMemo(() => {
     if (!usagePinned) return NO_ENTRIES;
-    return usagePinEntriesWithRoster(real, liveResult ? [] : (remembered ?? setupRoster ?? []), railBars);
-  }, [usagePinned, real, liveResult, remembered, setupRoster, railBars]);
+    const roster = liveResult ? [] : (remembered ?? setupRoster ?? []);
+    return usagePinEntriesWithRoster(real, roster, railBars, providerOrder);
+  }, [usagePinned, real, liveResult, remembered, setupRoster, railBars, providerOrder]);
   const expanding = usagePinned && accountsExpanded;
   const accountPools = useUsageAccountPools(
     api,
-    providerRows.filter((entry) => !entry.pending).map((entry) => entry.provider),
+    // In the fixed order: a new one would read every roster again.
+    real.map((entry) => entry.provider),
     expanding
   );
   const wanted = useMemo(

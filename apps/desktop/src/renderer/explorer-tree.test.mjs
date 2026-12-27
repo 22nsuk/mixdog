@@ -373,7 +373,8 @@ function heldListings() {
   return {
     asked,
     of: (rel, project = 'C:/demo') => asked.filter((read) => read.rel === rel && read.project === project),
-    answer: (read, ...names) => act(async () => read.resolve(names.map((name) => ({ name, dir: !name.includes('.') })))),
+    answer: (read, ...names) =>
+      act(async () => read.resolve(names.map((name) => ({ name, dir: !name.includes('.') })))),
     refuse: (read) => act(async () => read.reject(new Error('EACCES: not readable'))),
   };
 }
@@ -384,7 +385,10 @@ test('of a watched listing and a Refresh of one folder, only the one asked last 
   const held = heldListings();
   await change('modified', 'src/a.ts', 'top.ts');
   await click(refresh);
-  for (const [rel, ...folders] of [['src', 'deep'], ['', 'docs', 'src']]) {
+  for (const [rel, ...folders] of [
+    ['src', 'deep'],
+    ['', 'docs', 'src'],
+  ]) {
     const [watched, refreshed] = held.of(rel);
     await held.answer(refreshed, ...folders, `new-${rel}.ts`);
     await held.answer(watched, ...folders, `old-${rel}.ts`);
@@ -417,7 +421,10 @@ test('an expanded folder’s late first listing does not replace a newer Refresh
   const [srcOpened, srcRefreshed] = held.of('src');
   await held.answer(srcRefreshed, 'new.ts');
   await held.answer(srcOpened, 'old.ts');
-  assert.deepEqual(rowNames().filter((name) => name.endsWith('.ts')), ['new.ts']);
+  assert.deepEqual(
+    rowNames().filter((name) => name.endsWith('.ts')),
+    ['new.ts']
+  );
 
   const [docsOpened, docsRefreshed] = held.of('docs');
   await held.refuse(docsRefreshed);
@@ -712,6 +719,37 @@ test('a nested new name creates the entry, expands each folder it introduced and
   assert.equal(document.querySelector('.explorer-edit-row'), null);
 });
 
+test('a file’s menu names its openings and marks the one a press uses; what only another program opens has that one alone', async (t) => {
+  const listings = { '': ['a.txt', 'b.zip'].map((name) => ({ name, dir: false })) };
+  const view = fixture(t, { listings });
+  await view.render();
+  for (const [name, openings] of [
+    ['a.txt', ['Open in Mixdog', 'Open in default app']],
+    ['b.zip', ['Open in default app']],
+  ]) {
+    await act(async () =>
+      rowFor(name).dispatchEvent(new window.MouseEvent('contextmenu', { bubbles: true, cancelable: true }))
+    );
+    const labels = [...document.querySelectorAll('.dock-file-menu button')].map((node) => node.textContent);
+    assert.deepEqual(labels.slice(0, labels.indexOf('CutCtrl+X')), openings, name);
+    const marks = [...document.querySelectorAll('.dock-file-menu [role="menuitemradio"]')];
+    assert.deepEqual(
+      marks.map((node) => [node.textContent, node.getAttribute('aria-checked'), Boolean(node.querySelector('svg'))]),
+      openings.map((label, at) => [label, String(at === 0), at === 0]),
+      name
+    );
+    assert.equal(document.activeElement, marks[0], 'the keyboard starts on the first entry');
+    await act(async () =>
+      marks[0].dispatchEvent(new window.KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true, cancelable: true }))
+    );
+    assert.notEqual(document.activeElement, marks[0]);
+    if (marks[1]) assert.equal(document.activeElement, marks[1]);
+    await act(async () =>
+      document.dispatchEvent(new window.KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))
+    );
+  }
+});
+
 // The context-menu "Open in default app" goes through the same helper as the
 // editor: the host may answer with a confirmation request instead of launching,
 // and a rejection is shown rather than swallowed.
@@ -886,4 +924,39 @@ test('a row drag stays with the tree and its marks end with the drag, wherever t
   await drag(rowFor('src'), 'dragover');
   await act(async () => window.dispatchEvent(new window.Event('dragend')));
   assert.equal(document.querySelector('[data-reordering], .mx-drop-zone, [data-drag-invalid]'), null);
+});
+
+test('a folder frame goes when the drag leaves the tree from a row, and several files travel as their count', async (t) => {
+  const view = fixture(t, {
+    listings: {
+      '': [
+        { name: 'docs', dir: true },
+        { name: 'src', dir: true },
+        { name: 'notes.md', dir: false },
+      ],
+    },
+  });
+  await view.render();
+  const cards = () => [...document.querySelectorAll('.drag-lift-card')].map((card) => card.textContent);
+  const gaps = () => [...document.querySelectorAll('[data-lifted]')].map(labelOf);
+  const framed = () => [...document.querySelectorAll('.mx-drop-zone')].length;
+
+  await drag(rowFor('src'), 'dragstart');
+  assert.deepEqual([cards(), gaps()], [['src'], ['src']], 'one row is lifted itself');
+  await drag(rowFor('docs'), 'dragover');
+  await drag(rowFor('docs'), 'dragleave', { relatedTarget: rowFor('notes.md') });
+  assert.equal(framed(), 1, 'on its way to another row');
+  await drag(rowFor('docs'), 'dragleave', { relatedTarget: document.body });
+  assert.equal(framed(), 0, 'gone beside the tree');
+  await drag(rowFor('src'), 'dragend');
+
+  const { default: i18next } = await import('./i18n.ts');
+  t.mock.method(i18next, 't', (key, options) => (key === '{{count}} items' ? `${options.count}개 항목` : key));
+  await act(async () =>
+    rowFor('notes.md').dispatchEvent(new window.MouseEvent('click', { bubbles: true, ctrlKey: true }))
+  );
+  await drag(rowFor('notes.md'), 'dragstart');
+  assert.deepEqual([cards(), gaps()], [['2개 항목'], []], 'several have no one picture');
+  await drag(rowFor('notes.md'), 'dragend');
+  assert.deepEqual(cards(), []);
 });

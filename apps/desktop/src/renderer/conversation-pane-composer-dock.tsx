@@ -12,7 +12,10 @@ import { createPortal } from 'react-dom';
 import { BranchChip } from './BranchChip';
 import { Composer, OrchestrationModeSelect, WorkflowSelect } from './Composer';
 import { useSessionRouteChoices } from './model-controls';
-import { ComposerContextChips } from './composer-context-chips';
+import { useAgentRoom } from './agent-room-store';
+import type { ComposerPickers } from './ComposerZone';
+import type { ComposerSurface } from './composer-surface-layout';
+import { useComposerLayout } from './composer-zones';
 import { ProjectContextSelector } from './composer-support';
 import { ComposerDock, preloadTurnReview } from './ComposerDock';
 import type { ConversationProps } from './conversation-pane-props';
@@ -23,6 +26,8 @@ import type { RecordValue, TranscriptItem } from './desktop-types';
 import type { ConversationIsland } from './use-conversation-island';
 import type { ConversationSubmission } from './use-conversation-submission';
 import { itemPlacesById, type PendingPromptItem } from './conversation-prompt-items';
+import { SessionBranchPicker } from './session-branch-picker';
+import { type SessionRailCategory, useHiddenSessionRailSections } from './session-rail-folds';
 import { type PaneHandOver, PaneHandOverContext, sessionRailPlace, useSessionRailSlot } from './session-rail-layout';
 import { PanePresentationContext } from './pane-presentation';
 import { SurfaceActiveContext, useSurfaceActive } from './surface-activity';
@@ -104,6 +109,7 @@ const UNLOADED_ROUTE = {
   fast: false,
   fastCapable: false,
   effortAuto: undefined,
+  account: undefined,
   modelParameters: undefined,
   contextPercent: undefined,
   contextTokens: undefined,
@@ -116,8 +122,8 @@ function routeContextTokens(routeSnapshot: ConversationView): number | undefined
   return tokens > 0 ? tokens : undefined;
 }
 
-/** The New Task context bar: project, workflow, delegation and branch. */
-function conversationContextBar({
+/** What a new task chooses before its first message: project, workflow, delegation and branch. */
+function newTaskPickers({
   snapshot,
   routeSnapshot,
   draftMode,
@@ -134,36 +140,21 @@ function conversationContextBar({
   draftOrchestrationMode,
   onDraftOrchestrationMode,
   submission: { actions },
-}: ConversationComposerDockProps) {
+}: ConversationComposerDockProps): ComposerPickers {
   const routeBusy = !draftMode && Boolean(routeSnapshot.busy || routeSnapshot.commandBusy);
-  // Branch/worktree is picked in a New Task's context bar only.
-  const branchChip = (
-    <BranchChip
-      sessionId={draftMode ? '' : String(routeSnapshot.sessionId || '')}
-      draftId={draftId}
-      projectPath={draftMode ? activeProjectPath : routeProject}
-      disabled={transitioning || routeBusy}
-      refreshKey={[
-        Boolean(routeSnapshot.busy),
-        Boolean(routeSnapshot.commandBusy),
-        routeSnapshot.workspace?.revision ?? '',
-        routeSnapshot.workspace?.cwd ?? '',
-      ].join(':')}
-    />
-  );
-  return (
-    <ComposerContextChips
-      project={
-        <ProjectContextSelector
-          projects={projects}
-          activePath={activeProjectPath}
-          activeLabel={activeProjectLabel}
-          disabled={transitioning || Boolean(snapshot.busy)}
-          onClear={onClearProject}
-          onSelect={onSelectProject}
-        />
-      }
-      workflow={
+  return {
+    project: (
+      <ProjectContextSelector
+        projects={projects}
+        activePath={activeProjectPath}
+        activeLabel={activeProjectLabel}
+        disabled={transitioning || Boolean(snapshot.busy)}
+        onClear={onClearProject}
+        onSelect={onSelectProject}
+      />
+    ),
+    route: (
+      <>
         <WorkflowSelect
           workflow={(draftWorkflow || (routeSnapshot.workflow as RecordValue | null)) ?? null}
           disabled={transitioning || routeBusy}
@@ -171,8 +162,6 @@ function conversationContextBar({
           applySnapshot={actions.composerApplySnapshot}
           onDraftChange={onDraftWorkflow}
         />
-      }
-      delegation={
         <OrchestrationModeSelect
           mode={draftOrchestrationMode ?? (draftMode ? null : routeSnapshot.orchestrationMode)}
           disabled={transitioning || routeBusy}
@@ -180,10 +169,24 @@ function conversationContextBar({
           applySnapshot={actions.composerApplySnapshot}
           onDraftChange={onDraftOrchestrationMode}
         />
-      }
-      branch={branchChip}
-    />
-  );
+      </>
+    ),
+    // Branch/worktree is picked in a new task only.
+    branch: (
+      <BranchChip
+        sessionId={draftMode ? '' : String(routeSnapshot.sessionId || '')}
+        draftId={draftId}
+        projectPath={draftMode ? activeProjectPath : routeProject}
+        disabled={transitioning || routeBusy}
+        refreshKey={[
+          Boolean(routeSnapshot.busy),
+          Boolean(routeSnapshot.commandBusy),
+          routeSnapshot.workspace?.revision ?? '',
+          routeSnapshot.workspace?.cwd ?? '',
+        ].join(':')}
+      />
+    ),
+  };
 }
 
 /** Whether a session panel no longer shown (a dock at the pane's side covers it) holds its rows apart: once a commit
@@ -199,27 +202,33 @@ function useRailHeld(shown: boolean): boolean {
  *  composer before the incoming surface swaps in. The panel's own Activity
  *  stays driven by the live `taken`, so an uncovered panel stays populated and
  *  a covered panel pauses immediately. */
-function useComposerRailOwnership(taken: boolean, shown: boolean, handOver: PaneHandOver) {
-  const lastSettledRef = useRef({ taken, shown });
+function useComposerRailOwnership(
+  taken: boolean,
+  shown: boolean,
+  hidden: readonly SessionRailCategory[],
+  handOver: PaneHandOver
+) {
+  const lastSettledRef = useRef({ taken, shown, hidden });
   useLayoutEffect(() => {
-    if (handOver !== 'outgoing') lastSettledRef.current = { taken, shown };
-  }, [handOver, taken, shown]);
-  return handOver === 'outgoing' ? lastSettledRef.current : { taken, shown };
+    if (handOver !== 'outgoing') lastSettledRef.current = { taken, shown, hidden };
+  }, [handOver, taken, shown, hidden]);
+  return handOver === 'outgoing' ? lastSettledRef.current : { taken, shown, hidden };
 }
 
 /** Re-measure the transcript dock inset after ComposerIsland and Composer run
  *  their layout effects on entry, warm return, and rail ownership flips so the
- *  transcript never paints with a stale pre-collapse inset. */
-function useDockInsetResync(onScreen: boolean, railShown: boolean): void {
+ *  transcript never paints with a stale pre-collapse inset. `hiddenInRail`: the
+ *  sections hidden in the shown panel; null without a panel. */
+function useDockInsetResync(onScreen: boolean, hiddenInRail: readonly SessionRailCategory[] | null): void {
   const prevOnScreenRef = useRef(false);
-  const prevRailShownRef = useRef(railShown);
+  const prevHiddenRef = useRef(hiddenInRail);
   useLayoutEffect(() => {
     const wasOnScreen = prevOnScreenRef.current;
     prevOnScreenRef.current = onScreen;
-    const railFlipped = prevRailShownRef.current !== railShown;
-    prevRailShownRef.current = railShown;
+    const railFlipped = prevHiddenRef.current !== hiddenInRail;
+    prevHiddenRef.current = hiddenInRail;
     if (onScreen && (!wasOnScreen || railFlipped)) syncTranscriptWidths({ dockInset: true });
-  }, [onScreen, railShown]);
+  }, [onScreen, hiddenInRail]);
 }
 
 /** Advances when a held prompt leaves `heldItems` by moving into the transcript
@@ -315,6 +324,7 @@ export function ConversationComposerDock(props: ConversationComposerDockProps) {
     fast: draftModelSelection?.fast ?? Boolean(routeSnapshot.fast),
     fastCapable: Boolean(routeSnapshot.fastCapable),
     effortAuto: draftModelSelection?.effortAuto ?? routeSnapshot.effortAuto,
+    account: draftModelSelection ? draftModelSelection.account : routeSnapshot.accountPin,
     modelParameters:
       draftModelSelection?.modelParameters || (routeSnapshot.modelParameters as Record<string, string> | undefined),
     // A draft's route carries its own model's context (or none): the
@@ -408,7 +418,7 @@ export function ConversationComposerDock(props: ConversationComposerDockProps) {
   const promotingSlot = !draftMode && props.promotedDraftId && railSlot.draftId === props.promotedDraftId;
   // Commit island ownership immediately when the rail slot opens so the tall
   // composer island never flashes while rail space is reserved; gate composer
-  // controls (`bare` / `contextBar`) on SessionRail so no frame paints without
+  // controls (`bare` / `pickers`) on SessionRail so no frame paints without
   // controls in either surface.
   const railPlace = sessionRailPlace(railSlot, {
     sessionId: promotingSlot ? '' : railSessionId,
@@ -417,11 +427,14 @@ export function ConversationComposerDock(props: ConversationComposerDockProps) {
     handOver,
   });
   const panelShown = Boolean(SessionRail) && railPlace.taken;
-  const { taken: composerRailTaken, shown: composerRailShown } = useComposerRailOwnership(
-    railPlace.taken,
-    panelShown,
-    handOver
-  );
+  // The panel takes the island and the composer's controls. What the user hid in it stays hidden here, but for the
+  // pickers (the session's branch among them) and what ComposerDock keeps in the island.
+  const {
+    taken: composerRailTaken,
+    shown: composerRailShown,
+    hidden: hiddenSections,
+  } = useComposerRailOwnership(railPlace.taken, panelShown, useHiddenSessionRailSections(), handOver);
+  const infoInPanel = composerRailShown && !hiddenSections.includes('info');
   const railHost = SessionRail ? railPlace.host : null;
   // The panel portals into the sibling SessionRailCard outside the inert
   // conversation host: mark the outgoing rail host inert during handover so
@@ -435,7 +448,7 @@ export function ConversationComposerDock(props: ConversationComposerDockProps) {
   }, [railHost, handOver]);
   const contextControls = Boolean(showProjectSelector) && !agentMode;
   const railHeld = useRailHeld(panelShown);
-  useDockInsetResync(onScreen, composerRailShown);
+  useDockInsetResync(onScreen, composerRailShown ? hiddenSections : null);
   const identityScope = draftMode ? `draft:${draftId || 'default'}` : selectedSessionId || sessionAddress || routeScope;
   const visibleSteerItems = held ? NOTHING_LOADED : submission.steerItems;
   const visibleHeldItems = held ? NOTHING_LOADED : (props.heldItems ?? NOTHING_LOADED);
@@ -448,6 +461,43 @@ export function ConversationComposerDock(props: ConversationComposerDockProps) {
   let projectScope = routeProject;
   if (draftMode) projectScope = activeProjectPath;
   else if (held) projectScope = '';
+  const workspace = routeSnapshot.workspace ?? null;
+  const branchPicker = useMemo<ComposerPickers>(
+    () => ({
+      branch: (
+        <SessionBranchPicker
+          sessionId={routeSessionId}
+          reviewSessionId={reviewSessionId}
+          workspace={workspace}
+          projectPath={routeProject}
+          workBusy={reviewBusy || pendingInput}
+          onOpenSessionDiff={onOpenSessionDiff}
+        />
+      ),
+    }),
+    [routeSessionId, reviewSessionId, workspace, routeProject, reviewBusy, pendingInput, onOpenSessionDiff]
+  );
+  // The panel's Info rows are the pickers while it shows them.
+  let pickers: ComposerPickers | undefined;
+  if (!infoInPanel && !held) {
+    if (contextControls) pickers = newTaskPickers(props);
+    else if (composerRailShown && !draftMode && !agentMode) pickers = branchPicker;
+  }
+  // The panel repeats a running conversation's island, which the user may keep whole beside it; a new task's it does not.
+  const { hideIslandBesidePanel } = useComposerLayout('conversation');
+  const islandInPanel = !contextControls && hideIslandBesidePanel && composerRailTaken;
+  const room = useAgentRoom(routeSessionId) !== null;
+  const surface = useMemo<ComposerSurface>(
+    () => ({
+      draft: contextControls,
+      chat: agentMode,
+      room,
+      lineBesidePanel: composerRailShown,
+      islandBesidePanel: islandInPanel,
+      branchPicker: composerRailShown && !infoInPanel && !agentMode,
+    }),
+    [contextControls, agentMode, room, composerRailShown, islandInPanel, infoInPanel]
+  );
   return (
     <>
       {SessionRail &&
@@ -461,7 +511,7 @@ export function ConversationComposerDock(props: ConversationComposerDockProps) {
                 sessionId={railSessionId}
                 draftPromotion={Boolean(props.promotedDraftId)}
                 reviewSessionId={railSessionId}
-                workspace={routeSnapshot.workspace ?? null}
+                workspace={workspace}
                 projectPath={activeProjectPath}
                 projectLabel={props.activeProjectLabel}
                 routeProject={routeProject}
@@ -505,12 +555,13 @@ export function ConversationComposerDock(props: ConversationComposerDockProps) {
         goalIsland={goalIsland}
         goalSubmissionId={submission.goalSubmissionId}
         approval={island.approval}
+        question={island.question}
         islandFlash={island.islandFlash}
         quotaCard={island.quotaCard}
         quotaResume={island.quotaResume}
         onOpenSessionDiff={onOpenSessionDiff}
         onOpenAgentSession={onOpenAgentSession}
-        workspace={draftMode ? null : (routeSnapshot.workspace ?? null)}
+        workspace={draftMode ? null : workspace}
         pendingInput={pendingInput}
         showProjectSelector={showProjectSelector && !agentMode}
         agentMode={agentMode}
@@ -521,7 +572,8 @@ export function ConversationComposerDock(props: ConversationComposerDockProps) {
         reviewBusy={reviewBusy}
         reviewSessionId={reviewSessionId}
         reviewCwd={routeProject}
-        islandHidden={composerRailTaken}
+        hiddenInPanel={islandInPanel ? hiddenSections : null}
+        surface={surface}
       >
         <Composer
           onOpenFile={props.openFile}
@@ -539,19 +591,16 @@ export function ConversationComposerDock(props: ConversationComposerDockProps) {
           hasConversation={held || props.hasConversation}
           promptHistoryList={held ? undefined : routeSnapshot.promptHistoryList}
           {...(held ? UNLOADED_ROUTE : route)}
-          bare={composerRailShown}
+          bare={infoInPanel}
           draftMode={draftMode}
           onDraftModelSelection={onDraftModelSelection}
           onRoutePreferenceApplied={onRoutePreferenceApplied}
+          surface={surface}
           modelAside={held ? undefined : contextIndicator}
           sessionChoices={held ? undefined : sessionChoices}
-          // Before the first message the pickers stand in for the readout; the panel's Info rows, while it shows.
-          contextBar={
-            contextControls && !composerRailShown && !held ? (
-              <div className="composer-model-line-context">{conversationContextBar(props)}</div>
-            ) : undefined
-          }
+          pickers={pickers}
           usageReadout={draftMode || held ? undefined : usageReadout}
+          projectLabel={held ? '' : props.activeProjectLabel}
           agentMode={held ? heldAgentMode : agentMode}
           steerItems={visibleSteerItems}
           heldItems={visibleHeldItems}

@@ -10,7 +10,6 @@ const { default: React } = await import('react');
 const { renderToStaticMarkup } = await import('react-dom/server');
 const {
   ComposerUsageReadout,
-  cacheHitShare,
   formatCompactTokens,
   fittingVariant,
   liveTokensPerSecond,
@@ -18,6 +17,7 @@ const {
   readoutVariants,
   usageReadoutParts,
   composerReadoutParts,
+  costReadoutItem,
   sessionUsageTotals,
   outputTokensPerSecond,
   totalTokens,
@@ -179,6 +179,7 @@ const totals = {
   input: 1200,
   cacheRead: 38000,
   cacheWrite: 2100,
+  cacheHitShare: 38000 / 41300,
   output: 800,
   speedOutputTokens: 720,
   speedMs: 15000,
@@ -259,17 +260,17 @@ test('a token total or cache share growing keeps the width the composer line res
   assert.equal(formatCompactTokens(999_949_999).length <= '000.0M'.length, true);
 });
 
-test('tok/s is the timed output over its time; cache hit is read over the whole prompt', () => {
+test('tok/s is the timed output over its time; the cache hit is the conversation’s own, as the core counts it', () => {
   const usage = sessionUsageTotals({ usageReadout: totals });
   assert.equal(outputTokensPerSecond(usage), 48);
-  assert.equal(cacheHitShare(usage), 38000 / (1200 + 38000 + 2100));
   assert.equal(usageReadoutText(usage), '42.1k 48/s 92.0%');
   // Nothing timed: the others stand without it; no cache read: no cache part.
   assert.equal(usageReadoutText({ ...usage, speedMs: 0, speedOutputTokens: 0 }), '42.1k 92.0%');
-  assert.equal(usageReadoutText({ ...usage, cacheRead: 0 }), '4.1k 48/s');
+  assert.equal(usageReadoutText({ ...usage, cacheHitShare: null }), '42.1k 48/s');
+  // The sums hold a compaction's summary requests, the rate does not: it is never worked out from them here.
+  assert.equal(usageReadoutText(sessionUsageTotals({ usageReadout: { ...totals, cacheHitShare: 0.9864 } })), '42.1k 48/s 98.6%');
   assert.equal(usageReadoutText(sessionUsageTotals({})), null);
   assert.equal(outputTokensPerSecond(null), null);
-  assert.equal(cacheHitShare(null), null);
 });
 
 test('tok/s is the request-time rate (first-token wait included); a record without it falls back to the older speed', () => {
@@ -329,14 +330,13 @@ test('total tokens sum input, cache read, cache write and output; compact like 1
   ];
   for (const [value, text] of cases) assert.equal(formatCompactTokens(value), text, String(value));
   assert.equal(
-    usageReadoutText(sessionUsageTotals({ usageReadout: { input: 700_000, cacheRead: 400_000, output: 100_000 } })),
+    usageReadoutText(sessionUsageTotals({ usageReadout: { input: 700_000, cacheRead: 400_000, cacheHitShare: 4 / 11, output: 100_000 } })),
     '1.2M 36.4%'
   );
 });
 
 test('the cache part stays hidden until the session has read from the cache', () => {
-  const cold = sessionUsageTotals({ usageReadout: { ...totals, cacheRead: 0 } });
-  assert.equal(cacheHitShare(cold), null);
+  const cold = sessionUsageTotals({ usageReadout: { ...totals, cacheRead: 0, cacheHitShare: undefined } });
   assert.equal(usageReadoutText(cold), '4.1k 48/s');
   assert.equal(
     usageReadoutText(sessionUsageTotals({ usageReadout: { input: 500, cacheWrite: 900 } })),
@@ -349,10 +349,9 @@ test('the figures are the session sums, not a mean of per-turn rates', () => {
   // Two turns: 200 tokens in 4 s (50 tok/s) and 100 tokens in 4 s (25 tok/s)
   // read as 300 / 8 s, and a 50% then a 100% cache turn as 3000 / 4000.
   const sum = sessionUsageTotals({
-    usageReadout: { input: 1000, cacheRead: 3000, cacheWrite: 0, output: 300, speedOutputTokens: 300, speedMs: 8000 },
+    usageReadout: { input: 1000, cacheRead: 3000, cacheWrite: 0, cacheHitShare: 0.75, output: 300, speedOutputTokens: 300, speedMs: 8000 },
   });
   assert.equal(outputTokensPerSecond(sum), 37.5);
-  assert.equal(cacheHitShare(sum), 0.75);
   assert.equal(usageReadoutText(sum), '4.3k 38/s 75.0%');
 });
 
@@ -438,8 +437,8 @@ test('the composer readout holds a calm live tok/s through a turn and returns to
   assert.equal(speedShown(turnSpinner(firstCall)), '131 tok/s·', 'a tool call keeps the turn’s figure');
   assert.equal(speedShown(turnSpinner(bothCalls)), '119 tok/s·');
   assert.equal(speedShown({ active: false }), '48 tok/s·');
-  // The live figure keeps to the room of three digits whatever it reads, so its neighbours never move.
-  const reserved = [9, 64, 413].map((speed) =>
+  // The figure has the room of its own digits, so its neighbours move only as it gains or loses one.
+  const reserved = [9, 64, 413, 131].map((speed) =>
     readoutVariants(composerReadoutParts(sessionUsageTotals({ usageReadout: totals }), speed)).map(
       (items) =>
         renderToStaticMarkup(React.createElement(FittedReadout, { variants: [items], title: 'Usage' })).match(
@@ -447,33 +446,32 @@ test('the composer readout holds a calm live tok/s through a turn and returns to
         )?.[1]
     )
   );
-  assert.deepEqual(reserved[0], ['000 tok/s', '000/s', '000/s', '000/s']);
-  assert.deepEqual(reserved[1], reserved[0]);
-  assert.deepEqual(reserved[2], reserved[0]);
+  assert.deepEqual(reserved[0], ['0 tok/s', '0/s', '0/s', '0/s']);
+  assert.deepEqual(reserved[1], ['00 tok/s', '00/s', '00/s', '00/s']);
+  assert.deepEqual(reserved[2], ['000 tok/s', '000/s', '000/s', '000/s']);
+  assert.deepEqual(reserved[3], reserved[2]);
+  assert.equal(composerReadoutParts(sessionUsageTotals({ usageReadout: totals }), 9).speed.fit.word, '000 tok/s');
   const css = readFileSync(new URL('./desktop/15-composer.css', import.meta.url), 'utf8');
   assert.match(css, /\.composer-readout-steady::after \{[^}]*content: attr\(data-fit\);[^}]*visibility: hidden;/);
 });
 
-// 25.9k → 40k → 65.3k: the figure that lost its ".0" once pulled tok/s and the cache hit a digit to the left and back.
-test('a total without its decimal keeps the room of one, so the items after it stay put', () => {
-  const shown = (input) => {
-    const variants = readoutVariants(
+// 25.9k → 40k → 65.3k: a figure that loses its ".0" pulls tok/s and the cache hit a digit to the left and back, and room
+// kept for that digit stands empty before the figure, off the line of the texts above it.
+test('a total always shows its decimal, with no empty room before it', () => {
+  const shown = (input) =>
+    readoutVariants(
       composerReadoutParts(sessionUsageTotals({ usageReadout: { ...totals, input, cacheRead: 0, cacheWrite: 0 } }))
-    );
-    return variants.slice(0, 2).map((items) => {
-      const html = renderToStaticMarkup(React.createElement(FittedReadout, { variants: [items], title: 'Usage' }));
-      const total = html.slice(0, html.indexOf('tok/s') > 0 ? html.indexOf('Output speed') : undefined);
-      const held = total.match(/data-fit="([^"]+)">([^<]+)</);
-      return held ? { room: held[1], text: held[2] } : { text: items[0].text };
-    });
-  };
-  assert.deepEqual(shown(25_100), [{ text: '25.9k tokens' }, { text: '25.9k' }]);
-  assert.deepEqual(shown(39_200), [
-    { room: '40.0k tokens', text: '40k tokens' },
-    { room: '40.0k', text: '40k' },
-  ]);
-  assert.deepEqual(shown(999_200)[1], { room: '1.0M', text: '1M' });
-  assert.deepEqual(shown(42)[1], { text: '842' }, 'no unit, no decimal to keep');
+    )
+      .slice(0, 2)
+      .map((items) => {
+        const html = renderToStaticMarkup(React.createElement(FittedReadout, { variants: [items], title: 'Usage' }));
+        assert.doesNotMatch(html.slice(0, html.indexOf('Output speed')), /data-fit/);
+        return items[0].text;
+      });
+  assert.deepEqual(shown(25_100), ['25.9k tokens', '25.9k']);
+  assert.deepEqual(shown(39_200), ['40.0k tokens', '40.0k']);
+  assert.deepEqual(shown(999_200), ['1.0M tokens', '1.0M']);
+  assert.deepEqual(shown(42), ['842 tokens', '842'], 'no unit, no decimal');
 });
 
 test('the readout hides until the session reported usage, then is one button with no hover card', () => {
@@ -530,15 +528,15 @@ test("the session panel's usage row: its worded line always carries the cache hi
   const texts = (list) =>
     list.map((items) => items.map((item) => (item.separator ? `${item.text} ·` : item.text)).join(' '));
   // Before any cache read the hit reads 0.0%, so the worded line has its three parts; no cost, no cost variants.
-  const cold = { stats: { usageReadout: { ...totals, cacheRead: 0 } } };
-  assert.deepEqual(texts(usageWithCostVariants(cold)), [
+  const cold = { stats: { usageReadout: { ...totals, cacheRead: 0, cacheHitShare: undefined } } };
+  assert.deepEqual(texts(usageWithCostVariants(cold, null)), [
     '4.1k tokens · 48 tok/s · Cache hit 0.0%',
     '4.1k 48/s 0.0%',
     '4.1k 48/s',
     '48/s',
   ]);
   // With a cost: worded with it, worded without it, the icon form with it, then the icon forms without it.
-  const priced = usageWithCostVariants({ stats: { usageReadout: totals, costUsd: 1.25 } });
+  const priced = usageWithCostVariants({ stats: { usageReadout: totals } }, costReadoutItem('$1.25'));
   assert.deepEqual(texts(priced), [
     '42.1k tokens · 48 tok/s · Cache hit 92.0% · $1.25',
     '42.1k tokens · 48 tok/s · Cache hit 92.0%',
@@ -629,13 +627,12 @@ test('a fitted readout re-evaluates synchronously on card placement and surface 
     );
   }
   const readout = () => line.querySelector('.composer-usage-readout');
-  // Hidden panel (0px): readout hides while recording data-full-width.
+  // Hidden panel (0px): readout hides.
   lineWidth = 0;
   await act(async () =>
     root.render(React.createElement(View, { surfaceActive: false, placement: 'line:0:0', siblingWidth: 200 }))
   );
   assert.equal(readout().hidden, true);
-  assert.ok(Number(readout().dataset.fullWidth) > 0);
   // Revealed at 320px with 200px model controls beside it: fits only the compact variant.
   lineWidth = 320;
   await act(async () =>

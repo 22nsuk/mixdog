@@ -8,6 +8,8 @@ import { fileURLToPath } from 'node:url';
 import { build } from './test-support/cached-build.mjs';
 import { pageAssets } from './test-support/page-assets.mjs';
 import { installVirtualClock, VIRTUAL_CLOCK_ARGS, wheelUnderVirtualClock } from './test-support/virtual-clock.mjs';
+import { pageHearsReplyStyle } from './test-support/reply-style.mjs';
+import { openWarmPage } from './test-support/warm-pages.mjs';
 import puppeteer from 'puppeteer-core';
 import { launchPuppeteerBrowser } from '../../../../src/runtime/shared/browser-launch.mjs';
 
@@ -29,7 +31,11 @@ const HARNESS = `
   import { SteerContext } from './steer-actions';
   import { pacedRevealCeiling } from './stream-reveal-hold';
   import { TranscriptEnteringContext } from './use-transcript-text-reveal';
+  import { defaultSessionLaneStore } from './session-lane-store';
   import { transcriptUnsettled } from './test-support/transcript-settle.mjs';
+  import { setToolActivityExpansion, toggleToolActivityExpandAll } from './tool-activity-expansion';
+  import { createFindPainter } from './conversation-find-highlight';
+  import { ConversationFindQueryContext } from './conversation-find-hint';
 
   const control = { sealed: true };
   // The pane's steer actions (steer-actions.ts): the line under a queued message draws its controls.
@@ -45,6 +51,9 @@ const HARNESS = `
   };
   const noop = () => {};
   let state = { items: [], busy: false };
+  // What the open find bar looks for.
+  let finding = '';
+  let painter = null;
   const listeners = new Set();
   const store = {
     subscribe(listener) { listeners.add(listener); return () => listeners.delete(listener); },
@@ -60,9 +69,18 @@ const HARNESS = `
     return visit;
   };
 
+  // The session's own lane (session-lane-store.ts): what the working line and a thought under way are heard from.
+  const publish = ({ items, busy, spinner = null, liveThought = null, turnId = busy ? 'turn' : '' }) =>
+    defaultSessionLaneStore.apply({
+      sessionId: 's1',
+      snapshot: { sessionId: 's1', items, busy, spinner, streamingThought: liveThought, turnId },
+    });
+
   function Shell({ sessionId }) {
     const props = useSyncExternalStore(store.subscribe, store.get);
+    const query = useSyncExternalStore(store.subscribe, () => finding);
     const { items, busy, liveItem = null, steerItems = [], activityAt = 0, failedTurnKeys = [], approval = null } = props;
+    const { liveThought = null } = props;
     // What the core publishes of the running work: the turn's (spinner), a command's (commandStatus) and the turn's
     // public reasoning summary (thinking).
     const { spinner = null, commandStatus = null, commandBusy = false, thinking = null } = props;
@@ -79,7 +97,7 @@ const HARNESS = `
     pane.content = content;
     const { transcriptRows, settledTurnKeys, turnPastEnd, pastLastEnd, trailingCheckpointShown } = useTranscriptRows({
       identity: sessionId, sessionKey: sessionId, settledItems: items, settledRowItems: items, failedTurnKeys,
-      precomputedTurnKeys: null, pendingItems: [], steerItems, liveItem, busy, commandBusy,
+      precomputedTurnKeys: null, pendingItems: [], steerItems, liveItem, liveThought, busy, commandBusy,
       commandActivityVisible: activityAt > 0, commandActivityStartedAt: activityAt, optimisticActivityStartedAt: 0,
     });
     const links = useConversationLinkSurfaces({}, {
@@ -109,7 +127,7 @@ const HARNESS = `
     const withheldCards = useMemo(() => new Set(), [sessionId]);
     // The pane marks an entry still covered (Conversation.tsx) and the follow state (conversation-pane-transcript.tsx):
     // a card's read decides from them whether it would move rows a reader sees.
-    return <SteerContext.Provider value={steer}><TurnChangesContext.Provider value={links.turnChangesSurface}>
+    return <ConversationFindQueryContext.Provider value={query}><SteerContext.Provider value={steer}><TurnChangesContext.Provider value={links.turnChangesSurface}>
       <TurnRowsContext.Provider value={rowsOf}><TurnCardsWithheldContext.Provider value={withheldCards}>
       <TranscriptEnteringContext.Provider value={!revealed}>
       <section className="conversation" data-transcript-entering={revealed ? undefined : 'true'}><div className="transcript-shell">
@@ -130,7 +148,7 @@ const HARNESS = `
       </div></section>
       </TranscriptEnteringContext.Provider>
       </TurnCardsWithheldContext.Provider></TurnRowsContext.Provider>
-    </TurnChangesContext.Provider></SteerContext.Provider>;
+    </TurnChangesContext.Provider></SteerContext.Provider></ConversationFindQueryContext.Provider>;
   }
 
   const squash = (text) => (text || '').replace(/\\s+/g, ' ').trim();
@@ -180,6 +198,13 @@ const HARNESS = `
           natural: node.firstElementChild.getBoundingClientRect().height,
           easing: node.dataset.disclosureAnimating === 'true',
           tag: node.firstElementChild?.getAttribute('data-tag') || 'TurnGap',
+          // The turn's working line stands in the header of this group, the band under it empty.
+          line: Boolean(node.querySelector('.tool-activity[data-line="now"]')),
+          // The header of a tool group, as it is painted, and what stands open over it.
+          header: node.querySelector('.tool-activity-header')?.getBoundingClientRect().top ?? null,
+          work: node.querySelector('.tool-activity-work')?.getBoundingClientRect().height ?? 0,
+          thought: node.querySelector('.tool-activity-work .thought-item:last-child .thought-words')?.getBoundingClientRect().height ?? 0,
+          words: node.querySelector('.live-activity-words')?.textContent ?? null,
           // A turn's end drawn as the footer of a reply.
           footer: Boolean(node.querySelector('.response-footer .turn-status, .response-footer-trailing .turn-status')),
           // The turn's changes card is drawn on the row, and the room it takes there (its box and margins).
@@ -282,6 +307,7 @@ const HARNESS = `
       resetTurnChangesCache();
       resetTurnPreviews();
       state = next;
+      publish(next);
       mounted += 1;
       const shownVisit = beginVisit();
       flushSync(() => root.render(<Shell key={'s1:' + mounted} sessionId="s1" />));
@@ -293,6 +319,7 @@ const HARNESS = `
       const shown = shownNow();
       flushSync(() => root.render(<div />));
       state = next;
+      publish(next);
       mounted += 1;
       const shownVisit = beginVisit();
       flushSync(() => root.render(<Shell key={'s1:' + mounted} sessionId="s1" />));
@@ -302,8 +329,72 @@ const HARNESS = `
       const shown = shownNow();
       if ('sealed' in next) control.sealed = next.sealed;
       state = next;
-      for (const listener of listeners) listener();
+      // One frame of the lane reaches the pane as one update.
+      flushSync(() => {
+        publish(next);
+        for (const listener of listeners) listener();
+      });
       return untilSettled(shown, whole);
+    },
+    // Each of 'states' in turn, 'gap' ms apart, however far the one before has come: every frame painted.
+    async play(states, gap) {
+      const frames = [];
+      for (const next of states) {
+        const from = performance.now();
+        state = next;
+        flushSync(() => {
+          publish(next);
+          for (const listener of listeners) listener();
+        });
+        do frames.push(await painted());
+        while (performance.now() - from < gap);
+      }
+      return { frames, unsettled: '' };
+    },
+    // The reader presses what 'selector' names.
+    press(selector) {
+      document.querySelector(selector).click();
+      return untilSettled(shownNow(), false);
+    },
+    // More of the thought under way reaches the session's lane alone.
+    think(thought) {
+      publish({ ...state, liveThought: thought });
+      return untilSettled(shownNow(), false);
+    },
+    // Every call and thought stands open, as by the setting.
+    expandAll() {
+      toggleToolActivityExpandAll();
+      return untilSettled(shownNow(), false);
+    },
+    // The setting that says which calls stand open: a page without an address stores nothing of its own.
+    expansion(mode) {
+      Object.defineProperty(window, 'localStorage', { configurable: true, value: { getItem: () => mode, setItem() {} } });
+      setToolActivityExpansion(mode);
+      return untilSettled(shownNow(), false);
+    },
+    // The find bar looks for 'query': what it marks in the open thoughts, what of that is in the lines they show, and
+    // the hints of folded parts.
+    find(query) {
+      finding = query;
+      flushSync(() => listeners.forEach((listener) => listener()));
+      painter?.clear();
+      painter = createFindPainter(document.querySelector('.transcript'));
+      painter.paint(query, '');
+      return window.fixture.marks();
+    },
+    marks() {
+      const boxOf = (range) => range.startContainer.parentElement.closest('.thought-words');
+      const marked = [...CSS.highlights.get('conversation-find')].filter(boxOf);
+      const inLines = (range) => {
+        const hit = range.getBoundingClientRect();
+        const lines = boxOf(range).getBoundingClientRect();
+        return hit.top >= lines.top - 1 && hit.bottom <= lines.bottom + 1;
+      };
+      return {
+        marked: marked.map(String),
+        shown: marked.filter(inLines).map(String),
+        hints: document.querySelectorAll('.conversation-find-fold-hint').length,
+      };
     },
     // The reader left the end and the scroll that took them there is over, as the pane's follow state says.
     async reading() {
@@ -378,8 +469,9 @@ async function openPage(t, { phone = false, touch = false } = {}) {
     return { installAssets, browser };
   })();
   const { installAssets, browser } = await shared;
-  const page = await browser.newPage();
-  t.after(() => page.close());
+  const { page, close } = await openWarmPage(browser);
+  await pageHearsReplyStyle(page);
+  t.after(close);
   const errors = [];
   page.on('pageerror', (error) => {
     errors.push(error.message);
@@ -396,7 +488,7 @@ async function openPage(t, { phone = false, touch = false } = {}) {
   );
   await installVirtualClock(page);
   await installAssets(page, '#root { position: fixed; inset: 0; display: flex; container-type: size; }');
-  return { page, errors };
+  return { page, errors, close };
 }
 test.after(async () => {
   if (shared) await (await shared).browser.close();
@@ -580,7 +672,23 @@ function assertRunning(samples, label) {
   }
 }
 
-/** The working band is one row through the frames: one key, and one height wherever it stands under the turn's output. */
+/** Pinned, one movement: whatever comes, grows or folds, the rows above it go one way, without a step back. */
+function assertOneWay(samples, label) {
+  let way = 0;
+  for (let at = 1; at < samples.length; at += 1) {
+    const top = moves(samples[at - 1], samples[at]).find((row) => row.dy !== undefined);
+    if (!top || Math.abs(top.dy) <= 1) continue;
+    way ||= Math.sign(top.dy);
+    assert.equal(
+      Math.sign(top.dy),
+      way,
+      `${label} frame ${at}: ${top.key} goes back by ${top.dy.toFixed(1)}px; before: ${placed(samples[at - 1])}; after: ${placed(samples[at])}`
+    );
+  }
+}
+
+/** The working band is one row through the frames: one key, and one height wherever it stands under the turn's output with
+ *  the working line in it. */
 function assertOneBand(samples, label) {
   const bands = samples.flatMap((sample, at) => {
     const index = sample.rows.findIndex((row) => row.tag === 'Thinking');
@@ -589,7 +697,9 @@ function assertOneBand(samples, label) {
   assert.ok(bands.length > 0, `${label}: a working band is drawn`);
   const keys = [...new Set(bands.map((band) => band.row.key))];
   assert.deepEqual(keys, [keys[0]], `${label}: the working band changes identity`);
-  const seated = bands.filter((band) => band.above === 'AssistantPart' || band.above === 'ToolActivity');
+  const seated = bands.filter(
+    (band) => band.row.natural > 0 && (band.above === 'AssistantPart' || band.above === 'ToolActivity')
+  );
   const heights = [...new Set(seated.map(({ row }) => Math.round(row.easing ? row.natural : row.height)))];
   assert.deepEqual(heights, heights.slice(0, 1), `${label}: the working band changes height under the turn's output`);
 }
@@ -619,7 +729,7 @@ async function playCase(
   { remountAt = -1, phone = false, touch = false, band = false, frames = null } = {}
 ) {
   for (const mode of ['pinned', 'scrolled']) {
-    const { page, errors } = await openPage(t, { phone, touch });
+    const { page, errors, close } = await openPage(t, { phone, touch });
     const mount = await page.evaluate((s) => window.fixture.mount(s), start);
     const mounted = mount.frames;
     assert.ok(!mounted.at(-1).hidden, `${mode}: the pane is shown once mounted`);
@@ -700,6 +810,7 @@ async function playCase(
       } else if (mode === 'pinned') {
         assertPinned([all.at(-1) ?? samples[0], ...samples], label, under);
         if (state.still && all.length) assertStill(all.at(-1), samples, label);
+        if (state.oneWay && all.length) assertOneWay([all.at(-1), ...samples], label);
       } else if (anchor && samples[0].rows.some((row) => row.key === anchor.key)) {
         assertAnchored(all.at(-1) ?? samples[0], samples, anchor, label);
       }
@@ -718,6 +829,7 @@ async function playCase(
         .rows.map((row) => row.key)
         .join(' ')}`
     );
+    await close();
   }
 }
 
@@ -810,7 +922,7 @@ test('a stopped turn: the cancelled end and its card arrive under the tools', as
   await playCase(t, running([patch, tool('t1', 'running')]), [
     running([patch, tool('t1')]),
     // The end lands before the card's record is ready: the card comes a moment later.
-    idle([patch, tool('t1'), end({ status: 'cancelled' })], { sealed: false, still: true }),
+    idle([patch, tool('t1'), end({ status: 'cancelled' })], { sealed: false, oneWay: true }),
     idle([patch, tool('t1'), end({ status: 'cancelled' })], { sealed: true }),
   ]);
 });
@@ -880,13 +992,13 @@ test('send now after reply text and a tool: the end taken over stands where the 
   ]);
 });
 
-test('phone: a stopped turn’s end takes the working band’s place', async (t) => {
+test('phone: a stopped turn’s end comes under the tools the working line stood in', async (t) => {
   await playCase(
     t,
     running([patch, tool('t1', 'running')]),
     [
       running([patch, tool('t1')]),
-      idle([patch, tool('t1'), end({ status: 'cancelled' })], { sealed: false, still: true }),
+      idle([patch, tool('t1'), end({ status: 'cancelled' })], { sealed: false, oneWay: true }),
       idle([patch, tool('t1'), end({ status: 'cancelled' })], { sealed: true }),
     ],
     { phone: true }
@@ -1203,11 +1315,12 @@ const SURFACES = [
   ['phone', { phone: true }],
 ];
 const working = (mode, extra = {}) => ({ active: true, verb: 'Working', startedAt: 1_000, mode, ...extra });
-const bandOf = (sample) => sample.rows.find((row) => row.tag === 'Thinking');
+/** The row the working line stands in: its own band, or the group the turn is at work in. */
+const bandOf = (sample) => sample.rows.find((row) => row.line) ?? sample.rows.find((row) => row.tag === 'Thinking');
 const sameBox = (row, other) => Math.abs(row.top - other.top) <= 1 && Math.abs(row.height - other.height) <= 1;
 
 for (const [surface, options] of SURFACES)
-  test(`${surface}: Stop pressed while a tool runs: the band says stopping in place until the end row takes its seat`, async (t) => {
+  test(`${surface}: Stop pressed while a tool runs: the line says stopping in place until the end row comes under the tools`, async (t) => {
     const tools = [patch, tool('t1', 'running')];
     const stopping = working('tool-use', { stopping: true });
     const stopped = [patch, tool('t1'), end({ status: 'cancelled' })];
@@ -1219,7 +1332,7 @@ for (const [surface, options] of SURFACES)
         // The tool ignores the abort: the turn goes on reporting its work.
         running(tools, { spinner: { ...stopping, mode: 'requesting', outputTokens: 40 }, still: true }),
         running([patch, tool('t1')], { spinner: stopping }),
-        idle(stopped, { sealed: false, still: true }),
+        idle(stopped, { sealed: false, oneWay: true }),
         idle(stopped, { sealed: true }),
       ],
       {
@@ -1229,13 +1342,9 @@ for (const [surface, options] of SURFACES)
           for (const [at, sample] of samples.entries()) {
             const band = bandOf(sample);
             if (index >= 3) {
-              assert.equal(band, undefined, `${label} frame ${at}: no working band once the turn has ended`);
-              if (index === 3 && pinned) {
-                assert.ok(
-                  sameBox(sample.rows.at(-1), was),
-                  `${label} frame ${at}: the end row sits in the band's seat`
-                );
-              }
+              assert.equal(band, undefined, `${label} frame ${at}: no working line once the turn has ended`);
+              if (pinned)
+                assert.equal(sample.rows.at(-1).tag, 'AssistantPart', `${label} frame ${at}: its end is last`);
               continue;
             }
             if (pinned) assert.ok(band, `${label} frame ${at}: the working band is drawn`);
@@ -1414,7 +1523,7 @@ test('touch: a queued message keeps its whole tap row over a live band that show
 // The live band's reasoning line ends 4px above the list's end, the edge the dock clips the transcript at.
 test('phone: the live band’s reasoning toggle takes taps over its whole 40px frame', async (t) => {
   const { page } = await openPage(t, { phone: true });
-  const state = running([tool('t1')], {
+  const state = running([settledReply(30)], {
     spinner: working('requesting'),
     thinking: { publicSummary: 'Checking the docs first' },
   });
@@ -1430,4 +1539,443 @@ test('phone: the live band’s reasoning toggle takes taps over its whole 40px f
     return rows;
   });
   assert.equal(reach, 40, 'a tap anywhere in the 40px touch tier opens the reasoning');
+});
+
+// ---- the model's thoughts: the working line stands in the row of the work it names
+
+const paragraphs = (count, seed) =>
+  Array.from(
+    { length: count },
+    (_, at) => `${seed} ${at}: the rows come in two lists, and the second one is live.`
+  ).join('\n\n');
+const liveThought = (id, title, count) => ({
+  kind: 'thought',
+  id,
+  text: `**${title}**\n\n${paragraphs(count, title)}`,
+  streaming: true,
+  turnId: 'turn',
+});
+const thought = (id, title, count = 9) => ({
+  kind: 'thought',
+  id,
+  text: liveThought(id, title, count).text,
+  startedAt: 1_200,
+  at: 7_200,
+});
+const [one, two, three] = [
+  thought('r1', 'Reading the list'),
+  thought('r2', 'Checking the order'),
+  thought('r3', 'Closing'),
+];
+/** Three thoughts with a tool between them, then the text they led to, and the turn's end. */
+const THINKING_TURN = [
+  running([], { liveThought: liveThought('r1', 'Reading the list', 1) }),
+  running([], { liveThought: liveThought('r1', 'Reading the list', 4) }),
+  running([], { liveThought: liveThought('r1', 'Reading the list', 9) }),
+  running([one, tool('t1', 'running')]),
+  running([one, tool('t1')], { liveThought: liveThought('r2', 'Checking the order', 3) }),
+  running([one, tool('t1'), two, tool('t2', 'running')]),
+  running([one, tool('t1'), two, tool('t2')], { liveThought: liveThought('r3', 'Closing', 2) }),
+  running([one, tool('t1'), two, tool('t2'), three], { liveItem: streaming(12) }),
+  running([one, tool('t1'), two, tool('t2'), three], { liveItem: streaming(90) }),
+  idle([one, tool('t1'), two, tool('t2'), three, settledReply(90), end({ finalAssistantId: 'a1' })]),
+];
+const WRITES = 7;
+const groupOf = (sample) => sample.rows.find((row) => row.tag === 'ToolActivity');
+/** One movement from state to state, and the header of the work's row where it stands in that row from the first frame on. */
+const oneRow =
+  (offsets) =>
+  ({ samples, label, pinned, before }) => {
+    if (pinned) assertOneWay([before, ...samples], label);
+    for (const sample of samples) {
+      const group = groupOf(sample);
+      if (group && group.work === 0) offsets.add(Math.round(group.header - group.top));
+    }
+  };
+
+for (const [surface, options] of [
+  ['desktop', {}],
+  ['phone', { phone: true }],
+]) {
+  test(`${surface}: thoughts and tools go by in one line, which stays as their row above the text`, async (t) => {
+    const offsets = new Set();
+    await playCase(t, running([]), THINKING_TURN, { ...options, band: true, frames: oneRow(offsets) });
+    assert.equal(offsets.size, 1, `the header keeps its place in its row: ${[...offsets].join(', ')}`);
+  });
+
+  test(`${surface}: a line the reader opened shows the thought over it, on to the next, and folds as the text begins`, async (t) => {
+    for (const mode of ['pinned', 'scrolled']) {
+      const { page, errors } = await openPage(t, options);
+      const mounted = await page.evaluate((s) => window.fixture.mount(s), running([]));
+      const under = mounted.frames.at(-1).under;
+      await page.evaluate((s) => window.fixture.step(s), THINKING_TURN[1]);
+      const folded = await page.evaluate(() => window.fixture.sample());
+      const opened = await page.evaluate(() => window.fixture.press('.tool-activity-header'));
+      assert.equal(opened.unsettled, '');
+      assertPinned([folded, ...opened.frames], 'opening', under);
+      assertOneWay([folded, ...opened.frames], 'opening');
+      const line = (sample) => groupOf(sample).header;
+      for (const sample of opened.frames)
+        assert.ok(Math.abs(line(sample) - line(folded)) <= 1, 'the line stays where it was pressed');
+      assert.ok(groupOf(opened.frames.at(-1)).work > 60, 'the thought stands open over it');
+
+      let before = opened.frames.at(-1);
+      let anchor = null;
+      if (mode === 'scrolled') {
+        await page.mouse.move(options.phone ? 200 : 450, 300);
+        await wheelUnderVirtualClock(page, -260);
+        before = await page.evaluate(() => window.fixture.reading());
+        anchor = before.rows.find((row) => row.top >= before.viewTop + 40 && row.top < before.viewBottom - 200);
+      }
+      let tallest = 0;
+      for (const [index, state] of THINKING_TURN.entries()) {
+        if (index < 2) continue;
+        const { frames, unsettled } = await page.evaluate((s) => window.fixture.step(s), state);
+        const label = `${mode} state ${index}`;
+        assert.equal(unsettled, '', label);
+        if (anchor) assertAnchored(before, frames, anchor, label);
+        else {
+          for (const [at, sample] of frames.entries()) {
+            assert.ok(Math.abs(sample.gap) <= 1, `${label} frame ${at}: the end stays pinned`);
+            tallest = Math.max(tallest, groupOf(sample).thought);
+          }
+          // Nothing above the work goes down again, its fold included: the text takes the room it leaves.
+          assertOneWay([before, ...frames], label);
+          if (index < WRITES)
+            assert.ok(groupOf(frames.at(-1)).work > 60, `${label}: what the reader opened stays open`);
+          if (index === WRITES) assert.equal(groupOf(frames.at(-1)).work, 0, `${label}: it folds as the text begins`);
+        }
+        before = frames.at(-1);
+      }
+      if (mode === 'pinned') {
+        const line = options.phone ? 6 : 8;
+        assert.ok(tallest > 0 && tallest <= line * 24, `${line} lines of a thought at most: ${tallest}px`);
+      }
+      assert.deepEqual(errors, []);
+    }
+  });
+
+  test(`${surface}: the line names time and tokens beside its words, and drops the tokens only where the words lack room`, async (t) => {
+    const long = 'Reading both lists once more to see which of them comes first';
+    for (const [title, dropped] of [
+      ['Reading the list', false],
+      [long, surface === 'phone'],
+    ]) {
+      const { page, errors } = await openPage(t, options);
+      const at = running([], {
+        liveThought: liveThought('r1', title, 2),
+        spinner: working('thinking', { startedAt: await page.evaluate(() => Date.now()), outputTokens: 1_200 }),
+      });
+      await page.evaluate((s) => window.fixture.mount(s), at);
+      await page.evaluate((s, gap) => window.fixture.play(s, gap), [at, at], 1_500);
+      const read = await page.evaluate(() => {
+        const line = document.querySelector('.tool-activity-header .live-activity-status');
+        return {
+          words: line.querySelector('[data-slot="text-shimmer-char"]').textContent,
+          time: line.querySelector('.live-activity-meta').textContent,
+          tokens: line.querySelector('.live-activity-tokens').getBoundingClientRect().width > 0,
+        };
+      });
+      assert.equal(read.words, title);
+      assert.match(read.time, /^\d+s · 1\.2k tokens$/);
+      assert.equal(read.tokens, !dropped, `"${title}": the tokens stand unless the words need their room`);
+      assert.deepEqual(errors, []);
+    }
+  });
+
+  test(`${surface}: three thoughts with tools between them in ten seconds: the line stands still and does not flicker`, async (t) => {
+    const { page, errors } = await openPage(t, options);
+    await page.evaluate((s) => window.fixture.mount(s), running([]));
+    const first = await page.evaluate((s) => window.fixture.step(s), THINKING_TURN[0]);
+    const { frames } = await page.evaluate(
+      (s, gap) => window.fixture.play(s, gap),
+      THINKING_TURN.slice(1, WRITES),
+      1_500
+    );
+    const stood = groupOf(first.frames.at(-1));
+    let since = null;
+    for (const [at, sample] of frames.entries()) {
+      const group = groupOf(sample);
+      assert.equal(group.key, stood.key, `frame ${at}: one row`);
+      assert.ok(Math.abs(group.top - stood.top) <= 1 && group.height === stood.height, `frame ${at}: it stands still`);
+      assert.ok(group.line && group.words, `frame ${at}: the line says what goes on`);
+      if (since?.words === group.words) continue;
+      if (since && since.at > 0) {
+        assert.ok(
+          sample.t - frames[since.at].t >= 950,
+          `frame ${at}: "${since.words}" stood ${sample.t - frames[since.at].t} ms`
+        );
+      }
+      since = { at, words: group.words };
+    }
+    assert.deepEqual(errors, []);
+  });
+}
+
+/** A page with a thought of nine paragraphs under way that the reader pressed open. */
+async function openedThought(t) {
+  const { page, errors } = await openPage(t);
+  t.after(() => assert.deepEqual(errors, []));
+  await page.evaluate((s) => window.fixture.mount(s), running([]));
+  await page.evaluate((s) => window.fixture.step(s), THINKING_TURN[2]);
+  await page.mouse.click(...(await middleOf(page, '.tool-activity-header')));
+  await page.evaluate((s) => window.fixture.step(s), THINKING_TURN[2]);
+  return page;
+}
+const middleOf = (page, selector) =>
+  page.evaluate((what) => {
+    const box = [...document.querySelectorAll(what)].at(-1).getBoundingClientRect();
+    return [box.left + box.width / 2, box.top + box.height / 2];
+  }, selector);
+const step = async (page, state) => (await page.evaluate((s) => window.fixture.step(s), state)).frames.at(-1);
+const workOf = (sample) => groupOf(sample)?.work ?? 0;
+/** The words of the thought under way: how far they are scrolled, how far they could be, and the sides cut. */
+const wordsOf = (page) =>
+  page.evaluate(() => {
+    const words = [...document.querySelectorAll('.tool-activity-work .thought-words')].at(-1);
+    return { top: words.scrollTop, end: words.scrollHeight - words.clientHeight, cut: words.dataset.cut };
+  });
+const WRITING = THINKING_TURN[WRITES];
+const longerThought = (count) => running([], { liveThought: liveThought('r1', 'Reading the list', count) });
+/** The thought's own text alone, and the reply it led to. */
+const answered = running([thought('r1', 'Reading the list')], { liveItem: streaming(12) });
+
+test('an opened thought does not fold while the reader is at something in it', async (t) => {
+  const uses = {
+    'text selected in the words still coming': {
+      begin: (page) =>
+        page.evaluate(() => {
+          const last = [...document.querySelectorAll('.tool-activity-work .thought-words p')].at(-1).firstChild;
+          getSelection().setBaseAndExtent(last, 2, last, 9);
+        }),
+      async holds(page) {
+        assert.equal(
+          await page.evaluate(() => String(getSelection())),
+          'ading t',
+          'the words added leave the selection'
+        );
+        await page.mouse.click(...(await middleOf(page, '.tool-activity-work .thought-words')));
+        assert.equal(await page.evaluate(() => getSelection().isCollapsed), true);
+        assert.ok(workOf(await step(page, answered)) > 60, 'the click that ends a selection folds nothing');
+      },
+    },
+    'the focus in it': {
+      begin: (page) =>
+        page.evaluate(() => {
+          const words = document.querySelector('.tool-activity-work .thought-words');
+          words.tabIndex = 0;
+          words.focus();
+        }),
+    },
+    'its words scrolled back': {
+      async begin(page) {
+        await page.mouse.move(...(await middleOf(page, '.tool-activity-work .thought-words')));
+        await wheelUnderVirtualClock(page, -60);
+      },
+    },
+    'the conversation scrolled up over it': {
+      async begin(page) {
+        await page.mouse.move(450, 60);
+        await wheelUnderVirtualClock(page, -30);
+        await page.evaluate(() => window.fixture.reading());
+      },
+      holds: (page) => wheelUnderVirtualClock(page, 2_000),
+    },
+  };
+  for (const [name, { begin, holds }] of Object.entries(uses)) {
+    const page = await openedThought(t);
+    await begin(page);
+    await step(
+      page,
+      running([], {
+        liveThought: {
+          ...liveThought('r1', 'Reading the list', 9),
+          text: `${thought('r1', 'Reading the list').text} And on.`,
+        },
+      })
+    );
+    assert.ok(workOf(await step(page, answered)) > 60, `${name}: it stays open as the text begins`);
+    await holds?.(page);
+    await page.mouse.click(...(await middleOf(page, '.tool-activity-header')));
+    const folded = await step(page, answered);
+    assert.equal(workOf(folded), 0, `${name}: the reader folds it`);
+    assert.equal(
+      await page.evaluate(() => document.activeElement?.classList.contains('tool-activity-header')),
+      true,
+      `${name}: the focus is on its toggle`
+    );
+  }
+});
+
+test('an opened thought nothing came after stands open once its turn is over', async (t) => {
+  const only = thought('r1', 'Reading the list');
+  for (const [name, over] of [
+    ['stopped', idle([only, end({ status: 'cancelled' })])],
+    ['failed', idle([only, end({ status: 'failed', detail: 'Error: refused' })], { failedTurnKeys: ['turn:u1'] })],
+    ['a thought alone', idle([only, end()])],
+  ]) {
+    const page = await openedThought(t);
+    assert.ok(workOf(await step(page, over)) > 60, `${name}: it stands open`);
+  }
+  const page = await openedThought(t);
+  assert.equal(workOf(await step(page, answered)), 0, 'it folds as the text begins');
+  assert.equal(workOf(await step(page, WRITING)), 0);
+});
+
+test('an opened thought whose group gets a card or a call that stands open folds as the text begins', async (t) => {
+  const only = thought('r1', 'Reading the list');
+  const shell = (status) => ({ ...tool('c1', status), name: 'shell', args: { command: 'ls' } });
+  const browsed = { ...tool('b1'), name: 'browser', args: { action: 'navigate', url: 'https://mixdog.test/' } };
+  for (const [name, call, mode] of [
+    ['a card', browsed, 'collapsed'],
+    ['a call that stands open', shell('running'), 'commands'],
+  ]) {
+    const page = await openedThought(t);
+    await page.evaluate((what) => window.fixture.expansion(what), mode);
+    await page.evaluate((s) => window.fixture.step(s), longerThought(9));
+    assert.ok(workOf(await page.evaluate(() => window.fixture.sample())) > 60, `${name}: the thought stands open`);
+    const gained = await step(page, running([only, call]));
+    assert.equal(groupOf(gained).line, false, `${name}: the line stands under the group`);
+    assert.ok(workOf(gained) > 60, `${name}: the thought still stands open`);
+    const next = await step(
+      page,
+      running([only, { ...call, status: 'done' }], { liveThought: liveThought('r2', 'Next', 9) })
+    );
+    assert.ok(workOf(next) > 60, `${name}: and so does the next`);
+    const text = await step(
+      page,
+      running([only, { ...call, status: 'done' }, thought('r2', 'Next')], { liveItem: streaming(12) })
+    );
+    assert.equal(workOf(text), 0, `${name}: it folds as the text begins`);
+    const open = () => page.evaluate(() => document.querySelector('.tool-activity').dataset.open);
+    assert.equal(await open(), String(mode === 'commands'), `${name}: what the setting opens stands as it always does`);
+  }
+
+  const page = await openedThought(t);
+  await page.evaluate((what) => window.fixture.expansion(what), 'commands');
+  assert.ok(workOf(await step(page, running([only, shell('running')]))) > 60);
+  await page.evaluate(() => window.fixture.press('.tool-activity-header'));
+  assert.deepEqual(
+    await page.evaluate(() => [
+      document.querySelector('.tool-activity').dataset.open,
+      window.fixture.sample().rows.at(-1).work,
+    ]),
+    ['false', 0],
+    'one press folds a group its setting opens too'
+  );
+});
+
+test('the words of a thought past its eight lines are a scroll away while it streams, and their end is kept only for who stands at it', async (t) => {
+  const page = await openedThought(t);
+  const came = await wordsOf(page);
+  assert.ok(came.end > 40, `more words than the lines hold: ${came.end}px`);
+  assert.ok(came.end - came.top <= 2 && came.cut === 'start', 'their end is in view');
+  await page.mouse.move(...(await middleOf(page, '.tool-activity-work .thought-words')));
+  await wheelUnderVirtualClock(page, -60);
+  const back = await wordsOf(page);
+  assert.equal(back.cut, 'both');
+  assert.ok(Math.abs(came.top - 60 - back.top) <= 1, `scrolled back: ${came.top} to ${back.top}`);
+  const still = await step(page, longerThought(12));
+  assert.ok(Math.abs(still.gap) <= 1, 'the conversation keeps its own end');
+  assert.equal((await wordsOf(page)).top, back.top, 'more words leave the reader where they read');
+  await wheelUnderVirtualClock(page, -2_000);
+  assert.deepEqual([(await wordsOf(page)).top, (await wordsOf(page)).cut], [0, 'end'], 'the first words are in reach');
+  await wheelUnderVirtualClock(page, 2_000);
+  await step(page, longerThought(14));
+  const followed = await wordsOf(page);
+  assert.ok(followed.end - followed.top <= 2, 'back at the end, it is followed again');
+});
+
+test('the find takes an opened thought to the match in its lines, and says where one is folded', async (t) => {
+  const page = await openedThought(t);
+  const find = (query) => page.evaluate((what) => window.fixture.find(what), query);
+  const marks = () => page.evaluate(() => window.fixture.marks());
+  const at = (query) => ({ marked: [query], shown: [query], hints: 0 });
+  assert.deepEqual(await find('list 8:'), at('list 8:'), 'in the lines shown');
+  assert.deepEqual(await find('list 0:'), at('list 0:'), 'before them');
+  await step(page, longerThought(12));
+  assert.deepEqual(await marks(), at('list 0:'), 'more words leave it there');
+  await page.mouse.move(...(await middleOf(page, '.tool-activity-work .thought-words')));
+  await wheelUnderVirtualClock(page, 2_000);
+  await step(page, longerThought(14));
+  const read = await wordsOf(page);
+  assert.ok(read.end - read.top <= 2, 'the reader leaves the match for the end, and that is followed again');
+  assert.deepEqual(await find('list 13:'), at('list 13:'), 'at the end of the words');
+  await step(page, longerThought(18));
+  assert.deepEqual(await marks(), at('list 13:'), 'more words leave a match at the end in view');
+  await page.mouse.click(...(await middleOf(page, '.tool-activity-header')));
+  await step(page, longerThought(9));
+  assert.deepEqual(await find('list 0:'), { marked: [], shown: [], hints: 1 });
+  assert.deepEqual(await find('list 12:'), { marked: [], shown: [], hints: 0 });
+  // The rows hold the thought from its first words; the rest is the lane's.
+  await page.evaluate((s) => window.fixture.think(s), liveThought('r1', 'Reading the list', 14));
+  assert.deepEqual(await find('list 12:'), { marked: [], shown: [], hints: 1 }, 'in words that came since');
+
+  await page.evaluate((s) => window.fixture.mount(s), THINKING_TURN.at(-1));
+  await page.evaluate(() => window.fixture.press('.tool-activity-header'));
+  assert.deepEqual(await find('list 8:'), at('list 8:'), 'in a thought of a turn that is over');
+});
+
+test('phone: a thought shows six lines at most wherever it stands open: in a card of its own, by the setting, as it comes', async (t) => {
+  const { page, errors } = await openPage(t, { phone: true });
+  const longest = async (label) => {
+    const lines = await page.evaluate(() =>
+      [...document.querySelectorAll('.thought-words[data-short]')].map(
+        (words) => words.clientHeight / Number.parseFloat(getComputedStyle(words).lineHeight)
+      )
+    );
+    assert.ok(lines.length > 0, `${label}: a thought stands open`);
+    assert.ok(Math.max(...lines) > 5 && Math.max(...lines) <= 6, `${label}: ${lines.join(', ')} lines`);
+  };
+  await page.evaluate((s) => window.fixture.mount(s), THINKING_TURN.at(-1));
+  await page.evaluate(() => window.fixture.press('.tool-activity-header'));
+  await longest('a card the reader opened');
+  await page.evaluate(() => window.fixture.expandAll());
+  await longest('the setting');
+  await page.evaluate((s) => window.fixture.mount(s), running([]));
+  await page.evaluate((s) => window.fixture.step(s), THINKING_TURN[2]);
+  await longest('a thought under way, by the setting');
+  assert.deepEqual(errors, []);
+});
+
+test('a message sent during a thought, a tool or a text, and two in a row: nothing above it moves back', async (t) => {
+  const first = queued('q1', 'Also the docs');
+  const second = queued('q2', 'And the tests');
+  const offsets = new Set();
+  await playCase(
+    t,
+    running([]),
+    [
+      running([], { liveThought: liveThought('r1', 'Reading the list', 2) }),
+      running([], { liveThought: liveThought('r1', 'Reading the list', 4), steerItems: [first] }),
+      running([one, tool('t1', 'running')], { steerItems: [first] }),
+      running([one, tool('t1'), steered('q1', 'Also the docs')], {
+        liveThought: liveThought('r2', 'Checking the order', 2),
+      }),
+      running([one, tool('t1'), steered('q1', 'Also the docs'), two, tool('t2', 'running')], {
+        steerItems: [second],
+      }),
+      running([one, tool('t1'), steered('q1', 'Also the docs'), two, tool('t2'), steered('q2', 'And the tests')], {
+        liveThought: liveThought('r3', 'Closing', 2),
+      }),
+      running(
+        [one, tool('t1'), steered('q1', 'Also the docs'), two, tool('t2'), steered('q2', 'And the tests'), three],
+        {
+          liveItem: streaming(40),
+        }
+      ),
+      idle([
+        one,
+        tool('t1'),
+        steered('q1', 'Also the docs'),
+        two,
+        tool('t2'),
+        steered('q2', 'And the tests'),
+        three,
+        settledReply(40),
+        end({ finalAssistantId: 'a1' }),
+      ]),
+    ],
+    { frames: oneRow(offsets) }
+  );
 });

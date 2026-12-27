@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { build } from './test-support/cached-build.mjs';
+import { build, noLazyChunks } from './test-support/cached-build.mjs';
 import puppeteer from 'puppeteer-core';
 import { launchPuppeteerBrowser } from '../../../../src/runtime/shared/browser-launch.mjs';
 import { appStyles } from './test-support/app-styles.mjs';
@@ -9,15 +9,6 @@ import { appStyles } from './test-support/app-styles.mjs';
 // The provider sign-in popup in real renderer CSS, real components, headless
 // Chrome: over the Settings › Providers cards only its own content shows, from
 // an account row's Reconnect and from a card's add-account control alike.
-
-const noLazyChunks = {
-  name: 'no-lazy-chunks',
-  setup(builder) {
-    builder.onResolve({ filter: /.*/ }, (args) =>
-      args.kind === 'dynamic-import' ? { path: args.path, external: true } : null
-    );
-  },
-};
 
 const HARNESS = `
   import "./process-shim";
@@ -87,7 +78,7 @@ async function openPage(t) {
  *  the card, and the card's own plate must be opaque. */
 const probePopup = (page) =>
   page.evaluate(() => {
-    const card = document.querySelector('.settings-oauth-dialog');
+    const card = document.querySelector('.mx-dialog-card');
     const box = card.getBoundingClientRect();
     const strays = [];
     for (let x = 0.05; x < 1; x += 0.1) {
@@ -101,7 +92,7 @@ const probePopup = (page) =>
     return {
       strays,
       plate: getComputedStyle(card).backgroundColor,
-      scrimOver: scrim?.classList.contains('settings-oauth-layer') ?? false,
+      scrimOver: scrim?.classList.contains('mx-dialog-layer') ?? false,
     };
   });
 
@@ -119,7 +110,7 @@ test('the provider sign-in popup shows only its own content over the provider ca
   ];
   for (const [name, selector] of openers) {
     await page.$eval(selector, (button) => button.click());
-    await page.waitForSelector('.settings-oauth-dialog');
+    await page.waitForSelector('.mx-dialog-card');
     for (const theme of ['basic', 'light']) {
       await page.evaluate((theme) => {
         document.documentElement.dataset.mixdogTheme = theme;
@@ -129,7 +120,7 @@ test('the provider sign-in popup shows only its own content over the provider ca
       assert.equal(alpha(plate), 1, `${name} (${theme}): the popup's plate is opaque (${plate})`);
       assert.ok(scrimOver, `${name} (${theme}): the scrim covers the settings around the popup`);
     }
-    await page.$eval('.settings-oauth-dialog > footer button', (button) => button.click());
-    await page.waitForFunction(() => !document.querySelector('.settings-oauth-dialog'));
+    await page.$eval('.mx-dialog-card > footer button', (button) => button.click());
+    await page.waitForFunction(() => !document.querySelector('.mx-dialog-card'));
   }
 });

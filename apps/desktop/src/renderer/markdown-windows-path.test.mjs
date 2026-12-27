@@ -2,14 +2,15 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import React, { act } from 'react';
 
-import { cpuMsOf } from './test-support/cpu-time.mjs';
+import { cpuMsEach } from './test-support/cpu-time.mjs';
 import { installTestDom } from './test-support/test-dom.mjs';
 import { assertKept, heldLiveDocument, shownOf, viewOf } from './test-support/live-markdown-reveal.mjs';
 import { applyStreamFade, StreamFadeTimeline } from './markdown-stream-fade';
 import { loadMarkdownMathSupport, parseMarkdownToHast } from './markdown-ast';
-import { linkedLocalPaths } from './markdown-plugins';
+import { linkedLocalPaths, localPathMentionHref } from './markdown-plugins';
 import { maskWindowsPaths, windowsPathEnd } from './markdown-windows-path';
 import { preloadSyncMarkdownParser, SYNC_MARKDOWN_PARSE_BUDGET_MS } from './markdown-worker-client';
+import { setLinkOpenPlace } from './link-open-place-preference';
 import MarkdownBody from './MarkdownBody';
 import { MarkdownOpenFileContext } from './MarkdownLink';
 import { healStreamingMarkdownTail } from './streaming-markdown';
@@ -200,6 +201,7 @@ for (const [surface, relay] of [
   test(`${surface}: a path in a reply is a link that opens that file`, async (t) => {
     await preloadSyncMarkdownParser();
     const { dom, root } = installTestDom(t, { rootId: 'root' });
+    setLinkOpenPlace('inside');
     const asked = [];
     const opened = [];
     if (relay) dom.window.mixdogRemoteServer = relay;
@@ -314,6 +316,7 @@ for (const [surface, relay] of [
     await preloadSyncMarkdownParser();
     const { dom, root } = installTestDom(t, { rootId: 'root' });
     if (relay) dom.window.mixdogRemoteServer = relay;
+    setLinkOpenPlace('inside');
     const { api, calls } = recordingApi();
     dom.window.mixdogDesktop = api;
     const opened = [];
@@ -413,6 +416,12 @@ test('a link or image to a path keeps the text after it at every step of its str
   }
 });
 
+test('a Hangul document is named as a file alone, and in a folder with spaces in its name', () => {
+  assert.equal(localPathMentionHref('보고서.hwp'), './보고서.hwp');
+  assert.equal(localPathMentionHref('form.hwpx'), './form.hwpx');
+  assert.equal(localPathMentionHref('docs/신청서 최종.hwpx'), 'docs/신청서 최종.hwpx');
+});
+
 test('a share path links the span it links in backticks, or none of it', () => {
   for (const path of [
     raw`\\srv\share\John Doe\a.pdf`,
@@ -464,25 +473,22 @@ test('long lines read in time that grows with their length', async () => {
   };
   // Micromark's merging of text around escapes and GFM's e-mail search are quadratic here without a path too.
   const slowInTheParser = new Set(['open TeX', 'open TeX, no path', 'escapes', 'underscores']);
-  const time = (run, text) => {
-    let best = Number.POSITIVE_INFINITY;
-    for (let round = 0; round < 3; round += 1) {
-      const from = performance.now();
-      run(text);
-      best = Math.min(best, performance.now() - from);
-    }
-    return best;
+  const elapsed = (run, text) => {
+    const from = performance.now();
+    run(text);
+    return performance.now() - from;
   };
   for (const [kind, line] of Object.entries(lines)) {
     for (const [name, run] of Object.entries(work)) {
       if (name === 'parse' && slowInTheParser.has(kind)) continue;
       const texts = [line(25_000), line(200_000)];
-      time(run, texts[0]);
-      let [short, long] = texts.map((text) => time(run, text));
+      elapsed(run, texts[0]);
+      let short = Math.min(...[1, 2, 3].map(() => elapsed(run, texts[0])));
+      let long = elapsed(run, texts[1]);
       // Eight times the text: about 8 times the work when linear, 64 when each step reads the line again.
       const linear = () => long < Math.max(short, 0.5) * 24;
       // A busy machine stretches the long read's elapsed time: the CPU time decides then.
-      if (!linear()) [short, long] = [await cpuMsOf(() => run(texts[0])), await cpuMsOf(() => run(texts[1]))];
+      if (!linear()) [short, long] = await cpuMsEach(texts.map((text) => () => run(text)));
       assert.ok(linear(), `${name}, ${kind}: ${short} ms, then ${long} ms`);
     }
   }

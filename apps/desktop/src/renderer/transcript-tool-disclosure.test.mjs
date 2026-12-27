@@ -115,6 +115,36 @@ test('a call opened by hand eases its body open from nothing; closed, it eases s
   assert.equal(round.motion.queued(), 0);
 });
 
+for (const expansion of ['collapsed', 'all'])
+  test(`a group of redacted thoughts alone is its line, with no button and no arrow (${expansion})`, async (t) => {
+    const redacted = (id) => ({ kind: 'thought', id, text: '', redacted: true, startedAt: 5_000, at: 11_000 });
+    const line = (said) => React.createElement('span', { className: 'live-activity', ref: said }, 'Thinking');
+    const round = await mountRound(t, { expansion });
+    const holds = () => ({
+      text: round.document.querySelector('.tool-activity-header').textContent.trim(),
+      buttons: round.document.querySelectorAll('.tool-activity button, .tool-activity [aria-expanded]').length,
+      arrows: round.document.querySelectorAll('.tool-chevron').length,
+      open: round.document.querySelector('.tool-activity').dataset.open,
+      bodies: round.document.querySelectorAll('.tool-activity-reveal, .tool-activity-work').length,
+    });
+    const alone = { buttons: 0, arrows: 0, open: 'false', bodies: 0 };
+    await round.show([redacted('r1')], { line, running: true });
+    await round.click('.tool-activity-header');
+    assert.deepEqual(holds(), { text: 'Thinking', ...alone }, 'at work');
+    await round.show([redacted('r1'), redacted('r2')], { goesOn: true });
+    await round.click('.tool-activity-header');
+    assert.deepEqual(holds(), { text: 'Thought for 12s', ...alone });
+    await round.show([redacted('r1'), shellCall('c1')]);
+    const { buttons, arrows, open } = holds();
+    assert.ok(buttons > 0 && arrows > 0, 'a call among them can be opened');
+    assert.equal(open, String(expansion === 'all'));
+    assert.equal(
+      round.document.querySelectorAll('.thought-item').length,
+      0,
+      'the redacted thought is no row of its own'
+    );
+  });
+
 test('a call toggled again mid-motion turns back from the height it had reached', async (t) => {
   const round = await mountRound(t);
   await round.show([shellCall('c-rapid')]);
@@ -185,6 +215,91 @@ test('a running command’s one line growing until it wraps eases the call’s b
   assert.equal(body(), oneLine + LINE);
 });
 
+/** The one output of a session, which names no call. It is told with every state the calls are drawn from. */
+function runningOutput(round) {
+  let text = '';
+  const listeners = new Set();
+  const print = (next, meanwhile) =>
+    act(async () => {
+      text = next;
+      for (const listener of [...listeners]) listener();
+      await meanwhile?.();
+    });
+  const liveOutput = {
+    get: () => text,
+    subscribe(listener) {
+      listeners.add(listener);
+      return () => listeners.delete(listener);
+    },
+  };
+  const show = (...calls) => round.show(calls, { liveOutput });
+  return {
+    print,
+    show: (...calls) => print(text, () => show(...calls)),
+    printAs: (next, ...calls) => print(next, () => show(...calls)),
+  };
+}
+
+const runs = (id) => ({ id, kind: 'tool', name: 'shell', args: { command: `run ${id}` } });
+
+test('a command’s last output stays under it once the core lets it go, until its result, and is never another’s', async (t) => {
+  const round = await mountRound(t, { expansion: 'commands' });
+  const { print, show, printAs } = runningOutput(round);
+  /** What stands under each call as live output. */
+  const tails = () =>
+    [...round.document.querySelectorAll('.tool-activity-item')].map(
+      (call) => call.querySelector('[data-live-tail="true"]')?.textContent ?? ''
+    );
+  await show(runs('a'));
+  await print('of a\n');
+  await print('');
+  assert.deepEqual(tails(), ['of a'], 'kept');
+  await show(runs('a'), runs('b'));
+  assert.deepEqual(tails(), ['of a', ''], 'and not the next call’s');
+  await print('of b\n');
+  assert.deepEqual(tails(), ['of a', 'of b'], 'what is printed anew is');
+  await show(shellCall('a'), runs('b'));
+  assert.deepEqual(tails(), ['', 'of b'], 'the result takes its place');
+
+  await show(shellCall('a'), runs('b'), runs('c'));
+  await show(shellCall('a'), shellCall('b'), runs('c'));
+  assert.deepEqual(tails(), ['', '', ''], 'an output still told as its call ends does not pass on');
+  await print('');
+  await show(shellCall('a'), shellCall('b'), runs('c'), runs('d'));
+  await print('of c or d\n');
+  await print('');
+  assert.deepEqual(tails(), ['', '', '', 'of c or d']);
+  await show(shellCall('a'), shellCall('b'), shellCall('c'), runs('d'));
+  assert.deepEqual(tails(), ['', '', '', ''], 'the call that ended with it had printed it');
+  const done = ['a', 'b', 'c', 'd'].map((id) => shellCall(id));
+  await printAs('of e\n', ...done, runs('e'));
+  assert.equal(tails().at(-1), 'of e', 'a call that starts with its first output shows it');
+  await show(...done, runs('e'), runs('f'));
+  await printAs('last of f\n', ...done, runs('e'), shellCall('f'));
+  assert.deepEqual(tails().slice(-2), ['of e', ''], 'nor does the last output of a call that ends with it pass on');
+});
+
+test('a closed command’s output is not shown under the next one, and a command that ends with no result keeps none', async (t) => {
+  const round = await mountRound(t, { expansion: 'commands' });
+  const { print, show } = runningOutput(round);
+  const tail = () => round.document.querySelector('[data-live-tail="true"]')?.textContent;
+  await show(runs('a'));
+  await round.click('.tool-activity-item-toggle');
+  await round.run(MOTION_MS);
+  await print('of a\n');
+  await show(runs('a'), runs('b'));
+  await show(shellCall('a'), runs('b'));
+  assert.equal(tail(), undefined);
+  await print('of b\n');
+  await print('');
+  assert.equal(tail(), 'of b');
+  // The turn that ran it is over: its round hears no output.
+  await round.show([shellCall('a'), runs('b')]);
+  assert.equal(tail(), undefined);
+  await show(shellCall('a'), runs('b'));
+  assert.equal(tail(), undefined, 'nor does it come back');
+});
+
 test('the round’s call list eases open, and eases on as the round gains a call', async (t) => {
   const round = await mountRound(t);
   await round.show([shellCall('c-list-1')]);
@@ -236,7 +351,8 @@ test('ToolActivityItem keeps header flex children invariant and places FullToolO
   });
   window.matchMedia = () => ({ matches: true });
   window.mixdogDesktop = {
-    readTranscriptItem: async () => ({ id: 'call-item-1', result: 'full output' }),
+    // Unanswered: the idle prefetch reads the full output by itself, and the button goes once it has it.
+    readTranscriptItem: () => new Promise(() => {}),
   };
 
   const { ToolActivityGroup, resetToolDisclosureScope } = await import('./transcript-tool-ui.tsx');
@@ -289,6 +405,32 @@ test('ToolActivityItem keeps header flex children invariant and places FullToolO
   const fullButton = bodyInner.querySelector('button.tool-activity-preview-more');
   assert.ok(fullButton, 'FullToolOutputButton renders inside .tool-activity-item-body-inner');
   assert.equal(item.querySelector(':scope > button.tool-activity-preview-more'), null);
+});
+
+test('a thought cut short offers the rest only where the host can be asked for it', async (t) => {
+  const { root, document, window } = installTestDom(t, {
+    rootId: 'root',
+    expose: ['Node', 'Element', 'HTMLElement', 'MouseEvent', 'Event'],
+  });
+  window.matchMedia = () => ({ matches: true });
+  const { ToolActivityGroup, resetToolDisclosureScope } = await import('./transcript-tool-ui.tsx');
+  const thought = { id: 'r1', kind: 'thought', text: 'One more look', remoteOutputTruncated: 9_000 };
+  for (const [scope, host, offered] of [
+    ['test-thought-asked', { readTranscriptItem: () => new Promise(() => {}) }, 1],
+    ['test-thought-mute', {}, 0],
+  ]) {
+    window.mixdogDesktop = host;
+    t.after(() => resetToolDisclosureScope(scope));
+    const group = React.createElement(ToolActivityGroup, {
+      key: scope,
+      items: [thought],
+      disclosureScope: scope,
+    });
+    await act(async () => root.render(group));
+    await act(async () => document.querySelector('.tool-activity-header').click());
+    await act(async () => document.querySelector('.thought-more').click());
+    assert.equal(document.querySelectorAll('.thought-more').length, offered, scope);
+  }
 });
 
 test('ceilRowHeight rounds up to device-pixel boundaries', async (t) => {

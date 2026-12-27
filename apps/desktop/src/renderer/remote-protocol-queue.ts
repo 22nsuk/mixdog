@@ -38,8 +38,6 @@ const PARALLEL_READS = new Set([
   'gitBranches',
   'gitShow',
   'gitShowDiff',
-  // Agent visualize panel: the tab list (its panes ride PANE_READS).
-  'visualizeState',
   VISUALIZE_THUMBNAIL_CALL,
   // A phone's resume reads. As unknown-method barriers each one waited for
   // every in-flight read (a 3-6s usage sweep) and then ran one at a time,
@@ -48,6 +46,8 @@ const PARALLEL_READS = new Set([
   // Two round trips of plain reads: as an unknown-method barrier it held every call behind it for them.
   'getNotificationPreferences',
   'readActivityRailPins',
+  'readMarkdownDefaultView',
+  'readReplyStyle',
   'readHostDisplayPreferences',
   'getUpdaterState',
   'viewerDevice',
@@ -58,6 +58,12 @@ const PARALLEL_READS = new Set([
   // unknown-method barrier it waited for a 3.7s catalog read and held the
   // thirteen resume reads queued after it.
   'getQuotaAutoResume',
+  // `mutation: none` on the core.
+  'storage/getStorageSummary',
+  'storage/listStorageItems',
+  'storage/previewStorageClean',
+  // A log line: it must not hold the reads a start still has out.
+  'reportConnectionTimeline',
 ]);
 
 // The model catalog is 140 KB and takes seconds while a provider is slow or offline; in the general lane one boot-time load held 14 calls for 3.7s.
@@ -97,6 +103,9 @@ const TURN_CHANGES_CALL = 'invokeCapability:getTurnChanges';
 const TURN_CHANGES_PATCH_CALL = `${TURN_CHANGES_CALL}+patch`;
 const TURN_CHANGES_CONCURRENCY = 6;
 
+// The whole session's diff, read by the changes pane.
+const SESSION_REVIEW_CALL = 'invokeCapability:getSessionReviewDiff';
+
 // Whole-Project index walks, text greps and document page renders take seconds, occasionally minutes.
 const SLOW_READS = new Set([
   'searchWorkspaceText',
@@ -121,6 +130,7 @@ const SLOW_READS = new Set([
   // Keyed by capability at the dispatch site: a worktree diff read, and a
   // turn's recorded changes with their patch text (it can be large).
   'invokeCapability:getTurnReviewDiff',
+  SESSION_REVIEW_CALL,
   TURN_CHANGES_PATCH_CALL,
   // Review panel reads: each walks or diffs the worktree (a git process per
   // call, many per refresh), so a snapshot read must not wait behind them.
@@ -146,6 +156,11 @@ const PREVIEW_RANGE_CONCURRENCY = 4;
 // pane back. A file changed after a pane read it is announced as a new revision, which reads it again, so these and the pane's
 // ranges wait for no write.
 const PANE_READS: ReadonlySet<string> = new Set(['visualizePaneFile', 'visualizePaneAssets', 'visualizePaneInline']);
+// The panel's tab list, as free of the other calls as its panes: it waits only for the visualize commands asked before it, whose
+// result it shows.
+const TAB_LIST_CALL = 'visualizeState';
+const VISUALIZE_COMMAND_CALL = 'visualizeCommand';
+const TAB_LIST_CONCURRENCY = 2;
 // A project's page in the full-window viewer, in the panes' slots: nothing reads it again, so it waits for the writes before it.
 const PAGE_READS: ReadonlySet<string> = new Set(['previewProjectPage', 'previewProjectPageFiles']);
 // The panes of two split tabs.
@@ -154,9 +169,9 @@ const PANE_CONCURRENCY = 6;
 const PANE_PAGE_READS: ReadonlySet<string> = new Set(['visualizePanePages']);
 const PANE_PAGE_CONCURRENCY = 3;
 
-// A local file read whole for an attachment (remote-protocol-attachments.ts): its ranges wait for the same byte budget as
-// previews, so it holds no general slot and fences no preview range while it waits.
-const LOCAL_FILE_READS: ReadonlySet<string> = new Set(['readLocalFile']);
+// A local file read whole for an attachment, or a file of a schedule or webhook opened (remote-protocol-attachments.ts): its ranges
+// wait for the same byte budget as previews, so it holds no general slot and fences no preview range while it waits.
+const LOCAL_FILE_READS: ReadonlySet<string> = new Set(['readLocalFile', 'readStoredFile']);
 const LOCAL_FILE_CONCURRENCY = 2;
 
 // A file read whole into the editor, a conversation's pictures and the icons of its sites: seconds on a slow link, in slots of
@@ -174,12 +189,14 @@ const CONVERSATION_CALLS: ReadonlySet<string> = new Set([
   'markSessionRead',
 ]);
 
-// An answer a running turn waits for: it names the request it answers, so its order among other calls says nothing, and a message
-// still uploading its pictures must not hold it.
+// An answer a running turn or command waits for: it names the request it answers, so its order among other calls says nothing, and
+// a message still uploading its pictures must not hold it.
 const TURN_ANSWERS: ReadonlySet<string> = new Set([
   'resolveToolApprovalForSession',
   'answerApprovalNotification',
   'provideSecretInput',
+  'answerShellPrompt',
+  'actOnShellPrompt',
 ]);
 
 // A picked picture's original on its way to the PC (composer-attachments.ts `stageOriginalImage`): megabytes that change nothing
@@ -196,6 +213,51 @@ const DOWNLOAD_STEPS: ReadonlySet<string> = new Set([
 ]);
 const BESIDE_CONCURRENCY = 4;
 
+// The remote browser's live view and input: they change nothing another call reads, and on a slow link each is a round trip, so nothing
+// waits for them and they wait for no other call.
+// The subscription, whose lease lapses 4 s after its last renewal: its calls wait only for each other.
+const VIEW_STREAM_CALL = 'browserRemoteStream';
+// A signal of the view's connection, one at a time, behind the stream calls asked before it: the PC refuses one whose stream it does not know.
+const VIEW_SIGNAL_CALL = 'browserRemoteWebrtcSignal';
+// Input and what else the pane tells the page, tabs included: one page's controls leave in the order they were asked. With an order
+// beside it (`runQueued`) one makes room for the next as it leaves; without one it does once it is answered.
+const VIEW_CONTROL_CALL = 'browserRemoteControl';
+const VIEW_ORDERED_CONTROL_CALL = `${VIEW_CONTROL_CALL}+ordered`;
+// A frame was painted: one way, and nothing's order depends on it.
+const VIEW_ACK_CALL = 'browserRemoteStreamAck';
+// What else the browser panel asks. Its reads run side by side; a tab or page it changes keeps its place among them.
+const BROWSER_PANEL_READS: ReadonlySet<string> = new Set([
+  'browserRemoteTabs',
+  'browserRemoteScreenDisplays',
+  'browserHistorySearch',
+  'browserCredentialSuggestions',
+  'browserProfileImportSources',
+]);
+const BROWSER_PANEL_CALLS: ReadonlySet<string> = new Set([
+  ...BROWSER_PANEL_READS,
+  'browserRemoteTabOpen',
+  'browserRemoteTabClose',
+  'browserReleasePage',
+]);
+// Behind the stream calls asked before them: a renewal that arrives after its page was released would open the page again.
+const PAGE_RELEASES: ReadonlySet<string> = new Set(['browserRemoteTabClose', 'browserReleasePage']);
+// It fills in the tab shown, so it keeps its place among the controls.
+const CREDENTIAL_FILL_CALL = 'browserCredentialFill';
+/** Changes that hold a lane of the browser panel no longer than their caller waits (the router's deadline): one the PC never answers
+ *  would hold every later one. One still waiting then never leaves. */
+const BROWSER_CHANGES: ReadonlySet<string> = new Set([
+  VIEW_STREAM_CALL,
+  VIEW_SIGNAL_CALL,
+  VIEW_CONTROL_CALL,
+  VIEW_ORDERED_CONTROL_CALL,
+  CREDENTIAL_FILL_CALL,
+  ...PAGE_RELEASES,
+  'browserRemoteTabOpen',
+]);
+export const endsWithItsCaller = (method: string): boolean => BROWSER_CHANGES.has(method);
+// Runs until the import has ended; its progress is pushed.
+const BROWSER_IMPORT_CALL = 'browserProfileImportStart';
+
 // A transcription runs for seconds.
 const VOICE_CALLS: ReadonlySet<string> = new Set([
   'invokeCapability:transcribeAudio',
@@ -209,6 +271,9 @@ const SIDE_QUESTION_CALLS: ReadonlySet<string> = new Set(['invokeCapability:askS
 // Its cancel stays an ordinary general-lane call; queued under this key it
 // also withdraws that session's side questions still waiting for a slot.
 const SIDE_QUESTION_CANCEL_CALL = 'invokeCapability:cancelSide';
+
+// An open context dialog's `whenCounted` read, answered once the core has counted: beside every other call, as nothing waits for it.
+const CONTEXT_COUNTED_CALL = 'invokeCapability:contextStatus+counted';
 
 /** The session a /btw call belongs to, and how a queued side question that a
  *  cancel or a newer side question of that session superseded before it
@@ -306,11 +371,18 @@ export function createRemoteCallQueue(
   const paneReads = createCallLane(PANE_CONCURRENCY);
   const panePages = createCallLane(PANE_PAGE_CONCURRENCY);
   const panel = createCallLane(1);
+  const tabLists = createCallLane(TAB_LIST_CONCURRENCY);
   const localFiles = createCallLane(LOCAL_FILE_CONCURRENCY);
   const fileReads = createCallLane(FILE_READ_CONCURRENCY);
   const turnAnswers = createCallLane(BESIDE_CONCURRENCY);
   const uploads = createCallLane(BESIDE_CONCURRENCY);
   const downloadSteps = createCallLane(BESIDE_CONCURRENCY);
+  const counted = createCallLane(BESIDE_CONCURRENCY);
+  const viewStreams = createCallLane(1);
+  const viewSignals = createCallLane(1);
+  const viewControls = createCallLane(1, true);
+  const browserPanel = createCallLane(BESIDE_CONCURRENCY);
+  const browserImports = createCallLane(1);
   const lanes = [
     general,
     slow,
@@ -326,18 +398,31 @@ export function createRemoteCallQueue(
     paneReads,
     panePages,
     panel,
+    tabLists,
     localFiles,
     fileReads,
     turnAnswers,
     uploads,
     downloadSteps,
+    counted,
+    viewStreams,
+    viewSignals,
+    viewControls,
+    browserPanel,
+    browserImports,
   ];
   // key -> supersede hooks of the calls under that key not yet started: a
   // session's side questions, or one search scope's queries.
   const waitingSide = new Map<string, Set<() => void>>();
   const waitingSearch = new Map<string, Set<() => void>>();
+  // Settles once every visualize command asked so far has ended, whichever lane it runs in.
+  let tabCommands: Promise<void> = Promise.resolve();
+  const tabCommand = (running: Promise<void>): Promise<void> => {
+    tabCommands = Promise.allSettled([tabCommands, running]).then(() => undefined);
+    return running;
+  };
   return {
-    /** `signal`: a read whose caller stopped waiting leaves its lane at once: never run if it still waits, its slot freed if it
+    /** `signal`: a read, or a change of the browser panel, whose caller stopped waiting leaves its lane at once: never run if it still waits, its slot freed if it
      *  runs (a request already sent cannot be taken back; its answer is dropped). */
     run(
       method: string,
@@ -347,7 +432,53 @@ export function createRemoteCallQueue(
     ): Promise<void> {
       if (TERMINAL_METHODS.has(method)) return terminal.run(method, task);
       if (TURN_ANSWERS.has(method)) return turnAnswers.run(method, task);
-      if (method === VISUALIZE_PANEL_CALL) return panel.run(method, task);
+      if (method === VIEW_STREAM_CALL) return viewStreams.run(method, task, signal);
+      if (method === VIEW_CONTROL_CALL || method === CREDENTIAL_FILL_CALL)
+        return viewControls.run(method, task, signal);
+      if (method === VIEW_ORDERED_CONTROL_CALL)
+        return viewControls.run(
+          method,
+          async () => {
+            void task();
+          },
+          signal
+        );
+      if (method === VIEW_SIGNAL_CALL) {
+        const streams = viewStreams.writesSettled();
+        return viewSignals.run(
+          method,
+          async () => {
+            await streams;
+            await task();
+          },
+          signal
+        );
+      }
+      if (PAGE_RELEASES.has(method)) {
+        const streams = viewStreams.writesSettled();
+        return browserPanel.run(
+          method,
+          async () => {
+            await streams;
+            await task();
+          },
+          signal
+        );
+      }
+      if (BROWSER_PANEL_CALLS.has(method)) return browserPanel.run(method, task, signal);
+      if (method === BROWSER_IMPORT_CALL) return browserImports.run(method, task);
+      if (method === VISUALIZE_PANEL_CALL) return tabCommand(panel.run(method, task));
+      if (method === TAB_LIST_CALL) {
+        const commands = tabCommands;
+        return tabLists.run(
+          method,
+          async () => {
+            await commands;
+            await task();
+          },
+          signal
+        );
+      }
       if (PANE_READS.has(method)) return paneReads.run(method, task, signal);
       if (PANE_PAGE_READS.has(method)) return panePages.run(method, task, signal);
       if (method === 'visualizePaneRange') return previewRanges.run(method, task, signal);
@@ -374,14 +505,17 @@ export function createRemoteCallQueue(
       else if (FILE_READS.has(method)) lane = fileReads;
       else if (UPLOADS.has(method)) lane = uploads;
       else if (DOWNLOAD_STEPS.has(method)) lane = downloadSteps;
+      else if (method === CONTEXT_COUNTED_CALL) lane = counted;
       if (!lane) {
         if (isRead(method) || CONVERSATION_CALLS.has(method)) return general.run(method, task, signal);
         const reads = fileReads.pending();
-        if (!reads) return general.run(method, task, signal);
-        return general.run(method, async () => {
-          await reads;
-          await task();
-        });
+        const running = reads
+          ? general.run(method, async () => {
+              await reads;
+              await task();
+            })
+          : general.run(method, task, signal);
+        return method === VISUALIZE_COMMAND_CALL ? tabCommand(running) : running;
       }
       const writes = general.writesSettled();
       return lane.run(
@@ -424,15 +558,20 @@ const isRead = (method: string): boolean =>
   DOWNLOAD_READS.has(method) ||
   PREVIEW_RANGE_READS.has(method) ||
   PANE_READS.has(method) ||
+  method === TAB_LIST_CALL ||
   PAGE_READS.has(method) ||
   PANE_PAGE_READS.has(method) ||
   LOCAL_FILE_READS.has(method) ||
   FILE_READS.has(method) ||
   TURN_ANSWERS.has(method) ||
   UPLOADS.has(method) ||
-  DOWNLOAD_STEPS.has(method);
+  DOWNLOAD_STEPS.has(method) ||
+  method === CONTEXT_COUNTED_CALL ||
+  BROWSER_PANEL_READS.has(method);
 
-function createCallLane(concurrency: number) {
+/** `chained`: each call acts on what the one before it left (a page control on the tab chosen before it), so a call that ran out of time ends those
+ *  waiting behind it with its own error. */
+function createCallLane(concurrency: number, chained = false) {
   type Entry = {
     read: boolean;
     run: () => Promise<void>;
@@ -469,6 +608,7 @@ function createCallLane(concurrency: number) {
       };
       const stop = (): void => {
         next.reject(abortError());
+        endBehind(next, 0);
         end();
       };
       next.signal?.addEventListener('abort', stop, { once: true });
@@ -476,12 +616,21 @@ function createCallLane(concurrency: number) {
       if (writing) return;
     }
   };
+  /** An overdue call of a chained lane takes the calls waiting from `at` on with it; one its own caller stopped takes none. */
+  const endBehind = ({ signal }: Entry, at: number): void => {
+    const reason: unknown = signal?.reason;
+    if (!chained || (reason as Error | undefined)?.name === 'AbortError') return;
+    for (const entry of queued.splice(at)) {
+      entry.signal?.removeEventListener('abort', entry.withdraw);
+      entry.reject(reason);
+    }
+  };
   return {
     run(method: string, task: () => Promise<void>, signal?: AbortSignal): Promise<void> {
       if (closed) return Promise.reject(new Error('Remote client disconnected.'));
       const read = isRead(method);
-      // A mutation holds its place to the end: what is queued after it relies on its order.
-      const stops = read ? signal : undefined;
+      // Any other mutation holds its place to the end: what is queued after it relies on its order.
+      const stops = read || BROWSER_CHANGES.has(method) ? signal : undefined;
       if (stops?.aborted) return Promise.reject(abortError());
       const result = new Promise<void>((resolve, reject) => {
         const entry: Entry = {
@@ -492,8 +641,10 @@ function createCallLane(concurrency: number) {
           signal: stops,
           withdraw: () => {
             const at = queued.indexOf(entry);
-            if (at >= 0) queued.splice(at, 1);
             reject(abortError());
+            if (at < 0) return;
+            queued.splice(at, 1);
+            endBehind(entry, at);
           },
         };
         queued.push(entry);
@@ -503,7 +654,8 @@ function createCallLane(concurrency: number) {
         () => undefined,
         () => undefined
       );
-      if (!read) lastWrite = ended;
+      // One withdrawn ends before those queued ahead of it.
+      if (!read) lastWrite = Promise.all([lastWrite, ended]).then(() => undefined);
       lastCall = Promise.all([lastCall, ended]).then(() => undefined);
       pump();
       return result;
@@ -567,9 +719,12 @@ function remoteCallStatName(method: string, params: unknown): string {
   const capabilities = callCapabilities(method, params);
   if (!capabilities.length) return method;
   const name = `${method}:${capabilities.join('+')}`;
-  if (name !== 'invokeCapability:getTurnReviewDiff' && name !== TURN_CHANGES_CALL) return name;
   const args = (Array.isArray(params) ? (params[0] as { args?: unknown } | null)?.args : null) as unknown;
-  const options = Array.isArray(args) ? (args[0] as { known?: unknown; patch?: unknown } | null) : null;
+  const options = Array.isArray(args)
+    ? (args[0] as { known?: unknown; patch?: unknown; whenCounted?: unknown } | null)
+    : null;
+  if (name === 'invokeCapability:contextStatus') return options?.whenCounted === true ? CONTEXT_COUNTED_CALL : name;
+  if (name !== 'invokeCapability:getTurnReviewDiff' && name !== TURN_CHANGES_CALL) return name;
   if (name === TURN_CHANGES_CALL) return options?.patch === true ? TURN_CHANGES_PATCH_CALL : name;
   return typeof options?.known === 'string' ? `${name}+tagged` : name;
 }
@@ -579,6 +734,7 @@ function remoteCallStatName(method: string, params: unknown): string {
 function remoteCallQueueKey(method: string, statName: string): string {
   if (statName.startsWith('invokeCapability:getTurnReviewDiff')) return 'invokeCapability:getTurnReviewDiff';
   if (
+    statName === SESSION_REVIEW_CALL ||
     statName === TURN_CHANGES_CALL ||
     statName === TURN_CHANGES_PATCH_CALL ||
     statName === VISUALIZE_THUMBNAIL_CALL ||
@@ -587,7 +743,8 @@ function remoteCallQueueKey(method: string, statName: string): string {
     VOICE_CALLS.has(statName) ||
     UPLOADS.has(statName) ||
     SIDE_QUESTION_CALLS.has(statName) ||
-    statName === SIDE_QUESTION_CANCEL_CALL
+    statName === SIDE_QUESTION_CANCEL_CALL ||
+    statName === CONTEXT_COUNTED_CALL
   ) {
     return statName;
   }
@@ -626,9 +783,10 @@ const SHOWN_STATE_CALL = 'refreshSessionState';
  * unfinished file mutation. The call's lane, its newest-wins search scope and its side-question session are read off the call itself,
  * as Node read them; `task` is the whole handler, its argument checks included, which run in the call's slot as Node's did.
  * A search or side question a newer one replaced before it started rejects with Node's text.
- * Two calls run beside the queue. The Retry of a transcript (`replacesAttach`): any call ahead of it, a read or a mutation, may hold
- * its slot until the attach the Retry replaces is answered. It changes nothing on the core but the thread's subscription. And
- * `SHOWN_STATE_CALL`: behind the reads of a launch, a conversation already here stayed blank for as long.
+ * Three calls run beside the queue. The Retry of a transcript (`replacesAttach`): any call ahead of it, a read or a mutation, may hold
+ * its slot until the attach the Retry replaces is answered. It changes nothing on the core but the thread's subscription.
+ * `SHOWN_STATE_CALL`: behind the reads of a launch, a conversation already here stayed blank for as long. The browser view's painted
+ * frames.
  */
 export function runQueued<T>(
   connection: object,
@@ -637,7 +795,8 @@ export function runQueued<T>(
   task: () => T | Promise<T>,
   signal?: AbortSignal
 ): Promise<T> {
-  if (method === SHOWN_STATE_CALL || replacesAttach(method, params)) return Promise.resolve().then(task);
+  if (method === SHOWN_STATE_CALL || method === VIEW_ACK_CALL || replacesAttach(method, params))
+    return Promise.resolve().then(task);
   return new Promise<T>((resolve, reject) => {
     const run = async (): Promise<void> => {
       try {
@@ -652,8 +811,10 @@ export function runQueued<T>(
     if (typeof sideSessionId === 'string' && sideSessionId)
       call = { sessionId: sideSessionId, superseded: async () => reject(new Error(SIDE_QUESTION_CANCELED)) };
     else if (latest !== undefined) call = { latest, superseded: async () => reject(new Error(SEARCH_SUPERSEDED)) };
-    callQueueFor(connection)
-      .run(remoteCallQueueKey(method, remoteCallStatName(method, params)), run, call, signal)
-      .catch(reject);
+    const key =
+      method === VIEW_CONTROL_CALL && params[2] != null
+        ? VIEW_ORDERED_CONTROL_CALL
+        : remoteCallQueueKey(method, remoteCallStatName(method, params));
+    callQueueFor(connection).run(key, run, call, signal).catch(reject);
   });
 }

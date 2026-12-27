@@ -55,7 +55,7 @@ change timing, or diagnosing MCP, plugin, or built-in failures.
 - `set_heartbeat_interval` — How often the heartbeat checks: `minutes` 30, 60 (default), 120 or 240; applies from the next tick, counted from the last check
 - `set_reactions_enabled` — Bots' emoji reactions on the user's messages (on by default; `status features` reports `reactions.enabled`)
 - `set_worktree_settings` — Worktree defaults: new tasks on the current branch or a new worktree, branch prefix, large-repository warning size, automatic cleanup
-- `set_network_proxy` — Network proxy for AI services: follow the system / proxy variables, a manual proxy address with exceptions, or always direct (`status network-proxy` reports the mode and the route in effect)
+- `set_network_proxy` — AI proxy (system, manual or direct). `status network-proxy` shows the mode and effective route.
 - `forget_provider_auth` — Remove stored provider authentication (one OAuth account at a time, or an API-key provider's key)
 - `set_provider_account` — Select, rename, or reorder OAuth accounts, set automatic switching or the switching policy, allow paid credits, or cap one account's usage (`usageCap: {id, percent}`, both required: `percent` 10–90 in steps of 10; `100` or `null` removes the cap)
 - `set_developer_option` — Developer options (approvals, risk-gated providers); `allowAllActions` can only be turned off
@@ -72,7 +72,7 @@ change timing, or diagnosing MCP, plugin, or built-in failures.
 - `set_plugin_enabled` — Enable or disable a plugin
 - `remove_plugin` — Remove a plugin
 - `enable_plugin_mcp` — Turn back on and reconnect every MCP server a plugin declares
-- `list_models` — Hosted model catalog: provider index, one provider's paged model rows, or one model's full options
+- `list_models` — Hosted model catalog (see Read and navigate)
 - `set_orchestration_mode` — Default delegation/orchestration mode (`none`/Solo, `focused`, `balanced`, `swarm`), independent of workflow instructions (Harness configuration → Delegation mode; mode texts are saved with `save_harness_text`)
 - `get_mcp_server` — Safe MCP edit metadata, excluding raw connection/credential values
 - `read_definition` — Read a workflow, agent, or skill definition (workflows/agents also under Harness configuration → Project workflow / Agent roles); agent `lead` is Mixy's instructions and persona with their revisions
@@ -85,8 +85,8 @@ change timing, or diagnosing MCP, plugin, or built-in failures.
 - `set_automation_enabled` — Enable/disable (pause/resume) a schedule/webhook
 - `run_automation` — Run a schedule once now, or re-run a webhook on its latest received payload; the result posts into the owning agent's thread
 - `set_webhook_config` — Webhook listener enabled state, port, or domain
-- `set_desktop_settings` — Desktop keep-awake, run in background after window close, notification volume (Windows), usage pin, usage rail short + long bars, usage rail percentage (`usageRailPercent`), expanded usage accounts, usage rail slots (three / all), Computer observe-only, Browser auto sign-in, saving logins entered in chat, browser HID device connections, session auto-archive / auto-delete days and checkpoint cleanup, status bar Auto cleanup (`autoCleanupFinished`), or the representative bot overlay (`desktop.botOverlay`)
-- `set_appearance` — Desktop theme, imported color theme, UI/code font, UI scale, code size and ligatures, chat text size, skin transparency (outer or main panels), display language, time format, side panels and their position, markdown default view, link previews, tool activity expansion (`toolActivityExpansion`, Settings → Display), next message suggestion, start screen, session tabs, or terminal scrollback
+- `set_desktop_settings` — Keep awake, run in background after window close, Windows notification volume, usage pin and rail (short/long bars, percent, expanded accounts, three/all slots), Computer observe-only, Browser auto sign-in, saving chat logins and HID devices, session retention and checkpoint cleanup, status bar cleanup, bot overlay
+- `set_appearance` — Themes, fonts, sizes, ligatures, skin transparency, display language, time format, side panels, Markdown view, link previews, tool activity expansion (`toolActivityExpansion`, Display), reply style (`replyStyle`, General), next message suggestion, start screen, tabs and terminal scrollback
 - `set_dictation_vocabulary` — Dictation vocabulary (the whole list)
 - `set_notification_preferences` — A paired device's notification scope, events and quiet hours
 - `add_hook_rule` — Add a before-tool hook rule
@@ -322,10 +322,12 @@ markers are read with `status desktop`.
   (Office fonts only), so system Git and LibreOffice must already be present.
 - Memory installation downloads the embedding model; an offline or failed
   download fails the install.
-- Auto Effort is on by default where supported; it picks each turn's
-  reasoning effort with a local judge model downloaded in the background.
-  Enabling or installing it fails on unsupported machines; `status features`
-  reports `supported`, `installing` (judge download running) and `ready`.
+- Auto Effort picks each turn's reasoning effort with a local judge model
+  downloaded in the background, or with an external judge the user chose in
+  Extensions → Built-in → Auto reasoning, which downloads nothing. With the
+  local judge, enabling or installing it fails on unsupported machines;
+  `status features` reports `supported`, `installing` (judge download running)
+  and `ready`.
 - Visualize (on by default) and Media generation are toggle-only through
   `set_builtin_enabled`; `install_builtin` does not accept them.
 - Terminal follows the live Desktop terminal bridge and has no toggle.
@@ -471,16 +473,19 @@ markers are read with `status desktop`.
   `preset:one`, `preset:rose-pine`, `preset:solarized`,
   `preset:tokyo-night`; or an imported theme's id).
   Also `timeFormat` (system|12h|24h), `sidePanelPosition` (right|bottom|auto),
-  `uiScale` (0.85–1.5, step 0.05), `codeSize` (10–20), `codeLigatures`
+  `uiSize` (px, 12–21, step 0.5, default 14), `codeSize` (10–20), `codeLigatures`
   (bool) and `chatTextSize` (small|default|large|extra-large). Also
-  `composerStyle` (simple|basic|detail; the UI label "Normal" is `basic`) and
-  `questionAnswerConfirm` (bool: a single-choice pick waits for Send/Next).
+  `composerStyle` (simple|basic|detail|two; the UI labels "Normal" and "Two rows"
+  are `basic` and `two`; it starts the composer's layout over, and a layout the
+  user arranged reads as `custom`) and `questionAnswerConfirm` (bool: a
+  single-choice pick waits for Send/Next).
   The UI label "Light" is `theme: "white"`.
   Importing, exporting or removing a theme file and choosing a skin picture
   or its plate/accent/photo stay in the UI.
 - `set_appearance` General / Display fields (back in `status appearance`):
   - `nextMessageSuggestion` bool: a suggested next message after each
     finished reply (one more model call); off clears a shown one.
+  - `replyStyle` `concise` (default) | `full` | `answer`: turn work shown, everywhere.
   - `startScreen` `last` | `new-projectless`: from the next app launch.
   - `sessionTabs` `multiple` | `single`: open panes switch, tabs kept.
   - `terminalScrollback` lines 1000 | 5000 | 10000 (default) | 50000 |
@@ -523,14 +528,8 @@ markers are read with `status desktop`.
   prefer `sessionAutoArchiveDays` (restorable) when the user only wants a
   tidier list. Favorite and bot sessions, running or open sessions,
   scheduled-task targets and sessions with unread replies are never archived.
-- `sessionAutoDeleteCheckpoints` defaults on. With automatic deletion
-  enabled it removes unshared checkpoints when sessions are auto-deleted.
-  Archiving alone keeps them. Preserve the current retention period and
-  cleanup choice unless asked to change them. A new profile defaults to
-  30 days after archiving. Older profiles may retain 90 days.
-  Clearing all checkpoints manually affects every session sharing that
-  checkout and can break Undo/Reapply. Confirm the checkout and require
-  an explicit request for that scope.
+- `sessionAutoDeleteCheckpoints` (default on) removes unshared checkpoints only on auto-delete, never on archive. Keep both retention and cleanup settings unless asked. New profiles default to deletion 30 days after archiving, older ones may use 90.
+  Manual clearing can break Undo/Reapply for all sessions sharing the checkout. Confirm the checkout and require an explicit request for that scope.
 - `set_network_proxy`: `networkProxy` takes any of `mode` (`system` default, `manual`,
   `off`), `url` and `exceptions`; only the given fields change and nothing is stored
   unless all of it is valid. `manual` needs a `url` with its scheme (`http://`,
@@ -548,7 +547,8 @@ markers are read with `status desktop`.
   names what is in effect. A manual `url` cannot carry a user name or password
   (it is stored in plain text); a proxy that needs one goes in `HTTPS_PROXY`.
 - `set_worktree_settings`: `maxWorktrees` / `unusedDays` of `0` disable that
-  cleanup criterion; setting a positive value where it was `0`, or lowering a
+  cleanup criterion (above `maxWorktrees`, only those without
+  work and unused for a day go); setting a positive value where it was `0`, or lowering a
   positive one, makes cleanup remove more, and `deleteBranch:true` also lets
   cleanup delete a removed worktree's branch (default `false`: the branch
   stays): confirm with the user first. Even then only a branch Mixdog created
@@ -564,7 +564,10 @@ markers are read with `status desktop`.
 - A Project removal unregisters it only.
 - Inspect schedules/webhooks before editing. `overwrite:true` updates an
   existing named entry and preserves omitted fields; a new schedule needs
-  instructions and exactly one of cron `time` or one-shot `at`.
+  instructions and exactly one of cron `time`, one-shot `at` or `everyMinutes`.
+- "Every 5 hours", "every 90 minutes": use `everyMinutes` (`firstAt` for the
+  first run), never a `*/5` cron, which starts over at midnight. Runs missed
+  while the PC was off give one when it is back; the next is an interval later.
 - Routine instructions say what to check and report; add a reply format only
   when the user asks. Never add a "nothing new" line ("say 변동 없음"): a run
   with nothing to tell stays silent on its own.

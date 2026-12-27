@@ -326,21 +326,31 @@ test('session retention days: written via setSessionRetention, only the offered 
   assert.equal(calls.length, 3);
 });
 
-test('appearance markdownDefaultView, linkPreview and toolActivityExpansion write, read back and reject bad values', async () => {
+test('appearance markdownDefaultView, replyStyle, linkPreview and toolActivityExpansion write, read back and reject bad values', async () => {
   stubWindow();
   const { desktopSetupPreferences } = await import('./use-setup-desktop-request.ts');
   let view = 'preview';
+  let style = 'concise';
   const api = {
     readMarkdownDefaultView: async () => view,
+    readReplyStyle: async () => style,
+    writeReplyStyle: async (v) => (style = v),
     writeMarkdownDefaultView: async (v) => (view = v),
   };
   const prefs = desktopSetupPreferences(api);
-  const result = await prefs.write({ markdownDefaultView: 'source', linkPreview: false, toolActivityExpansion: 'all' });
+  const result = await prefs.write({
+    markdownDefaultView: 'source',
+    linkPreview: false,
+    toolActivityExpansion: 'all',
+    replyStyle: 'answer',
+  });
   assert.equal(result.saved, true);
   const status = await prefs.read();
   assert.equal(status.markdownDefaultView, 'source');
   assert.equal(status.linkPreview, false);
   assert.equal(status.toolActivityExpansion, 'all');
+  assert.equal(status.replyStyle, 'answer');
+  await assert.rejects(prefs.write({ replyStyle: 'brief' }), /concise, full or answer/);
   await assert.rejects(prefs.write({ markdownDefaultView: 'html' }), /preview, rich or source/);
   await assert.rejects(prefs.write({ linkPreview: 'yes' }), /true or false/);
   await assert.rejects(prefs.write({ toolActivityExpansion: 'some' }), /collapsed, commands or all/);
@@ -359,16 +369,33 @@ test('appearance composerStyle and questionAnswerConfirm write, read back and re
   assert.deepEqual([start.composerStyle, start.questionAnswerConfirm], ['detail', false]);
   const result = await prefs.write({ composerStyle: 'simple', questionAnswerConfirm: true });
   assert.equal(result.saved, true);
-  assert.equal(window.localStorage.getItem('mixdog.desktop.composer-style.v1'), 'simple');
+  assert.equal(JSON.parse(window.localStorage.getItem('mixdog.desktop.composer-layout.v1')).preset, 'simple');
   assert.equal(window.localStorage.getItem('mixdog.desktop.question-confirm.v1'), 'on');
   const status = await prefs.read();
   assert.deepEqual([status.composerStyle, status.questionAnswerConfirm], ['simple', true]);
-  await assert.rejects(prefs.write({ composerStyle: 'normal' }), /simple, basic, detail/);
+  await assert.rejects(prefs.write({ composerStyle: 'normal' }), /simple, basic, detail, two/);
   await assert.rejects(prefs.write({ questionAnswerConfirm: 'on' }), /true or false/);
   const after = await prefs.read();
   assert.deepEqual([after.composerStyle, after.questionAnswerConfirm], ['simple', true]);
-  await prefs.write({ composerStyle: 'detail', questionAnswerConfirm: false });
+  await prefs.write({ composerStyle: 'two', questionAnswerConfirm: false });
   assert.equal(window.localStorage.getItem('mixdog.desktop.question-confirm.v1'), 'off');
+  assert.equal((await prefs.read()).composerStyle, 'two');
+  const { getComposerLayout, moveItem, setComposerLayout } = await import('./composer-layout.ts');
+  setComposerLayout(moveItem(getComposerLayout(), 'model', null));
+  assert.equal((await prefs.read()).composerStyle, 'custom', 'arranged by hand');
+});
+
+test('on a phone composerStyle names the look of the layout the phone has', async (t) => {
+  const { installTestDom } = await import('./test-support/test-dom.mjs');
+  const navigator = { userAgent: 'Mozilla/5.0 (Linux; Android 16) Mobile', platform: 'Linux', maxTouchPoints: 5 };
+  installTestDom(t, { actEnvironment: false, expose: ['MutationObserver'], globals: { navigator } });
+  const { desktopSetupPreferences } = await import('./use-setup-desktop-request.ts');
+  const prefs = desktopSetupPreferences({});
+  assert.equal((await prefs.read()).composerStyle, 'two', 'the look a phone starts with');
+  await prefs.write({ composerStyle: 'simple' });
+  assert.equal(JSON.parse(window.localStorage.getItem('mixdog.desktop.phone-composer-layout.v1')).preset, 'simple');
+  assert.equal(window.localStorage.getItem('mixdog.desktop.composer-layout.v1'), null);
+  assert.equal((await prefs.read()).composerStyle, 'simple');
 });
 
 async function appearancePreferences(t) {
@@ -382,13 +409,13 @@ test('appearance timeFormat, sidePanelPosition, font sizes, ligatures and chatTe
   const prefs = await appearancePreferences(t);
   const start = await prefs.read();
   assert.deepEqual(
-    [start.timeFormat, start.sidePanelPosition, start.uiScale, start.codeSize, start.codeLigatures, start.chatTextSize],
-    ['system', 'right', 1, 13, true, 'default']
+    [start.timeFormat, start.sidePanelPosition, start.uiSize, start.codeSize, start.codeLigatures, start.chatTextSize],
+    ['system', 'right', 14, 13, true, 'default']
   );
   const result = await prefs.write({
     timeFormat: '24h',
     sidePanelPosition: 'bottom',
-    uiScale: 1.15,
+    uiSize: 16.5,
     codeSize: 16,
     codeLigatures: false,
     chatTextSize: 'extra-large',
@@ -400,41 +427,41 @@ test('appearance timeFormat, sidePanelPosition, font sizes, ligatures and chatTe
   assert.equal(window.localStorage.getItem('mixdog.desktop.chat-text-size.v1'), 'extra-large');
   assert.deepEqual(
     { ...stored('mixdog.desktop.fonts.v1') },
-    { ui: '', mono: '', uiScale: 1.15, codeSize: 16, ligatures: false }
+    { ui: '', mono: '', uiSize: 16.5, codeSize: 16, ligatures: false }
   );
   const status = await prefs.read();
   assert.deepEqual(
     [
       status.timeFormat,
       status.sidePanelPosition,
-      status.uiScale,
+      status.uiSize,
       status.codeSize,
       status.codeLigatures,
       status.chatTextSize,
     ],
-    ['24h', 'bottom', 1.15, 16, false, 'extra-large']
+    ['24h', 'bottom', 16.5, 16, false, 'extra-large']
   );
-  await prefs.write({ timeFormat: '12h', sidePanelPosition: 'auto', uiScale: 0.85, codeSize: 10, codeLigatures: true });
+  await prefs.write({ timeFormat: '12h', sidePanelPosition: 'auto', uiSize: 12, codeSize: 10, codeLigatures: true });
   const edges = await prefs.read();
   assert.deepEqual(
-    [edges.timeFormat, edges.sidePanelPosition, edges.uiScale, edges.codeSize, edges.codeLigatures],
-    ['12h', 'auto', 0.85, 10, true]
+    [edges.timeFormat, edges.sidePanelPosition, edges.uiSize, edges.codeSize, edges.codeLigatures],
+    ['12h', 'auto', 12, 10, true]
   );
-  await prefs.write({ uiScale: 1.2, codeSize: 20 });
-  assert.equal((await prefs.read()).uiScale, 1.2);
+  await prefs.write({ uiSize: 21, codeSize: 20 });
+  assert.equal((await prefs.read()).uiSize, 21);
 });
 
-test('appearance rejects bad timeFormat, sidePanelPosition, chatTextSize, uiScale, codeSize and ligatures, changing nothing', async (t) => {
+test('appearance rejects bad timeFormat, sidePanelPosition, chatTextSize, uiSize, codeSize and ligatures, changing nothing', async (t) => {
   const prefs = await appearancePreferences(t);
-  await prefs.write({ chatTextSize: 'extra-large', uiScale: 1.2, codeSize: 20 });
+  await prefs.write({ chatTextSize: 'extra-large', uiSize: 17, codeSize: 20 });
   for (const [bad, message] of [
     [{ timeFormat: '36h' }, /system, 12h or 24h/],
     [{ sidePanelPosition: 'left' }, /right, bottom or auto/],
     [{ chatTextSize: 'huge' }, /chatTextSize/],
-    [{ uiScale: 1.55 }, /uiScale/],
-    [{ uiScale: 0.8 }, /uiScale/],
-    [{ uiScale: 1.07 }, /uiScale/],
-    [{ uiScale: '1' }, /uiScale/],
+    [{ uiSize: 21.5 }, /uiSize/],
+    [{ uiSize: 11.5 }, /uiSize/],
+    [{ uiSize: 14.2 }, /uiSize/],
+    [{ uiSize: '14' }, /uiSize/],
     [{ codeSize: 9 }, /codeSize/],
     [{ codeSize: 21 }, /codeSize/],
     [{ codeSize: 12.5 }, /codeSize/],
@@ -444,7 +471,7 @@ test('appearance rejects bad timeFormat, sidePanelPosition, chatTextSize, uiScal
   }
   const after = await prefs.read();
   assert.equal(after.chatTextSize, 'extra-large', 'a rejected request changes nothing');
-  assert.equal(after.uiScale, 1.2);
+  assert.equal(after.uiSize, 17);
   assert.equal(after.codeSize, 20);
 });
 
@@ -751,7 +778,7 @@ test('appearance next message suggestion, start screen, session tabs and termina
   const start = await prefs.read();
   assert.deepEqual(
     [start.nextMessageSuggestion, start.startScreen, start.sessionTabs, start.terminalScrollback],
-    [false, 'new-projectless', 'multiple', 10_000]
+    [false, 'new-projectless', 'single', 10_000]
   );
   const { subscribeTerminalScrollback } = await import('./terminal-scrollback-preference.ts');
   const { subscribeStartupView } = await import('./startup-view-preference.ts');
@@ -767,19 +794,19 @@ test('appearance next message suggestion, start screen, session tabs and termina
   const result = await prefs.write({
     nextMessageSuggestion: true,
     startScreen: 'last',
-    sessionTabs: 'single',
+    sessionTabs: 'multiple',
     terminalScrollback: 50_000,
   });
   assert.equal(result.saved, true);
   assert.deepEqual(result.previous, {
     nextMessageSuggestion: false,
     startScreen: 'new-projectless',
-    sessionTabs: 'multiple',
+    sessionTabs: 'single',
     terminalScrollback: 10_000,
   });
   assert.deepEqual(
     [result.nextMessageSuggestion, result.startScreen, result.sessionTabs, result.terminalScrollback],
-    [true, 'last', 'single', 50_000]
+    [true, 'last', 'multiple', 50_000]
   );
   assert.match(result.appliesTo, /start screen: the next app launch/);
   assert.match(result.appliesTo, /terminal scrollback: open terminals in every window at once/);
@@ -799,7 +826,7 @@ test('appearance next message suggestion, start screen, session tabs and termina
       status.terminalScrollback,
       status.chatTextSize,
     ],
-    [true, 'last', 'single', 50_000, unrelated]
+    [true, 'last', 'multiple', 50_000, unrelated]
   );
   for (const [bad, message] of [
     [{ nextMessageSuggestion: 'on' }, /nextMessageSuggestion must be true or false/],
@@ -808,12 +835,12 @@ test('appearance next message suggestion, start screen, session tabs and termina
     [{ terminalScrollback: 2000 }, /terminalScrollback must be one of 1000, 5000, 10000, 50000, 100000 lines/],
     [{ terminalScrollback: '5000' }, /terminalScrollback must be one of/],
   ]) {
-    await assert.rejects(prefs.write({ sessionTabs: 'multiple', ...bad }), message);
+    await assert.rejects(prefs.write({ sessionTabs: 'single', ...bad }), message);
   }
   const after = await prefs.read();
   assert.deepEqual(
     [after.sessionTabs, after.terminalScrollback],
-    ['single', 50_000],
+    ['multiple', 50_000],
     'a refused request changes nothing'
   );
 });

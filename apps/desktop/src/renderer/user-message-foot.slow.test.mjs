@@ -32,6 +32,7 @@ const { MessageUndoProvider } = await import('./message-undo.tsx');
 const { AgentChatRow } = await import('./agent-chat-row.tsx');
 const { SUPPORTED_UI_LANGUAGES, UI_LANGUAGE_STORAGE_KEY, initUiLanguage } = await import('./i18n.ts');
 const { setTimeFormat } = await import('./time-format-preference.ts');
+const { SKIN_MANIFEST } = await import('./skin-manifest.ts');
 const { setHistoryPositions } = await import('../../../../packages/protocol-client/src/rows.ts');
 
 const ROOM = 36;
@@ -66,6 +67,7 @@ async function rowsMarkup(phone, rows = items, chat = false, earlier = []) {
     previewUndo: async () => ({}),
     undoToPoint: async () => ({}),
     abandonUndo: async () => ({}),
+    inheritSession: async () => ({}),
   };
   const element = document.createElement('div');
   document.body.append(element);
@@ -74,7 +76,7 @@ async function rowsMarkup(phone, rows = items, chat = false, earlier = []) {
     root.render(
       React.createElement(
         MessageUndoProvider,
-        { enabled: true, steer, sessionId: `foot-${phone}` },
+        { enabled: true, steer, sessionId: chat ? 'sess_home_ada' : `foot-${phone}` },
         ...Object.entries(rows).map(([id, item]) => {
           const row = React.createElement(TranscriptRow, { item, showTime: !chat });
           return React.createElement(
@@ -214,7 +216,7 @@ test('a user message keeps one 24px line and 12px of room under its bubble for i
           },
           `${where}: compact boxes, each tappable, clear of each other and the time`
         );
-        if (id === 'prompt') assert.equal(count, 2, `${where}: copy and undo`);
+        if (id === 'prompt') assert.equal(count, 3, `${where}: copy, more actions and undo`);
       }
 
       await page.hover(`#${id} .message-body`);
@@ -222,6 +224,16 @@ test('a user message keeps one 24px line and 12px of room under its bubble for i
       assert.deepEqual(hovered, { ...idle, shown: true }, `${where}: hover shows the actions and moves nothing`);
 
       await page.mouse.move(0, 690);
+      if (id === 'prompt') {
+        // The open menu takes the pointer and the focus off the row; its trigger stays.
+        const opacity = await page.$eval(`#${id} .row-overflow-trigger`, (trigger) => {
+          trigger.setAttribute('aria-expanded', 'true');
+          const shown = getComputedStyle(trigger).opacity;
+          trigger.setAttribute('aria-expanded', 'false');
+          return shown;
+        });
+        assert.equal(opacity, '1', `${where}: the open menu’s trigger stays shown`);
+      }
       await page.focus('#before');
       // Tab from the button before the rows to this row's first action.
       for (const rowId of Object.keys(items)) {
@@ -808,6 +820,59 @@ test('a reply footer at phone width keeps the changes, the time and copy on its 
   }
 });
 
+test('the status of a turn that ended outside a reply ends at its own text, on the plate of every skin as without one', async (t) => {
+  const css = await appStyles();
+  const endedAt = new Date(2026, 11, 11, 23, 58).getTime();
+  const footer = React.createElement(TranscriptResponseFooter, {
+    trailing: true,
+    item: { kind: 'assistant', id: 'a1', text: 'All pass.', at: endedAt - 60_000 },
+    completion: { kind: 'turndone', id: 'd1', status: 'complete', toolCount: 2, elapsedMs: 11_000, at: endedAt },
+  });
+  const host = document.createElement('div');
+  document.body.append(host);
+  const root = createRoot(host);
+  await act(async () => root.render(footer));
+  const markup = host.innerHTML;
+  await act(async () => root.unmount());
+  host.remove();
+
+  const browser = await launchPuppeteerBrowser(puppeteer, {
+    ...(process.env.CHROME_PATH ? { executablePath: process.env.CHROME_PATH } : { channel: 'chrome' }),
+    headless: true,
+  });
+  t.after(() => browser.close());
+  const page = await browser.newPage();
+  await page.setViewport({ width: 900, height: 700 });
+  await page.setContent(
+    `<!doctype html><html data-mixdog-theme="dark"><body><section class="conversation" style="width:800px">${markup}</section></body></html>`
+  );
+  await page.addStyleTag({ content: css });
+  const seen = await page.evaluate(
+    (skins) =>
+      ['', ...skins].map((skin) => {
+        if (skin) document.documentElement.dataset.mixdogSkin = skin;
+        const status = document.querySelector('.turn-status');
+        const box = status.getBoundingClientRect();
+        const text = document.createRange();
+        text.selectNodeContents(status);
+        const words = text.getBoundingClientRect();
+        const { paddingLeft, paddingRight } = getComputedStyle(status);
+        return {
+          skin,
+          padding: [paddingLeft, paddingRight],
+          whole: [...status.querySelectorAll('span')].every((part) => part.scrollWidth <= part.clientWidth + 1),
+          free: Math.round(box.width - words.width - Number.parseFloat(paddingLeft) - Number.parseFloat(paddingRight)),
+          timeAfter: document.querySelector('.response-time').getBoundingClientRect().left - box.right,
+        };
+      }),
+    SKIN_MANIFEST.map((entry) => entry.id)
+  );
+  assert.ok(seen.length > 1);
+  for (const { skin, padding, ...measure } of seen) {
+    assert.deepEqual(measure, { whole: true, free: 0, timeAfter: 6 }, skin || 'no skin');
+    assert.deepEqual(padding, skin ? ['16px', '16px'] : ['0px', '0px'], skin || 'no skin');
+  }
+});
 test('the reply’s end time takes the sent message’s time style, its completed and waiting phrases the live band’s size, and their icon and row follow', async (t) => {
   const css = await appStyles();
   const endedAt = new Date(2026, 11, 11, 23, 58).getTime();
@@ -975,7 +1040,7 @@ test('the reply’s end time takes the sent message’s time style, its complete
   for (const row of ['replyRow', 'waitingRow']) {
     assert.deepEqual(seen[row], { height: 24, inside: true, whole: true, centred: true }, row);
   }
-  assert.equal(seen.waitingText, 'Waiting on 2 agents', 'the wait names its work, with no loop clock');
+  assert.equal(seen.waitingText, '2 agents running', 'the wait names its work, with no loop clock');
   assert.equal(
     seen.duration,
     null,
@@ -1011,7 +1076,7 @@ test('a reply footer at the largest UI size and chat text keeps every part insid
   t.after(() => browser.close());
   const page = await browser.newPage();
   await page.setViewport({ width: 900, height: 700 });
-  // Settings → Theme → UI size at its largest (150%) and Extra large chat text (chat-text-size-preference.ts).
+  // Settings → Theme → UI size at its largest (21px, scale 1.5) and Extra large chat text (chat-text-size-preference.ts).
   await page.setContent(
     `<!doctype html><html data-mixdog-theme="dark" style="--mx-ui-scale:1.5;--mx-chat-scale:1.3"><body>
       <section class="conversation transcript" style="width:310px">${markup}</section>

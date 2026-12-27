@@ -25,8 +25,6 @@ const ENTRY = `
           onSelect: noop,
           onClose: noop,
           onCloseDiff: noop,
-          onMoveGroup: noop,
-          onMoveView: noop,
           onFocusPane: noop,
           openFileTab: noop,
           // Like the app's views, the body hides itself while inactive.
@@ -134,8 +132,6 @@ function buildBundles() {
       write: false,
       format: 'iife',
       platform: 'browser',
-      // The dock's import graph reaches main/remote-access-window.ts, whose electron import is dynamic and never runs here.
-      external: ['electron'],
       jsx: 'automatic',
       define: { 'process.env.NODE_ENV': '"production"' },
       logLevel: 'error',

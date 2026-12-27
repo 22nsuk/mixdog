@@ -298,10 +298,10 @@ impl SessionPrompt {
 
 /// `scratchEnvironmentLine(sessionId)`.
 pub fn scratch_environment_line(session_id: &str, sources: &dyn PromptSources) -> String {
-    sources
-        .scratch_dir(session_id)
-        .filter(|dir| !dir.is_empty())
-        .map_or_else(String::new, |dir| format!("- Scratch: {dir} — this session's scratch directory; TEMP, TMP and TMPDIR in shell commands point here."))
+    sources.scratch_dir(session_id).filter(|dir| !dir.is_empty()).map_or_else(String::new, |dir| {
+        let var = mixdog_tools::exec::SCRATCH_VAR;
+        format!("- Scratch: {dir} — kept with this session, {var} in shell commands; put what is to be kept or reported there, as their TEMP, TMP and TMPDIR are thrown away.")
+    })
 }
 
 /// Compact notice telling an isolated worker (or sub-agent confined to the same copy) its copy root,
@@ -530,12 +530,6 @@ fn rule_slices(input: &SessionPromptInput, plan: &Plan<'_>, paths: &PromptPaths,
     (injected_rules, role_fields(input, plan, paths, sources))
 }
 
-/// The text [`compose_session_prompt`]'s prompt takes from the rule files, role files included, and nothing else of it.
-pub fn compose_session_rules(input: &SessionPromptInput, paths: &PromptPaths, sources: &dyn PromptSources) -> String {
-    let (base, role) = rule_slices(input, &Plan::of(input), paths, sources);
-    [base, role.role_rules, role.mixy_rules, role.identity_context].join(PART_SEPARATOR)
-}
-
 /// `composeSessionSystem` + `seedSessionMessages` (without the reference-files messages, which
 /// are conversation rows): the four blocks and the prompt's header fields.
 pub fn compose_session_prompt(input: &SessionPromptInput, paths: &PromptPaths, sources: &dyn PromptSources) -> SessionPrompt {
@@ -742,8 +736,8 @@ mod tests {
         fn shell_name(&self) -> &'static str {
             "Bash"
         }
-        fn scratch_dir(&self, _: &str) -> Option<String> {
-            None
+        fn scratch_dir(&self, id: &str) -> Option<String> {
+            (id == "sess_scratch").then(|| "/data/scratch/s.1".into())
         }
         fn shell_tools_line(&self) -> String {
             String::new()
@@ -769,6 +763,15 @@ mod tests {
         let paths =
             PromptPaths { plugin_root: Path::new("/no-rules"), data_dir: Path::new("/no-data"), files: &mixdog_core_prompt::prompt::source_files::LiveFiles };
         compose_session_prompt(input, &paths, &Sources)
+    }
+
+    #[test]
+    fn the_scratch_line_tells_the_kept_folder_from_the_one_thrown_away() {
+        assert_eq!(
+            scratch_environment_line("sess_scratch", &Sources),
+            "- Scratch: /data/scratch/s.1 — kept with this session, MIXDOG_SCRATCH in shell commands; put what is to be kept or reported there, as their TEMP, TMP and TMPDIR are thrown away."
+        );
+        assert_eq!(scratch_environment_line("sess_none", &Sources), "");
     }
 
     #[test]

@@ -3,7 +3,8 @@ import assert from 'node:assert/strict';
 import React, { act } from 'react';
 import { createRoot } from 'react-dom/client';
 import { installTestDom } from './test-support/test-dom.mjs';
-import { useSideViewSelection, useSideViewReordering } from './app-shell-side-views.ts';
+import { useSideViewSelection } from './app-shell-side-views.ts';
+import { setOutPart } from './separate/out-parts.ts';
 
 test('useSideViewSelection routes right-side views to paneSideDocks.select and left-side views to sidebarOpen', async () => {
   const { dom, restore } = installTestDom(null, {
@@ -22,7 +23,10 @@ test('useSideViewSelection routes right-side views to paneSideDocks.select and l
   };
 
   const actions = {
-    sideOf: (id) => (id === 'browser' || id === 'terminal' ? 'right' : 'left'),
+    sideOf: (id) => (id === 'terminal' ? 'right' : 'left'),
+    groupFor: (id) => [id],
+    showInSidePanel: () => false,
+    showAtHome() {},
     selectDock: (leafId, viewId) => {
       selectedPaneLeafId = leafId;
       selectedDockViewId = viewId;
@@ -92,6 +96,23 @@ test('useSideViewSelection routes right-side views to paneSideDocks.select and l
     });
     assert.equal(selectedPaneLeafId, 'leaf-2');
     assert.equal(selectedDockViewId, 'terminal');
+
+    // No layout holds the browser where its feature is not installed; a page opened from a link still has its dock.
+    await act(async () => {
+      selectFn('browser', 'leaf-1');
+    });
+    assert.deepEqual([selectedPaneLeafId, selectedDockViewId], ['leaf-1', 'browser']);
+
+    // The Studio in a window of its own has its list there.
+    const focused = [];
+    window.mixdogDesktop = { separate: { focus: async (key) => focused.push(key) } };
+    setOutPart('studio', { part: { kind: 'studio' } });
+    await act(async () => selectFn('studio'));
+    assert.deepEqual(focused, ['studio']);
+    assert.equal(activeLeftView, 'agents');
+    setOutPart('studio', null);
+    await act(async () => selectFn('studio'));
+    assert.equal(activeLeftView, 'studio');
   } finally {
     await act(async () => {
       root.unmount();
@@ -117,6 +138,9 @@ test("a room log's Browser toggle shows the member page routed into it, not an e
   const leaves = [{ id: 'leaf-r', tabs: [{ kind: 'session', id: room }], activeKey: `session:${room}` }];
   const actions = {
     sideOf: () => 'right',
+    groupFor: (id) => [id],
+    showInSidePanel: () => false,
+    showAtHome() {},
     selectDock: () => {},
     activeSideViews: { left: 'sessions', right: 'browser' },
     setActiveSideViews: () => {},
@@ -176,6 +200,9 @@ async function mountRoomToggle(t, room) {
     shell.surfaces = useSessionPaneSurfaces();
     shell.select = useSideViewSelection({
       sideOf: () => 'right',
+      groupFor: (id) => [id],
+      showInSidePanel: () => false,
+      showAtHome() {},
       selectDock: () => {},
       activeSideViews: { left: 'sessions', right: 'browser' },
       setActiveSideViews: () => {},
@@ -291,6 +318,9 @@ async function mountPhoneSelection(module, waits = () => true, dockOpenGate = un
   const focusedLeafIdRef = { current: 'leaf-1' };
   const actions = {
     sideOf: (id) => (['browser', 'terminal', 'visualize', 'session-diff'].includes(id) ? 'right' : 'left'),
+    groupFor: (id) => [id],
+    showInSidePanel: () => false,
+    showAtHome() {},
     selectDock: (leafId, viewId) => docked.push(`${leafId}:${viewId}`),
     activeSideViews: { left: 'sessions', right: 'browser' },
     setActiveSideViews: (update) => docked.push(`left:${update({ left: 'sessions', right: 'browser' }).left}`),
@@ -560,65 +590,5 @@ test('another view or a drawer dismissal drops a pending Search open', async () 
     } finally {
       await dropped.unmount();
     }
-  }
-});
-
-test('useSideViewReordering enforces right-side immovable invariant', async () => {
-  const { dom, restore } = installTestDom(null, {
-    html: '<!doctype html><div id="root"></div>',
-    jsdom: { url: 'about:blank' },
-  });
-
-  let moveGroupCalled = false;
-  let moveViewCalled = false;
-  const sideOf = (id) => (id === 'browser' ? 'right' : 'left');
-  const moveGroup = () => {
-    moveGroupCalled = true;
-  };
-  const moveView = () => {
-    moveViewCalled = true;
-  };
-  const setActiveSideViews = () => {};
-  const applySidebarOpen = () => {};
-
-  let reordering;
-  function TestHarness() {
-    reordering = useSideViewReordering(sideOf, moveGroup, moveView, setActiveSideViews, applySidebarOpen);
-    return null;
-  }
-
-  const root = createRoot(dom.window.document.getElementById('root'));
-  try {
-    await act(async () => {
-      root.render(React.createElement(TestHarness));
-    });
-
-    // 1. Moving a right-side group/view is prohibited and must NOT call moveGroup/moveView
-    await act(async () => {
-      reordering.moveWorkbenchSideGroup('browser', 'left', 'sessions', 'after');
-    });
-    assert.equal(moveGroupCalled, false, 'Moving right-side group must be blocked');
-
-    await act(async () => {
-      reordering.moveWorkbenchSideView('browser', 'left', 'sessions', 'after');
-    });
-    assert.equal(moveViewCalled, false, 'Moving right-side view must be blocked');
-
-    // 2. Moving to right side is also blocked
-    await act(async () => {
-      reordering.moveWorkbenchSideGroup('sessions', 'right', 'browser', 'after');
-    });
-    assert.equal(moveGroupCalled, false, 'Moving group to right side must be blocked');
-
-    // 3. Moving left-to-left is allowed
-    await act(async () => {
-      reordering.moveWorkbenchSideGroup('sessions', 'left', 'agents', 'after');
-    });
-    assert.equal(moveGroupCalled, true, 'Moving left group to left must be permitted');
-  } finally {
-    await act(async () => {
-      root.unmount();
-    });
-    restore();
   }
 });

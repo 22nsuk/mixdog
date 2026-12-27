@@ -10,7 +10,7 @@ import {
   publishCatalogApprovalSessions,
   subscribeCatalogApprovalSessions,
 } from './session-catalog-approvals.ts';
-import { useSessionGlance } from './session-glance-store.ts';
+import { publishSessionGlances, useSessionGlance, useSessionTitle } from './session-glance-store.ts';
 import {
   flushCachedSessionCatalogWrite,
   readCachedSessionCatalog,
@@ -169,6 +169,51 @@ test('a first page adds and updates rows but never removes the cached ones; the 
   await act(async () => void (await catalog.refreshSessions()));
   assert.deepEqual(catalog.sessions.map((s) => s.id).sort(), ['a', 'b', 'z']);
   assert.deepEqual(removed, []);
+});
+
+test('the list a phone stored is painted when pushed; the whole list after it is the host’s word', async (t) => {
+  window.localStorage.clear();
+  flushCachedSessionCatalogWrite();
+  writeCachedSessionCatalog([]);
+  let push;
+  const listing = Promise.withResolvers();
+  window.mixdogDesktop = {
+    listSessions: () => listing.promise,
+    subscribeSessions(listener) {
+      push = listener;
+      return () => {};
+    },
+  };
+  const host = document.createElement('main');
+  document.body.append(host);
+  const root = createRoot(host);
+  let catalog;
+  function Harness() {
+    catalog = useSessionCatalog(() => {});
+    return null;
+  }
+  await act(async () => root.render(React.createElement(Harness)));
+  t.after(async () => {
+    await act(async () => root.unmount());
+    host.remove();
+    delete window.mixdogDesktop;
+  });
+  const row = (id, title = id) => ({ id, title, preview: 'p', archived: false });
+  const reading = catalog.refreshSessions();
+  await act(async () => push(markPartialCatalog([row('a', 'stored'), row('b')])));
+  assert.deepEqual(
+    catalog.sessions.map(({ title }) => title),
+    ['stored', 'b']
+  );
+  await act(async () => {
+    listing.resolve([row('a', 'fresh'), row('c')]);
+    await reading;
+  });
+  assert.deepEqual(
+    catalog.sessions.map(({ title }) => title).sort(),
+    ['c', 'fresh'],
+    'a read under way is not dropped for it'
+  );
 });
 
 /** A host that tells deletions, and answers a listing with `answer()`; `publishFirst` sends the whole list to subscribers
@@ -508,4 +553,23 @@ test('an urgent refresh superseded by a running-to-unread push commits sessions 
     `unexpected quiet bounce commit: ${JSON.stringify(commits)}`
   );
   assert.deepEqual(commits.at(-1), { working: false, unread: true });
+});
+
+test('a session’s title is drawn again when it changes, not when its last message or its work does', async (t) => {
+  const row = (title, preview, working) => ({ id: 'titled', title, preview, working });
+  publishSessionGlances([row('Build', 'one', false)]);
+  const root = createRoot(document.createElement('main'));
+  t.after(async () => {
+    await act(async () => root.unmount());
+    publishSessionGlances([]);
+  });
+  const drawn = [];
+  function Title() {
+    drawn.push(useSessionTitle('titled', 'Session'));
+    return null;
+  }
+  await act(async () => root.render(React.createElement(Title)));
+  await act(async () => publishSessionGlances([row('Build', 'two', true)]));
+  await act(async () => publishSessionGlances([row('Ship', 'two', true)]));
+  assert.deepEqual(drawn, ['Build', 'Ship']);
 });

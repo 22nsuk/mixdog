@@ -54,6 +54,9 @@ class FakeGuest extends EventEmitter {
   isOffscreen() {
     return false;
   }
+  isCrashed() {
+    return false;
+  }
   isLoadingMainFrame() {
     return false;
   }
@@ -166,13 +169,14 @@ const { createHostHandedOverPages } = await import('./host.ts');
 const { createBrowserGuestLifecycle } = await import('./guest-lifecycle.ts');
 const { createBrowserGuestCdp } = await import('./cdp.ts');
 const { createBrowserDisplayTracking } = await import('./display-tracking.ts');
-const { BrowserGuestStateStore, browserDocumentId, browserLoadId } = await import('./host-state.ts');
+const { BrowserGuestStateStore, browserLoadId } = await import('./host-state.ts');
 const { createBrowserPageIdentityStore } = await import('./page-identity.ts');
 const { reclaimIdleUserSessions } = await import('./page-power.ts');
 const { BrowserSessionRegistry } = await import('./session-registry.ts');
 const { createTabTargeting } = await import('./tabs-target.ts');
 const { BACKGROUND_PAGE_IDLE_MS } = await import('./tab-policy.ts');
 const { DESKTOP_IPC } = await import('../../shared/contract.ts');
+const { createBrowserPartViews } = await import('./part-views.ts');
 const { createBrowserHostPages } = await import('./host-pages.ts');
 const { createBrowserHostPresentation } = await import('./host-presentation.ts');
 const { createBrowserLocalPageControl } = await import('./local-page-control.ts');
@@ -432,7 +436,7 @@ async function wired() {
     control: async () => {},
     bounded: (work) => work,
   });
-  const input = (guest, fields) => pane('s', { documentId: browserDocumentId(h.state, guest), ...fields });
+  const input = (guest, fields) => pane('s', { documentId: browserLoadId(h.state, guest), ...fields });
   const settle = async () => {
     for (let turn = 0; turn < 5; turn += 1) await flush();
   };
@@ -526,6 +530,7 @@ test('scrolling the page is only looking, in the pane, a native view or on a pho
     ...{ partition: unused, ensurePartitionReady() {}, settle: unused, displayTextures: unused, leave: unused },
     ...{ pageIdentity: unused, linkedSignIns: unused, urls: unused },
     ...{ isBackgroundBusy: () => false, isForegroundBusy: () => false },
+    views: createBrowserPartViews({ sessions, pageId: (guest) => state.pageId(guest), mainWindow: window }),
   };
   const { lifecycle, retainGuest } = createBrowserHostPages({
     ...{ window, base },
@@ -545,7 +550,7 @@ test('scrolling the page is only looking, in the pane, a native view or on a pho
   const press = { type: 'pointer', phase: 'mousePressed', ...at, ...button };
   const text = { type: 'text', text: 'me' };
   const pane = (input) => h.input(page, input);
-  const phone = (input) => remote.remoteBrowserControl('s', { documentId: browserDocumentId(state, page), ...input });
+  const phone = (input) => remote.remoteBrowserControl('s', { documentId: browserLoadId(state, page), ...input });
   const native = (...types) => {
     for (const type of types) page.emit('input-event', {}, { type, modifiers: [] });
   };
@@ -957,10 +962,10 @@ test('an import opens the login page again where its sign-in was sent from, and 
   release();
   assert.deepEqual(h.page.loads, [], 'typed text and a running command keep the page');
 
-  const before = browserDocumentId(h.state, h.page);
+  const before = browserLoadId(h.state, h.page);
   await imported();
   assert.deepEqual(h.page.loads, ['https://mail.google.com/mail/u/0/']);
-  assert.notEqual(browserDocumentId(h.state, h.page), before);
+  assert.notEqual(browserLoadId(h.state, h.page), before);
   assert.deepEqual(h.last(), { id: 't1', opened: true });
 
   // An agent's page with no hand-over; the user acts while the import looks at it.

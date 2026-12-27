@@ -1,9 +1,9 @@
 import type { CallOptions, ProtocolClient, SessionFold } from '../../../../packages/protocol-client/src/index.ts';
 import { methodInfo } from '../../../../packages/protocol-client/src/method-table.ts';
-import { armCallWatch, liveClock, type SendAttempt } from './remote-shim-call-watch';
+import { armCallWatch, liveClock, type SendAttempt, type SendLink } from './remote-shim-call-watch';
 import { firstFrame, scopeClient } from '../../../mobile/src/phone-send-scope';
 import { remoteConnectionInterruptedError } from './remote-connection-state';
-import { replacesAttach, runQueued } from './remote-protocol-queue';
+import { endsWithItsCaller, replacesAttach, runQueued } from './remote-protocol-queue';
 import type { RemoteShimContext } from './remote-shim-state';
 
 /** What an adapter reaches the core through. */
@@ -55,6 +55,8 @@ const UNGATED_CALLS = new Set([
   'resolveToolApprovalForSession',
   'answerApprovalNotification',
   'provideSecretInput',
+  'answerShellPrompt',
+  'actOnShellPrompt',
 ]);
 /** Calls that need only the app feed attached: the conversation list does not wait for the open threads' transcripts. */
 const APP_GATED_CALLS = new Set(['listSessions']);
@@ -162,6 +164,8 @@ export function createProtocolRouter(
     probe(): void;
     /** Nothing has arrived since `since` and no probe is out: a call sent then is worth a probe. */
     silentSince(since: number): boolean;
+    /** Whether anything carries the session now; without it every deadline runs on the page's clock. */
+    leg?: Pick<SendLink, 'live' | 'onChange'>;
   }
 ): ProtocolRouter {
   const owners = new Map<string, string>();
@@ -224,9 +228,13 @@ export function createProtocolRouter(
       // Node's send(): the call waits for the connection and the view sync first (remote-shim-calls.ts:298-303), and its deadline starts only
       // when it is handed on (invoke, :239). A call held by the gate cannot time out, so one that timed out was always run.
       let settle = (): void => undefined;
+      // The queue's hold on a call that can be stopped, let go when the caller stops it or its deadline does.
+      const change = endsWithItsCaller(method);
+      const slot = signal || change ? new AbortController() : undefined;
       const onAbort = (): void => {
         settle();
         reject(abortError());
+        slot?.abort();
       };
       signal?.addEventListener('abort', onAbort, { once: true });
       const cleanup = (): void => {
@@ -244,10 +252,16 @@ export function createProtocolRouter(
         onGate?.();
         const id = nextId++;
         waiting.set(id, true);
-        const send = attempt?.link;
-        const clock = send ? liveClock(send.live, send.onChange) : undefined;
-        // The deadline of this call alone; an overdue call first probes the connection.
-        const watch = armCallWatch(waiting, id, reject, link.probe, link.silentSince, clock, clock?.now);
+        // A deadline counts only while an answer can arrive: a kept session's call is answered over the next leg.
+        const carrier = attempt?.link ?? link.leg;
+        const clock = carrier ? liveClock(carrier.live, carrier.onChange) : undefined;
+        // The deadline of this call alone; an overdue call first probes the connection. It ends the call though its answer never comes.
+        const overdue = (error: Error): void => {
+          cleanup();
+          reject(error);
+          slot?.abort(error);
+        };
+        const watch = armCallWatch(waiting, id, overdue, link.probe, link.silentSince, clock, clock?.now);
         settle = (): void => {
           watch.cancel();
           clock?.stop();
@@ -263,10 +277,12 @@ export function createProtocolRouter(
         // An attempt given up on (its prompt may be back in the composer, its pairing replaced) is not sent: not when its slot
         // opens, so the client it would take then is never that of a pairing it was not made for, and no mutation of it after.
         const abandoned = (): boolean =>
-          signal?.aborted === true || (attempt !== undefined && (attempt.withdrawn() || !waiting.has(id)));
+          slot?.signal.aborted === true || (attempt !== undefined && (attempt.withdrawn() || !waiting.has(id)));
         const host: PhoneProtocolHost = {
           ...link.host,
           client: () => {
+            // Later changes went ahead of what a change given up on still had to send.
+            if (change && abandoned()) throw remoteConnectionInterruptedError();
             const current = link.host.client();
             return scopeClient(attempt ? attemptClient(current, attempt, abandoned) : current, claim, transferProgress);
           },
@@ -281,7 +297,7 @@ export function createProtocolRouter(
             if (abandoned()) throw signal?.aborted ? abortError() : remoteConnectionInterruptedError();
             return handler(args, host);
           },
-          signal
+          slot?.signal
         );
       })().then(
         (value) => {

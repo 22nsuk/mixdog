@@ -1,6 +1,7 @@
 import type { DesktopApi } from '../../shared/contract';
 import { NOTIFICATION_PC_DEVICE_ID, type NotificationPreferencesState } from '../../shared/contract-notifications';
 import type { DesktopRemoteConnectionState } from '../../shared/contract-workspace';
+import { diskNoticeDismissal } from '../../shared/desktop-notice';
 import { notificationPreferencesStateOf, notificationWriteMode } from '../../shared/notification-state';
 import { PROVIDER_MODELS_EVENT } from '../../shared/provider-models';
 import { SETTINGS_CHANGED_EVENT } from '../../shared/settings-changed';
@@ -13,6 +14,7 @@ import {
   requiredNotificationVolume,
   requiredSessionRetentionSetting,
 } from '../../shared/settings-input';
+import { shownOncePath } from '../../shared/shown-once';
 import { windowOfReply } from './client.ts';
 import type { DirectContext } from './context.ts';
 import { withDirectErrors } from './errors.ts';
@@ -73,7 +75,7 @@ export function createSettingsApi(ctx: DirectContext): SettingsApi {
   // The pairing card's QR renderer loads with the first pairing read, not with the window.
   const access = async (name: string, args: unknown[] = []) => {
     const descriptor = await op(name, args);
-    const { remoteAccessInfoFromDescriptor } = await import('../../main/remote-access-window.ts');
+    const { remoteAccessInfoFromDescriptor } = await import('../../main/remote-access-info.ts');
     return remoteAccessInfoFromDescriptor(descriptor);
   };
 
@@ -141,6 +143,13 @@ export function createSettingsApi(ctx: DirectContext): SettingsApi {
     readMarkdownDefaultView: () => op('readMarkdownDefaultView'),
     // The lane's route takes the user-data directory first (the main process's own path); the core needs none.
     writeMarkdownDefaultView: (view) => op('writeMarkdownDefaultView', ['', view]),
+    readReplyStyle: () => op('readReplyStyle'),
+    writeReplyStyle: (style) => op('writeReplyStyle', [style]),
+    dismissDiskNotice: (volume) =>
+      withDirectErrors(ctx.call('config/value/write', diskNoticeDismissal(volume)).then(() => undefined)),
+    noteShownOnce: async (what, value) => {
+      await withDirectErrors(ctx.call('config/value/write', { path: shownOncePath(what), value }));
+    },
     rotateRemoteAccess: () => access('remoteAccessRotate'),
     revokeRemoteAccessClient: (clientId) => access('remoteAccessRevokeClient', [clientId]),
     setRemoteAccessEnabled: (enabled) => op('remoteAccessSetEnabled', [enabled]),

@@ -58,7 +58,7 @@ function rig(hold = false, restored: string[] = []) {
   const store = (change: unknown) => {
     for (const fn of [...subscribers]) fn(change as StoreChange);
   };
-  const events = { synced: 0, errors: 0, recycled: 0 };
+  const events = { synced: 0, errors: 0, recycled: 0, gone: [] as string[] };
   const manager = createViewManager(client, {
     restored,
     wanted: ['t1'],
@@ -72,6 +72,7 @@ function rig(hold = false, restored: string[] = []) {
     recycle: () => {
       events.recycled += 1;
     },
+    gone: (id) => void events.gone.push(id),
     probe: () => undefined,
     silentSince: () => false,
   });
@@ -430,6 +431,7 @@ async function recordRig(t: test.TestContext, core: (method: string) => unknown)
     syncing: () => undefined,
     error: () => undefined,
     recycle: () => undefined,
+    gone: () => undefined,
     probe: () => undefined,
     silentSince: () => false,
   });
@@ -601,9 +603,43 @@ test('a remembered thread deleted on the PC is dropped and the first sync still 
   assert.equal(events.errors, 0, 'a deleted thread is not a failed sync');
   assert.equal(events.recycled, 0);
   assert.equal(events.synced, 1);
+  assert.deepEqual(events.gone, ['gone'], 'the page is told of the deletion it was away for');
   await manager.set(['t1']);
   assert.equal(calls.filter((call) => call === 'resume:gone').length, 1, 'the deleted id is not asked for again');
 });
+
+for (const [reason, asks] of [
+  ['storeDamaged', 1],
+  ['internal', 1],
+  // The core says it is a matter of time: asked for again on this connection until it opens.
+  ['threadClosing', 3],
+] as const) {
+  test(`a first start whose restored conversation is refused (${reason}) shows the others and keeps the connection`, async (t) => {
+    const { client, calls, status, store, manager, events } = rig(false, ['broken', 'kept']);
+    t.after(() => manager.stop());
+    client.resumeThread = async (id: string) => {
+      calls.push(`resume:${id}`);
+      if (id === 'broken' && (reason !== 'threadClosing' || asked() < asks))
+        throw { kind: 'rpc', code: -32603, message: 'refused', reason };
+      return undefined as never;
+    };
+    const asked = () => calls.filter((call) => call === 'resume:broken').length;
+    await manager.synced();
+    assert.deepEqual([events.synced, events.recycled, events.errors, asked()], [1, 0, asks - 1, asks]);
+    assert.deepEqual(events.gone, [], 'it was not deleted');
+    await manager.set(['t1', 'kept']);
+    assert.equal(asked(), asks, 'this connection asks for it no more');
+    if (reason === 'threadClosing') return;
+    await manager.set(['t1', 'broken']);
+    assert.equal(asked(), asks + 1, 'named anew, it is asked for');
+    status(RECONNECTING);
+    status(READY);
+    store({ type: 'subscription', feedId: 'app', state: 'restored' });
+    for (const id of ['t1', 'kept']) store({ type: 'subscription', feedId: id, state: 'restored' });
+    await manager.synced();
+    assert.equal(asked(), asks + 2, 'and by the next connection');
+  });
+}
 
 const THREAD_GONE = { kind: 'rpc', code: -32000, message: 'no thread', reason: 'threadNotFound', data: undefined };
 
@@ -620,6 +656,7 @@ test('a thread the page names that the PC does not have is no failed sync, and i
   const asked = () => calls.filter((call) => call === 'resume:t1').length;
   await manager.set(['t1']);
   assert.equal(asked(), 1, 'still named, it is not asked for again');
+  assert.deepEqual(events.gone, ['t1'], 'told once');
   await manager.set([]);
   await manager.set(['t1']);
   assert.equal(asked(), 2, 'named anew, it is asked for again');
@@ -641,6 +678,7 @@ test('a shown thread deleted on the PC while the phone was away ends with the re
   assert.equal(await settled(manager.synced()), 'open', 'the calls gated on the view go on');
   assert.equal(events.errors, 0);
   assert.equal(events.recycled, 0);
+  assert.deepEqual(events.gone, ['t1']);
   await manager.set(['t1']);
   assert.equal(calls.filter((call) => call === 'resume:t1').length, 1, 'only the first connection asked for it');
 });

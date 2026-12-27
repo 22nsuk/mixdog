@@ -3,14 +3,19 @@ import { readFileSync } from 'node:fs';
 import test from 'node:test';
 import React, { act } from 'react';
 
+import { drawnMenuRow } from '../test-support/menu-rows.mjs';
 import { installTestDom } from '../test-support/test-dom.mjs';
-import { setCachedConnectionInfo } from './connection-info.ts';
-import { ConnectionPanel } from './connection-panel.tsx';
-import { NotificationsPanel } from './notification-panel.tsx';
-import { SETTINGS_CATEGORIES, settingsCategoriesForSurface } from './settings-items.ts';
 
 const DOM = { rootId: 'root', expose: ['HTMLElement', 'Node', 'KeyboardEvent', 'Event', 'CustomEvent'] };
-const settle = () => act(async () => new Promise((done) => setTimeout(done, 0)));
+// React asks the page what its inputs can do as it loads: the panels, which bring it, load while there is one.
+const { restore } = installTestDom(null, DOM);
+const { setCachedConnectionInfo } = await import('./connection-info.ts');
+const { ConnectionPanel } = await import('./connection-panel.tsx');
+const { NotificationsPanel } = await import('./notification-panel.tsx');
+const { SETTINGS_CATEGORIES, settingsCategoriesForSurface } = await import('./settings-items.ts');
+restore();
+const realSetTimeout = setTimeout;
+const settle = () => act(async () => new Promise((done) => realSetTimeout(done, 0)));
 const flat = (text) => text.replace(/\s/g, ' ');
 
 const prefs = (over = {}) => ({
@@ -78,6 +83,9 @@ async function mountPanel(t, made, props = {}, { globals, prepare } = {}) {
 
 const checkbox = (document, label) => document.querySelector(`input[aria-label="${label}"]`);
 const combo = (document, label) => document.querySelector(`button[role="combobox"][aria-label="${label}"]`);
+const chosenDevice = (document) => combo(document, 'Device to set up').textContent.split(' · ')[0];
+const deviceOption = (document, name) =>
+  [...document.querySelectorAll('[role="listbox"] [role="option"]')].find((o) => o.textContent.startsWith(name));
 const clickEl = (element) => act(async () => element.click());
 async function choose(document, label, option) {
   await clickEl(combo(document, label));
@@ -103,37 +111,40 @@ test('Notifications sits right after Bots in Basics and shows on this PC and on 
 test('the panel starts on this PC with every group, and the device picker lists the others', async (t) => {
   const { document } = await mountPanel(t, makeApi());
   assert.deepEqual(groupTitles(document), ['Conversations to notify', 'What to notify', 'Quiet hours', 'On this PC']);
-  assert.equal(document.querySelector('.notif-device-button b').textContent, 'This PC');
-  await clickEl(document.querySelector('.notif-device-button'));
-  const options = [...document.querySelectorAll('.notif-device-list [role="option"]')];
+  assert.equal(chosenDevice(document), 'This PC');
+  await clickEl(combo(document, 'Device to set up'));
+  const options = [...document.querySelectorAll('[role="listbox"] [role="option"]')];
   assert.deepEqual(
     options.map((option) => flat(option.textContent)),
     [
-      'This PCThis computer',
-      'Galaxy S24Phone app · Online',
-      'Office laptopWeb browser · Offline',
-      'iPadNotifications off — allow them on that device',
+      'This PC · This computer',
+      'Galaxy S24 · Phone app · Online',
+      'Office laptop · Web browser · Offline',
+      'iPad · Notifications off — allow them on that device',
     ]
   );
-  assert.equal(options[3].getAttribute('aria-disabled'), 'true');
-  assert.match(document.querySelector('.notif-device-head').textContent, /Connected devices/);
+  assert.equal(options[3].disabled, true);
+  assert.match(document.querySelector('.usage-menu-group').textContent, /Connected devices/);
   await clickEl(options[3]);
-  assert.equal(
-    document.querySelector('.notif-device-button b').textContent,
-    'This PC',
-    'a muted device is not selectable'
-  );
-  await clickEl(document.querySelector('.notif-device-list [data-device="c1"]'));
-  assert.equal(document.querySelector('.notif-device-button b').textContent, 'Galaxy S24');
+  assert.equal(chosenDevice(document), 'This PC', 'a muted device is not selectable');
+  await clickEl(deviceOption(document, 'Galaxy S24'));
+  assert.equal(chosenDevice(document), 'Galaxy S24');
   assert.deepEqual(groupTitles(document).slice(-1), ['On this device']);
   assert.equal(combo(document, 'Notification scope').textContent, 'Bot chats only');
 });
 
-test('the footer link opens Settings › Connection', async (t) => {
+test('the device picker marks the chosen device at the row’s end', async (t) => {
+  const { document } = await mountPanel(t, makeApi());
+  await clickEl(combo(document, 'Device to set up'));
+  const rows = [...document.querySelectorAll('[role="listbox"] [role="option"]')].map(drawnMenuRow);
+  assert.deepEqual(flat(rows[0].join('|')), 'icon|This PC · This computer|check');
+  assert.equal(rows.flat().filter((part) => part === 'check').length, 1);
+});
+
+test('the picker’s line links to Settings › Connection', async (t) => {
   const opened = [];
   const { document } = await mountPanel(t, makeApi(), { openCategory: (category) => opened.push(category) });
-  await clickEl(document.querySelector('.notif-device-button'));
-  await clickEl(document.querySelector('.notif-device-foot button'));
+  await clickEl(document.querySelector('.conn-link'));
   assert.deepEqual(opened, ['connection']);
 });
 
@@ -149,7 +160,7 @@ test('a paired device starts on itself', async (t) => {
       },
     }
   );
-  assert.equal(own.document.querySelector('.notif-device-button b').textContent, 'Galaxy S24');
+  assert.equal(chosenDevice(own.document), 'Galaxy S24');
   await choose(own.document, 'Notification scope', 'Off');
   assert.deepEqual(made.calls, [['c1', { scope: 'off' }]]);
 });
@@ -205,7 +216,7 @@ test('approval items read as the app’s approval waits: 승인 요청이 왔을
   assert.ok(document.body.textContent.includes(quietNote));
   const ko = JSON.parse(readFileSync(new URL('../locales/ko.json', import.meta.url), 'utf8'));
   assert.equal(ko['When an approval is requested'], '승인 요청이 왔을 때');
-  assert.equal(ko[quietNote], '이 시간엔 알림을 끄며, 놓친 항목은 읽지 않음으로 남습니다.');
+  assert.equal(ko[quietNote], '이 시간에는 알림 끔, 놓친 항목은 읽지 않음으로 남음');
   assert.doesNotMatch(ko[quietNote], /확인 필요/);
 });
 
@@ -345,6 +356,25 @@ test('a late read cannot overwrite the notification scope announced by another w
   assert.equal(combo(document, 'Notification scope').textContent, 'Bot chats only');
 });
 
+/** The panel with its volume slider, on a held clock: a move is saved by itself only when the test lets time pass. */
+async function mountVolume(t, made) {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  made.api.readSettings = () => Promise.resolve({ notificationVolume: 100 });
+  const { document, window } = await mountPanel(t, made, {}, { globals: { navigator: { userAgent: 'Windows' } } });
+  const slider = () => document.querySelector('input[type="range"]');
+  return {
+    document,
+    slider,
+    move: (value) =>
+      act(async () => {
+        Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value').set.call(slider(), value);
+        slider().dispatchEvent(new window.Event('input', { bubbles: true }));
+      }),
+    rest: () => act(async () => t.mock.timers.tick(300)),
+    play: () => clickEl([...document.querySelectorAll('button')].find((b) => b.textContent === 'Play test sound')),
+  };
+}
+
 test('leaving the panel saves the pending volume without playing the test sound', async (t) => {
   const made = makeApi();
   const saves = [];
@@ -376,21 +406,13 @@ test('leaving the panel saves the pending volume without playing the test sound'
 test('a failed older volume save does not undo a newer value', async (t) => {
   const made = makeApi();
   const saves = [];
-  made.api.readSettings = () => Promise.resolve({ notificationVolume: 100 });
   made.api.setNotificationVolume = (volume) => {
     const gate = Promise.withResolvers();
     saves.push({ volume, ...gate });
     return gate.promise;
   };
   made.api.previewNotificationSound = () => Promise.resolve('');
-  const { document, window } = await mountPanel(t, made, {}, { globals: { navigator: { userAgent: 'Windows' } } });
-  const slider = () => document.querySelector('input[type="range"]');
-  const move = (value) =>
-    act(async () => {
-      Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value').set.call(slider(), value);
-      slider().dispatchEvent(new window.Event('input', { bubbles: true }));
-    });
-  const play = () => clickEl([...document.querySelectorAll('button')].find((b) => b.textContent === 'Play test sound'));
+  const { slider, move, play } = await mountVolume(t, made);
   await move('250');
   await play();
   await move('300');
@@ -405,6 +427,41 @@ test('a failed older volume save does not undo a newer value', async (t) => {
   await act(async () => saves[1].resolve({ notificationVolume: 300 }));
   await settle();
   assert.equal(slider().value, '300');
+});
+
+test('the test sound joins the save of a rested slider instead of saving the volume again', async (t) => {
+  const made = makeApi();
+  const saves = [];
+  let previews = 0;
+  made.api.setNotificationVolume = (volume) => {
+    const gate = Promise.withResolvers();
+    saves.push({ volume, ...gate });
+    return gate.promise;
+  };
+  made.api.previewNotificationSound = async () => {
+    previews += 1;
+  };
+  const { slider, move, rest, play } = await mountVolume(t, made);
+  await move('250');
+  await rest();
+  await play();
+  assert.deepEqual(
+    saves.map((save) => save.volume),
+    [250]
+  );
+  assert.equal(previews, 0, 'it plays at the saved volume');
+  await act(async () => saves[0].resolve({ notificationVolume: 250 }));
+  assert.equal(previews, 1);
+
+  await move('300');
+  await rest();
+  await move('200');
+  await move('300');
+  await play();
+  assert.equal(saves.length, 2);
+  await act(async () => saves[1].reject(new Error('no')));
+  assert.equal(slider().value, '250', 'the joined save failed for the newest edit too');
+  assert.equal(previews, 1);
 });
 
 test('the device you are on stays selectable while unregistered, and keeps its registration control', async (t) => {
@@ -425,43 +482,31 @@ test('the device you are on stays selectable while unregistered, and keeps its r
     }
   );
   const registration = () => checkbox(document, 'Allow notifications on this device');
-  assert.equal(document.querySelector('.notif-device-button b').textContent, 'iPad');
+  assert.equal(chosenDevice(document), 'iPad');
   assert.ok(registration());
-  await clickEl(document.querySelector('.notif-device-button'));
-  await clickEl(document.querySelector('.notif-device-list [data-device="pc"]'));
+  await clickEl(combo(document, 'Device to set up'));
+  await clickEl(deviceOption(document, 'This PC'));
   assert.equal(registration(), null);
-  await clickEl(document.querySelector('.notif-device-button'));
-  const own = document.querySelector('.notif-device-list [data-device="c3"]');
+  await clickEl(combo(document, 'Device to set up'));
+  const own = deviceOption(document, 'iPad');
   assert.equal(own.getAttribute('aria-disabled'), null);
   await clickEl(own);
-  assert.equal(document.querySelector('.notif-device-button b').textContent, 'iPad');
+  assert.equal(chosenDevice(document), 'iPad');
   assert.ok(registration());
 });
 
 test('a rejected volume save puts the slider back on the saved volume', async (t) => {
   const made = makeApi();
-  made.api.readSettings = () => Promise.resolve({ notificationVolume: 100 });
   made.api.setNotificationVolume = () => Promise.reject(new Error('no'));
   made.api.previewNotificationSound = () => Promise.resolve('');
-  const { document, window } = await mountPanel(
-    t,
-    made,
-    {},
-    {
-      globals: { navigator: { userAgent: 'Windows' } },
-    }
-  );
-  const slider = () => document.querySelector('input[type="range"]');
+  const { document, slider, move, play } = await mountVolume(t, made);
   assert.equal(slider().value, '100');
-  await act(async () => {
-    Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value').set.call(slider(), '250');
-    slider().dispatchEvent(new window.Event('input', { bubbles: true }));
-  });
+  await move('250');
   assert.equal(slider().value, '250');
-  await clickEl([...document.querySelectorAll('button')].find((b) => b.textContent === 'Play test sound'));
+  await play();
   await settle();
   assert.equal(slider().value, '100');
-  assert.equal(document.querySelector('.notification-volume-control output').textContent, '100%');
+  assert.equal(document.querySelector('.notification-volume output').textContent, '100%');
 });
 
 test('the Connection tab lists devices without a notification line', async (t) => {

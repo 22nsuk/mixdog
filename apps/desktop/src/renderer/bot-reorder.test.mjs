@@ -106,6 +106,7 @@ function mount(t, { agents = AGENTS, sessions = SESSIONS, stored = [], pool = []
   const workspace = {
     layout: leaf,
     leaves: [leaf],
+    changePanes: (_change, run) => run(),
     openInLeaf: (leafId, selection) => opened.push(['open-in-leaf', leafId, selection.id]),
     splitLeafAt: (leafId, zone, selection) => opened.push(['split', leafId, zone, selection.id]),
   };
@@ -270,6 +271,7 @@ test('both lists mark grips, dim the dragged row and draw the shared insertion l
   await m.dragRow(m.sideRows(), 'alpha', target, { release: false });
   const side = (id) => m.sideRows().find((row) => row.dataset.agentContact === id);
   assert.equal(side('alpha').dataset.reordering, 'true', 'the dragged sidebar row dims');
+  assert.equal(side('alpha').hasAttribute('data-lifted'), true, 'the whole row is held, its status with it');
   assert.equal(m.main(m.sideRows(), 'alpha').dataset.dragging, 'true');
   assert.equal(side('gamma').dataset.dropLine, 'row');
   assert.equal(side('gamma').dataset.dropPosition, 'after');
@@ -369,7 +371,12 @@ test('a bot dropped among agents, or an agent among bots, is refused', async (t)
   const worker = { kind: 'session', id: 'sess_home_worker', title: 'Worker' };
   const begin = () =>
     paneDrag.beginPaneDrag(
-      { dataTransfer: { setData() {}, setDragImage() {}, effectAllowed: '' }, clientX: 1, clientY: 1 },
+      {
+        dataTransfer: { setData() {}, setDragImage() {}, effectAllowed: '' },
+        clientX: 1,
+        clientY: 1,
+        target: m.document.body,
+      },
       { kind: 'session', key: 'session:sess_home_worker', title: 'Worker', selection: worker },
       m.document.body
     );

@@ -61,6 +61,12 @@ pub(super) fn events(owner: &ProviderId, requested: &str, message: &Value, relay
     }
     let field = |block: &Value, name: &str| block.get(name).and_then(Value::as_str).unwrap_or("").to_owned();
     let note = |block: &Value| Some(field(block, "thinking")).filter(|text| relays_updates && kind(block) == "thinking" && update_shows(text));
+    if !relays_updates {
+        let reasoning: Vec<String> = blocks.iter().filter(|b| kind(b) == "thinking").map(|b| field(b, "thinking")).filter(|text| !text.is_empty()).collect();
+        if !reasoning.is_empty() {
+            out.push(StreamEvent::ReasoningDelta(reasoning.join("\n\n")));
+        }
+    }
     let native = |block: &Value| NATIVE_CALL_TYPES.contains(&kind(block).as_str()) || NATIVE_RESULT_TYPES.contains(&kind(block).as_str());
     if blocks.iter().any(|block| note(block).is_some() || native(block)) {
         // As it would stream: what is shown of a reply with notes or the provider's own tools is what its deltas showed.
@@ -117,4 +123,27 @@ pub(super) fn events(owner: &ProviderId, requested: &str, message: &Value, relay
     });
     out.push(StreamEvent::Completed { pricing_model: None, request_ms: None, stop: stop_reason(message.get("stop_reason").and_then(Value::as_str)) });
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_whole_answer_tells_its_reasoning_unless_the_blocks_are_notes() {
+        let message = json!({ "model": "m", "stop_reason": "end_turn", "content": [
+            { "type": "thinking", "thinking": "First.", "signature": "a" },
+            { "type": "thinking", "thinking": "", "signature": "b" },
+            { "type": "text", "text": "Answer." },
+            { "type": "thinking", "thinking": "Second.", "signature": "c" },
+        ] });
+        let reasoning = |relays: bool| -> Vec<String> {
+            events(&ProviderId::from("anthropic"), "m", &message, relays)
+                .into_iter()
+                .filter_map(|event| if let StreamEvent::ReasoningDelta(text) = event { Some(text) } else { None })
+                .collect()
+        };
+        assert_eq!(reasoning(false), ["First.\n\nSecond."]);
+        assert!(reasoning(true).is_empty(), "progress updates are shown as such");
+    }
 }

@@ -2,15 +2,16 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 
 import { rememberBrowserIdentity } from './browser-identity.ts';
-import { createBrowserEmulation } from './emulation.ts';
+import { createBrowserEmulation, createPaneFrames } from './emulation.ts';
 
-function recordingEmulation() {
+function recordingEmulation(answer = () => ({})) {
   const calls = [];
   const emulation = createBrowserEmulation({
     cdp: {
-      call: async (_guest, method, params) => {
+      call: async (_guest, method, params, _signal, options) => {
+        options?.beforeDispatch?.();
         calls.push({ method, params });
-        return {};
+        return answer();
       },
     },
     invalidateInteractionState() {},
@@ -92,6 +93,102 @@ test('a phone fit changes only the device metrics and gives back exactly the one
     bare.calls.map((call) => call.method),
     ['Emulation.clearDeviceMetricsOverride']
   );
+
+  // The page has not answered the fit yet: its metrics are given back all the same.
+  const busy = recordingEmulation(() => new Promise(() => {}));
+  void busy.emulation.fitMetrics(busy.guest, { width: 411, height: 782, deviceScaleFactor: 2.625 });
+  void busy.emulation.unfitMetrics(busy.guest);
+  assert.deepEqual(
+    busy.calls.map((call) => call.method),
+    ['Emulation.setDeviceMetricsOverride', 'Emulation.clearDeviceMetricsOverride']
+  );
+});
+
+test('a fit begun and ended before the page answered its preset leaves that preset in force and shown', async () => {
+  const answers = [];
+  const sent = [];
+  const reported = [];
+  const guest = {};
+  const emulation = createBrowserEmulation({
+    cdp: {
+      call: (_guest, method, params, _signal, options) => {
+        options?.beforeDispatch?.();
+        sent.push([method, params.width]);
+        return new Promise((resolve) => answers.push(resolve));
+      },
+    },
+    invalidateInteractionState() {},
+    onViewportChanged: (_guest, viewport) => reported.push(viewport?.width),
+    snapshotResult: async () => ({ text: '' }),
+  });
+  const changes = [
+    emulation.configureEmulation(guest, { width: 1280, height: 720 }),
+    emulation.fitMetrics(guest, { width: 411, height: 782, deviceScaleFactor: 2.625 }),
+    emulation.unfitMetrics(guest),
+  ];
+  assert.deepEqual(sent.at(-1), ['Emulation.setDeviceMetricsOverride', 1280]);
+  for (const answer of answers.reverse()) answer({});
+  await Promise.all(changes);
+  assert.deepEqual(reported, [1280], 'only the newest size is told');
+});
+
+test('an agent viewport held back while a phone fits the page counts from when it is sent, and not at all once given up', async () => {
+  const stage = () => {
+    const sent = [];
+    const reported = [];
+    const held = Promise.withResolvers();
+    const emulation = createBrowserEmulation({
+      cdp: {
+        call: async (_guest, method, params, _signal, options) => {
+          if (params.width === 1280) await held.promise;
+          options?.beforeDispatch?.();
+          sent.push([method, params.width]);
+          return {};
+        },
+      },
+      invalidateInteractionState() {},
+      onViewportChanged: (_guest, viewport) => reported.push(viewport?.width ?? null),
+      snapshotResult: async () => ({ text: '' }),
+    });
+    return { emulation, guest: {}, held, sent, reported };
+  };
+  const phone = { width: 411, height: 782, deviceScaleFactor: 2.625 };
+
+  const late = stage();
+  const change = late.emulation.configureEmulation(late.guest, { width: 1280, height: 720 });
+  await late.emulation.fitMetrics(late.guest, phone);
+  late.held.resolve();
+  await change;
+  assert.deepEqual(late.reported, [411, 1280], 'the size the page has last is told last');
+
+  const dropped = stage();
+  const refused = dropped.emulation.configureEmulation(dropped.guest, { width: 1280, height: 720 });
+  await dropped.emulation.fitMetrics(dropped.guest, phone);
+  dropped.held.reject(new Error('given up'));
+  await assert.rejects(refused, /given up/);
+  await dropped.emulation.unfitMetrics(dropped.guest);
+  assert.deepEqual(dropped.sent.at(-1), ['Emulation.clearDeviceMetricsOverride', undefined]);
+  assert.deepEqual(dropped.reported, [411, null]);
+});
+
+test('the pane is told of the selected page only, and of the end of a frame also once another page is selected', () => {
+  const [a, b] = [{ id: 1 }, { id: 2 }];
+  const told = [];
+  let selected = a;
+  const report = createPaneFrames({
+    sessions: { sessionIdForGuest: () => 's', currentGuest: () => selected },
+    send: ({ webContentsId, viewport }) => told.push([webContentsId, viewport?.width ?? null]),
+  });
+  report(a, { width: 412, height: 780 });
+  selected = b;
+  report(a, null);
+  assert.deepEqual(told.splice(0), [
+    [1, 412],
+    [1, null],
+  ]);
+  report(a, { width: 1280, height: 720 });
+  report(a, null);
+  assert.deepEqual(told, []);
 });
 
 test('emulation validates compound input before attaching CDP or partially resetting the page', async () => {

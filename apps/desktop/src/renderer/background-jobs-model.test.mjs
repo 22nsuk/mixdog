@@ -14,7 +14,8 @@ test('confirmText collapses newlines and truncates long commands to one ~100-cha
 });
 import {
   backgroundJobRows,
-  shellCommandTitle,
+  listedShellRows,
+  SHELL_LISTED_AFTER_MS,
   shellFinishedLabel,
   shellRowAction,
   shellStopOutcome,
@@ -78,13 +79,21 @@ test('finished shell labels: exit 0 reads Exited, a stop Stopped, anything else 
   assert.equal(shellFinishedLabel({ status: 'failed', exitCode: 0 }), translate('Failed'));
 });
 
-test("a shell row's title is its first command, quoted text kept whole", () => {
-  assert.equal(shellCommandTitle('npm test -- --changed 2>&1 | Select-String fail'), 'npm test -- --changed');
-  assert.equal(shellCommandTitle('npm run build; npm test'), 'npm run build');
-  assert.equal(shellCommandTitle('cargo check && cargo test'), 'cargo check');
-  assert.equal(shellCommandTitle('node run.mjs "a | b; c" 9407 > out.txt'), 'node run.mjs "a | b; c" 9407');
-  assert.equal(shellCommandTitle('npm run dev'), 'npm run dev');
-  assert.equal(shellCommandTitle('| odd'), '| odd');
+test("a shell row's title is the label the core gave its command, and the command of a core that gives none", () => {
+  const job = { taskId: 'a', command: ' sleep 5; npm test | tail ', cwd: '', startedAt: 1 };
+  const titles = (row) =>
+    backgroundJobRows({
+      shellJobs: { count: 1, elapsedLabel: '', jobs: [row], finished: [{ ...row, taskId: 'b' }] },
+    }).map(({ title, label }) => [title, label]);
+  const whole = 'sleep 5; npm test | tail';
+  assert.deepEqual(titles({ ...job, label: 'npm test' }), [
+    ['npm test', whole],
+    ['npm test', whole],
+  ]);
+  assert.deepEqual(titles(job), [
+    [whole, whole],
+    [whole, whole],
+  ]);
 });
 
 test('a shell job row carries its working directory', () => {
@@ -495,6 +504,42 @@ test('a running shell that leaves the running list is kept until its finished re
     step({ shellJobs: { count: 0, jobs: [], finished: [] } }, 20_100 + SHELL_FINISH_GRACE_MS).rows.length,
     0
   );
+});
+
+test('a shell is listed five seconds after its command started, and a held folder at once', () => {
+  const row = (key, startedAt, extra = {}) => ({ key, kind: 'shell', label: key, startedAt, ...extra });
+  const rows = [
+    row('young', 9_000),
+    row('younger', 9_500),
+    row('held', 9_900, { terminationUnconfirmed: true }),
+    row('old', 1_000),
+    row('unknown', 0),
+  ];
+  const early = listedShellRows(rows, 10_000);
+  assert.deepEqual(
+    early.rows.map((each) => each.key),
+    ['held', 'old', 'unknown']
+  );
+  assert.equal(early.nextAt, 9_000 + SHELL_LISTED_AFTER_MS, 'the next one to be listed');
+  const later = listedShellRows(rows, 9_500 + SHELL_LISTED_AFTER_MS);
+  assert.equal(later.rows, rows, 'with none waiting the rows are the same ones');
+  assert.equal(later.nextAt, 0);
+});
+
+test('a shell that ended before it was listed is never listed, and nothing waits for it', () => {
+  const row = (key, startedAt, finishedAt) => ({
+    key,
+    kind: 'shell',
+    label: key,
+    startedAt,
+    finished: true,
+    finishedAt,
+  });
+  const rows = [row('brief', 8_000, 10_000), row('long', 1_000, 8_000)];
+  for (const now of [10_000, 13_000, 60_000]) {
+    const { rows: listed, nextAt } = listedShellRows(rows, now);
+    assert.deepEqual([listed.map((each) => each.key), nextAt], [['long'], 0]);
+  }
 });
 
 test('a Stop of a job that had already ended is not a failed stop', () => {

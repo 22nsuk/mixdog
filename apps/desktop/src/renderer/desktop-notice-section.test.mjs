@@ -56,3 +56,63 @@ test('a notice section entry shows as one toast until it is withdrawn and raised
     restore();
   }
 });
+
+test('a low disk stands until its room is back or the user puts it away, and only the user putting it away is written', async (t) => {
+  const { installTestDom } = await import('./test-support/test-dom.mjs');
+  const React = (await import('react')).default;
+  const { act } = await import('react');
+  const { createRoot } = await import('react-dom/client');
+  const { installSectionStore } = await import('./section-store.ts');
+  const { dom, restore } = installTestDom(null, {
+    html: '<!doctype html><html><body><main id="root"></main></body></html>',
+    expose: ['navigator', 'Element', 'HTMLElement', 'Node', 'CustomEvent', 'MutationObserver'],
+  });
+  const timers = [];
+  dom.window.setTimeout = (run, wait) => timers.push(wait);
+  const dismissed = [];
+  dom.window.mixdogDesktop = { dismissDiskNotice: async (volume) => void dismissed.push(volume) };
+  const low = (revision, volume = 'c') => {
+    const key = `disk-low:${volume}`;
+    const params = { drive: `${volume.toUpperCase()}:`, freeBytes: String(12 * 1024 ** 3) };
+    return { section: 'notice', key, revision, value: { key, code: 'disk-low', params } };
+  };
+  let push = null;
+  const store = installSectionStore({
+    snapshot: async () => ({ status: 'ready', entries: [low(1)] }),
+    subscribe: (listener) => {
+      push = listener;
+      return () => {};
+    },
+  });
+  const change = (entry, key = entry.key) =>
+    act(async () => push({ kind: 'sections', changes: [{ section: 'notice', key, entry }] }));
+  const shown = () => [...document.querySelectorAll('.mx-toast')].map((toast) => toast.textContent);
+  const { DesktopToastRegion } = await import('./desktop-toasts.tsx');
+  const root = createRoot(document.getElementById('root'));
+  t.after(async () => {
+    await act(async () => root.unmount());
+    store.dispose();
+    restore();
+  });
+  await act(async () => {
+    root.render(React.createElement(DesktopToastRegion, { toasts: [], bridgeError: '', onDismissBridgeError() {} }));
+    await store.ready();
+  });
+  assert.match(shown()[0], /Low disk space on C: \(12 GB free\)\.$/);
+  assert.ok(!timers.includes(5000), 'it does not leave by itself');
+
+  await change(null, 'disk-low:c');
+  assert.deepEqual([shown(), dismissed], [[], []], 'its room is back');
+
+  await change(low(2));
+  await change(low(3, 'd'));
+  const of = (drive) => [...document.querySelectorAll('.mx-toast')].find((toast) => toast.textContent.includes(drive));
+  await act(async () => of('D:').querySelector('.mx-toast-close').click());
+  assert.deepEqual(dismissed, ['d'], 'the user put away the one of that drive');
+  assert.equal(shown().length, 1);
+  assert.match(shown()[0], /C:/);
+
+  const code = 'worktrees-removed-for-space';
+  await change({ section: 'notice', key: code, revision: 4, value: { key: code, code, params: { count: '3' } } });
+  assert.ok(shown().some((text) => text.endsWith('Removed 3 worktrees to free space')));
+});

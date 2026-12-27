@@ -53,11 +53,14 @@
 .persistent-option > .route-selection-check {
   margin-left: auto;
 }
-/* The effort row naming Persistent keeps the whole name at the sheet's narrowest (224px): the tighter gap leaves
-   its title whole there too, and the title gives way first when a longer translation needs it. */
+/* The effort row naming Persistent keeps the whole name at the sheet's narrowest (224px): the title takes the row's
+   room, reaches into the gap before the name so it stays whole there too, and gives way first when a longer
+   translation needs it. */
 .route-sheet-row:has(> .route-sheet-value > .persistent-label) {
-  grid-template-columns: minmax(0, max-content) max-content 14px;
-  column-gap: 6px;
+  grid-template-columns: minmax(0, 1fr) max-content 14px;
+}
+.route-sheet-label:has(+ .route-sheet-value > .persistent-label) {
+  margin-right: -4px;
 }
 .route-editor > .model-trigger > svg {
   flex: 0 0 auto;
@@ -377,14 +380,15 @@
   color: var(--mx-text-muted);
   font-size: var(--mx-font-minor);
 }
-/* Context pane: value header with inline default/reset, 10%-snap slider. */
+/* Context pane: the size with its default or reset, over a slider of 10% steps. */
 .route-context-head {
   display: flex;
-  align-items: baseline;
+  align-items: center;
   gap: 6px;
+  min-height: 28px;
   padding: 2px 10px 0;
 }
-.route-context-head strong {
+.route-context-tokens {
   font-size: var(--mx-font-category);
   font-weight: var(--mx-weight-semibold);
 }
@@ -447,45 +451,9 @@
 .route-context-tokens.is-custom {
   color: var(--mx-text-accent);
 }
-.route-context-num {
-  display: inline-flex;
-  align-items: baseline;
-  height: 20px;
-  padding: 0 4px;
-  margin: -1px 0;
-  border: 1px solid var(--mx-text-accent);
-  border-radius: var(--mx-radius-md);
-  background: var(--mx-bg-deep);
-}
-.route-context-num input {
-  width: 36px;
-  padding: 0;
-  border: 0;
-  outline: 0;
-  background: transparent;
-  color: var(--mx-text);
-  font: inherit;
-  line-height: 18px;
-  text-align: right;
-}
-.route-context-num em {
-  font-style: normal;
-  color: var(--mx-text-muted);
-}
 .route-context-slider {
   display: flex;
   padding: 6px 10px 4px;
-}
-.route-context-slider input {
-  flex: 1;
-  min-width: 0;
-  height: 4px;
-  accent-color: var(--mx-text);
-  cursor: pointer;
-}
-.route-context-slider input:disabled {
-  cursor: default;
-  opacity: var(--mx-op-disabled);
 }
 .route-sheet,
 .route-sheet-flyout {
@@ -582,11 +550,6 @@
 .model-catalog-panel .model-row-copy > small {
   display: none;
 }
-.model-catalog-panel .model-provider-add {
-  width: 28px;
-  height: 28px;
-  flex: 0 0 28px;
-}
 .effort-control {
   width: auto;
   flex: 0 0 auto;
@@ -616,8 +579,9 @@
 }
 .task-drop-overlay {
   inset: 6px;
-  border-color: var(--mx-focus);
-  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--mx-focus) 35%, transparent);
+  border-color: var(--mx-accent);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--mx-accent) 35%, transparent);
+  color: var(--mx-text-accent);
 }
 
 .slash-palette {
@@ -1071,10 +1035,6 @@
 .doctor-surface-counts > [data-level="notApplicable"] {
   color: var(--mx-text-muted);
 }
-.doctor-surface-note:not(.mx-empty-state) {
-  margin: 0;
-  padding: 18px 20px;
-}
 .doctor-surface-note {
   color: var(--mx-text-muted);
   font-size: var(--mx-font-meta);
@@ -1299,12 +1259,12 @@
 /* The 28px button already centers the 20px ring (place-items: center); an
    extra optical nudge left the gauge 1px below the capsule's center inside
    the round island plate. */
-.session-context-indicator svg {
+.session-context-indicator:where(:not([data-face])) svg {
   width: 20px;
   height: 20px;
   transform: rotate(-90deg);
 }
-.session-context-indicator circle {
+.session-context-indicator:where(:not([data-face])) circle {
   fill: none;
   stroke-width: 2;
 }

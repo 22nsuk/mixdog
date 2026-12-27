@@ -95,7 +95,7 @@ async function mountPanel(ctx, Component, initialContext) {
   ctx.after(async () => {
     await act(async () => root.unmount());
     host.remove();
-    for (const node of document.querySelectorAll('.settings-confirm-layer, .mx-menu')) node.remove();
+    for (const node of document.querySelectorAll('.mx-dialog-layer, .mx-menu')) node.remove();
   });
   return { host, render };
 }
@@ -355,7 +355,7 @@ test('HarnessSystemPanel: + adds a custom rule at the end; a custom rule edits i
     [...host.querySelectorAll('.harness-block')].find(
       (node) => node.querySelector('.harness-row-title')?.textContent === title
     );
-  const badges = (title) => [...block(title).querySelectorAll('.settings-status')].map((node) => node.textContent);
+  const badges = (title) => [...block(title).querySelectorAll('.mx-chip')].map((node) => node.textContent);
   assert.deepEqual(rowTitles(host), ['Korean commits', 'Tool calls'], 'custom rules sit among shipped rules');
   assert.deepEqual(badges('Korean commits'), ['Custom'], 'a custom rule is never marked modified');
   assert.equal(badges('Tool calls').includes('Custom'), false);
@@ -371,7 +371,7 @@ test('HarnessSystemPanel: + adds a custom rule at the end; a custom rule edits i
   const addButton = findGroup(host, 'System rules').querySelector('button[aria-label="Add system rule"]');
   await click(addButton);
   const dialog = document.querySelector('[role="dialog"]');
-  assert.equal(dialog.querySelector('h3')?.textContent, 'Add system rule');
+  assert.equal(dialog.querySelector('h2')?.textContent, 'Add system rule');
   assert.equal(dialog.querySelector('footer .harness-core-model-note')?.textContent, 'Applies from the next request');
   await click(findButton(dialog, 'Add'));
   assert.ok(dialog.textContent.includes('Enter a title.'));
@@ -390,7 +390,7 @@ test('HarnessSystemPanel: + adds a custom rule at the end; a custom rule edits i
   const customBlock = block('Korean commits');
   assert.equal(findButton(customBlock, 'Reset to default'), undefined);
   assert.ok(findButton(customBlock, 'Delete'));
-  assert.equal(customBlock.querySelector('.harness-editor .harness-field-label')?.textContent, 'Title');
+  assert.equal(customBlock.querySelector('.harness-editor .mx-field-label')?.textContent, 'Title');
   await setControlValue(customBlock.querySelector('input[name="system-rule-label"]'), 'Commits in Korean');
   assert.equal(findButton(customBlock, 'Save').disabled, false, 'a title edit alone is saveable');
   await setControlValue(customBlock.querySelector('input[name="system-rule-label"]'), ' ');
@@ -406,7 +406,7 @@ test('HarnessSystemPanel: + adds a custom rule at the end; a custom rule edits i
   deleteConflict = true;
   await click(findButton(block('Commits in Korean'), 'Delete'));
   const staleConfirm = document.querySelector('[role="alertdialog"]');
-  assert.equal(staleConfirm.querySelector('h3')?.textContent, 'Delete custom rule?');
+  assert.equal(staleConfirm.querySelector('h2')?.textContent, 'Delete custom rule?');
   await click(findButton(staleConfirm, 'Delete'));
   assert.deepEqual(
     calls.filter(([capability]) => capability === 'deleteSystemRule').at(-1),
@@ -423,7 +423,7 @@ test('HarnessSystemPanel: + adds a custom rule at the end; a custom rule edits i
   assert.deepEqual(rowTitles(host), ['Tool calls', 'Short answers']);
 });
 
-test('HarnessSystemPanel: a dragged rule lifts while the rules it passes slide aside, an off-list drop is refused, Escape cancels, Alt+Arrow keeps focus while saving', async (ctx) => {
+test('HarnessSystemPanel: a dragged rule is held itself while a line marks where it lands, an off-list drop is refused, Escape cancels, Alt+Arrow keeps focus while saving', async (ctx) => {
   const calls = [];
   const files = ['alpha', 'beta', 'gamma'].map((id) => makeFile('shared', id, `${id} body`, { label: id }));
   const context = makeContext({
@@ -438,14 +438,12 @@ test('HarnessSystemPanel: a dragged rule lifts while the rules it passes slide a
   const { host, render } = await mountPanel(ctx, HarnessSystemPanel, context);
   const rect = (top, height, width = 300) => ({ top, height, bottom: top + height, left: 0, right: width, width });
   const blocks = () => [...host.querySelectorAll('.harness-block')];
-  // alpha stands open (an editor under its head); each rule sits below the ones
-  // before it and, like a real layout box, moves with its own translateY.
+  // alpha stands open (an editor under its head); each rule sits below the ones before it.
   const heightOf = (block) => (block.querySelector('.harness-row-title').textContent === 'alpha' ? 120 : 40);
-  const shift = (block) => Number(/translateY\((-?[\d.]+)px\)/.exec(block.style.transform)?.[1] ?? 0);
   const topOf = (block) =>
     blocks()
       .slice(0, blocks().indexOf(block))
-      .reduce((sum, before) => sum + heightOf(before), 0) + shift(block);
+      .reduce((sum, before) => sum + heightOf(before), 0);
   blocks()[0].parentElement.getBoundingClientRect = () => rect(0, 200);
   for (const block of blocks()) block.getBoundingClientRect = () => rect(topOf(block), heightOf(block));
   window.HTMLElement.prototype.setPointerCapture = () => {};
@@ -465,8 +463,18 @@ test('HarnessSystemPanel: a dragged rule lifts while the rules it passes slide a
   };
   const fire = (node, event) => act(async () => node.dispatchEvent(event));
   const grip = (title) => host.querySelector(`button.harness-system-grip[aria-label="Move ${title}"]`);
-  const lifted = () => blocks().map((block) => block.classList.contains('is-lifted'));
-  const shifts = () => blocks().map((block) => block.style.transform);
+  const titleOf = (block) => block.querySelector('.harness-row-title').textContent;
+  /** The held rule, the rule the line stands at and what the pointer carries. */
+  const marks = () => [
+    blocks()
+      .filter((block) => block.dataset.reordering)
+      .map(titleOf),
+    blocks()
+      .filter((block) => block.dataset.dropPosition)
+      .map((block) => `${block.dataset.dropPosition} ${titleOf(block)}`),
+    [...document.querySelectorAll('.drag-lift-item')].map(titleOf),
+  ];
+  const NO_MARKS = [[], [], []];
   const orderSaves = () => calls.filter(([capability]) => capability === 'saveHarnessMeta');
   const arrowUp = (title) =>
     fire(grip(title), new window.KeyboardEvent('keydown', { key: 'ArrowUp', altKey: true, bubbles: true }));
@@ -475,21 +483,20 @@ test('HarnessSystemPanel: a dragged rule lifts while the rules it passes slide a
   assert.equal(grip('gamma').dataset.dragHandle, 'grip touch');
   await fire(grip('gamma'), pointer('pointerdown', 10, 170));
   await fire(grip('gamma'), pointer('pointermove', 10, 50));
-  assert.deepEqual(lifted(), [false, false, true]);
-  assert.deepEqual(shifts(), ['translateY(40px)', 'translateY(40px)', 'translateY(-120px)']);
+  assert.deepEqual(marks(), [['gamma'], ['before alpha'], ['gamma']]);
   assert.equal(grip('gamma').dataset.dragging, 'true', 'the grip holds the pointer');
   await fire(grip('gamma'), pointer('pointerup', 10, 50));
   assert.deepEqual(orderSaves(), [['saveHarnessMeta', [{ order: { shared: ['gamma', 'alpha', 'beta'] } }]]]);
   assert.deepEqual(rowTitles(host), ['gamma', 'alpha', 'beta']);
-  assert.deepEqual(lifted(), [false, false, false]);
-  assert.deepEqual(shifts(), ['', '', '']);
+  assert.deepEqual(marks(), NO_MARKS);
 
   await fire(grip('beta'), pointer('pointerdown', 10, 170));
   await fire(grip('beta'), pointer('pointermove', 10, 10));
-  assert.deepEqual(shifts().slice(0, 2), ['translateY(40px)', 'translateY(40px)']);
+  assert.deepEqual(marks()[1], ['before gamma']);
   await fire(grip('beta'), pointer('pointermove', 420, 10));
+  await act(async () => new Promise((resolve) => requestAnimationFrame(resolve)));
   assert.equal(grip('beta').dataset.dragInvalid, '', 'off the list the held grip shows not-allowed');
-  assert.deepEqual(shifts().slice(0, 2), ['', ''], 'a refused drop moves no rule aside');
+  assert.deepEqual(marks()[1], [], 'a refused drop has no line');
   await fire(grip('beta'), pointer('pointerup', 420, 10));
   assert.equal(orderSaves().length, 1, 'an off-list drop keeps the order');
   assert.equal(grip('beta').dataset.dragInvalid, undefined);
@@ -497,8 +504,7 @@ test('HarnessSystemPanel: a dragged rule lifts while the rules it passes slide a
   await fire(grip('beta'), pointer('pointerdown', 10, 170));
   await fire(grip('beta'), pointer('pointermove', 10, 10));
   await fire(document.body, new window.KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
-  assert.deepEqual(lifted(), [false, false, false]);
-  assert.deepEqual(shifts(), ['', '', '']);
+  assert.deepEqual(marks(), NO_MARKS);
   await fire(grip('beta'), pointer('pointerup', 10, 10));
   assert.equal(orderSaves().length, 1, 'a cancelled drag keeps the order');
 
@@ -517,7 +523,7 @@ test('HarnessSystemPanel: a dragged rule lifts while the rules it passes slide a
   // Grabbed by the top of its grip and dragged down past the next rule's middle.
   await fire(grip('beta'), pointer('pointerdown', 10, 5));
   await fire(grip('beta'), pointer('pointermove', 10, 60));
-  assert.deepEqual(shifts().slice(1), ['translateY(-40px)', '']);
+  assert.deepEqual(marks()[1], ['after gamma']);
   await fire(grip('beta'), pointer('pointerup', 10, 60));
   assert.deepEqual(orderSaves().at(-1), ['saveHarnessMeta', [{ order: { shared: ['gamma', 'beta', 'alpha'] } }]]);
 });
@@ -591,7 +597,7 @@ test('HarnessSystemPanel: preview opens from Common settings, shows the whole Le
   await click(host.querySelector('.harness-row-trigger'));
   await setControlValue(host.querySelector('textarea'), 'Draft body');
 
-  const previewButton = findGroup(host, 'Common settings').querySelector('.harness-system-preview-btn');
+  const previewButton = findButton(findGroup(host, 'Common settings'), 'Preview');
   assert.equal(previewButton.textContent.trim(), 'Preview');
   await click(previewButton);
   assert.ok(host.querySelector('textarea')?.closest('[hidden]'));
@@ -605,7 +611,7 @@ test('HarnessSystemPanel: preview opens from Common settings, shows the whole Le
     calls.filter(([capability]) => capability === 'previewHarness'),
     [['previewHarness', [{ role: 'lead' }]]]
   );
-  await click(host.querySelector('.harness-system-preview-back'));
+  await click(host.querySelector('.harness-system-preview button[aria-label="Back"]'));
   assert.equal(host.querySelector('textarea').closest('[hidden]'), null);
   assert.equal(host.querySelector('textarea').value, 'Draft body');
 });
@@ -715,7 +721,7 @@ test('HarnessToolsPanel: mockup groups/labels, no category switches/delete/previ
 
   // web_fetch is feature-blocked: Feature off warning badge, switch locked OFF without duplicate Inactive text
   const webFetchBlock = rowFor('web_fetch');
-  assert.ok(webFetchBlock.querySelector('.settings-status--warning')?.textContent.includes('Feature off'));
+  assert.ok(webFetchBlock.querySelector('.mx-chip[data-tone="warn"]')?.textContent.includes('Feature off'));
   const webFetchSwitch = webFetchBlock.querySelector('input[type="checkbox"]');
   assert.equal(webFetchSwitch.checked, false);
   assert.equal(webFetchSwitch.disabled, true);
@@ -734,7 +740,7 @@ test('HarnessToolsPanel: mockup groups/labels, no category switches/delete/previ
   // Per-tool toggles for built-in, MCP, and custom/other tools write the Lead list only; feature-blocked switch ignores clicks
   await click(readRow.querySelector('input[type="checkbox"]'));
   assert.deepEqual(calls.at(-1), ['saveHarnessMeta', [{ classDisabledTools: { lead: ['web_fetch', 'read'] } }]]);
-  assert.equal(readRow.querySelector('.harness-core-tool-changed')?.textContent, 'Changed');
+  assert.equal(readRow.querySelector('.mx-chip[data-tone="key"]')?.textContent, 'Changed');
   const callCountBeforeLockedClick = calls.length;
   await click(webFetchSwitch);
   assert.equal(calls.length, callCountBeforeLockedClick);
@@ -806,7 +812,7 @@ test('HarnessToolsPanel: the session type dropdown edits one class list copied f
       (node) => node.querySelector('.harness-row-code')?.textContent === id
     );
   const toggle = (id) => row(id).querySelector('input[type="checkbox"]');
-  const changedBadge = (id) => row(id).querySelector('.harness-core-tool-changed')?.textContent;
+  const changedBadge = (id) => row(id).querySelector('.mx-chip[data-tone="key"]')?.textContent;
   const classReset = () => findButton(host.querySelector('.harness-toolbar'), 'Reset');
   const pick = async (label) => {
     await pointerOpen(combo());
@@ -824,7 +830,7 @@ test('HarnessToolsPanel: the session type dropdown edits one class list copied f
   assert.equal(toggle('read').checked, true);
   assert.equal(toggle('shell').checked, false);
   assert.equal(toggle('agent').disabled, false);
-  assert.equal(host.querySelector('.harness-core-tool-changed'), null);
+  assert.equal(host.querySelector('.mx-chip[data-tone="key"]'), null);
   assert.equal(classReset(), undefined);
   assert.equal(row('load_tool'), undefined);
 
@@ -838,7 +844,7 @@ test('HarnessToolsPanel: the session type dropdown edits one class list copied f
   // Agents: the class-locked tool has no loading for the class, so it sits in neither section
   await pick('Agents');
   assert.equal(row('agent'), undefined);
-  assert.equal(host.querySelector('.harness-row-badges .settings-status:not(.harness-core-tool-changed)'), null);
+  assert.equal(host.querySelector('.harness-row-badges .mx-chip:not([data-tone="key"])'), null);
   assert.equal(classReset(), undefined);
 
   // A toggle for Agents starts from a copy of disabledTools and writes only the agent key
@@ -871,7 +877,7 @@ test('HarnessToolsPanel: the session type dropdown edits one class list copied f
   assert.equal(classReset(), undefined);
   assert.equal(toggle('read').checked, true);
   assert.equal(toggle('shell').checked, false);
-  assert.equal(host.querySelector('.harness-core-tool-changed'), null);
+  assert.equal(host.querySelector('.mx-chip[data-tone="key"]'), null);
 });
 
 test('HarnessToolsPanel: Default and Deferred sections move tools per class, drop overrides moved back, and reset them', async (ctx) => {
@@ -922,8 +928,8 @@ test('HarnessToolsPanel: Default and Deferred sections move tools per class, dro
     [...host.querySelectorAll('.harness-block')].find(
       (node) => node.querySelector('.harness-row-code')?.textContent === id
     );
-  const move = (id) => row(id).querySelector('.harness-core-tool-move');
-  const changed = (id) => row(id).querySelector('.harness-core-tool-changed')?.textContent;
+  const move = (id) => row(id).querySelector('[data-tooltip^="Move to"]');
+  const changed = (id) => row(id).querySelector('.mx-chip[data-tone="key"]')?.textContent;
   const classReset = () => findButton(host.querySelector('.harness-toolbar'), 'Reset');
   const footerReset = () => host.querySelector('.harness-footer button');
   const pick = async (label) => {
@@ -944,13 +950,12 @@ test('HarnessToolsPanel: Default and Deferred sections move tools per class, dro
   assert.equal(move('read').getAttribute('data-tooltip'), 'Move to Deferred');
   assert.equal(move('session').getAttribute('data-tooltip'), 'Move to Default');
   assert.equal(move('web_fetch').disabled, true);
-  assert.equal(host.querySelector('.harness-core-tool-changed'), null);
+  assert.equal(host.querySelector('.mx-chip[data-tone="key"]'), null);
   assert.equal(classReset(), undefined);
   assert.equal(footerReset().disabled, false, 'a stored loading override alone allows the page reset');
 
   // The move sits between the Inactive text and the switch
-  const [moveControl, switchControl] = [...row('read').querySelector('.harness-row').children].slice(-2);
-  assert.ok(moveControl.classList.contains('harness-core-tool-move'));
+  const switchControl = [...row('read').querySelector('.harness-row').children].at(-1);
   assert.ok(switchControl.classList.contains('compact-switch'));
 
   // Move read down: lead override, Changed, focus follows the button, class Reset appears
@@ -1007,7 +1012,7 @@ test('HarnessToolsPanel: Default and Deferred sections move tools per class, dro
   assert.deepEqual(calls.at(-1), ['resetHarnessCategory', ['tools']]);
   assert.deepEqual(sectionIds('Default'), ['read', 'shell']);
   assert.deepEqual(sectionIds('Deferred'), ['session', 'web_fetch']);
-  assert.equal(host.querySelector('.harness-core-tool-changed'), null);
+  assert.equal(host.querySelector('.mx-chip[data-tone="key"]'), null);
   assert.equal(footerReset().disabled, true);
 });
 
@@ -1045,7 +1050,7 @@ test('HarnessToolsPanel: class-locked tools and tools without a class default si
 
   assert.deepEqual(sectionTitles(), ['Default', 'Deferred']);
   assert.deepEqual(ids(), ['read', 'session']);
-  assert.equal(host.querySelector('.harness-core-tool-changed'), null);
+  assert.equal(host.querySelector('.mx-chip[data-tone="key"]'), null);
   assert.equal(classReset(), undefined);
   assert.equal(host.querySelector('.harness-footer button').disabled, true);
 
@@ -1166,10 +1171,10 @@ test('HarnessToolsPanel: Korean catalog matches mockup labels and keeps custom t
     'Agent',
     '브라우저 조작',
   ]);
-  const browserMove = [...host.querySelectorAll('.harness-core-tool-move')].at(-1);
+  const browserMove = [...host.querySelectorAll('[data-tooltip$="옮기기"]')].at(-1);
   assert.equal(browserMove.getAttribute('aria-label'), '브라우저 조작 · browser · 기본으로 옮기기');
-  assert.equal(host.querySelector('.harness-core-tool-move').getAttribute('data-tooltip'), '지연 로딩으로 옮기기');
-  assert.equal(host.querySelector('.harness-page-note').textContent, '바꾼 설정은 새 대화부터 적용됩니다.');
+  assert.equal(host.querySelector('[data-tooltip$="옮기기"]').getAttribute('data-tooltip'), '지연 로딩으로 옮기기');
+  assert.equal(host.querySelector('.harness-page-note').textContent, '새 대화부터 적용');
   assert.equal(findButton(host, '초기화').disabled, true);
 });
 
@@ -1539,7 +1544,7 @@ test('HarnessToolsPanel and HarnessSystemPanel cascade locked-OFF state and rest
   assert.equal(plan.querySelector('input[type="checkbox"]').checked, false);
   assert.equal(plan.querySelector('input[type="checkbox"]').disabled, true);
   assert.equal(stateText(plan), undefined);
-  const planBadges = [...plan.querySelectorAll('.harness-row-badges .settings-status')];
+  const planBadges = [...plan.querySelectorAll('.harness-row-badges .mx-chip')];
   assert.deepEqual(
     planBadges.map((n) => n.textContent),
     ['Modified', 'Tool off']
@@ -1551,7 +1556,7 @@ test('HarnessToolsPanel and HarnessSystemPanel cascade locked-OFF state and rest
   const research = ruleRow('Research');
   assert.equal(research.querySelector('input[type="checkbox"]').checked, false);
   assert.equal(research.querySelector('input[type="checkbox"]').disabled, true);
-  assert.ok(research.querySelector('.settings-status--warning')?.textContent.includes('Feature off'));
+  assert.ok(research.querySelector('.mx-chip[data-tone="warn"]')?.textContent.includes('Feature off'));
   assert.equal(stateText(research), undefined);
   await click(research.querySelector('.harness-row-trigger'));
   assert.ok(research.textContent.includes('Excluded from the prompt while the feature is off.'));
@@ -1564,13 +1569,13 @@ test('HarnessToolsPanel and HarnessSystemPanel cascade locked-OFF state and rest
   await sysMount.render(makeSysCtx(['todo', 'memory'], ['shared/72-memory']));
   assert.equal(ruleRow('Recall').querySelector('input[type="checkbox"]').checked, false);
   assert.equal(ruleRow('Recall').querySelector('input[type="checkbox"]').disabled, true);
-  assert.equal(ruleRow('Recall').querySelector('.harness-row-badges .settings-status')?.textContent, 'Tool off');
+  assert.equal(ruleRow('Recall').querySelector('.harness-row-badges .mx-chip')?.textContent, 'Tool off');
   assert.equal(ruleRow('Memory').querySelector('input[type="checkbox"]').disabled, true);
 
   // Re-enabling memory feature/tool keeps Memory OFF (its saved setting) and unlocks it
   featureBlockedMemory = true;
   await sysMount.render(makeSysCtx(['todo'], ['shared/72-memory']));
-  assert.ok(ruleRow('Memory').querySelector('.settings-status--warning')?.textContent.includes('Feature off'));
+  assert.ok(ruleRow('Memory').querySelector('.mx-chip[data-tone="warn"]')?.textContent.includes('Feature off'));
   featureBlockedMemory = false;
   await sysMount.render(makeSysCtx(['todo'], ['shared/72-memory']));
   assert.equal(ruleRow('Memory').querySelector('input[type="checkbox"]').checked, false);
@@ -1586,7 +1591,7 @@ test('HarnessToolsPanel and HarnessSystemPanel cascade locked-OFF state and rest
   );
   assert.equal(planLocked(), true);
   assert.deepEqual(
-    [...ruleRow('Plan').querySelectorAll('.harness-row-badges .settings-status')].map((n) => n.textContent),
+    [...ruleRow('Plan').querySelectorAll('.harness-row-badges .mx-chip')].map((n) => n.textContent),
     ['Modified', 'Tool off']
   );
   await sysMount.render(makeSysCtx([], ['shared/72-memory'], { lead: ['todo'], bot: ['todo'], agent: ['todo'] }));

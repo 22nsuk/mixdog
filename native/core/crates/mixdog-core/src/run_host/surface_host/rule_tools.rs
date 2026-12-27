@@ -4,9 +4,7 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use mixdog_core_api::CoreError;
 use mixdog_core_api::ids::ThreadId;
-use mixdog_core_base::support::failed;
 use mixdog_core_prompt::prompt::notice::OwnedSections;
 use mixdog_core_session::session::tool_access::readonly_session;
 use mixdog_store::schema::record::Header;
@@ -22,6 +20,7 @@ use super::strings;
 use crate::run_host::prompt_rebuild::PromptRebuild;
 use crate::run_host::prompt_rebuild::RebuildRequest;
 use crate::run_host::prompt_session::SessionPrompt;
+use crate::run_host::sent_list;
 use crate::run_host::tool_availability::sorted_lower_names;
 use crate::run_host::tool_surface::ENTRY_KEYS;
 use crate::run_host::tool_surface::readonly_selectable;
@@ -61,23 +60,28 @@ impl PromptRebuild for RecordedRules {
     async fn sections(&self, request: &RebuildRequest) -> Result<Option<OwnedSections>, String> {
         self.0.sections(request).await
     }
-
-    async fn rules(&self, request: RebuildRequest) -> Result<String, String> {
-        self.0.rules(request).await
-    }
 }
 
 impl LeadSurfaceHost {
-    /// Whether the thread's rules were composed for its mode and route as they stand, and no moved gate owes it others
-    /// ([`Self::owe_moved_rules`]). An earlier build's variant tells of `edit`, `browser` and `explore` alone, also where a later
-    /// one added `denied` to it: which other rules its prompt has is not known, so it is composed again once.
+    /// Only a known route change can require new rules between requests. An official session has
+    /// no fork stamp, so use the route change recorded by the session itself in that case.
+    pub(super) fn rule_route_changed(&self, thread: &ThreadId, header: &Header) -> bool {
+        let Some(identity) = header.get("promptIdentity").filter(|id| id.is_object()) else { return false };
+        let variant = identity.get("ruleVariant");
+        let field = |key: &str| variant?.get(key)?.as_str();
+        let (Some(provider), Some(model)) = (field("provider"), field("model")) else {
+            return sent_list::route_changed_since_send(header);
+        };
+        let route = self.seated_route(thread, header);
+        provider != route.0 || model != route.1
+    }
+
+    /// Empty threads can adopt a different mode immediately. A sent prompt keeps its rules until
+    /// the same renewal as the tool list, including when its variant predates this build.
     pub(super) fn holds_rules(&self, thread: &ThreadId, header: &Header) -> bool {
-        let Some(identity) = header.get("promptIdentity").filter(|identity| identity.is_object()) else { return true };
-        let (provider, model) = self.seated_route(thread, header);
-        let variant = |key: &str| identity.get("ruleVariant").and_then(|variant| variant.get(key));
-        variant("provider").and_then(Value::as_str) == Some(provider.as_str())
-            && variant("model").and_then(Value::as_str) == Some(model.as_str())
-            && variant("explore").is_none()
+        let Some(identity) = header.get("promptIdentity").filter(|id| id.is_object()) else { return true };
+        identity.get("ruleVariant").is_some_and(|variant| variant.get("explore").is_none())
+            && !self.rule_route_changed(thread, header)
             && (identity.get("readonlyTools") == Some(&Value::Bool(true))) == readonly_session(header)
     }
 
@@ -104,46 +108,33 @@ impl LeadSurfaceHost {
         unique(refused.into_iter().map(name).chain(own).filter(|name| !reached.iter().any(|held| held.eq_ignore_ascii_case(name))))
     }
 
-    /// Compares the rules of a conversation as it was composed, without the tools its variant names, with those it reads now,
-    /// once a gate moved `before` to `after` or a tool arrived. Where they differ `after` loses its variant, so its rules are
-    /// composed again ([`Self::holds_rules`]); where no rule depends on what moved it keeps its prompt and records what is
-    /// left out now. Both sides are composed from the rule files as they are now: an edited rule file rebuilds no prompt.
-    pub(super) async fn owe_moved_rules(&self, thread: &ThreadId, before: &Header, after: &mut Header) -> Result<(), CoreError> {
-        let denied = after.get("promptIdentity").and_then(|identity| identity.get("ruleVariant")).and_then(|variant| variant.get("denied"));
-        let Some(denied) = denied else { return Ok(()) };
-        // A harness change composes the rules again itself.
-        if truthy(after.get("harnessFoldPending")) {
-            return Ok(());
+    /// Account for tools arriving without a gate (including late definitions) in the same
+    /// seven-day hold as other prompt changes. Keep the route of the prompt actually sent.
+    pub(super) fn note_rule_change(&self, thread: &ThreadId, header: &mut Header) {
+        if truthy(header.get("promptFoldPending")) {
+            return;
         }
-        let left_out = |header: &Header| rule_omissions(header, &[strings(header.get("disallowedTools")), self.out_of_reach(header, &[])].concat());
-        // The workflow decides `agent`, and its own notice says so.
-        let (agent, live): (Vec<String>, Vec<String>) = left_out(after).into_iter().partition(|name| name.eq_ignore_ascii_case("agent"));
-        let mut composed_without = strings(Some(denied));
-        composed_without.retain(|name| !name.eq_ignore_ascii_case("agent"));
-        if sorted_lower_names(&composed_without) == sorted_lower_names(&live) {
-            return Ok(());
-        }
-        let failed = |message| failed("tools", message);
-        let (request, _) = self.rebuild_request(thread, after).await.map_err(failed)?;
-        let rules = async |header: &Header, left_out: &[String]| {
-            let request =
-                RebuildRequest { header: header.clone(), denied: [left_out, &agent].concat(), allow: self.honored_allowlist(header), ..request.clone() };
-            self.sources.prompt.rules(request).await.map_err(failed)
+        // An official prompt may share our build number but lack a variant.
+        // Only the tool comparison needs a stamp. holds_rules still detects its absence.
+        let changed = || {
+            let Some(denied) = header.get("promptIdentity").and_then(|id| id.get("ruleVariant")).and_then(|variant| variant.get("denied")) else {
+                return false;
+            };
+            let mut live = rule_omissions(header, &strings(header.get("disallowedTools")));
+            push_unique(&mut live, self.out_of_reach(header, &[]));
+            // The workflow's own notice accounts for delegation changes.
+            let tools = |names: &[String]| sorted_lower_names(names).into_iter().filter(|name| name != "agent");
+            !tools(&strings(Some(denied))).eq(tools(&live))
         };
-        let same = rules(before, &composed_without).await? == rules(after, &live).await?;
-        let identity = after.get_mut("promptIdentity").and_then(Value::as_object_mut).expect("the variant's identity");
-        if same {
-            identity["ruleVariant"]["denied"] = json!(live);
-        } else {
-            identity.shift_remove("ruleVariant");
+        if !self.holds_rules(thread, header) || changed() {
+            header.insert("promptFoldPending".into(), Value::Bool(true));
         }
-        Ok(())
     }
 
     /// A fallback inside the turn lands after the turn start's reconcile: its request takes the rules of its route. `None`
     /// when the thread holds them.
     pub(super) async fn fold_route_rules(&self, thread: &ThreadId, header: &Header) -> Result<Option<Header>, String> {
-        if self.holds_rules(thread, header) {
+        if !self.rule_route_changed(thread, header) {
             return Ok(None);
         }
         self.fold_prompt(thread, FoldPoint::RouteChange).await.map_err(|error| format!("{error:?}"))

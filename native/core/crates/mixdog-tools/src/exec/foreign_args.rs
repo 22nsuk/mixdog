@@ -59,7 +59,7 @@ pub(super) fn adapted_args(mut args: JsonValue, refusal: impl Fn() -> String) ->
     if let Some(key) = given.keys().find(|key| *key != "workdir" && !ARG_KEYS.contains(&key.as_str())) {
         return Err(invalid(
             key,
-            "Use command, cwd, timeout_ms (hard limit in milliseconds), wait_ms (milliseconds before backgrounding) or background (boolean).",
+            "Use command, cwd, timeout_ms (hard limit in milliseconds), wait_ms (milliseconds before backgrounding), background or interactive (boolean).",
         ));
     }
     Ok(args)

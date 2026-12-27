@@ -85,8 +85,18 @@ test('section_reads_send_nothing', async () => {
   assert.equal(settings.sessionAutoDeleteCheckpoints, true);
   assert.deepEqual(await api.readActivityRailPins(), { pins: ['sessions'], revision: 3 });
   assert.equal(typeof (await api.readMarkdownDefaultView()), 'string');
+  assert.equal(await api.readReplyStyle(), 'concise');
   assert.deepEqual(await api.listConversationNotifications(), []);
   assert.deepEqual(sent, []);
+});
+
+test('a reply style this app does not know reads as the default, stored or answered', async () => {
+  const { api } = world({
+    entries: [entry('config', 'desktop', { replyStyle: 'brief' })],
+    replies: { 'config/value/write': { values: ['brief'] } },
+  });
+  assert.equal(await api.readReplyStyle(), 'concise');
+  assert.equal(await api.writeReplyStyle('full'), 'concise');
 });
 
 test('readSettings_fails_closed_for_malformed_desktop_or_checkpoint_flag_and_defaults_true_when_absent', async () => {
@@ -182,6 +192,27 @@ test('rail_pins_markdown_view_and_conversation_overrides_write_one_config_key', 
     method: 'config/value/write',
     params: { path: 'notifications.overrides', value: { target, setting: { muted: true } }, mode: 'setConversation' },
   });
+});
+
+test('the_disk_notice_put_away_writes_its_drive_and_when_it_was', async () => {
+  const { api, sent } = world({ replies: { 'config/value/write': { values: [1] } } });
+  const before = Date.now();
+  assert.equal(await api.dismissDiskNotice('d'), undefined);
+  assert.equal(sent.length, 1);
+  assert.deepEqual([sent[0].method, sent[0].params.path], ['config/value/write', 'desktop.diskNoticeDismissedAt']);
+  const { at, ...rest } = sent[0].params.value;
+  assert.deepEqual(rest, { volume: 'd' });
+  assert.ok(at >= before && at <= Date.now());
+});
+
+test('what is shown once is noted in the config every client of the core reads', async () => {
+  const { api, sent } = world({ replies: { 'config/value/write': { values: ['1.5.10'] } } });
+  assert.equal(await api.noteShownOnce('releaseSeen', '1.5.10'), undefined);
+  await api.noteShownOnce('statsAsked', true);
+  assert.deepEqual(sent, [
+    { method: 'config/value/write', params: { path: 'desktop.releaseSeen', value: '1.5.10' } },
+    { method: 'config/value/write', params: { path: 'desktop.statsAsked', value: true } },
+  ]);
 });
 
 test('provider_models_announcement_is_fire_and_forget', async () => {

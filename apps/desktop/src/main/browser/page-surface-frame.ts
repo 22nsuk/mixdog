@@ -11,6 +11,9 @@ import type { PageSurfaceState } from './page-surface-state';
 // Chromium's compositor sometimes rejects one display sample ("UnknownVizError"
 // during a large capture); the last good frame is served until STALE_FRAME_MS.
 const STALE_FRAME_MS = 3000;
+/** A capture that fails while a GPU frame of the new size is on its way waits for it no longer than the pane's own pause
+ *  before it asks again. */
+const PAINT_WAIT_MS = 250;
 const PAGE_CHANGED = 'Browser page changed during capture.';
 
 type FrameMemory = WeakMap<WebContents, { frame: DesktopBrowserPageFrame; zoom: number }>;
@@ -62,11 +65,15 @@ export function createPageSurfaceFrame(host: BrowserPageSurfaceHost, state: Page
     sessionId: string,
     guest: WebContents,
     token: string,
-    surface: { width: number; height: number },
+    surface: ReturnType<BrowserPageSurfaceHost['viewport']>,
     texture?: BrowserDisplayTexture
   ) {
     const pane = paneSurface(guest, surface);
     const agent = host.agentPage?.(sessionId);
+    const list = host.lists?.describe(guest, 'pane', {
+      width: surface.width / surface.zoom,
+      height: surface.height / surface.zoom,
+    });
     return {
       ...(agent
         ? { agentPage: { tabId: host.state.pageId(agent.guest), turn: agent.turn, paused: agent.paused } }
@@ -81,8 +88,9 @@ export function createPageSurfaceFrame(host: BrowserPageSurfaceHost, state: Page
       surfaceWidth: pane.width,
       surfaceHeight: pane.height,
       ...(texture ? { textureId: texture.id } : {}),
-      ...(host.tabs ? { tabs: host.tabs.list(sessionId) } : {}),
+      ...(host.tabs ? { tabs: (host.tabs.shown ?? host.tabs.list)(sessionId) } : {}),
       ...host.prompts?.describe(guest),
+      ...(list ? { list } : {}),
     };
   }
 
@@ -104,6 +112,28 @@ export function createPageSurfaceFrame(host: BrowserPageSurfaceHost, state: Page
       captureFaults.set(guest, since);
       if (!cached || cached.geometryKey !== geometryKey || Date.now() - since > STALE_FRAME_MS) throw error;
       return cached.shot;
+    }
+  }
+
+  /** The page's pixels while it has no GPU frame of its size, as after a resize: a failed capture is read again once the
+   *  frame is painted. */
+  async function sampleUntilPainted(
+    guest: WebContents,
+    geometryKey: string,
+    pixels: { width: number; height: number },
+    signal?: AbortSignal
+  ): Promise<BrowserScreenshotCapture> {
+    const painted = host.texturePainted?.(guest);
+    try {
+      return await sample(guest, geometryKey, pixels, signal);
+    } catch (error) {
+      if (!painted || signal?.aborted) throw error;
+      try {
+        await host.cdp.bounded(painted, PAINT_WAIT_MS, 'Browser page paint', signal);
+      } catch {
+        throw error;
+      }
+      throw new Error(PAGE_CHANGED);
     }
   }
 
@@ -196,7 +226,7 @@ export function createPageSurfaceFrame(host: BrowserPageSurfaceHost, state: Page
               mimeType: 'image/png',
               fullPage: false,
             })
-          : sample(guest, geometryKey, pixels, signal),
+          : (useTexture ? sampleUntilPainted : sample)(guest, geometryKey, pixels, signal),
         layoutMetrics(guest, debuggerInstance, signal),
       ]);
       assertPresenting(sessionId, guest, token);
@@ -313,7 +343,7 @@ export function createPageSurfaceFrame(host: BrowserPageSurfaceHost, state: Page
       // Give them the pane's geometry before asking for their first pixels;
       // the renderer cannot report a resize until that first frame arrives.
       const size = paneSizes.get(sessionId);
-      if (size) resizeGuest(guest, size);
+      if (size && host.sizes?.(sessionId, guest) !== false) resizeGuest(guest, size);
       presentedGuests.set(sessionId, guest);
     }
     const blocked = () => Boolean(host.state.for(guest).pendingDialog || host.dialogOwner?.(guest));

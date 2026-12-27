@@ -141,6 +141,11 @@ test('offscreen pages render at the primary display scale, not the Electron 42+ 
   assert.equal(offscreenWindowOptions(true).webPreferences.offscreen, false);
 });
 
+test('no page resizes the window it is in for its fullscreen: its pane fills the window', () => {
+  assert.equal(offscreenWindowOptions().webPreferences.disableHtmlFullscreenWindowResize, true);
+  assert.equal(offscreenWindowOptions(true).webPreferences.disableHtmlFullscreenWindowResize, true);
+});
+
 const flush = () => new Promise((resolve) => setImmediate(resolve));
 
 function harness(overrides = {}) {

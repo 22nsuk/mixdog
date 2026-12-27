@@ -3,6 +3,7 @@ import test from 'node:test';
 import React, { act, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import { installTestDom } from './test-support/test-dom.mjs';
+import { openTabMenu, pickTabMenu } from './test-support/tab-menu.mjs';
 
 // The pane as the app wires it: the real side docks and per-session surfaces,
 // the header selection, the side-file guard's open/close, and each pane drawn
@@ -14,7 +15,7 @@ const paneOf = (id, tabs, activeKey) => ({ type: 'leaf', id, tabs, activeKey });
 const BOT = 'sess_home_agent-marketer';
 const TERMINAL_STUB = { registerSlot() {}, unregisterSlot() {}, refresh() {}, prewarm() {} };
 
-async function mountApp(initialLeaves, initialFocus) {
+async function mountApp(initialLeaves, initialFocus, { singleTab = false } = {}) {
   const { restore } = installTestDom(null, {
     html: '<!doctype html><html><body><main id="root"></main></body></html>',
     jsdom: { url: 'https://mixdog.test/' },
@@ -31,6 +32,8 @@ async function mountApp(initialLeaves, initialFocus) {
   const { sideFileKey, sideFileTabDirtyKey } = await import('./side-file-tabs.ts');
   setLinkPreview(false);
   const mainTabs = [];
+  /** Files the save question was asked about. */
+  const asked = [];
   // The app's dirty set (handleFileDirty): what the editors report.
   const dirtyFileKeys = new Set();
   const Icon = () => React.createElement('span');
@@ -52,6 +55,9 @@ async function mountApp(initialLeaves, initialFocus) {
     });
     const selectView = useSideViewSelection({
       sideOf: sideDocks.workbenchSideLayout.sideOf,
+      groupFor: sideDocks.workbenchSideLayout.groupFor,
+      showInSidePanel: sideDocks.sideViewPlaces.showInSidePanel,
+      showAtHome: sideDocks.workbenchSideLayout.showAtHome,
       selectDock: sideDocks.paneSideDocks.select,
       activeSideViews: sideDocks.activeSideViews,
       setActiveSideViews: sideDocks.setActiveSideViews,
@@ -78,8 +84,12 @@ async function mountApp(initialLeaves, initialFocus) {
       paneWorkspace: { leaves },
       dirtyFileKeys,
       handleFileDirty: () => {},
-      confirmSideFileExit: (_key, _target, proceed) => proceed(),
+      confirmSideFileExit: (_key, target, proceed) => {
+        asked.push(target.rel);
+        proceed();
+      },
       openFileTabRaw: (_project, rel) => mainTabs.push(rel),
+      singleTabLeaf: singleTab ? () => focused : undefined,
     });
     const context = {
       paneWorkspace: { focusLeaf: () => {} },
@@ -91,8 +101,6 @@ async function mountApp(initialLeaves, initialFocus) {
       dockBodyWarm: false,
       closePaneRightRegion: sideDocks.closePaneRightRegion,
       selectWorkbenchSideView: selectView,
-      moveWorkbenchSideGroup: () => {},
-      moveWorkbenchSideView: () => {},
       openFileTab: () => {},
       sideFileGuard: guard,
       renderFileProblems: () => null,
@@ -118,6 +126,8 @@ async function mountApp(initialLeaves, initialFocus) {
   const fileKey = (rel) => sideFileKey({ project: 'C:/p', rel });
   return {
     api,
+    asked,
+    mainTabs,
     /** The editor surface `rel` has in pane `leafId` (null when none is mounted there). */
     editor: (leafId, rel) =>
       document
@@ -188,6 +198,32 @@ test("another tab's Changes never joins this tab's file strip, a session's or a 
     assert.deepEqual(app.strip('L1'), ['b.png']);
     await app.show([paneOf('L1', tabs, 'session:s1')], 'L1');
     assert.deepEqual(app.strip('L1'), ['a.png']);
+  } finally {
+    await app.unmount();
+  }
+});
+
+test('the file tab menu closes the others and shows the right-clicked file', async () => {
+  const app = await mountApp([paneOf('L1', [session('s1')], 'session:s1')], 'L1');
+  const shown = () =>
+    document.querySelector('[data-pane-id="L1"] .side-file-header [aria-selected="true"]').textContent.trim();
+  const tab = (rel) =>
+    [...document.querySelectorAll('[data-pane-id="L1"] .side-file-header [role="tab"]')].find(
+      (candidate) => candidate.textContent.trim() === rel
+    );
+  try {
+    for (const rel of ['a.ts', 'b.ts', 'c.ts', 'd.ts']) await app.open('L1', rel);
+    await app.markDirty('c.ts');
+    await openTabMenu(tab('b.ts'));
+    assert.equal(shown(), 'd.ts');
+    await pickTabMenu('Close to the Right');
+    assert.deepEqual(app.strip('L1'), ['a.ts', 'b.ts']);
+    assert.equal(shown(), 'b.ts');
+    await openTabMenu(tab('a.ts'));
+    await pickTabMenu('Close Others');
+    assert.deepEqual(app.strip('L1'), ['a.ts']);
+    assert.equal(shown(), 'a.ts');
+    assert.equal(app.api.sideDocks.focusedPaneDockOpen, true);
   } finally {
     await app.unmount();
   }
@@ -371,6 +407,55 @@ test("an unsaved file's editor goes along, the same one, when its tab is dragged
     assert.strictEqual(app.editor('L2', 'a.ts'), editor);
     assert.strictEqual(editor.firstElementChild, body, 'the same editor, edit and cursor included');
     assert.equal(editor.parentElement.hidden, false, 'on screen in its new pane');
+  } finally {
+    await app.unmount();
+  }
+});
+
+test('unsaved edits beside a draft go along to the pane its tab goes to, back in front there', async () => {
+  const draft = { kind: 'new', draftId: 'd9' };
+  const other = paneOf('L2', [session('s3')], 'session:s3');
+  const app = await mountApp([paneOf('L1', [draft], 'new:d9'), other], 'L1');
+  try {
+    await app.open('L1', 'a.ts');
+    await app.settle();
+    await app.markDirty('a.ts');
+    const editor = app.editor('L1', 'a.ts');
+    const body = editor.firstElementChild;
+    await app.show([paneOf('L1', [draft, session('s2')], 'session:s2'), other], 'L1');
+    await app.open('L1', 'b.ts');
+    await app.settle();
+    await app.show([paneOf('L2', [session('s3'), draft, session('s2')], 'session:s3')], 'L2');
+    await app.settle();
+    await app.show([paneOf('L2', [session('s3'), session('s2'), draft], 'new:d9')], 'L2');
+    await app.settle();
+    assert.deepEqual(app.strip('L2'), ['a.ts']);
+    assert.strictEqual(app.editor('L2', 'a.ts'), editor);
+    assert.strictEqual(editor.firstElementChild, body, 'the same editor, edits included');
+    assert.deepEqual(app.asked, []);
+  } finally {
+    await app.unmount();
+  }
+});
+
+test('single tab: a file with unsaved edits behind another session opens where it is asked for, edits kept, no question', async () => {
+  const app = await mountApp([paneOf('L1', [session('s1')], 'session:s1')], 'L1', { singleTab: true });
+  try {
+    await app.open('L1', 'a.ts');
+    await app.settle();
+    await app.markDirty('a.ts');
+    const editor = app.editor('L1', 'a.ts');
+    const body = editor.firstElementChild;
+    await app.show([paneOf('L1', [session('s2')], 'session:s2')], 'L1');
+    await app.settle();
+    assert.deepEqual(app.strip('L1'), []);
+    await app.open('L1', 'a.ts');
+    await app.settle();
+    assert.deepEqual(app.asked, []);
+    assert.deepEqual(app.strip('L1'), ['a.ts']);
+    assert.strictEqual(app.editor('L1', 'a.ts'), editor);
+    assert.strictEqual(editor.firstElementChild, body, 'the same editor, edits included');
+    assert.equal(editor.parentElement.hidden, false);
   } finally {
     await app.unmount();
   }

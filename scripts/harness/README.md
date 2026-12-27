@@ -31,6 +31,9 @@ Only threads with both a valid page and a context token snapshot contribute to t
 page never attempts token collection. Use `--strict` to exit nonzero at the first unavailable
 thread without printing a report.
 
+- Tool use, recovery and delegation count one well-formed `call_tool` envelope as a call to
+  its target, keeping the original result ID. Nested bridge calls and malformed envelopes do
+  not count as target calls. The transcript cannot verify the live catalog or prove execution.
 - Top-level tool counters and model groups exclude retired standalone `git` and `github`.
   Their counters live under `legacy`. Git commands run with `shell` stay in the main group.
   The lowercase final segment of the recorded model ID determines the group, including
@@ -93,8 +96,7 @@ optional anonymous request rows in directory and log order. No prompts, paths, I
   continuations stay with the current request. Runs continuing an earlier window contribute to
   role totals (including dispatches), delegation diagnostics and `outsideRequestRuns` without
   opening a request. Charge calls to the run that issued them, even for later results.
-  Maintenance is excluded. For the fixed tool bridge, count one `call_tool` envelope
-  as its target with the original call ID. The log cannot reconstruct the live catalog.
+  Maintenance is excluded. The same bridge projection as in tool use applies here.
 - `spawn` and `send` count successful Lead calls by requested action. A same-tag spawn with
   no role inherits the role like a send, even when its response reports reuse. Within
   a batch, a task receipt reporting a fresh spawn starts a new assignment in call order.
@@ -124,8 +126,9 @@ optional anonymous request rows in directory and log order. No prompts, paths, I
   Counts before a missing dispatch are null. Count normal edit/write/apply_patch responses.
   Shell write hints can include fixtures or commands quoted as text and miss indirect writes.
   The ten-edit bucket is for sampling, never a delegation rule.
-- Pending advice starts with a matched agent task response and ends with its terminal notification
-  or a confirmed close or cancel of that assignment, even across requests and window boundaries.
+- Pending advice starts with a matched agent task response and ends with its terminal notification,
+  a terminal task read, or a confirmed close or cancel of that assignment, even across requests
+  and window boundaries.
   A successful close settles its reported task ID and session. For a close by tag, also
   settle the assignment that held the tag at call time if its session is still unknown
   or matches the reply. A later assignment can reuse that tag. An owner close can suppress
@@ -133,7 +136,8 @@ optional anonymous request rows in directory and log order. No prompts, paths, I
   shell tasks. Compare write and shell responses in log order.
   Overlap warrants inspection as the work may be independent.
 - `cancelledTests` matches a test-like shell command by execution ID, including earlier launches.
-  Count the cancellation in the notifying turn, even when logged before its automatic run starts.
+  Count the first terminal receipt once, in the turn that reads it or receives the notice,
+  even when a notice is logged before its automatic run starts. Running views do not settle tasks.
   `laterTests` counts the next test-like call in its own run after cancellation (reset at new
   Lead requests). It cannot establish the same suite ran or why a task stopped.
 - Elapsed milliseconds sum recorded run intervals, including waits and overlapping agents.

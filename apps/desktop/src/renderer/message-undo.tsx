@@ -33,6 +33,7 @@ import type {
   DesktopUndoRequest,
   DesktopUndoResult,
 } from '../shared/contract';
+import { useAgentChatSession } from './agent-chat-mode';
 import type { RecordValue, Snapshot, TranscriptItem } from './desktop-types';
 import { t } from './i18n';
 import { fileReasonText, MessageUndoDialog, notCoveredLines } from './MessageUndoDialog';
@@ -43,6 +44,11 @@ import { defaultSessionLaneStore, useSessionLane } from './session-lane-store';
 import { SteerContext, type SteerContextValue } from './steer-actions';
 import { isOutcomeUnknown } from '../shared/outcome-unknown';
 import { announceStatus } from './status-announcer';
+import { foldAttachmentTokens, restoreAttachmentsFromRecord } from './composer-attachment-restore';
+import { markdownPlainText } from './markdown-plain-text';
+import { addReplyQuote, focusQuotedComposer } from './reply-quotes';
+import { stashComposerAttachments, stashComposerDraft } from './composer-draft';
+import { OPEN_IMPORTED_SESSION_EVENT, type OpenImportedSessionDetail } from './import-conversation-events';
 
 type UndoTarget = { position: string; text: string };
 
@@ -91,7 +97,7 @@ const sessionStates = new Map<string, SessionUndoState>();
 const sessionListeners = new Set<() => void>();
 const NO_UNDO: SessionUndoState = {};
 
-function sessionUndoState(sessionId: string): SessionUndoState {
+export function sessionUndoState(sessionId: string): SessionUndoState {
   return sessionStates.get(sessionId) ?? NO_UNDO;
 }
 
@@ -117,6 +123,21 @@ export function useUndoLocked(sessionId: string, pendingUndo: DesktopPendingUndo
   const local = useSessionUndo(sessionId);
   const pending = pendingUndo ?? null;
   return Boolean(pending && (!pending.receipt || pending.phase === 'needsAttention')) || local.running === true;
+}
+
+/** Where a fork ends: before a prompt, or through a reply. */
+type ForkPoint = { beforePosition: string } | { throughPosition: string };
+
+/** A prompt a fork can stop ahead of: any that opened a turn, whoever sent it. */
+export function isForkTarget(item: TranscriptItem): boolean {
+  return (
+    item.kind === 'user' &&
+    item.pending !== true &&
+    !item.steer &&
+    item.steered !== true &&
+    !item.room &&
+    Boolean(historyPositionOf(item))
+  );
 }
 
 /** A human, turn-starting prompt: not a steer into a running turn, a message still queued, a room or bot message, or a
@@ -494,6 +515,17 @@ function offerPrompt(sessionId: string, offer: DesktopUndoPromptOffer, handlers:
   else updateSessionUndo(sessionId, { offer: { opId: offer.opId, record } });
 }
 
+/** The prompt a new session was forked ahead of, into that session's composer before it opens. */
+function stashForkedPrompt(sessionId: string, record: RecordValue): void {
+  const ids = { reservedIds: new Set<number>(), sequence: { current: 1 } };
+  const restored = restoreAttachmentsFromRecord(record, String(record.text || ''), ids);
+  const prompt = foldAttachmentTokens(restored.text, restored.attachments);
+  stashComposerDraft(sessionId, prompt.text);
+  stashComposerAttachments(sessionId, prompt.attachments);
+  if (typeof record.notice === 'string')
+    updateSessionUndo(sessionId, { failure: { tone: 'info', line: record.notice } });
+}
+
 /** The band's prompt went into the composer, or the reader dismissed it: no reload offers it again. */
 export function settleUndoOffer(sessionId: string, opId: string): void {
   markUndoOp(opId, { delivered: true });
@@ -770,6 +802,11 @@ type MessageUndo = {
   locked: boolean;
   pending: DesktopPendingUndoState | null;
   open(target: UndoTarget, anchor: HTMLElement | null): void;
+  /** Fork a new session: before a prompt (`restore`: it goes to the new session's composer), or through a reply. Absent
+   *  where the host cannot. */
+  fork?(at: ForkPoint, restore?: boolean): void;
+  /** Quote a reply into this pane's composer, as its selection menu quotes a passage. Absent where the pane has none. */
+  quote?(text: string): void;
   retry(): void;
   /** Give up the pending undo before the conversation is cut (`thread/undo/abandon`). */
   abandon(): void;
@@ -833,6 +870,50 @@ export function MessageUndoProvider({
   const locked = useUndoLocked(sessionId, pending);
   const host = window.mixdogDesktop;
   const available = enabled && Boolean(sessionId && host?.previewUndo && host.undoToPoint) && !locked;
+
+  // A fork only reads this session, so neither a running turn nor a pending undo holds it back.
+  // A bot has one chat: none of it continues in another.
+  const botChat = useAgentChatSession(sessionId);
+  const forkable = enabled && !botChat && Boolean(sessionId && host?.inheritSession);
+  const forking = useRef(false);
+  /** A new session holding the conversation up to the pressed message, opened at once. */
+  const fork = useCallback(
+    (at: ForkPoint, restore = false) => {
+      const inherit = window.mixdogDesktop?.inheritSession;
+      if (!sessionId || !inherit || forking.current) return;
+      forking.current = true;
+      updateSessionUndo(sessionId, { failure: undefined });
+      void inherit(sessionId, null, at)
+        .then(
+          (result) => {
+            if (restore && result.restoredPrompt) stashForkedPrompt(result.sessionId, result.restoredPrompt);
+            // Refreshes the session list, then opens: the new session is not in it yet.
+            window.dispatchEvent(
+              new CustomEvent<OpenImportedSessionDetail>(OPEN_IMPORTED_SESSION_EVENT, {
+                detail: { sessionId: result.sessionId },
+              })
+            );
+          },
+          (error: unknown) => {
+            const reason = error instanceof Error ? error.message : String(error);
+            updateSessionUndo(sessionId, { failure: { line: `${t('Could not fork from this message.')} ${reason}` } });
+          }
+        )
+        .finally(() => {
+          forking.current = false;
+        });
+    },
+    [sessionId]
+  );
+  const quotable = enabled && Boolean(sessionId);
+  const quote = useCallback(
+    (text: string) => {
+      void markdownPlainText(text).then((words) => {
+        if (addReplyQuote(sessionId, text, words)) focusQuotedComposer(sessionId);
+      });
+    },
+    [sessionId]
+  );
 
   /** A fresh preview for the open dialog; it replaces what the dialog shows only when no later one was asked. */
   const askPreview = useCallback((session: string, target: UndoTarget) => {
@@ -983,10 +1064,12 @@ export function MessageUndoProvider({
       locked,
       pending,
       open: (target, anchor) => open(target, { anchor, pane: anchor?.closest<HTMLElement>('.pane-cell') ?? null }),
+      fork: forkable ? fork : undefined,
+      quote: quotable ? quote : undefined,
       retry,
       abandon,
     }),
-    [sessionId, available, locked, pending, open, retry, abandon]
+    [sessionId, available, locked, pending, open, forkable, fork, quotable, quote, retry, abandon]
   );
   return (
     <SteerContext.Provider value={steer}>

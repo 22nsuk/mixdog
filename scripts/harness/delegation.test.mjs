@@ -1073,6 +1073,48 @@ test('batched completions settle the same advice and tests as individual notices
   assert.deepEqual(r, replay(...notices));
 });
 
+test('terminal task reads settle only their execution, once, in the receiving window', () => {
+  const read = (id, executionId, status, code = 'task-completion') => [
+    batch('b', call(id, 'task', { action: 'read', task_id: executionId })),
+    result(id, { toolMeta: { code, executionId, status } }),
+  ];
+  for (const status of ['completed', 'failed', 'cancelled']) {
+    const history = [
+      header(),
+      user('a'),
+      run('a', 1),
+      batch('a', spawn('q', 'advisor', 'ask'), call('t', 'shell', { command: 'npm test' })),
+      result('q', { content: 'agent task: advice' }),
+      result('t', { toolMeta: { executionId: 'test' } }),
+      end('a', 5),
+      user('b'),
+      run('b', 10),
+      ...read('other', 'advice-2', status),
+      ...read('live', 'advice', 'running', 'task-view'),
+      ...read('invalid', 'advice', 'running'),
+      batch('b', call('before', 'edit')),
+      result('before'),
+      ...read('done', 'advice', status),
+      ...read('stop', 'test', 'cancelled'),
+      batch('b', call('after', 'edit'), call('retry', 'shell', { command: 'npm test' })),
+      result('after'),
+      result('retry'),
+      ...(status === 'completed' ? [notify('b', 'shell', 'test', 'cancelled')] : []),
+      batch('b', call('again', 'shell', { command: 'npm test' })),
+      result('again'),
+      end('b', 20),
+    ];
+    const report = sample();
+    measureSession(report, history, 10, 40);
+    assert.equal(report.requests[0].writesAwaitingAdvice, 1);
+    assert.equal(report.roles.lead.cancelledTests, 1);
+    assert.equal(report.roles.lead.laterTests, 1);
+    const earlier = sample();
+    measureSession(earlier, history, 0, 10);
+    assert.equal(earlier.roles.lead.cancelledTests, 0);
+  }
+});
+
 test('a cancellation preceding an automatic start belongs to the notifying run', () => {
   const history = [
     user('a'),

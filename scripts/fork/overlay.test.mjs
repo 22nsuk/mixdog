@@ -91,6 +91,162 @@ test('install writes the overlay and follows later changes', (t) => {
   assert.equal(read(data, 'rules/lead/LEAD.md'), 'my lead 2');
 });
 
+test('a different overlay must switch explicitly before any writes, removals or adoption', (t) => {
+  const { paths, data } = rig(t);
+  apply(data, { paths });
+  const original = read(data, RECORD);
+  const next = { ...paths, overlay: join(data, '../another') };
+  put(next.overlay, { 'rules/lead/LEAD.md': 'other lead', 'rules/new.md': 'new' });
+  const run = (...args) => main([...args, '--data-dir', data], { paths: next, log() {} });
+  for (const command of ['status', 'install', 'uninstall']) {
+    assert.equal(run(command), 1);
+    assert.equal(run(command, '--replace'), 1);
+    assert.equal(read(data, RECORD), original);
+    assert.equal(read(data, 'rules/lead/LEAD.md'), 'my lead');
+    assert.equal(existsSync(join(data, 'rules/new.md')), false);
+    assert.equal(existsSync(join(data, 'backups')), false);
+  }
+
+  assert.equal(run('install', '--switch-source'), 0);
+  const [dir] = readdirSync(join(data, 'backups'));
+  assert.equal(read(data, 'backups', dir, RECORD), original);
+  assert.equal(read(data, 'backups', dir, 'rules/lead/LEAD.md'), 'my lead');
+  assert.equal(read(data, 'backups', dir, 'agents/mine/AGENT.md'), 'my agent');
+  assert.equal(existsSync(join(data, 'agents/mine')), false);
+  assert.equal(read(data, 'rules/lead/LEAD.md'), 'other lead');
+  assert.equal(run('status'), 0);
+  assert.equal(apply(data, { paths }).blocked, true);
+  assert.equal(read(data, 'rules/new.md'), 'new');
+});
+
+test('a protected last unit still guards the entire installation before a source switch', (t) => {
+  for (const state of ['deleted', 'archived', 'edited']) {
+    const { data, paths } = rig(t);
+    const agent = 'agents/mine/AGENT.md';
+    apply(data, { paths, files: new Map([[agent, 'original']]) });
+    if (state === 'deleted') rmSync(join(data, 'agents'), { recursive: true });
+    if (state === 'archived') put(data, { 'agents/mine/.deleted': '' });
+    if (state === 'edited') put(data, { [agent]: 'user edit' });
+    const next = { ...paths, overlay: join(data, '../new') };
+    put(next.overlay, { [agent]: 'replacement', 'rules/new.md': 'new', 'rules/adopt.md': 'present' });
+    put(data, { 'rules/adopt.md': 'present' });
+    const record = read(data, RECORD);
+    const run = (command) => main([command, '--data-dir', data], { paths: next, log() {} });
+    for (const command of ['status', 'install', 'uninstall']) {
+      assert.equal(run(command), 1, state);
+      assert.equal(read(data, RECORD), record);
+      assert.equal(existsSync(join(data, 'rules/new.md')), false);
+      assert.equal(existsSync(join(data, 'backups')), false);
+    }
+    const { backup } = apply(data, { paths: next, switchSource: true });
+    assert.equal(read(backup, RECORD), record);
+    assert.equal(read(data, 'rules/new.md'), 'new');
+    assert.equal(states(plan(data, next))['agents/mine'], state);
+    assert.equal(apply(data, { paths: next }).backup, null);
+    put(next.overlay, { 'rules/new.md': 'updated' });
+    apply(data, { paths: next });
+    assert.equal(read(data, 'rules/new.md'), 'updated');
+  }
+});
+
+test('a new source cannot hide a partial deletion or edit by matching it', (t) => {
+  const body = 'agents/mine/AGENT.md';
+  const settings = 'agents/mine/agent.json';
+  for (const deleted of [true, false]) {
+    const { paths, data } = rig(t);
+    apply(data, { paths });
+    if (deleted) rmSync(join(data, settings));
+    else put(data, { [body]: 'my revision' });
+
+    const next = { ...paths, overlay: join(data, '../next') };
+    put(next.overlay, { [body]: 'my revision' });
+    if (!deleted) put(next.overlay, { [settings]: '{"updated":true}' });
+    const install = (...flags) => main(['install', '--data-dir', data, ...flags], { paths: next, log() {} });
+    assert.equal(install('--switch-source'), 1);
+    assert.equal(read(data, body), deleted ? 'my agent' : 'my revision');
+    assert.equal(existsSync(join(data, settings)), !deleted);
+    if (!deleted) assert.equal(read(data, settings), '{}');
+
+    // Even an exact match with the incoming folder cannot erase evidence of a local edit.
+    put(next.overlay, { [settings]: '{}' });
+    assert.equal(install(), 1);
+    assert.equal(install('--replace'), 1);
+    assert.equal(existsSync(join(data, settings)), !deleted);
+    assert.equal(install('--switch-source', '--replace'), 0);
+    assert.equal(read(data, body), 'my revision');
+    assert.equal(read(data, settings), '{}');
+    assert.equal(install(), 0);
+  }
+});
+
+test('a deleted rule survives a round trip through an overlay without that path until restored', (t) => {
+  const { data, paths } = rig(t);
+  const rule = 'rules/lead/LEAD.md';
+  apply(data, { paths });
+  rmSync(join(data, rule));
+  const next = { ...paths, overlay: join(data, '../new') };
+  put(next.overlay, { 'rules/other.md': 'other' });
+  apply(data, { paths: next, switchSource: true });
+  apply(data, { paths, switchSource: true });
+  assert.equal(existsSync(join(data, rule)), false);
+  assert.equal(states(plan(data, paths))[rule], 'deleted');
+  apply(data, { paths, restore: [rule] });
+  assert.equal(read(data, rule), 'my lead');
+  rmSync(join(data, rule));
+  main(['uninstall', '--data-dir', data], { paths, log() {} });
+  assert.equal(existsSync(join(data, RECORD)), false);
+});
+
+test('a legacy hash cannot authorize another source or override edits and deletions', (t) => {
+  const { paths, data } = rig(t);
+  apply(data, { paths });
+  const legacy = Object.fromEntries(
+    Object.entries(JSON.parse(read(data, RECORD))).map(([path, entry]) => [path, entry.hash ?? entry])
+  );
+  put(data, { [RECORD]: JSON.stringify(legacy) });
+  put(paths.overlay, { 'rules/lead/LEAD.md': 'next' });
+  assert.equal(apply(data, { paths, replace: true }).blocked, true);
+  assert.equal(read(data, 'rules/lead/LEAD.md'), 'my lead');
+  put(data, { 'agents/mine/AGENT.md': 'my edit' });
+  const { backup } = apply(data, { paths, switchSource: true });
+  assert.equal(read(backup, 'rules/lead/LEAD.md'), 'my lead');
+  assert.equal(read(data, 'agents/mine/AGENT.md'), 'my edit');
+  assert.equal(read(data, 'rules/lead/LEAD.md'), 'next');
+  rmSync(join(data, 'agents/mine'), { recursive: true });
+  assert.equal(apply(data, { paths, switchSource: true, replace: true }).backup, null);
+  assert.equal(existsSync(join(data, 'agents/mine')), false);
+  assert.equal(apply(data, { paths, restore: ['agents/mine'] }).blocked, true);
+});
+
+test('a persistent label distinguishes branches in place and follows a relocated overlay', (t) => {
+  const { paths, data } = rig(t);
+  put(dirname(paths.overlay), { 'overlay-source': 'first' });
+  apply(data, { paths });
+  const moved = { ...paths, overlay: join(data, '../moved/overlay') };
+  put(dirname(moved.overlay), { 'overlay-source': 'first\n' });
+  put(moved.overlay, { 'rules/lead/LEAD.md': 'relocated' });
+  assert.equal(apply(data, { paths: moved }).backup, null);
+  assert.equal(read(data, 'rules/lead/LEAD.md'), 'relocated');
+  put(dirname(moved.overlay), { 'overlay-source': 'second' });
+  assert.equal(apply(data, { paths: moved, files: new Map() }).blocked, true);
+  const { backup } = apply(data, { paths: moved, files: new Map(), switchSource: true });
+  assert.equal(read(backup, 'rules/lead/LEAD.md'), 'relocated');
+  assert.equal(existsSync(join(data, RECORD)), false);
+});
+
+test('a failed source backup leaves the old overlay and its record intact', (t) => {
+  const { paths, data } = rig(t);
+  apply(data, { paths });
+  const record = read(data, RECORD);
+  put(data, { backups: 'not a directory' });
+  const next = { ...paths, overlay: join(data, '../new') };
+  put(next.overlay, { 'rules/lead/LEAD.md': 'new lead' });
+  assert.throws(() => apply(data, { paths: next, switchSource: true }));
+  assert.equal(read(data, RECORD), record);
+  assert.equal(read(data, 'agents/mine/AGENT.md'), 'my agent');
+  assert.equal(read(data, 'rules/lead/LEAD.md'), 'my lead');
+});
+
 test('a folder with an edited file is left whole; --replace backs it up first', (t) => {
   const { paths, data } = rig(t);
   put(data, { 'agents/mine/AGENT.md': 'edited in the app' });

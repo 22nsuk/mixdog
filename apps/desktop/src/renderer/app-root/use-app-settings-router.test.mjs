@@ -2,10 +2,12 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import React, { act } from 'react';
 import { createRoot } from 'react-dom/client';
+import { OPEN_CONNECTORS_EVENT, takeDreaminaSettingsRequest } from '../connector-connect.ts';
+import { OPEN_PROVIDER_SETTINGS_EVENT } from '../open-provider-settings-event.ts';
 import { installTestDom } from '../test-support/test-dom.mjs';
 import { useAppSettingsRouter } from './use-app-settings-router.ts';
 
-async function mountRouter() {
+async function mountRouter(separate) {
   const { dom } = installTestDom(null, {
     html: '<!doctype html><html><body><div id="root"></div></body></html>',
     jsdom: { url: 'about:blank' },
@@ -14,6 +16,7 @@ async function mountRouter() {
   });
   globalThis.window.mixdogDesktop = {
     getRemoteAccessInfo: async () => null,
+    ...(separate ? { separate } : {}),
   };
   globalThis.IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -30,7 +33,12 @@ async function mountRouter() {
   const hook = { current: null };
   function TestHarness() {
     hook.current = useAppSettingsRouter({
-      workbenchSideLayout: { sideOf: () => 'left' },
+      sideViewPlaces: {
+        showSideView: (id) => {
+          state.activeSideViews = { ...state.activeSideViews, left: id };
+          state.sidebarOpen = true;
+        },
+      },
       setExtensionsSection: () => {},
       setSettingsOpen: (open) => {
         state.settingsOpen = open;
@@ -41,14 +49,6 @@ async function mountRouter() {
       },
       trackSidebarPanelModule: (panel) => {
         state.loadedPanel = panel;
-      },
-      paneSideDocks: { open: () => {} },
-      focusedLeafIdRef: { current: 'leaf-1' },
-      setActiveSideViews: (update) => {
-        state.activeSideViews = update(state.activeSideViews);
-      },
-      applySidebarOpen: (open) => {
-        state.sidebarOpen = open;
       },
       setSettingsSection: (s) => {
         state.settingsSection = s;
@@ -71,11 +71,14 @@ async function mountRouter() {
 test('useAppSettingsRouter opens the settings dialog at the requested section', async () => {
   const { hook, state, unmount } = await mountRouter();
   assert.equal(typeof hook.current.openSettings, 'function');
-  await act(async () => {
-    hook.current.openSettings('theme');
-  });
-  assert.equal(state.settingsOpen, true);
-  assert.equal(state.settingsSection, 'theme');
+  for (const section of ['theme', 'composer']) {
+    state.settingsOpen = false;
+    await act(async () => {
+      hook.current.openSettings(section);
+    });
+    assert.equal(state.settingsOpen, true);
+    assert.equal(state.settingsSection, section);
+  }
   await unmount();
 });
 
@@ -91,5 +94,54 @@ test('useAppSettingsRouter routes workflow and websearch sections to the workflo
     assert.equal(state.mountedPanel, 'workflows');
     assert.equal(state.loadedPanel, 'workflows');
   }
+  await unmount();
+});
+
+test('where settings have a window of their own they open in it at the requested section', async () => {
+  const { hook, state, unmount } = await mountRouter();
+  const opened = [];
+  window.mixdogDesktop.separate = {
+    open: async (part, handover) => void opened.push([part.kind, handover.section]),
+    on: () => () => {},
+  };
+  await act(async () => {
+    hook.current.openSettings('composer');
+    hook.current.openSettings();
+  });
+  assert.deepEqual(opened, [
+    ['settings', 'composer'],
+    ['settings', null],
+  ]);
+  assert.equal(state.settingsOpen, false);
+  await unmount();
+});
+
+test('the settings a Studio window asks for open here before the Studio was ever shown', async () => {
+  const listeners = [];
+  const { unmount } = await mountRouter({
+    on: (listener) => {
+      listeners.push(listener);
+      return () => {};
+    },
+  });
+  const heard = [];
+  for (const name of [OPEN_PROVIDER_SETTINGS_EVENT, OPEN_CONNECTORS_EVENT])
+    window.addEventListener(name, () => heard.push(name));
+  const ask = (detail) => {
+    const event = {
+      type: 'message',
+      key: 'studio',
+      part: { kind: 'studio' },
+      message: { name: 'studio:settings', detail },
+    };
+    for (const listener of listeners) listener(event);
+  };
+  ask('providers');
+  assert.deepEqual(heard, [OPEN_PROVIDER_SETTINGS_EVENT]);
+  ask('connectors');
+  assert.equal(takeDreaminaSettingsRequest(), false);
+  ask('dreamina');
+  assert.equal(takeDreaminaSettingsRequest(), true);
+  assert.deepEqual(heard, [OPEN_PROVIDER_SETTINGS_EVENT, OPEN_CONNECTORS_EVENT, OPEN_CONNECTORS_EVENT]);
   await unmount();
 });

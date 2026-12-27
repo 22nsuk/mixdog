@@ -5,6 +5,7 @@ import test, { afterEach, beforeEach } from 'node:test';
 import React, { act } from 'react';
 import { createRoot } from 'react-dom/client';
 import { installTestDom } from './test-support/test-dom.mjs';
+import { openTabMenu, pickTabMenu } from './test-support/tab-menu.mjs';
 
 installTestDom(null, {
   html: '<!doctype html><html><body></body></html>',
@@ -280,8 +281,7 @@ async function typingBar(state) {
   };
 }
 
-async function openNewTab(text) {
-  await act(async () => document.querySelector('button[aria-label="New tab"]').click());
+async function submitAddress(text) {
   const address = document.querySelector('input[aria-label="Address bar"]');
   await act(async () => {
     Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value').set.call(address, text);
@@ -291,6 +291,11 @@ async function openNewTab(text) {
   });
   await act(async () => address.form.dispatchEvent(new window.Event('submit', { bubbles: true, cancelable: true })));
   await flush();
+}
+
+async function openNewTab(text) {
+  await act(async () => document.querySelector('button[aria-label="New tab"]').click());
+  await submitAddress(text);
 }
 
 const tabIds = () => [...document.querySelectorAll('[role="tab"]')].map((tab) => tab.getAttribute('data-page-id'));
@@ -320,6 +325,20 @@ test('stream starts on activation and acks displayed frames, keeping the image a
     await flush();
     assert.equal(document.querySelector('.browser-remote-content img').getAttribute('src'), src);
     assert.deepEqual(state.acks.at(-1), ['s', 2]);
+  });
+});
+
+test('an address sent with Enter or Go takes the focus off its field, which keeps the new address', async () => {
+  await withPane(async ({ state }) => {
+    await showFrame(state);
+    const address = document.querySelector('input[aria-label="Address bar"]');
+    assert.equal(address.value, 'https://example.test/');
+    await act(async () => address.focus());
+    assert.equal(document.activeElement, address);
+    await submitAddress('https://next.test/');
+    assert.notEqual(document.activeElement, address);
+    assert.equal(address.value, 'https://next.test/');
+    assert.deepEqual(state.controls.at(-1).input, { type: 'navigate', url: 'https://next.test/' });
   });
 });
 
@@ -387,12 +406,14 @@ test('mouse maps to hover and press/release for the shown document', async () =>
 test('the mouse wheel maps to page wheel input', async () => {
   await withPane(async ({ state }) => {
     const content = await showFrame(state);
+    const wheel = new window.WheelEvent('wheel', {
+      ...{ bubbles: true, cancelable: true, clientX: 50, clientY: 25, deltaY: 40 },
+    });
     await act(async () => {
-      content.dispatchEvent(
-        new window.WheelEvent('wheel', { bubbles: true, cancelable: true, clientX: 50, clientY: 25, deltaY: 40 })
-      );
+      content.dispatchEvent(wheel);
     });
     await flush();
+    assert.equal(wheel.defaultPrevented, true, 'the page scrolls, the app does not');
     assert.equal(state.controls.at(-1).input.type, 'wheel');
     assert.equal(state.controls.at(-1).input.deltaY, 40);
   });
@@ -2222,6 +2243,31 @@ test('closing the streamed tab leaves it for a neighbour and is not restarted af
   }
 });
 
+test('Close Others from a tab not streamed moves the stream to it, never over a tab being closed', async () => {
+  const state = fakeApi();
+  const seen = tabHost(
+    ['a', 'b', 'c'].map((id) => ({
+      id: `main-browser-${id}`,
+      title: id,
+      url: `https://${id}.test/`,
+      loading: false,
+    }))
+  );
+  const pane = await mount({ sessionId: 'main-browser-a', active: true });
+  try {
+    await flush();
+    await openTabMenu(document.querySelector('[data-page-id="main-browser-c"]'));
+    await pickTabMenu('Close Others');
+    await flush();
+    assert.deepEqual(seen.closed, ['main-browser-a', 'main-browser-b']);
+    assert.equal(state.streams.at(-1)[0], 'main-browser-c');
+    assert.ok(!seen.log.includes('stream:main-browser-b:on'));
+    assert.deepEqual(tabIds(), ['main-browser-c']);
+  } finally {
+    await pane.unmount();
+  }
+});
+
 test('closing the only tab asks the side panel to close and keeps the host page; a non-last close does not', async () => {
   fakeApi();
   const seen = tabHost([
@@ -2464,3 +2510,40 @@ test('stored-login suggestions come from the host and filling names only the cre
     await pane.unmount();
   }
 });
+
+test("the page's open list stands in the picture, and its choice goes to the page", () =>
+  withPane(async ({ state }) => {
+    await showFrame(state);
+    const picture = document.querySelector('.browser-remote-content img').getBoundingClientRect();
+    document.querySelector('.browser-remote-stage').getBoundingClientRect = () => picture;
+    const box = { x: 20, y: 10, width: 60, height: 10 };
+    const list = {
+      ...{ id: 'list_1', kind: 'select', box, viewport: { width: 400, height: 300 }, selected: 0 },
+      options: [{ label: 'one' }, { label: 'two' }],
+    };
+    const options = () => [...document.querySelectorAll('.browser-page-list [role=option]')];
+    await act(async () => state.listener(streamFrame({ seq: 3, image: undefined, list })));
+    await flush();
+    assert.deepEqual(
+      options().map((option) => option.textContent),
+      ['one', 'two']
+    );
+    state.controls.length = 0;
+    await act(async () => options()[1].click());
+    await flush();
+    assert.deepEqual(
+      state.controls.map(({ input }) => input),
+      [{ type: 'choose-option', requestId: 'list_1', index: 1, documentId: 'd1' }]
+    );
+    await act(async () => state.listener(streamFrame({ seq: 4, image: undefined })));
+    assert.equal(options().length, 0);
+  }));
+
+test('a stream that starts over counts from the start again, and is believed', () =>
+  withPane(async ({ state }) => {
+    await showFrame(state);
+    await act(async () => state.listener(streamFrame({ seq: 40, title: 'Before' })));
+    await act(async () => state.listener(streamFrame({ seq: 1, canGoBack: true })));
+    await flush();
+    assert.equal(document.querySelector('[aria-label="Back"]').disabled, false);
+  }));

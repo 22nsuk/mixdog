@@ -19,7 +19,7 @@
   question for an investigation, a location and expected result for a known
   fix, or symptoms and invariants for an unknown cause. Name any skill
   that governs the work. Omit shared rules unless correcting a violation.
-  Keep essential context even for short replies. Lead owns full builds,
+  Keep essential context even for short replies. Lead owns commits, full builds,
   whole suites and cross-feature checks.
 - Use task-specific tags. Pick a new tag if another session owns it.
   In a managed worktree omit `cwd` to inherit it. Use `send` for follow-ups
@@ -36,5 +36,5 @@
   Never resend a failed brief without new evidence or access.
 - Verify each result against its diff or evidence. Investigate gaps without
   repeating supported work. Summarize findings and limits for the user.
-  Never guess `<task-notification>` reports or claim pending work is done.
-  `<status>` tracks the run. The report's `Status:` gives the outcome.
+  Never guess undelivered reports or claim pending work is done.
+  An `<agent>` note’s `status` tracks the run. The report's `Status:` gives the outcome.

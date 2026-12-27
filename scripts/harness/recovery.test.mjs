@@ -23,6 +23,19 @@ const error = [batch(call('a', 'click')), result('a', 'private ref is stale or u
 const snapshot = [batch(call('b', 'snapshot')), result('b')];
 const click = [batch(call('c', 'click')), result('c')];
 
+test('Astra recovery follows bridge results by wire ID across direct and deferred calls', () => {
+  const direct = recoverySample();
+  const bridged = recoverySample();
+  measureRecovery(direct, [...error, ...snapshot, ...click]);
+  const wrap = ([message, reply]) => {
+    const [{ id, arguments: args }] = message.toolCalls;
+    return [batch({ id, name: 'call_tool', arguments: { name: ' Browser ', arguments: args } }), reply];
+  };
+  measureRecovery(bridged, [...wrap(error), ...snapshot, ...wrap(click)]);
+  assert.equal(direct.astraBrowser.normalAfterSnapshot, 1);
+  assert.deepEqual(bridged, direct);
+});
+
 test('context estimates count only recorded notices, break at compaction and never bridge pages', () => {
   const sample = recoverySample();
   const line =

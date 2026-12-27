@@ -4,6 +4,7 @@ import test from 'node:test';
 import React, { act } from 'react';
 import { createRoot } from 'react-dom/client';
 import { installTestDom } from './test-support/test-dom.mjs';
+import { openTabMenu, pickTabMenu, pressTabMenuKey, tabMenuItems } from './test-support/tab-menu.mjs';
 import { waitFor } from './test-support/wait-for.mjs';
 
 installTestDom(null, {
@@ -33,6 +34,8 @@ const { default: BrowserPane } = await import('./BrowserPane.lazy.tsx');
 const { WorkspaceTabStrip } = await import('./WorkspaceTabStrip.tsx');
 const { useAppTabActions } = await import('./app-root/use-app-tab-actions.ts');
 const { requestBrowserInMain } = await import('./browser-main-request.ts');
+const { setSessionTabMode } = await import('./session-tab-mode.ts');
+setSessionTabMode('multiple');
 
 /** The host has handed the pane a page frame. Not the cover giving way: its 1 s fallback (useGuestPainted) would hide
  *  a frame that never painted. */
@@ -65,6 +68,69 @@ test('popup tabs are selectable and closable from the strip without a new-tab bu
   assert.deepEqual(closed, ['pop']);
   await act(async () => root.unmount());
   host.remove();
+});
+
+test('the tab menu closes the others or those to the right, on the right-clicked tab once the selected one goes', async () => {
+  const { BrowserTabStrip } = await import('./BrowserTabStrip.tsx');
+  const host = document.createElement('div');
+  document.body.append(host);
+  const root = createRoot(host);
+  const calls = [];
+  let tabs = ['p1', 'p2', 'p3', 'p4'].map((id) => ({
+    id,
+    url: `https://${id}.test/`,
+    title: id,
+    active: id === 'p4',
+    loading: false,
+    kind: 'page',
+  }));
+  const render = () =>
+    root.render(
+      React.createElement(BrowserTabStrip, {
+        tabs,
+        onSelect: async (id) => {
+          calls.push(['select', id]);
+          tabs = tabs.map((tab) => ({ ...tab, active: tab.id === id }));
+          render();
+        },
+        onClose: async (id) => {
+          calls.push(['close', id]);
+          tabs = tabs.filter((tab) => tab.id !== id);
+          render();
+        },
+      })
+    );
+  const tab = (id) => host.querySelector(`[data-page-id="${id}"]`);
+  try {
+    await act(async () => render());
+    await openTabMenu(tab('p2'));
+    assert.deepEqual(tabMenuItems(), [
+      ['Close tab', true],
+      ['Close Others', true],
+      ['Close to the Right', true],
+    ]);
+    assert.deepEqual(calls, [], 'opening the menu selects nothing');
+    await pickTabMenu('Close to the Right');
+    assert.deepEqual(calls.splice(0), [
+      ['select', 'p2'],
+      ['close', 'p3'],
+      ['close', 'p4'],
+    ]);
+
+    await pressTabMenuKey(tab('p2'));
+    assert.deepEqual(tabMenuItems().at(-1), ['Close to the Right', false], 'the last tab has none to its right');
+    await pickTabMenu('Close Others');
+    assert.deepEqual(calls, [['close', 'p1']], 'the selected tab stays selected');
+    await pressTabMenuKey(tab('p2'), { key: 'ContextMenu' });
+    assert.deepEqual(tabMenuItems(), [
+      ['Close tab', true],
+      ['Close Others', false],
+      ['Close to the Right', false],
+    ]);
+  } finally {
+    await act(async () => root.unmount());
+    host.remove();
+  }
 });
 
 test('browser selection has a stable key, persists and restores with the layout', () => {
@@ -329,6 +395,53 @@ test('main browser tab renders the nav row with a ⋯ menu and no dock header or
     assert.equal(labels.includes('Open in main tab'), false);
     assert.ok(view.host.querySelector('.browser-zoom-pill'));
   } finally {
+    await view.unmount();
+  }
+});
+
+test('a page in fullscreen gives the window back for an approval or a dialog of the app, and for nothing else', async () => {
+  setUserAgent('Mozilla/5.0 Electron/30');
+  window.Element.prototype.checkVisibility = function () {
+    return !this.closest('[hidden]');
+  };
+  let tell;
+  const left = [];
+  const view = await mountPane(
+    { sessionId: 'full', mode: 'main' },
+    { current: frame() },
+    {
+      onBrowserFullscreenChanged: (listener) => {
+        tell = listener;
+        return () => {};
+      },
+      browserLeaveFullscreen: async (sessionId) => void left.push(sessionId),
+    }
+  );
+  const put = (markup) => {
+    const box = document.body.appendChild(document.createElement('div'));
+    box.innerHTML = markup;
+    return box;
+  };
+  const added = [put('<div hidden><section class="approval-prompt"></section></div>')];
+  try {
+    await painted(view);
+    await act(async () => tell({ sessionId: 'full', active: true }));
+    added.push(put('<section class="approval-prompt" data-settled="true"></section>'), put('<div role="tooltip"></div>'));
+    await act(async () => {});
+    assert.deepEqual(left, []);
+    assert.equal(document.documentElement.dataset.pageFullscreen, '');
+    for (const waiting of ['<section class="approval-prompt"></section>', '<div role="dialog" aria-modal="true"></div>']) {
+      const asking = put(waiting);
+      await waitFor(() => left.length > 0);
+      assert.deepEqual(new Set(left.splice(0)), new Set(['full']));
+      asking.remove();
+      await act(async () => {});
+      left.length = 0;
+    }
+    await act(async () => tell({ sessionId: 'full', active: false }));
+    assert.equal(document.documentElement.dataset.pageFullscreen, undefined);
+  } finally {
+    for (const box of added) box.remove();
     await view.unmount();
   }
 });

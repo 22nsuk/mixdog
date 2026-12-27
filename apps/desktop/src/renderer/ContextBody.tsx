@@ -4,11 +4,12 @@ import { t } from './i18n';
 import { record } from './record-utils';
 import {
   ContextInspector,
+  isCounted,
   rankContextCategories,
   type ContextInspection,
   type ContextRequest,
+  type Entry,
 } from './ContextInspector';
-export { rankContextCategories } from './ContextInspector';
 import {
   floorFigure,
   floorNote,
@@ -30,10 +31,13 @@ import { agentRouteProvider } from './provider-display';
 
 type Row = Record<string, unknown>;
 
+/** From here a count rounds to 1,000 thousand: it reads in millions. As `ROUNDS_TO_A_MILLION` of `mixdog-js`. */
+const ROUNDS_TO_A_MILLION = 999_500;
+
 export function compactTokens(value: unknown): string {
   const number = nonNegativeNumber(value);
   if (number <= 0) return '0';
-  if (number >= 1_000_000) return `${(number / 1_000_000).toFixed(number >= 10_000_000 ? 0 : 1)}m`;
+  if (number >= ROUNDS_TO_A_MILLION) return `${(number / 1_000_000).toFixed(number >= 10_000_000 ? 0 : 1)}m`;
   if (number >= 10_000) return `${Math.round(number / 1_000)}k`;
   if (number >= 1_000) return `${(number / 1_000).toFixed(1)}k`;
   return `${Math.round(number)}`;
@@ -100,12 +104,9 @@ function SessionUsageFooter({ usage, compactions }: { usage: unknown; compaction
   const totals = record(usage);
   if (!(statsNumber(totals.turns) > 0)) return null;
   const floor = usageFloor(totals);
-  const prompt = statsNumber(totals.input) + statsNumber(totals.cacheRead) + statsNumber(totals.cacheWrite);
-  // The ledger leaves the rate out once any call went unmeasured; it is still the measured calls' rate.
-  const hitRate = totals.cacheHitRate ?? (floor && prompt > 0 ? statsNumber(totals.cacheRead) / prompt : null);
   const marked = (label: string, value: string, isFloor = floor): [string, string, string | undefined] =>
     isFloor && value !== '—' ? [label, floorFigure(value, true), floorNote()] : [label, value, undefined];
-  const hit = statsPercent(hitRate);
+  const hit = statsPercent(totals.cacheHitRate);
   const costFloor = floor || unpricedTurns(totals) > 0;
   // A floor of nothing is no figure, as for the tokens.
   const cost = costFloor && !(statsNumber(totals.costUsd) > 0) ? '—' : statsMoney(totals);
@@ -143,6 +144,21 @@ function SessionUsageFooter({ usage, compactions }: { usage: unknown; compaction
 }
 
 type EstimatedCategory = { key: string; label: string; tokens: number };
+/** `estimated`: the figure shown is no real count. */
+type ShownCategory = EstimatedCategory & { estimated: boolean };
+/** `counted`: how many of the tokens are a real count. */
+type MixCategory = ShownCategory & { counted: number };
+
+/** The categories as the core files and counts them; a core that states no composition leaves them all estimates. */
+function composedCategories(composition: unknown, estimated: EstimatedCategory[]): MixCategory[] {
+  const rows = new Map(Array.isArray(composition) ? composition.map((row) => [record(row).key, record(row)]) : []);
+  return estimated.map((category) => {
+    const row = rows.get(category.key);
+    const tokens = row ? nonNegativeNumber(row.tokens) : category.tokens;
+    const counted = Math.min(tokens, nonNegativeNumber(row?.countedTokens));
+    return { ...category, tokens, counted, estimated: tokens > counted };
+  });
+}
 
 function estimatedCategories(semantic: Row, schema: Row, request: Row, agent = false): EstimatedCategory[] {
   return [
@@ -174,7 +190,7 @@ function estimatedCategories(semantic: Row, schema: Row, request: Row, agent = f
 
 /** `total` divided among the items in their estimated proportions, in whole tokens that add up to it. */
 function dividedAmong<T extends { tokens: number }>(estimated: T[], total: number, categorized: number): T[] {
-  const exact = estimated.map((category) => (category.tokens / categorized) * total);
+  const exact = estimated.map((category) => (nonNegativeNumber(category.tokens) / categorized) * total);
   const whole = exact.map(Math.floor);
   let left = Math.round(total) - whole.reduce((sum, tokens) => sum + tokens, 0);
   const byFraction = exact.map((tokens, index) => ({ index, fraction: tokens - whole[index] }));
@@ -186,7 +202,148 @@ function dividedAmong<T extends { tokens: number }>(estimated: T[], total: numbe
   return estimated.map((category, index) => ({ ...category, tokens: whole[index] }));
 }
 
-const STANDING_AGENT_KEYS = new Set(['system', 'tools', 'mcp', 'agents', 'memory', 'skills']);
+/** `sizes` as they sum to `total` below their own sum: the excess comes off the largest, and off the next as well once the
+ *  largest is level with it. As `off_the_largest` of the core. */
+function offTheLargest(sizes: number[], total: number): number[] {
+  const order = sizes.map((_, index) => index).sort((a, b) => sizes[b] - sizes[a]);
+  const left = [...sizes];
+  let smaller = sizes.reduce((sum, size) => sum + size, 0);
+  for (let level = 1; level <= order.length; level += 1) {
+    smaller -= sizes[order[level - 1]];
+    if ((total - smaller) / level < (sizes[order[level]] ?? 0)) continue;
+    const even = order.slice(0, level).map(() => ({ tokens: 1 }));
+    for (const [at, { tokens }] of dividedAmong(even, total - smaller, level).entries()) left[order[at]] = tokens;
+    break;
+  }
+  return left;
+}
+
+type Part = { tokens: number; estimatedTokens?: number; tokenSource?: string };
+
+/** `rows` as shares of `total`. A count is an estimate from there on when its shown figure tells. */
+function sharesOf<T extends Part>(rows: T[], total: number): T[] {
+  const size = tokenTotal(rows);
+  if (!size || size === total) return rows;
+  return dividedAmong(rows, total, size).map((share, index) => {
+    const row = rows[index];
+    const told = isCounted(row) && compactTokens(share.tokens) !== compactTokens(row.tokens);
+    return {
+      ...share,
+      estimatedTokens: row.estimatedTokens ?? row.tokens,
+      tokenSource: told ? undefined : row.tokenSource,
+    };
+  });
+}
+
+/** `rows` without what they hold beyond `total`: it comes off the largest of them, those that are `together` being one
+ *  part. Within that part the estimates are one again, so counts stay beside estimates that can carry it. */
+function withoutExcess<T extends Part>(rows: T[], total: number, together: (row: T) => boolean): T[] {
+  const parts = [rows.filter(together), ...rows.filter((row) => !together(row)).map((row) => [row])];
+  const left = offTheLargest(parts.map(tokenTotal), total);
+  const placed = new Map<T, T>();
+  for (const [at, part] of parts.entries()) {
+    if (left[at] === tokenTotal(part)) continue;
+    const mixed = part.length > 1 && part.some(isCounted);
+    const now = mixed ? withoutExcess(part, left[at], (row) => !isCounted(row)) : sharesOf(part, left[at]);
+    for (const [index, row] of part.entries()) placed.set(row, now[index]);
+  }
+  return rows.map((row) => placed.get(row) ?? row);
+}
+
+type Categories = ContextInspection['categories'];
+
+/** `inspection` with `categories` in place of the ones of their keys, and the entries of each changed one adding up to it. */
+function withCategories(inspection: ContextInspection, categories: Categories): ContextInspection {
+  const placed = new Map(categories.map((category) => [category.key, category]));
+  const entries = new Map<Entry, Entry>();
+  for (const category of categories) {
+    if (inspection.categories.includes(category)) continue;
+    const own = inspection.entries.filter((entry) => entry.category === category.key && !entry.pending);
+    const now =
+      tokenTotal(own) > category.tokens
+        ? withoutExcess(own, category.tokens, (entry) => !isCounted(entry))
+        : sharesOf(own, category.tokens);
+    for (const [at, entry] of now.entries()) entries.set(own[at], entry);
+  }
+  const all = inspection.categories.map((category) => placed.get(category.key) ?? category);
+  return {
+    ...inspection,
+    categories: all,
+    entries: inspection.entries.map((entry) => entries.get(entry) ?? entry),
+    estimatedTokens: tokenTotal(all),
+  };
+}
+
+/** The kinds a running turn adds to with each request. */
+const TURN_KEYS = new Set(['assistant', 'reasoning', 'toolResults']);
+
+/** The inspection for a larger reading taken after its own (`calibration.measuredTokens`), whose breakdown is still to
+ *  come. What was added is the turn's, of which kind is not known yet: the turn's kinds grow alike, counted or not, and
+ *  what was sent before stays. Before the first reply there is none of them, and what was added stays unattributed. */
+function inspectionGrown(inspection: ContextInspection, used: number): ContextInspection {
+  const read = inspection.calibration?.measuredTokens;
+  if (!read || used <= read) return inspection;
+  const turn = inspection.categories.filter((category) => TURN_KEYS.has(category.key));
+  return withCategories(inspection, sharesOf(turn, tokenTotal(turn) + used - read));
+}
+
+/** The inspection within the provider's measured total: the excess of parts taken to weigh more than it comes off the
+ *  largest, as the core does it, categories and their entries alike. In a reading after the inspection's own it is the
+ *  conversation that changed, one part here. What the total holds beyond the parts stays unattributed. */
+function inspectionWithin(inspection: ContextInspection, used: number): ContextInspection {
+  const categories = inspection.categories.filter((category) => category.key !== 'host');
+  if (tokenTotal(categories) <= used) return inspection;
+  const later = (inspection.calibration?.measuredTokens ?? used) !== used;
+  const together = (category: Categories[number]) => (later ? !STANDING_KEYS.has(category.key) : !isCounted(category));
+  return withCategories({ ...inspection, categories }, withoutExcess(categories, used, together));
+}
+
+/** What a compaction left the window holding (`usedSource: post_compact`), until a request measures it. */
+export function postCompactTokens(status: unknown): number | null {
+  const context = record(status);
+  const tokens = Number(context.usedTokens);
+  return context.usedSource === 'post_compact' && tokens > 0 ? tokens : null;
+}
+
+/** The inspection of `status` as every surface lists it: within `used`, and of an agent's session what that sent. */
+function shownInspection(status: unknown, used: number | null, agent: boolean): ContextInspection | undefined {
+  const inspection = record(status).inspection as ContextInspection | undefined;
+  if (inspection && agent) return reconcileAgentInspection(inspection, used);
+  return inspection && used !== null ? inspectionWithin(inspectionGrown(inspection, used), used) : inspection;
+}
+
+/** `used` divided beside the counted parts, which stay as they are: the estimates say only how the rest divides. Of a
+ *  measured total, a lone estimate is what the counts leave, a real figure too. What the parts hold beyond the total comes
+ *  off the largest: the estimates together, or a category's count, an estimate then when its shown figure tells. */
+function dividedBesideCounts(
+  categories: MixCategory[],
+  used: number,
+  categorized: number,
+  measured: boolean
+): MixCategory[] {
+  const counted = categories.reduce((sum, category) => sum + category.counted, 0);
+  let open = categories.map((category) => ({ ...category, tokens: category.tokens - category.counted }));
+  if (categorized > used) {
+    const [rest, ...counts] = offTheLargest(
+      [tokenTotal(open), ...categories.map((category) => category.counted)],
+      used
+    );
+    return dividedAmong(open, rest, tokenTotal(open) || 1).map((category, index) => ({
+      ...category,
+      tokens: category.tokens + counts[index],
+      estimated: open[index].tokens > 0 || compactTokens(counts[index]) !== compactTokens(category.counted),
+    }));
+  }
+  if (!tokenTotal(open)) open = open.map((category) => ({ ...category, tokens: category.key === 'messages' ? 1 : 0 }));
+  const alone = measured && counted > 0 && open.filter((category) => category.tokens > 0).length === 1;
+  return dividedAmong(open, used - counted, tokenTotal(open)).map((category, index) => ({
+    ...category,
+    tokens: category.tokens + category.counted,
+    estimated: open[index].tokens > 0 && !alone,
+  }));
+}
+
+const STANDING_KEYS = new Set(['system', 'tools', 'mcp', 'agents', 'memory', 'skills']);
 
 function tokenTotal(rows: readonly { tokens: number }[]): number {
   return rows.reduce((sum, row) => sum + nonNegativeNumber(row.tokens), 0);
@@ -199,8 +356,8 @@ function zeroed<T extends { tokens: number }>(rows: T[]): T[] {
 /** `used` divided after an external agent compacted its own history below the local estimate: standing inputs keep
  *  their sizes and the conversation divides what is left; standing inputs above `used` alone divide all of it. */
 function dividedAfterAgentCompaction<T extends { key: string; tokens: number }>(categories: T[], used: number): T[] {
-  const standing = categories.filter((category) => STANDING_AGENT_KEYS.has(category.key));
-  const conversation = categories.filter((category) => !STANDING_AGENT_KEYS.has(category.key));
+  const standing = categories.filter((category) => STANDING_KEYS.has(category.key));
+  const conversation = categories.filter((category) => !STANDING_KEYS.has(category.key));
   const standingTotal = tokenTotal(standing);
   const conversationTotal = tokenTotal(conversation);
   if (standingTotal <= used) {
@@ -305,7 +462,8 @@ function reconcileAgentInspection(rawInspection: ContextInspection, used: number
   for (const key of scaledCategorySet) {
     const budget = nextTokensByCategory.get(key) ?? 0;
     const active = keptEntries.filter(
-      (entry) => entry.category === key && entry.state !== 'deferred' && nonNegativeNumber(entry.tokens) > 0
+      (entry) =>
+        entry.category === key && !entry.pending && entry.state !== 'deferred' && nonNegativeNumber(entry.tokens) > 0
     );
     const activeTotal = active.reduce((sum, entry) => sum + nonNegativeNumber(entry.tokens), 0);
     if (budget <= 0 || activeTotal <= 0) {
@@ -333,49 +491,72 @@ function reconcileAgentInspection(rawInspection: ContextInspection, used: number
   };
 }
 
-/** The estimated composition of a context status: each category's tokens,
+/** The composition of a context status: each category's tokens,
  *  their sum, the free space left in a window of `windowTokens`, and the
  *  window the shares are of (never less than what is held). With the
- *  window's measured total (`used`) the estimates say only how the
- *  measurement divides: both normal and external agent sessions use the exact
+ *  window's total (`used`, itself an estimate where not `measured`) the
+ *  counted categories stay as they are and the estimates say only how the
+ *  rest of it divides: both normal and external agent sessions use the exact
  *  same category set. When an external agent compacts its own history while
  *  Mixdog's local transcript stays uncompacted (`estimate > used`), standing
  *  inputs keep their sizes while the remaining count divides across local
- *  conversation rows. */
-export function contextMix(status: unknown, windowTokens: number, used: number | null = null, agent = false) {
-  const context = record(status);
-  const request = record(context.request);
-  const estimated = estimatedCategories(
-    record(record(context.messages).semantic),
-    record(request.toolSchemaBreakdown),
-    request,
-    agent
-  );
-  const categorized = estimated.reduce((sum, category) => sum + category.tokens, 0);
+ *  conversation rows.
+ *  A status with an inspection is composed of the categories the context window lists, and what of `used` they do not
+ *  cover is `unattributed`. */
+export function contextMix(
+  status: unknown,
+  windowTokens: number,
+  used: number | null = null,
+  agent = false,
+  measured = true
+) {
+  const inspection = shownInspection(status, used, agent);
+  const { categories, categorized } = inspection
+    ? listedCategories(inspection)
+    : estimatedMix(record(status), used, agent, measured);
   const held = used ?? categorized;
-  let categories = estimated;
-  if (used !== null && categorized > 0) {
-    categories =
-      agent && categorized > used
-        ? dividedAfterAgentCompaction(estimated, used)
-        : dividedAmong(estimated, used, categorized);
-  }
   return {
+    inspection,
     categories,
     categorized,
+    unattributed: inspection && !agent ? Math.max(0, held - categorized) : 0,
     held,
     free: Math.max(0, windowTokens - held),
     windowTokens: Math.max(windowTokens, held),
   };
 }
 
+function listedCategories(inspection: ContextInspection) {
+  const categories = inspection.categories
+    .filter((category) => category.key !== 'host')
+    .map((category): ShownCategory => ({ ...category, label: t(category.label), estimated: !isCounted(category) }));
+  return { categories, categorized: tokenTotal(categories) };
+}
+
+function estimatedMix(context: Row, used: number | null, agent: boolean, measured: boolean) {
+  const request = record(context.request);
+  const composed = composedCategories(
+    context.composition,
+    estimatedCategories(record(record(context.messages).semantic), record(request.toolSchemaBreakdown), request, agent)
+  );
+  const categorized = tokenTotal(composed);
+  let categories: ShownCategory[] = composed;
+  if (used !== null && categorized > 0) {
+    categories =
+      agent && categorized > used
+        ? dividedAfterAgentCompaction(composed, used)
+        : dividedBesideCounts(composed, used, categorized, measured);
+  }
+  return { categories, categorized };
+}
+
+/** `categories`: ranked, as `rankContextCategories` leaves them. */
 function EstimatedMix({ categories, windowTokens }: { categories: EstimatedCategory[]; windowTokens: number }) {
-  const visible = rankContextCategories(categories);
   return (
     <section className="context-mix" aria-labelledby="context-mix-title">
       <h3 id="context-mix-title">{t('Estimated usage by category')}</h3>
       <div className="context-stack-bar" role="img" aria-label={t('Context composition')}>
-        {visible.map((category) => (
+        {categories.map((category) => (
           <b
             key={category.key}
             data-context-key={category.key}
@@ -384,7 +565,7 @@ function EstimatedMix({ categories, windowTokens }: { categories: EstimatedCateg
         ))}
       </div>
       <div className="context-mix-grid">
-        {visible.map((category) => (
+        {categories.map((category) => (
           <div className="context-mix-row" key={category.key} data-context-key={category.key}>
             <i aria-hidden="true" />
             <span>{category.label}</span>
@@ -419,31 +600,27 @@ export function ContextBody({
 }) {
   const context = record(status);
   const agent = isAgentSession(snapshot);
-  const rawInspection = context.inspection as ContextInspection | undefined;
   const usage = contextDisplayUsage(status, snapshot);
   const used = usage.used;
-  const inspection = agent && rawInspection ? reconcileAgentInspection(rawInspection, used) : rawInspection;
+  const held = used ?? postCompactTokens(status);
   const windowTokens = usage.limit;
   const usedPercent = contextPercent(used, windowTokens) || 0;
   const label = readingLabel(usage.source, agent);
-  const mix = contextMix(status, windowTokens, used, agent);
-  const { categories, categorized: categorizedTokens } = mix;
-  const rankedCategories = rankContextCategories(categories);
-  const measuredCategories = rankContextCategories(
-    (inspection?.categories ?? categories).filter((category) => category.key !== 'host')
-  );
-  const measuredCategoryTotal = measuredCategories.reduce((sum, category) => sum + category.tokens, 0);
-  const unattributedTokens = !agent && used != null && used > measuredCategoryTotal ? used - measuredCategoryTotal : 0;
+  const mix = contextMix(status, windowTokens, held, agent, used !== null);
+  const { inspection, categorized: categorizedTokens, unattributed: unattributedTokens } = mix;
+  const measuredCategories = rankContextCategories(mix.categories);
+  const measuredCategoryTotal = tokenTotal(measuredCategories);
   const barSegments =
     unattributedTokens > 0
-      ? [...measuredCategories, { key: 'used', label: t('Unattributed'), tokens: unattributedTokens }]
+      ? [...measuredCategories, { key: 'used', label: t('Unattributed'), tokens: unattributedTokens, estimated: true }]
       : measuredCategories;
   const barTotal = measuredCategoryTotal + unattributedTokens;
   // With an unattributed part the list's percentages are of the window, so the bar's say the same.
   const barShare = (tokens: number) =>
     unattributedTokens > 0 && windowTokens > 0 ? tokens / windowTokens : tokens / barTotal;
+  const barPercent = (tokens: number) => Math.round(barShare(tokens) * 1000) / 10;
   const measuredBarDescription =
-    used != null && measuredCategoryTotal > 0
+    used != null && measuredCategories.some((category) => category.estimated)
       ? t('Measured total; category colors show estimated proportions.')
       : label;
   const categoryWindowTokens = mix.windowTokens;
@@ -457,7 +634,7 @@ export function ContextBody({
       <ContextInspector
         inspection={inspection}
         windowTokens={windowTokens}
-        measuredUsage={agent ? null : used}
+        measuredUsage={agent ? null : held}
         request={inspectRequest}
       />
     );
@@ -471,7 +648,7 @@ export function ContextBody({
       </section>
     );
   } else {
-    breakdown = <EstimatedMix categories={rankedCategories} windowTokens={categoryWindowTokens} />;
+    breakdown = <EstimatedMix categories={measuredCategories} windowTokens={categoryWindowTokens} />;
   }
 
   return (
@@ -509,9 +686,11 @@ export function ContextBody({
                     key={category.key}
                     data-context-key={category.key}
                     style={{ width: `${(category.tokens / barTotal) * 100}%` }}
-                    title={`${category.label} · ${t('Estimated share: {{percent}}%', {
-                      percent: Math.round(barShare(category.tokens) * 1000) / 10,
-                    })}`}
+                    title={`${category.label} · ${
+                      category.estimated
+                        ? t('Estimated share: {{percent}}%', { percent: barPercent(category.tokens) })
+                        : `${barPercent(category.tokens)}%`
+                    }`}
                   />
                 ))}
             </span>

@@ -18,7 +18,10 @@ import { anchoredPanelGeometry, anchoredPanelStyle, paneBounds, rectFrom } from 
 import { confirmAction } from './app-confirm';
 import { composerScopeHasContent } from './composer-draft';
 import { t, uiFormatLocale } from './i18n';
+import { formatByteSize } from './text-format';
 import { holdsUnsentInput } from './unsent-input';
+
+export { formatByteSize };
 
 export interface WorktreeFailure {
   code: DesktopWorktreeErrorCode | null;
@@ -48,18 +51,6 @@ export function worktreeFailure(error: unknown): WorktreeFailure {
   const source = record.details && typeof record.details === 'object' ? record.details : trailed;
   const details = source && typeof source === 'object' ? (source as Record<string, unknown>) : {};
   return { code, message, details };
-}
-
-export function formatByteSize(bytes: number): string {
-  if (!(bytes > 0)) return '';
-  const units = ['B', 'KB', 'MB', 'GB', 'TB'];
-  let value = bytes;
-  let unit = 0;
-  while (value >= 1024 && unit < units.length - 1) {
-    value /= 1024;
-    unit += 1;
-  }
-  return `${value >= 10 || unit === 0 ? Math.round(value) : value.toFixed(1)} ${units[unit]}`;
 }
 
 export function largeRepoPrompt(failure: WorktreeFailure): string {
@@ -195,7 +186,7 @@ export function worktreeFailureText(
   switch (failure.code) {
     case 'WORKTREE_DISK_INSUFFICIENT': {
       const required = formatByteSize(Number(failure.details.requiredBytes));
-      const free = formatByteSize(Number(failure.details.freeBytes));
+      const free = failure.details.freeBytes === 0 ? '0 B' : formatByteSize(Number(failure.details.freeBytes));
       return required && free
         ? t('Not enough free disk space to create the worktree ({{required}} needed, {{free}} free).', {
             required,
@@ -529,6 +520,19 @@ export function setBranchIntent(key: string, branch: string, create: boolean) {
   branchIntents.set(key, { branch, create });
   setWorktreeIntent(key, true);
   emitIntent();
+}
+
+/** What the user chose for the draft `key`, as it goes to another window with it; null for nothing. */
+export function draftWorktreeChoice(key: string) {
+  return chosenIntents.has(key) ? { worktree: getWorktreeIntent(key), branch: branchIntents.get(key) } : null;
+}
+
+export function adoptWorktreeChoice(
+  key: string,
+  { worktree, branch }: NonNullable<ReturnType<typeof draftWorktreeChoice>>
+) {
+  if (branch) setBranchIntent(key, branch.branch, branch.create);
+  else chooseWorktreeIntent(key, worktree);
 }
 
 export function getBranchIntent(key: string) {

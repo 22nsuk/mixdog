@@ -4,7 +4,7 @@ import { type Leases, userInputReason } from '../host/browser-engine/lease';
 import type { createBrowserGuestCdp } from './cdp';
 import { COMMAND_TIMEOUT_MS } from './host-types';
 import type { createBrowserCommandQueue } from './command-queue';
-import { browserDocumentId, type BrowserGuestStateStore } from './host-state';
+import { browserLoadId, type BrowserGuestStateStore } from './host-state';
 import { browserLocalInputOptions } from './host-policy';
 import type { createBrowserPageSurface } from './page-surface';
 import { type BrowserSessionRegistry, browserSessionId } from './session-registry';
@@ -15,6 +15,8 @@ type CommandQueue = ReturnType<typeof createBrowserCommandQueue>;
 
 export function createBrowserLocalPageControl(options: {
   currentGuest: BrowserSessionRegistry['currentGuest'];
+  /** The session of a viewer: the session's panel, or a part of it in a window of its own (part-views). */
+  sessionOf?: (viewer: string) => string;
   state: BrowserGuestStateStore;
   retainGuest: (guest: WebContents) => void;
   queue: Pick<CommandQueue, 'executeLocal' | 'interruptForLocal' | 'holdLocal'>;
@@ -37,7 +39,7 @@ export function createBrowserLocalPageControl(options: {
     if (
       !guest ||
       guest.isDestroyed() ||
-      (!isSessionTabControl(input) && input.documentId !== browserDocumentId(state, guest))
+      (!isSessionTabControl(input) && input.documentId !== browserLoadId(state, guest))
     ) {
       return Promise.reject(new Error('Browser page changed; input was not sent.'));
     }
@@ -45,7 +47,7 @@ export function createBrowserLocalPageControl(options: {
     // cancel the agent using that page, not the session's primary page.
     const engine = options.engine?.isEngineMode() ? options.engine.leases : undefined;
     const pageId = state.pageId(guest);
-    const command = { action: 'remote_control', session_id: owner, tab: pageId };
+    const command = { action: 'remote_control', session_id: options.sessionOf?.(owner) ?? owner, tab: pageId };
     const hover = input.type === 'pointer' && input.phase === 'mouseMoved' && input.buttons === 0;
     if (input.type !== 'resize' && !hover) options.retainGuest(guest);
     const looks = hover || input.type === 'wheel' || browserInputPresentation(input);

@@ -2,6 +2,7 @@ import { ArrowLeftRight, FoldVertical, GitFork, ListTree, Network, Workflow, X }
 import {
   createContext,
   type ReactNode,
+  type RefObject,
   memo,
   useCallback,
   useContext,
@@ -13,6 +14,10 @@ import {
   useState,
   useSyncExternalStore,
 } from 'react';
+import { type ContextFace, DEFAULT_CONTEXT_FACE } from './composer-layout';
+import { useOffersContextDetails } from './composer-panels/context-details';
+import { useComposerPanelTrigger } from './composer-panels/trigger';
+import { ContextFaceView } from './composer-usage-face';
 import { resolveContextDisplayUsage } from './context-usage';
 import type { Snapshot, TranscriptItem } from './desktop-types';
 import { useHoverPopover } from './hover-popover';
@@ -38,6 +43,9 @@ import { BandDividerContext, completionTone, formatTokenCount, TextShimmer } fro
 import { defaultSessionLaneStore, useSessionLaneSelector } from './session-lane-store';
 import type { ConversationView, SessionWorkFacts } from './desktop-snapshot-store';
 import type { SessionWork } from './session-work';
+import type { ToolActivityRow, TurnWorkRow } from './transcript-rows';
+import { useReplyStyle } from './reply-style-store';
+import { type LineWords, slideAfterWords, useLineWords } from './working-line';
 import {
   effectiveSessionCompactEpoch,
   type ObservedCompactMeasurement,
@@ -45,7 +53,7 @@ import {
   useEffectiveSessionCompactEpoch,
 } from './session-glance-store';
 import { localizedTurnFailureReason } from './transcript-failure-text';
-import { activityVerb, isResponsePhaseMode, type ResponsePhaseVerb, thinkingLabel } from './activity-verbs';
+import { activityVerb, isResponsePhaseMode, type ResponsePhaseVerb } from './activity-verbs';
 import { QuietCue, useLaneSpinnerQuiet, useLaneSpinnerResponse } from './quiet-cue';
 import {
   type QuietProgressParts,
@@ -483,6 +491,39 @@ export function useContextUsage(snapshot: Snapshot) {
   };
 }
 
+/** How the PC composer's context gauge looks; null for the ring every other surface has. */
+export const ContextFaceContext = createContext<ContextFace | null>(null);
+export const isContextRing = (face: ContextFace | null) =>
+  !face || (face.graph === DEFAULT_CONTEXT_FACE.graph && !face.amount && !face.tokens);
+
+/** What the gauge draws: the ring, or the face the user gave it in the PC's composer. */
+export function ContextGauge({
+  face,
+  percent,
+  used,
+  limit,
+}: {
+  face: ContextFace | null;
+  percent: number | null;
+  used: number | null;
+  limit: number;
+}) {
+  if (face && !isContextRing(face)) return <ContextFaceView percent={percent} used={used} limit={limit} face={face} />;
+  return (
+    <svg viewBox="0 0 20 20" aria-hidden="true">
+      <circle className="context-usage-track" cx="10" cy="10" r="8" />
+      <circle
+        className="context-usage-value"
+        cx="10"
+        cy="10"
+        r="8"
+        pathLength="100"
+        strokeDasharray={`${percent ?? 0} 100`}
+      />
+    </svg>
+  );
+}
+
 export function ContextUsageIndicator({
   snapshot,
   open: controlledOpen,
@@ -522,9 +563,16 @@ export function ContextUsageIndicator({
   const tone = contextTone(context?.percent);
   const { busy: actionBusy, applies: compactApplies, compact } = useCompactAction(snapshot);
   const cost = Math.max(0, Number(asRecord(snapshot.stats)?.costUsd || 0));
+  const face = useContext(ContextFaceContext);
+  const panel = useComposerPanelTrigger(context ? 'context' : undefined);
+  useOffersContextDetails(onViewDetails);
+  // An element of the composer with nothing to tell is not there (its zone asks for no room for it).
+  if (face && !context) return null;
+  const percent = context?.percent ?? null;
   return (
     <div
       className="session-context-indicator"
+      data-face={isContextRing(face) ? undefined : ''}
       {...popover.hostProps}
       data-active={context ? 'true' : 'false'}
       {...(tone ? { 'data-tone': tone } : {})}
@@ -532,25 +580,21 @@ export function ContextUsageIndicator({
     >
       <button
         type="button"
-        {...popover.triggerProps}
-        aria-label={context ? t('Context usage') : t('Context unavailable')}
         aria-expanded={popoverOpen}
+        {...(panel ?? popover.triggerProps)}
+        aria-label={context ? t('Context usage') : t('Context unavailable')}
         aria-describedby={context ? descriptionId : undefined}
+        title={panel && percent !== null ? t('Context {{value0}}% used', { value0: percent }) : undefined}
         disabled={!context}
       >
-        <svg viewBox="0 0 20 20" aria-hidden="true">
-          <circle className="context-usage-track" cx="10" cy="10" r="8" />
-          <circle
-            className="context-usage-value"
-            cx="10"
-            cy="10"
-            r="8"
-            pathLength="100"
-            strokeDasharray={`${context?.percent ?? 0} 100`}
-          />
-        </svg>
+        <ContextGauge face={face} percent={percent} used={context?.used ?? null} limit={context?.limit ?? 0} />
       </button>
-      {context && (
+      {context && panel && (
+        <span id={descriptionId} className="sr-only">
+          {contextUsageText(context)}
+        </span>
+      )}
+      {context && !panel && (
         <ContextUsagePopover
           context={context}
           id={descriptionId}
@@ -637,7 +681,7 @@ export function commandActivityStartedAt(snapshot: Pick<Snapshot, 'spinner' | 'c
   return Number.isFinite(at) && at > 0 ? at : 0;
 }
 
-const LiveActivityIcon = memo(function LiveActivityIcon({ gradientId }: { gradientId: string }) {
+export const LiveActivityIcon = memo(function LiveActivityIcon({ gradientId }: { gradientId: string }) {
   return (
     <span className="live-activity-icon" aria-hidden="true">
       <span className="live-activity-logo live-activity-arcs">
@@ -695,16 +739,16 @@ const TOKEN_STEPS = 4;
 
 /** The waits on the person (an approval, a question it asked) the core published for the running turn, which its clock
  *  leaves out: the closed ones, and the one open since `pausedSince`. */
-function personWaitMs(activity: unknown, nowMs: number): number {
+export function personWaitMs(activity: unknown, nowMs: number): number {
   const record = asRecord(activity);
   const closed = Number(record?.pausedMs) || 0;
   const since = Number(record?.pausedSince) || 0;
   return Math.max(0, closed) + (since > 0 ? Math.max(0, nowMs - since) : 0);
 }
 
-/** The turn's output so far: the core's one live count (`liveOutputTokens`: an estimate of everything the turn's calls
- *  streamed, which no bill moves), or, from a core without it, what its finished model requests used (`outputTokens`) and the
- *  estimate of the one streaming now (`liveCall.outputTokens`). `exact`: the core's count, which goes down only when a
+/** The turn's output so far: the core's one live count (`liveOutputTokens`: what the turn's calls streamed and thought, or
+ *  were billed when that is higher), or, from a core without it, what its finished model requests used (`outputTokens`) and
+ *  the estimate of the one streaming now (`liveCall.outputTokens`). `exact`: the core's count, which goes down only when a
  *  compaction starts it over. */
 function liveOutputTokens(activity: unknown): { tokens: number; exact: boolean } {
   const record = asRecord(activity);
@@ -800,46 +844,26 @@ function usePacedPhase(phase: string): { shown: string; nowMs: number } {
 }
 
 function liveActivityMeta({
-  activity,
-  snapshot,
   elapsedMs,
   tokens,
   quiet,
-  suppressThinking,
   nowMs,
-  language,
 }: {
-  activity: NonNullable<Snapshot['spinner'] | Snapshot['commandStatus']> | null;
-  snapshot: ConversationView;
   /** The time to name; 0 names none. */
   elapsedMs: number;
   /** The output count to name; 0 names none. */
   tokens: number;
   quiet: ReturnType<typeof useLaneSpinnerQuiet>;
-  suppressThinking: boolean;
   nowMs: number;
-  language: Parameters<typeof thinkingLabel>[0];
 }): { line: ReactNode; quietParts: QuietProgressParts | null } {
   const elapsed = formatTurnDuration(elapsedMs);
-  const activityRecord = asRecord(activity) || {};
-  const meta = buildSpinnerMeta({
-    elapsedMs,
-    outputTokens: tokens,
-    // A stalled response says so in the verb: the row claims no thinking meanwhile.
-    thinking: suppressThinking ? false : Boolean(activityRecord.thinking || snapshot.thinking),
-    thinkingSince: suppressThinking ? 0 : Number(activityRecord.thinkingSegmentStartedAt || 0),
-    quiet,
-    now: nowMs,
-  });
+  const meta = buildSpinnerMeta({ elapsedMs, outputTokens: tokens, quiet, now: nowMs });
   const quietParts = meta.quietParts as QuietProgressParts | null;
-  // The TUI formats these parts as lowercase English; the desktop translates them.
-  const thinkingText = meta.thinkingParts ? thinkingLabel(language) : '';
   const tokensLabel = meta.showTokens ? t('{{tokens}} tokens', { tokens: meta.tokensCount }) : '';
-  if (!elapsed && !tokensLabel && !thinkingText) return { line: null, quietParts };
+  if (!elapsed && !tokensLabel) return { line: null, quietParts };
   const tokensSeparator = elapsed ? ' · ' : '';
-  const afterSeparator = elapsed || tokensLabel ? ' · ' : '';
-  // The token readout is its own span: html[data-pet-over-transcript] hides it
-  // (14-live-activity.css) so the row ends before the pinned bot overlay.
+  // The token readout is its own span: a line too narrow for its words, and html[data-pet-over-transcript], hide it
+  // (14-live-activity.css).
   const line = (
     <span>
       {elapsed}
@@ -849,7 +873,6 @@ function liveActivityMeta({
           {tokensLabel}
         </span>
       ) : null}
-      {thinkingText ? `${afterSeparator}${thinkingText}` : ''}
     </span>
   );
   return { line, quietParts };
@@ -937,14 +960,53 @@ function resolveActivityClock(
   return { startedAt: state.startedAt, reset: false };
 }
 
+/** The working line's words: the thing named, and what a call works on beside it. They fade in when they change on a line
+ *  that stands. */
+function LineLabel({ text, detail, after, tool, unseen, kind, still }: LineWords) {
+  const said = kind ?? `${text}\0${detail ?? ''}\0${after ?? ''}`;
+  const first = useRef(said);
+  if (unseen) return <span className="sr-only">{text}</span>;
+  return (
+    <span
+      key={said}
+      className="live-activity-words"
+      data-tool={tool ? '' : undefined}
+      data-changed={said === first.current ? undefined : ''}
+    >
+      {text ? <TextShimmer text={text} active={!still} kind={kind} /> : null}
+      {detail ? <small>{detail}</small> : null}
+      {after ? <TextShimmer text={after} active={!still} /> : null}
+    </span>
+  );
+}
+
+/** Whether `box` cuts its words short. Its scroll width counts the shimmer's light too, which reaches past them. */
+function cutsWords(box: Element): boolean {
+  if (box.scrollWidth <= box.clientWidth + 1 || !box.firstChild) return false;
+  const words = box.ownerDocument.createRange();
+  words.selectNodeContents(box.firstChild);
+  return words.getBoundingClientRect().width > box.clientWidth + 1;
+}
+
+/** `said`: the line stands in the header of the tool group the turn ends in, and its words are written there for the
+ *  header's name and for a screen reader (working-line.ts `WorkingLine`). Without it the line is a row of its own. */
 export function LiveActivity({
   snapshot,
   optimisticStartedAt = 0,
   turnKey = '',
+  work,
+  writing = false,
+  said,
+  fold,
 }: {
   snapshot: ConversationView;
   optimisticStartedAt?: number;
   turnKey?: string;
+  work?: ToolActivityRow;
+  writing?: boolean;
+  /** The turn's folded work, the line of which this is. */
+  fold?: TurnWorkRow;
+  said?: RefObject<HTMLElement | null>;
 }) {
   const spinner = snapshot.spinner && snapshot.spinner.active !== false ? snapshot.spinner : null;
   const command = snapshot.commandStatus && snapshot.commandStatus.active !== false ? snapshot.commandStatus : null;
@@ -982,8 +1044,14 @@ export function LiveActivity({
   // an earlier compaction's.
   const dividerAbove = useContext(BandDividerContext);
   const compactingUnder = useRef<string | null>(null);
-  if (phase !== 'compacting') compactingUnder.current = null;
-  else if (compactingUnder.current === null) compactingUnder.current = dividerAbove;
+  if (phase !== 'compacting') {
+    compactingUnder.current = null;
+    if (liveKey) compactingDividers.delete(liveKey);
+  } else if (compactingUnder.current === null) {
+    // The line may have begun it in another row: the group above the divider.
+    compactingUnder.current = compactingDividers.get(liveKey) ?? dividerAbove;
+    if (liveKey) compactingDividers.set(liveKey, compactingUnder.current);
+  }
   const compacted = phase === 'compacting' ? dividerAbove !== compactingUnder.current : dividerAbove !== '';
   const compactingClockRef = useRef({ session: liveSessionId, turn: turnKey, prevPhase: '', since: 0 });
   if (
@@ -1024,9 +1092,6 @@ export function LiveActivity({
   }
   compactingClockRef.current.prevPhase = phase;
   const stopping = useLaneSpinnerStopping(liveSessionId, spinner?.stopping === true);
-  // Keep the first timestamp for a turn so thinking/tool/response transitions
-  // do not restart the phrase rotation.
-  const anchorRef = useRef(0);
   // The activity the band last read, with the start it counted from: the core drops its activity a moment before the
   // band closes (and the turn may take its settled key then), and that moment keeps the turn's count and clock.
   const heldActivityRef = useRef<{ session: string; activity: NonNullable<typeof activity>; from: number } | null>(
@@ -1065,8 +1130,37 @@ export function LiveActivity({
       snapshot.thinking ||
       startedAt
   );
+  const folds = useReplyStyle() !== 'full';
+  const { words: lineWords, moved } = useLineWords(liveSessionId, { work, writing, said, fold, folds });
+  const statusRef = useRef<HTMLElement | null>(null);
+  const label = useRef('');
+  useLayoutEffect(() => {
+    const element = said?.current;
+    if (element && element.textContent !== label.current) element.textContent = label.current;
+  });
+  useLayoutEffect(() => {
+    if (fold) slideAfterWords(statusRef.current?.closest('.tool-activity-header'));
+  });
+  const fitted = useRef('');
+  // Too narrow for the words, the line drops its tokens first.
+  useLayoutEffect(() => {
+    const status = statusRef.current;
+    const words = status?.querySelector('.live-activity-words');
+    if (!status || !words) {
+      status?.removeAttribute('data-tight');
+      fitted.current = '';
+      return;
+    }
+    const shown = `${status.clientWidth}\0${status.textContent}`;
+    if (fitted.current === shown) return;
+    fitted.current = shown;
+    status.removeAttribute('data-tight');
+    status.toggleAttribute(
+      'data-tight',
+      [...words.children].some((part) => cutsWords(part.firstElementChild ?? part))
+    );
+  });
   if (!activeTurn) {
-    anchorRef.current = 0;
     heldActivityRef.current = null;
     return null;
   }
@@ -1078,14 +1172,10 @@ export function LiveActivity({
   if (mode === 'compacting' && compacted) mode = phase && phase !== 'compacting' ? phase : fallbackMode;
   if (stopping) mode = 'stopping';
   if (mode === 'resuming' && !snapshot.busy && !shownPhase) {
-    anchorRef.current = 0;
     heldActivityRef.current = null;
     return null;
   }
   if (mode === 'resuming') mode = fallbackMode;
-  if (!anchorRef.current || (startedAt > 0 && Math.abs(startedAt - anchorRef.current) > 5_000)) {
-    anchorRef.current = startedAt || nowMs;
-  }
   const rawPhase = phase === 'compacting' && compacted ? fallbackMode : phase;
   const responseAllowed =
     !stopping &&
@@ -1121,15 +1211,16 @@ export function LiveActivity({
             max: activity.max == null ? null : Number(activity.max),
           },
     response: stalledResponse,
-    anchor: anchorRef.current,
     now: nowMs,
     language,
   });
-  const compactingSince = mode === 'compacting' ? compactingClockRef.current.since : 0;
+  // The one line over folded work has one clock, the turn's own, whatever its words are.
+  const compactingSince = mode === 'compacting' && !folds ? compactingClockRef.current.since : 0;
   let elapsedMs = 0;
   if (compactingSince > 0) elapsedMs = Math.max(0, nowMs - compactingSince);
   else if (heldTurn?.from) elapsedMs = Math.max(0, nowMs - heldTurn.from - personWaitMs(heldTurn.activity, nowMs));
   else if (startedAt) elapsedMs = Math.max(0, nowMs - startedAt - personWaitMs(activity, nowMs));
+  const words: LineWords | null = verb === null ? lineWords : { text: verb, tool: true };
   let metaActivity = activity;
   if (activity) {
     heldActivityRef.current = { session: liveSessionId, activity, from: startedAt };
@@ -1138,23 +1229,13 @@ export function LiveActivity({
   }
   // The row names the turn's time and output once it has worked LIVE_META_AFTER_MS; the clock hides while the turn waits on
   // the person, whose wait its time leaves out.
-  const metaShown = elapsedMs >= LIVE_META_AFTER_MS;
+  const metaShown = elapsedMs >= LIVE_META_AFTER_MS && (!folds || words !== null);
   const waitingOnPerson = compactingSince === 0 && Number(asRecord(metaActivity)?.pausedSince) > 0;
   const { line: activityMeta, quietParts } = liveActivityMeta({
-    activity: metaActivity,
-    snapshot,
     elapsedMs: metaShown && !waitingOnPerson ? elapsedMs : 0,
-    tokens: metaShown ? tokens : 0,
+    tokens: metaShown && !folds ? tokens : 0,
     quiet,
-    // Thinking stands only beside the plain working word: a running tool, an approval, or a status or stop word still
-    // painted wins. The current phase decides the tool, so thinking right after one shows before the paced verb turns.
-    suppressThinking:
-      Boolean(stalledResponse) ||
-      Boolean(snapshot.toolApproval) ||
-      !isResponsePhaseMode(rawPhase || mode) ||
-      !(isResponsePhaseMode(mode) || mode === 'tool-use' || mode === 'tool-input'),
     nowMs,
-    language,
   });
   // `quiet` uses the fixed verb without duplicating the wait text; `waiting` leaves the quiet cue visible since meta holds the turn total.
   const hideQuietText = stalledResponse?.phase === 'quiet' && responseQuietCovered;
@@ -1162,31 +1243,56 @@ export function LiveActivity({
   const reasoning = publicThinkingSummary(snapshot.thinking);
   // The same effort the meta reads: Auto never resolves to Persistent, so a judged turn is not one.
   const persistentTurn = isPersistentEffort(String(snapshot.turnEffort || (autoShown ? '' : snapshot.effort) || ''));
+  // Where work folds, nothing stands under a text being written, but the band keeps its room.
+  if (writing && folds && !fold && verb === null) return <span className="sr-only">{t('Writing')}</span>;
+  const persistent = persistentTurn ? '' : undefined;
+  const parts = (
+    <>
+      {persistentTurn ? (
+        <span className="live-activity-icon live-activity-persistent" aria-hidden="true">
+          <PersistentGlyph />
+        </span>
+      ) : (
+        <LiveActivityIcon gradientId={logoGradientId} />
+      )}
+      {words ? <LineLabel {...words} /> : null}
+      {activityMeta ? (
+        <span className="live-activity-meta" data-alone={folds ? '' : undefined}>
+          {activityMeta}
+        </span>
+      ) : null}
+      {showQuietCue && quietParts ? (
+        <QuietCue
+          parts={quietParts}
+          sessionId={liveSessionId}
+          className="live-activity-quiet"
+          showText={!hideQuietText}
+        />
+      ) : null}
+    </>
+  );
+  if (said) {
+    label.current = words ? [words.text, words.detail, words.after].filter(Boolean).join(' ') : t('Working');
+    return (
+      <span className="live-activity" data-mode={mode} data-persistent={persistent} data-moved={moved ? '' : undefined}>
+        <span className="live-activity-status" ref={statusRef} data-animate={animateEnter ? 'true' : undefined}>
+          {parts}
+        </span>
+      </span>
+    );
+  }
   return (
-    <div className="live-activity" data-mode={mode} data-persistent={persistentTurn ? '' : undefined}>
+    <div className="live-activity" data-mode={mode} data-persistent={persistent}>
       <div
         className="live-activity-status"
+        ref={(element) => {
+          statusRef.current = element;
+        }}
         role="status"
         aria-live="polite"
         data-animate={animateEnter ? 'true' : undefined}
       >
-        {persistentTurn ? (
-          <span className="live-activity-icon live-activity-persistent" aria-hidden="true">
-            <PersistentGlyph />
-          </span>
-        ) : (
-          <LiveActivityIcon gradientId={logoGradientId} />
-        )}
-        <TextShimmer text={verb} />
-        {activityMeta ? <span className="live-activity-meta">{activityMeta}</span> : null}
-        {showQuietCue && quietParts ? (
-          <QuietCue
-            parts={quietParts}
-            sessionId={liveSessionId}
-            className="live-activity-quiet"
-            showText={!hideQuietText}
-          />
-        ) : null}
+        {parts}
       </div>
       {reasoning && (
         <div className="live-activity-reasoning" data-slot="live-activity-reasoning">
@@ -1251,6 +1357,8 @@ const mountedLiveTurns = new Map<string, number>();
  *  first; the ENTERED_ACTIVITY_TURN_LIMIT most recently rendered are kept. */
 const enteredActivityTurns = new Set<string>();
 const compactingActivityStarts = new Map<string, { since: number; turnStartedAt: number }>();
+/** The divider above the line as the compaction under way began, by its turn. */
+const compactingDividers = new Map<string, string>();
 export const ENTERED_ACTIVITY_TURN_LIMIT = 128;
 
 function rememberActivityTurn(turns: Set<string>, key: string, kept?: (key: string) => boolean): void {
@@ -1293,7 +1401,9 @@ onSessionPreviewsDeleted((sessionId) => {
   for (const turns of [liveActivityTurns, enteredActivityTurns]) {
     for (const key of turns) if (key.startsWith(prefix)) turns.delete(key);
   }
-  for (const key of compactingActivityStarts.keys()) if (key.startsWith(prefix)) compactingActivityStarts.delete(key);
+  for (const held of [compactingActivityStarts, compactingDividers]) {
+    for (const key of held.keys()) if (key.startsWith(prefix)) held.delete(key);
+  }
 });
 
 export function completionActivityKey(sessionId: string, turnKey: string): string {
@@ -1342,10 +1452,10 @@ export function useTurnEndWaiting(item: TranscriptItem, loop: TurnLoopEnd | unde
   return heard ? loopWaitingOf(undefined, waiting) : loopWaitingOf(loop);
 }
 
-function backgroundWaitingLabel({ shell, agent }: LoopWaiting): string {
-  if (shell > 0 && agent > 0) return t('Waiting on {{shell}} shell jobs · {{agent}} agents', { shell, agent });
-  if (shell > 0) return t('Waiting on {{shell}} shell jobs', { shell });
-  return t('Waiting on {{agent}} agents', { agent });
+function backgroundWorkLabel({ shell, agent }: LoopWaiting): string {
+  const commands = shell > 0 ? t('{{count}} commands', { count: shell }) : '';
+  const agents = agent > 0 ? t('{{count}} agents', { count: agent }) : '';
+  return t('{{work}} running', { work: [commands, agents].filter(Boolean).join(' · ') });
 }
 
 export function ModelSwitchDivider({ label, detail }: { label: string; detail?: string }) {
@@ -1449,14 +1559,19 @@ function compactionDivider(item: TranscriptItem, label: string): ReactNode {
   );
 }
 
+/** A finished turn's own working time, its waits on the person left out (the core's `elapsedMs`), in whole seconds and at
+ *  least one; null when its end names none. */
+export function finishedTurnMs(end: TranscriptItem): number | null {
+  const elapsedMs = Number(end.elapsedMs);
+  if (!Number.isFinite(elapsedMs) || elapsedMs < 0) return null;
+  return Math.max(1, Math.round(elapsedMs / 1_000)) * 1_000;
+}
+
 function completedLabel(item: TranscriptItem, label: string): string {
   if (item.kind !== 'turndone') return translateStatusLabel(label) || label || t('Complete');
-  // The turn's own working time, its waits on the person left out (the core's `elapsedMs`), in whole seconds and at least one.
-  const elapsedMs = Number(item.elapsedMs);
-  if (!Number.isFinite(elapsedMs) || elapsedMs < 0) return t('Complete');
-  return t('Worked for {{elapsed}}', {
-    elapsed: formatTurnDuration(Math.max(1, Math.round(elapsedMs / 1_000)) * 1_000),
-  });
+  const elapsedMs = finishedTurnMs(item);
+  if (elapsedMs === null) return t('Complete');
+  return t('Worked for {{elapsed}}', { elapsed: formatTurnDuration(elapsedMs) });
 }
 
 export function CompletionStatus({
@@ -1488,7 +1603,7 @@ export function CompletionStatus({
           <span />
           <span />
         </span>
-        <span>{backgroundWaitingLabel(waitingOn)}</span>
+        <span>{backgroundWorkLabel(waitingOn)}</span>
       </div>
     );
   }

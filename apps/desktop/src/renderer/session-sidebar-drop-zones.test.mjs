@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import React, { act } from 'react';
+import { fire, startDrag } from './test-support/session-drag.mjs';
 import { installTestDom } from './test-support/test-dom.mjs';
 
 const A = { path: 'C:\\Work\\Alpha', name: 'Alpha', alias: null };
@@ -51,13 +52,6 @@ async function mount(t, sessions = [row('star', { favorite: true }), row('free')
   return { document, window, favorited, moves };
 }
 
-const dataTransfer = () => ({ setData() {}, getData: () => '', setDragImage() {}, effectAllowed: '', dropEffect: '' });
-const fire = (window, target, type, init = {}) => {
-  const event = new window.Event(type, { bubbles: true, cancelable: true });
-  Object.assign(event, { dataTransfer: dataTransfer(), clientX: 5, clientY: 5, relatedTarget: null, ...init });
-  target.dispatchEvent(event);
-  return event;
-};
 const rect = (top, bottom) => ({ top, bottom, left: 0, right: 300, width: 300, height: bottom - top });
 const recentRow = (document, id) => document.querySelector(`.recent-session-list [data-session-id="${id}"]`);
 const favoriteRow = (document, id) => document.querySelector(`.favorite-session-list [data-session-id="${id}"]`);
@@ -67,7 +61,7 @@ const recentSection = (document) => document.querySelector('#recent-session-list
 test('a favorite dragged onto Recent is unfavorited', async (t) => {
   const { document, window, favorited, moves } = await mount(t);
   const recent = recentSection(document);
-  await act(async () => void fire(window, favoriteRow(document, 'star'), 'dragstart'));
+  await startDrag(window, favoriteRow(document, 'star'));
   const over = fire(window, recent, 'dragover');
   await act(async () => void 0);
   assert.equal(over.defaultPrevented, true, 'Recent accepts the drop');
@@ -83,7 +77,7 @@ test('a session dragged out of a project folder onto Recent leaves the project',
   const { document, window, favorited, moves } = await mount(t, [row('inA', { cwd: 'C:\\Work\\Alpha' })]);
   assert.equal(document.querySelector('#recent-session-list'), null, 'an empty Recent is hidden beside a project');
   // The drag brings Recent out as a target.
-  await act(async () => void fire(window, projectRow(document, 'inA'), 'dragstart'));
+  await startDrag(window, projectRow(document, 'inA'));
   const recent = recentSection(document);
   await act(async () => void fire(window, recent, 'dragover'));
   assert.equal(recent.dataset.sessionDrop, 'true');
@@ -98,7 +92,7 @@ test('a favorite in a project dragged from Favorites onto an empty Recent is unf
     row('starA', { cwd: 'C:\\Work\\Alpha', favorite: true }),
   ]);
   assert.equal(document.querySelector('#recent-session-list'), null, 'Recent lists no session, so it is hidden');
-  await act(async () => void fire(window, favoriteRow(document, 'starA'), 'dragstart'));
+  await startDrag(window, favoriteRow(document, 'starA'));
   const recent = recentSection(document);
   await act(async () => void fire(window, recent, 'dragover'));
   assert.equal(recent.dataset.sessionDrop, 'true');
@@ -115,7 +109,7 @@ test('a session dragged from Recent is no Recent target and leaves the gap to it
   favorites.getBoundingClientRect = () => rect(100, 200);
   recent.getBoundingClientRect = () => rect(212, 400);
 
-  await act(async () => void fire(window, recentRow(document, 'free'), 'dragstart'));
+  await startDrag(window, recentRow(document, 'free'));
   const over = fire(window, recent, 'dragover');
   await act(async () => void 0);
   assert.equal(over.defaultPrevented, false, 'Recent accepts no drop');
@@ -130,7 +124,7 @@ test('a session dragged from Recent is no Recent target and leaves the gap to it
   assert.deepEqual(favorited, []);
 
   // A favorite's drag: the same gap resolves to Recent.
-  await act(async () => void fire(window, favoriteRow(document, 'star'), 'dragstart'));
+  await startDrag(window, favoriteRow(document, 'star'));
   await act(async () => void fire(window, scroller, 'dragover', { clientY: 208 }));
   assert.equal(recent.dataset.sessionDrop, 'true');
   assert.equal(favorites.dataset.sessionDrop, undefined);
@@ -144,7 +138,7 @@ test('the scroller padding strips and the gap under Favorites still target Favor
   const favorites = document.querySelector('.sidebar-favorites');
   favorites.getBoundingClientRect = () => rect(100, 200);
 
-  await act(async () => void fire(window, recentRow(document, 'free'), 'dragstart'));
+  await startDrag(window, recentRow(document, 'free'));
   // Pointer in the scroller's side padding strip, level with Favorites.
   const strip = fire(window, scroller, 'dragover', { clientX: 2, clientY: 150 });
   await act(async () => void 0);
@@ -161,7 +155,7 @@ test('the scroller padding strips and the gap under Favorites still target Favor
 
   // Far from every target the scroller accepts nothing and keeps no outline.
   await act(async () => void fire(window, recentRow(document, 'free'), 'dragend'));
-  await act(async () => void fire(window, recentRow(document, 'free'), 'dragstart'));
+  await startDrag(window, recentRow(document, 'free'));
   await act(async () => void fire(window, scroller, 'dragover', { clientY: 150 }));
   assert.equal(favorites.dataset.sessionDrop, 'true');
   const far = fire(window, scroller, 'dragover', { clientY: 400 });
@@ -175,7 +169,7 @@ test('the gap reach accepts exactly 20 px and rejects 20.5 px', async (t) => {
   const scroller = document.querySelector('.session-sidebar-sessions > .session-sidebar-scroll');
   const favorites = document.querySelector('.sidebar-favorites');
   favorites.getBoundingClientRect = () => rect(100, 200);
-  await act(async () => void fire(window, recentRow(document, 'free'), 'dragstart'));
+  await startDrag(window, recentRow(document, 'free'));
 
   const at = fire(window, scroller, 'dragover', { clientY: 220 });
   await act(async () => void 0);
@@ -193,7 +187,7 @@ test('a gap highlight clears when the drag leaves the scroller', async (t) => {
   const scroller = document.querySelector('.session-sidebar-sessions > .session-sidebar-scroll');
   const favorites = document.querySelector('.sidebar-favorites');
   favorites.getBoundingClientRect = () => rect(100, 200);
-  await act(async () => void fire(window, recentRow(document, 'free'), 'dragstart'));
+  await startDrag(window, recentRow(document, 'free'));
   await act(async () => void fire(window, scroller, 'dragover', { clientY: 210 }));
   assert.equal(favorites.dataset.sessionDrop, 'true');
 
@@ -214,7 +208,7 @@ test('a gap highlight clears when the drag leaves the scroller', async (t) => {
 test('the Favorites outline clears when the pointer is over a non-target without a dragleave', async (t) => {
   const { document, window } = await mount(t);
   const favorites = document.querySelector('.sidebar-favorites');
-  await act(async () => void fire(window, recentRow(document, 'free'), 'dragstart'));
+  await startDrag(window, recentRow(document, 'free'));
   await act(async () => void fire(window, favorites, 'dragover'));
   assert.equal(favorites.dataset.sessionDrop, 'true');
   // Chromium can skip the dragleave (pointer left fast, content scrolled under it).
@@ -231,7 +225,7 @@ test('a session-move drag near the sidebar edge auto-scrolls the list and leaves
   Object.defineProperty(scroller, 'clientHeight', { configurable: true, value: 400 });
   Object.defineProperty(scroller, 'scrollTop', { configurable: true, writable: true, value: 0 });
 
-  await act(async () => void fire(window, recentRow(document, 'free'), 'dragstart'));
+  await startDrag(window, recentRow(document, 'free'));
   let edge;
   await act(async () => {
     edge = fire(window, document.body, 'dragover', { clientX: 50, clientY: 495 });

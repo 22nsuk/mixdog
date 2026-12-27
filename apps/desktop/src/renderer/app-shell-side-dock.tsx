@@ -10,8 +10,10 @@ import {
   paneDockFileCloseEndsDock,
   paneDockOpenNow,
   paneDockOwnerOf,
+  paneFilesShowing,
   PaneSideDock,
   type PaneSideDockFile,
+  type PaneSideDockFolder,
 } from './pane-side-dock';
 import { PaneDockToggles } from './pane-dock-toggles';
 import { agentChatStripGroups, codingStripGroups, paneRightGroupsFor } from './routines-tile';
@@ -35,19 +37,20 @@ import { SessionBrowserSlot } from './session-browser-surfaces';
 import { SessionTerminalSlot } from './session-terminal-surfaces';
 import { prewarmSessionTerminal } from './SessionTerminalTabs';
 import { resolveTerminalCwd } from './session-terminal-tabs';
+import type { SidePanelPart } from './SessionRailCard';
+import { SidePanelViewPlace } from './side-panel-views';
+import { isConversationView } from './side-view-groups';
+import { SideViewScope } from './side-view-title';
 import type { TerminalPathRequest } from './terminal-links';
 import { resolveAbsoluteLocalPath } from './local-link-resolver';
 import { showErrorToast } from './desktop-toasts';
 import { prefetchSessionChanges } from './session-changes-store';
 import { sessionDiffStripHasTabs } from './use-session-diff-tabs';
+import { panelShut, panelWindow } from './separate/out-parts';
 import type { useSessionPaneSurfaces } from './use-session-pane-surfaces';
 import type { useAppSideDocks } from './use-app-side-docks';
 import type { usePaneWorkspace } from './pane-workspace-state';
-import type {
-  WorkbenchSideTitleDragProps,
-  WorkbenchSideViewDescriptor,
-  WorkbenchSideViewId,
-} from './workbench-side-view-layout';
+import type { WorkbenchSideViewDescriptor, WorkbenchSideViewId } from './workbench-side-view-layout';
 
 /** An absolute `path:line:column` Ctrl+clicked in a session terminal: the file
  *  opens in this pane's side editor at that spot. */
@@ -73,16 +76,15 @@ function PaneDockFilesSurface(props: React.ComponentProps<typeof PaneDockFilesSu
 }
 
 interface PaneDockContext {
-  paneWorkspace: ReturnType<typeof usePaneWorkspace>;
+  paneWorkspace: Pick<ReturnType<typeof usePaneWorkspace>, 'focusLeaf'>;
   paneSideDocks: ReturnType<typeof useAppSideDocks>['paneSideDocks'];
   sessionSurfaces: ReturnType<typeof useSessionPaneSurfaces>;
   workbenchSideLayout: ReturnType<typeof useAppSideDocks>['workbenchSideLayout'];
+  sideViewPlaces: Pick<ReturnType<typeof useAppSideDocks>['sideViewPlaces'], 'revealedFolder'>;
   sideViewDescriptors: ReadonlyMap<WorkbenchSideViewId, WorkbenchSideViewDescriptor>;
   dockBodyWarm: boolean;
   closePaneRightRegion: (leafId: string) => void;
   selectWorkbenchSideView: (id: WorkbenchSideViewId, paneLeafId?: string) => void;
-  moveWorkbenchSideGroup: ReturnType<typeof useAppSideDocks>['workbenchSideLayout']['moveGroup'];
-  moveWorkbenchSideView: ReturnType<typeof useAppSideDocks>['workbenchSideLayout']['moveView'];
   openFileTab: (project: string, rel: string, line?: number, accessToken?: string) => void;
   sideFileGuard: ReturnType<typeof createSideFileGuard>;
   renameProjectEntry?: (projectPath: string, relPath: string, newName: string) => Promise<void>;
@@ -96,7 +98,6 @@ interface PaneDockContext {
   renderRightView: (
     id: WorkbenchSideViewId,
     active: boolean,
-    titleDragProps: WorkbenchSideTitleDragProps,
     pane: { leafId: string; projectPath: string; sessionId: string; prewarm: boolean }
   ) => React.ReactNode;
 }
@@ -171,6 +172,72 @@ export function renderPaneSideDockView(
       ? { sessionId: incomingSessionId, draftId: incomingDraftId, dockOpen: incomingDockOpen }
       : undefined;
 
+  const renderTerminal = (surfaceActive: boolean, exiting: boolean, attached = false) => {
+    if (!sessionId) return null;
+    const terminalSession = surfaceSession('terminal');
+    return (
+      <SessionTerminalSlot
+        controller={context.sessionSurfaces.terminalSurfaces}
+        sessionId={terminalSession}
+        cwd={resolveTerminalCwd(context.sessionWorkspaceCwdFor?.(terminalSession), projectPath)}
+        active={surfaceActive}
+        foreground={surfaceActive && focused && !exiting}
+        exiting={exiting}
+        attachedLeafId={attached ? leaf.id : undefined}
+        onOpenPath={(request) => openTerminalFile(context.sideFileGuard, leaf.id, terminalSession, request)}
+      />
+    );
+  };
+  const renderFiles = (folder: PaneSideDockFolder, surfaceActive: boolean, onClose?: () => void) => (
+    <PaneDockFilesSurface
+      folder={folder}
+      active={surfaceActive}
+      // The side-dock rules: a tree file opens in this pane's side editor
+      // behind the unsaved-edit guard.
+      onOpenFile={(project, rel, mode) =>
+        context.sideFileGuard.openFileInSideDock(
+          leaf.id,
+          project,
+          rel,
+          undefined,
+          undefined,
+          undefined,
+          undefined,
+          mode === 'pinned'
+        )
+      }
+      onRenameEntry={context.renameProjectEntry}
+      onMoveEntry={context.moveProjectEntry}
+      onClose={onClose}
+    />
+  );
+  // Attached, the terminal and the tree show in the panel; the dock has them only while it shows them itself, for a
+  // pane whose panel could not.
+  const panelViews = context.workbenchSideLayout.layout.panel ?? [];
+  const owner = paneDockOwnerOf(active);
+  const terminalInPanel =
+    panelViews.includes('terminal') &&
+    !(paneDockOpenNow(entry) && paneDockActiveRoot(entry) === 'terminal') &&
+    panelWindow('terminal', surfaceSession('terminal')) === null &&
+    !panelShut('terminal', surfaceSession('terminal'));
+  const filesInPanel = panelViews.includes('files') && !paneFilesShowing(entry);
+  const panelPart = (id: WorkbenchSideViewId): SidePanelPart | null => {
+    if (!isConversationView(id))
+      return focused ? { id, render: (shown) => <SidePanelViewPlace id={id} active={shown} /> } : null;
+    if (id === 'terminal' ? !terminalInPanel || !sessionId : !filesInPanel || !owner) return null;
+    const folder = context.sideViewPlaces.revealedFolder(leaf.id, owner) ?? { project: projectPath, rel: '', nonce: 0 };
+    if (id === 'files' && !folder.project) return null;
+    return {
+      id,
+      render: (shown) => (
+        <SideViewScope id={id} leafId={leaf.id} active={shown}>
+          {id === 'terminal' ? renderTerminal(shown, false, true) : renderFiles(folder, shown)}
+        </SideViewScope>
+      ),
+    };
+  };
+  const panelParts = panelViews.flatMap((id) => panelPart(id) ?? []);
+
   return (
     <SessionToggleDescriptors
       base={context.sideViewDescriptors}
@@ -180,6 +247,7 @@ export function renderPaneSideDockView(
     >
       {(descriptors) => (
         <PaneSideDock
+          panelParts={panelParts}
           leafId={leaf.id}
           entry={entry}
           sessionId={sessionId}
@@ -220,6 +288,7 @@ export function renderPaneSideDockView(
                 : undefined
             )
           }
+          onCloseFileTabs={(fileKeys, show) => context.sideFileGuard.closeSideFileTabs(leaf.id, fileKeys, show)}
           onActivateFile={(fileKey) => context.paneSideDocks.activateFile(leaf.id, fileKey)}
           onKeepFile={(fileKey) => context.paneSideDocks.keepFile(leaf.id, fileKey)}
           onCloseFolder={() => {
@@ -227,29 +296,9 @@ export function renderPaneSideDockView(
             context.closePaneRightRegion(leaf.id);
           }}
           openFileTab={context.openFileTab}
-          renderFilesSurface={(folder, surfaceActive, side) => (
-            <PaneDockFilesSurface
-              folder={folder}
-              active={surfaceActive}
-              // The side-dock rules: a tree file opens in this pane's side editor
-              // behind the unsaved-edit guard.
-              onOpenFile={(project, rel, mode) =>
-                context.sideFileGuard.openFileInSideDock(
-                  leaf.id,
-                  project,
-                  rel,
-                  undefined,
-                  undefined,
-                  undefined,
-                  undefined,
-                  mode === 'pinned'
-                )
-              }
-              onRenameEntry={context.renameProjectEntry}
-              onMoveEntry={context.moveProjectEntry}
-              onClose={side.onClose}
-            />
-          )}
+          renderFilesSurface={
+            filesInPanel ? undefined : (folder, surfaceActive, side) => renderFiles(folder, surfaceActive, side.onClose)
+          }
           renderFileProblems={context.renderFileProblems}
           renderFileSurface={(file, surfaceActive, side) =>
             renderSideFileSurface(leaf.id, focused, context, file, surfaceActive, side)
@@ -266,35 +315,14 @@ export function renderPaneSideDockView(
               />
             );
           }}
-          renderTerminalSurface={(surfaceActive, exiting) => {
-            if (!sessionId) return null;
-            const terminalSession = surfaceSession('terminal');
-            return (
-              <SessionTerminalSlot
-                controller={context.sessionSurfaces.terminalSurfaces}
-                sessionId={terminalSession}
-                cwd={resolveTerminalCwd(context.sessionWorkspaceCwdFor?.(terminalSession), projectPath)}
-                active={surfaceActive}
-                foreground={surfaceActive && focused && !exiting}
-                exiting={exiting}
-                onOpenPath={(request) => openTerminalFile(context.sideFileGuard, leaf.id, terminalSession, request)}
-              />
-            );
-          }}
-          onMoveGroup={context.moveWorkbenchSideGroup}
-          onMoveView={context.moveWorkbenchSideView}
-          renderView={(id, viewActive, titleDragProps) =>
-            context.renderRightView(
-              id,
-              isSessionSidePanelView(id) ? viewActive && entry.surface === '' : viewActive,
-              titleDragProps,
-              {
-                leafId: leaf.id,
-                projectPath,
-                sessionId,
-                prewarm,
-              }
-            )
+          renderTerminalSurface={terminalInPanel ? undefined : renderTerminal}
+          renderView={(id, viewActive) =>
+            context.renderRightView(id, isSessionSidePanelView(id) ? viewActive && entry.surface === '' : viewActive, {
+              leafId: leaf.id,
+              projectPath,
+              sessionId,
+              prewarm,
+            })
           }
         />
       )}
@@ -459,6 +487,7 @@ export function renderPaneDockStripTrailing(
     selectWorkbenchSideView,
     closePaneRightRegion,
     focusLeaf,
+    focusedLeafId,
   }: {
     workbenchSideLayout: ReturnType<typeof useAppSideDocks>['workbenchSideLayout'];
     paneSideDocks: ReturnType<typeof useAppSideDocks>['paneSideDocks'];
@@ -467,11 +496,21 @@ export function renderPaneDockStripTrailing(
     selectWorkbenchSideView: (id: WorkbenchSideViewId, paneLeafId?: string) => void;
     closePaneRightRegion: (leafId: string) => void;
     focusLeaf: (leafId: string) => void;
+    focusedLeafId: string;
   }
 ): React.ReactNode {
   const active = leaf.tabs.find((tab) => navigationKey(tab) === leaf.activeKey);
-  if (active?.kind === 'studio') {
-    // The Studio has no dock of its own: the strip ends with the panel toggle alone.
+  const panelViews = workbenchSideLayout.layout.panel ?? [];
+  if (!active) return null;
+  const sessionId = active.kind === 'session' ? active.id : '';
+  const paneGroups = paneRightGroupsFor(workbenchSideLayout.layout.right, sessionId);
+  // The dock as PaneSideDock shows it for this tab.
+  const entry = sessionDockEntry(leaf, sessionId, paneSideDocks, sessionSurfaces, paneGroups);
+  const dockOpen = paneGroups.length > 0 && paneDockOpenNow(entry);
+  if (active.kind !== 'session' && active.kind !== 'new') {
+    // A tab with no conversation has the panel only for what is attached to it, Studio also for its settings.
+    const panelHere = leaf.id === focusedLeafId && !panelViews.every(isConversationView);
+    if (active.kind !== 'studio' && !panelHere) return null;
     return (
       <PaneDockToggles
         groups={[]}
@@ -479,18 +518,15 @@ export function renderPaneDockStripTrailing(
         activeRoot={null}
         sessionBound={false}
         sessionPanel
+        dockOpen={dockOpen}
         leafId={leaf.id}
         onSelect={() => {}}
-        onClose={() => {}}
+        onClose={() => closePaneRightRegion(leaf.id)}
       />
     );
   }
-  if (!active || (active.kind !== 'session' && active.kind !== 'new')) return null;
-  const sessionId = active.kind === 'session' ? active.id : '';
   const agentChat = isAgentChatSession(sessionId);
-  const paneGroups = paneRightGroupsFor(workbenchSideLayout.layout.right, sessionId);
   const groups = agentChat ? agentChatStripGroups(paneGroups) : codingStripGroups(paneGroups);
-  const entry = sessionDockEntry(leaf, sessionId, paneSideDocks, sessionSurfaces, paneGroups);
   return (
     <SessionToggleDescriptors
       base={sideViewDescriptors}
@@ -507,7 +543,8 @@ export function renderPaneDockStripTrailing(
           sessionId={sessionId}
           leafId={leaf.id}
           sessionPanel
-          dockOpen={paneGroups.length > 0 && paneDockOpenNow(entry)}
+          panelViews={panelViews}
+          dockOpen={dockOpen}
           onSelect={(id) => {
             focusLeaf(leaf.id);
             selectWorkbenchSideView(id, leaf.id);

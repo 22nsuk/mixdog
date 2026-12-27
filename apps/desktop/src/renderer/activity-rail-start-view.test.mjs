@@ -64,6 +64,9 @@ function setup(t) {
       // The real sidebar selection (rail click / drawer toggle), wired as the hub does.
       const selectView = useSideViewSelection({
         sideOf: sideDocks.workbenchSideLayout.sideOf,
+        groupFor: sideDocks.workbenchSideLayout.groupFor,
+        showInSidePanel: sideDocks.sideViewPlaces.showInSidePanel,
+        showAtHome: sideDocks.workbenchSideLayout.showAtHome,
         selectDock: sideDocks.paneSideDocks.select,
         activeSideViews: sideDocks.activeSideViews,
         setActiveSideViews: sideDocks.setActiveSideViews,
@@ -88,7 +91,7 @@ function setup(t) {
       Object.assign(record, { sideDocks, selectView, rerender });
       return React.createElement(ActivityRailNavigation, {
         entries: sideDocks.workbenchSideLayout.layout.left.flat().map((id) => ({ id, label: id, icon: Icon })),
-        activeId: sideDocks.activeSideViews.left,
+        activeIds: [sideDocks.activeSideViews.left],
         onSelect: selectView,
       });
     }

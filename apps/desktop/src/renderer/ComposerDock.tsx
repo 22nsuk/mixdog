@@ -10,23 +10,27 @@ import {
 } from 'react';
 import { ApprovalOpenSessionContext } from './approval-prompt';
 import { deferredModule, useDeferredModule } from './deferred-module';
-import { IslandSegmentPending } from './composer-island-state';
+import { ComposerIslandTabs, IslandSegmentPending } from './composer-island-state';
 import {
   ComposerIsland,
   type ComposerIslandFlash,
   type ComposerIslandQuotaResume,
-  rememberedSegmentAdvances,
   rememberedSlotHeight,
 } from './ComposerIsland';
 import { ComposerQuotaCard, type ComposerQuotaCardModel } from './ComposerQuotaCard';
 import { ComposerTray } from './ComposerTray';
 import type { DesktopSessionWorkspace } from '../shared/contract';
 import type { TranscriptItem } from './desktop-types';
+import { checkedOutBranch } from './checkout-branch';
 import { BranchIslandSegment } from './WorktreeIslandSegment';
 import { IslandGitSegment } from './IslandGitSegment';
 import { SessionGoalHost } from './session-goal-submission';
+import type { SessionRailCategory } from './session-rail-folds';
 import { requestSessionDiffFile, requestSessionDiffList } from './session-diff-focus';
 import { useSurfaceActive } from './surface-activity';
+import type { ComposerSurface } from './composer-surface-layout';
+import { ComposerItemSlots, useComposerView } from './composer-zones';
+import { usePhoneSurfaceMarked } from './mobile-surface';
 import { syncTranscriptWidths } from './transcript-list-resize-patch';
 import { useStableEvent } from './use-stable-event';
 
@@ -50,6 +54,8 @@ interface ComposerDockProps {
   goalSubmissionId: string;
   /** The live tool approval card; the island grows into it. */
   approval?: ReactNode;
+  /** The id of the question that waits in the transcript, '' without one. */
+  question?: string;
   islandFlash?: ComposerIslandFlash | null;
   /** The quota card, between the island and the composer. */
   quotaCard?: ComposerQuotaCardModel | null;
@@ -57,7 +63,6 @@ interface ComposerDockProps {
   showProjectSelector: boolean;
   /** Agent mode: the island carries no branch, files or PR segment. */
   agentMode?: boolean;
-  contextBar?: ReactNode;
   reviewItems: TranscriptItem[];
   reviewActive: boolean;
   reviewBusy: boolean;
@@ -73,9 +78,12 @@ interface ComposerDockProps {
   /** A message sent behind the running turn waits to be read: the branch
    *  segment cannot switch. */
   pendingInput?: boolean;
-  /** The session panel shows the session's state, or session info is set to
-   *  Hidden: no island, unless for a live approval card. */
-  islandHidden?: boolean;
+  /** The sections the user hid in the session panel beside the pane; null without the panel. The panel shows the
+   *  session's state, and a section hidden there stays hidden here too, but for what must stay in reach and has no
+   *  other place: an unfinished goal, and shells while one runs. */
+  hiddenInPanel?: readonly SessionRailCategory[] | null;
+  /** Which of the user's elements the conversation has. */
+  surface?: ComposerSurface;
   children: ReactNode;
 }
 
@@ -100,24 +108,6 @@ function useFlashShowing(flash: ComposerIslandFlash | null | undefined): boolean
   }, [key]);
   // A key not yet seen shows from its first render, so the island holding it is not dropped for a frame.
   return Boolean(key) && (key !== seen.current || showing === key);
-}
-
-function useContextBarHeight(shown: boolean) {
-  const ref = useRef<HTMLDivElement | null>(null);
-  const height = useRef(0);
-  useEffect(() => {
-    const bar = shown ? ref.current : null;
-    if (!bar) return undefined;
-    const observer = new ResizeObserver(() => {
-      height.current = bar.offsetHeight;
-    });
-    observer.observe(bar);
-    return () => {
-      observer.disconnect();
-      height.current = 0;
-    };
-  }, [shown]);
-  return { ref, height };
 }
 
 /** View changes and one file's diff, in the pane's side dock (absent where
@@ -149,18 +139,22 @@ export function useSessionDiffOpeners(reviewSessionId: string, onOpenSessionDiff
   return { openChanges, openChangeFile };
 }
 
-/** The chrome stacked above the prompt input, the composer itself the last child: a New Task draft's context bar, or a session's island and quota card. */
+/** The address of a new task's island: the first conversation's carries its height on. */
+const NEW_TASK_ISLAND = 'new-task';
+
+/** The chrome stacked above the prompt input, the composer itself the last child: the island and a session's
+ *  quota card. */
 export function ComposerDock({
   sessionId,
   goalIsland,
   goalSubmissionId,
   approval,
+  question = '',
   islandFlash,
   quotaCard,
   quotaResume,
   showProjectSelector,
   agentMode = false,
-  contextBar,
   reviewItems,
   reviewActive,
   reviewBusy,
@@ -170,7 +164,8 @@ export function ComposerDock({
   onOpenAgentSession,
   workspace,
   pendingInput = false,
-  islandHidden = false,
+  hiddenInPanel = null,
+  surface,
   children,
 }: ComposerDockProps) {
   const [worktreeFlash, setWorktreeFlash] = useState<{ sessionId: string; flash: ComposerIslandFlash } | null>(null);
@@ -179,7 +174,6 @@ export function ComposerDock({
     const timer = window.setTimeout(() => setWorktreeFlash(null), WORKTREE_FLASH_MS);
     return () => window.clearTimeout(timer);
   }, [worktreeFlash]);
-  const { ref: contextBarRef, height: contextBarHeight } = useContextBarHeight(showProjectSelector);
   const TurnReviewBar = useTurnReviewBar();
   const { openChanges, openChangeFile } = useSessionDiffOpeners(reviewSessionId, onOpenSessionDiff);
   const openAgentSessionEvent = useStableEvent((agentSessionId: string, title: string, ownerSessionId: string) =>
@@ -221,9 +215,24 @@ export function ComposerDock({
       ),
     [TurnReviewBar, reviewItems, reviewActive, reviewBusy, reviewSessionId, reviewCwd, openChanges, openChangeFile]
   );
+  const { look } = useComposerView({ draft: true, phone: usePhoneSurfaceMarked() });
+  const besidePanel = hiddenInPanel !== null;
+  const goalHere = !besidePanel || hiddenInPanel.includes('goal');
+  const shellsHere = !besidePanel || hiddenInPanel.includes('shells');
+  // The island's resting height is remembered under this address: what it has beside the panel
+  // rests apart from the whole, and with nothing for it to have it remembers none.
+  let islandAddress = showProjectSelector ? NEW_TASK_ISLAND : reviewSessionId;
+  if (besidePanel) islandAddress = '';
+  if (besidePanel && reviewSessionId && (goalHere || shellsHere)) {
+    islandAddress = `${reviewSessionId}#${goalHere ? 'goal' : ''}${shellsHere ? 'shells' : ''}`;
+  }
   const goal = useMemo(
-    () => <SessionGoalHost submissionId={goalSubmissionId}>{goalIsland}</SessionGoalHost>,
-    [goalSubmissionId, goalIsland]
+    () => (
+      <SessionGoalHost submissionId={goalSubmissionId} shows={besidePanel ? 'unfinished' : 'all'}>
+        {goalIsland}
+      </SessionGoalHost>
+    ),
+    [goalSubmissionId, goalIsland, besidePanel]
   );
   const onBranchFlash = useCallback(
     (flash: ComposerIslandFlash, owner: string) => setWorktreeFlash({ sessionId: owner, flash }),
@@ -243,31 +252,33 @@ export function ComposerDock({
     [sessionId, workspace, reviewCwd, openChanges, onBranchFlash]
   );
   const gitCwd = workspace?.cwd || reviewCwd;
+  const gitBranch = checkedOutBranch(workspace);
   const git = useMemo(
-    () => <IslandGitSegment sessionId={sessionId} cwd={gitCwd} onViewChanges={openChanges} />,
-    [sessionId, gitCwd, openChanges]
+    () => <IslandGitSegment sessionId={sessionId} cwd={gitCwd} branch={gitBranch} onViewChanges={openChanges} />,
+    [sessionId, gitCwd, gitBranch, openChanges]
   );
 
   // The route names a session whose first lane snapshot has not arrived
   // (a reload, a session opening): no island yet, so it mounts once, whole
   // (branch segment included), instead of empty and then growing.
   const awaitingLane = Boolean(reviewSessionId) && !sessionId;
-  // The session whose island this dock carried last: across a switch, the
+  // The island this dock carried last, by its address: across a switch, the
   // incoming island reserves that island's resting height when its own
   // session has none remembered (see ComposerIsland carriedHeight).
-  const islandSession = useRef('');
+  const lastIsland = useRef('');
   // Beside the session panel the island stays only for what the panel does not
-  // carry: a live approval card, a waiting quota resume (its cancel), and an
-  // approval's result notice while it shows.
+  // show (hiddenInPanel), a live approval card, a waiting quota resume (its
+  // cancel), and an approval's result notice while it shows.
   const flashShowing = useFlashShowing(islandFlash);
-  const islandCarries = !islandHidden || Boolean(dockedApproval) || Boolean(quotaResume) || flashShowing;
-  // Hidden beside the panel, the island stays mounted with nothing in it (no box): a card docking, answered and its
-  // slot closing then change the dock's height through the slot's motion and grace, not by the island mounting and
-  // unmounting under the transcript's tail.
-  const islandMounted = !showProjectSelector && !awaitingLane;
-  const islandShown = islandMounted && islandCarries && Boolean(reviewSessionId);
+  const islandCarries = goalHere || shellsHere || Boolean(dockedApproval) || Boolean(quotaResume) || flashShowing;
+  // With nothing of its own beside the panel, the island stays mounted with nothing in it (no box): a card docking,
+  // answered and its slot closing then change the dock's height through the slot's motion and grace, not by the island
+  // mounting and unmounting under the transcript's tail.
+  // A new task's holds what the user's layout puts there; in the phone's own look it has the pickers' line instead.
+  const islandMounted = !awaitingLane && !(showProjectSelector && look !== null);
+  const islandShown = islandMounted && islandCarries && Boolean(islandAddress);
   useLayoutEffect(() => {
-    if (islandShown) islandSession.current = reviewSessionId;
+    if (islandShown) lastIsland.current = islandAddress;
   });
   const surfaceActive = useSurfaceActive();
   const islandCollapsed = useRef(false);
@@ -281,45 +292,38 @@ export function ComposerDock({
     islandCollapsed.current = false;
     if (surfaceActive) syncTranscriptWidths({ dockInset: true });
   }, [goalSubmissionId, surfaceActive]);
-  const carrying = Boolean(islandSession.current) && islandSession.current !== reviewSessionId;
-  const carriedHeight = carrying ? (rememberedSlotHeight(islandSession.current) ?? 0) : 0;
-  const carriedAdvances = carrying ? rememberedSegmentAdvances(islandSession.current) : undefined;
+  const carrying = Boolean(lastIsland.current) && lastIsland.current !== islandAddress;
+  const carriedHeight = carrying ? (rememberedSlotHeight(lastIsland.current) ?? 0) : 0;
   // While the lane is awaited, the slot keeps the height that island will
   // reserve at mount: dropping the slot for the wait lifted the composer by
   // the pill's height and set it back down once the lane landed.
   const awaitingSlotHeight =
-    awaitingLane && !showProjectSelector && !islandHidden
-      ? (rememberedSlotHeight(reviewSessionId) ?? carriedHeight)
-      : 0;
+    awaitingLane && !showProjectSelector && islandAddress ? (rememberedSlotHeight(islandAddress) ?? carriedHeight) : 0;
 
-  return (
+  // The git segments are a session's own: a new task's branch is its picker.
+  const gitHere = !agentMode && !besidePanel && !showProjectSelector;
+  const region = (
     <div className="composer-region">
-      {showProjectSelector && contextBar != null && (
-        <div ref={contextBarRef} className="composer-context-bar">
-          {contextBar}
-        </div>
-      )}
       {islandMounted && (
         <ComposerIsland
           // One island per session whatever the panel's place: a docked card, its typed fields included, survives it.
           key={reviewSessionId}
-          // Hidden, it rests empty: no resting height is remembered for the session from it.
-          routeSessionId={islandHidden ? '' : reviewSessionId}
-          // Beside the session panel the island carries the approval card alone.
-          sessionId={islandHidden ? '' : sessionId}
+          surface={surface}
+          routeSessionId={islandAddress}
+          // Hidden or with no work to show, it reads no jobs.
+          sessionId={shellsHere ? sessionId : ''}
+          runningShellsOnly={besidePanel}
           onOpenAgentSession={openAgentSession}
-          goal={islandHidden ? undefined : goal}
-          files={agentMode || islandHidden ? undefined : files}
+          goal={goalHere ? goal : undefined}
+          files={gitHere ? files : undefined}
           workBusy={reviewBusy || pendingInput}
-          branch={agentMode || islandHidden ? undefined : branch}
-          git={agentMode || islandHidden ? undefined : git}
+          branch={gitHere ? branch : undefined}
+          git={gitHere ? git : undefined}
           approval={dockedApproval}
           flash={islandFlash ?? (sessionId && worktreeFlash?.sessionId === sessionId ? worktreeFlash.flash : null)}
           quotaResume={quotaResume}
-          heldHeight={contextBarHeight.current}
           carriedHeight={carriedHeight}
-          carriedAdvances={carriedAdvances}
-          closeSnapKey={islandHidden ? '' : goalSubmissionId}
+          closeSnapKey={goalHere ? goalSubmissionId : ''}
           onCloseSnap={onIslandCloseSnap}
         />
       )}
@@ -336,5 +340,17 @@ export function ComposerDock({
       )}
       {children}
     </div>
+  );
+  return (
+    <ComposerItemSlots>
+      <ComposerIslandTabs
+        scope={reviewSessionId}
+        offered={islandMounted || awaitingLane}
+        question={question}
+        card={Boolean(approval)}
+      >
+        {region}
+      </ComposerIslandTabs>
+    </ComposerItemSlots>
   );
 }
