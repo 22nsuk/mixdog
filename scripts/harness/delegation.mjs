@@ -88,87 +88,92 @@ function agentRequest(args, tags) {
   // resolve_bound checks the selected value for a session ID before looking up a tag.
   const selector = clean(args.tag || args.sessionId);
   const session = selector.startsWith('sess_') ? selector : '';
-  const requestedTag = session ? '' : selector;
-  // A parallel spawn can replace the owner before the close response is recorded.
-  const closing = action === 'close' || action === 'cancel' ? tags.get(requestedTag) : undefined;
-  return { action, requestedTag, session, closing };
+  const tag = session ? '' : selector;
+  // Capture this assignment before a parallel call can replace the tag.
+  return { action, tag, session, owner: tags.get(tag), task: clean(args.task_id), agent: clean(args.agent) };
 }
 
-// mixdog-tools render_task / render_queued append an optional session ID to a free-form tag.
-function agentReceipt({ requestedTag, session }, ack) {
+// Only the acknowledgement before the blank line belongs to the tool.
+function agentReceipt(request, content) {
+  const ack = typeof content === 'string' ? content.split(/\r?\n\r?\n/, 1)[0] : '';
+  const { action, tag, session } = request;
+  if (action === 'close' || action === 'cancel') {
+    if (!/^agent close: ok(?:\r?\n|$)/.test(ack)) return;
+    return {
+      closed: true,
+      session: /^sessionId: (\S+)/m.exec(ack)?.[1] || session,
+      task: /^task_id: (\S+)/m.exec(ack)?.[1] || (!tag && !session ? request.task : ''),
+    };
+  }
+  // render_task / render_queued append an optional session ID to a free-form tag.
   const task = /^agent task: (\S+)/.exec(ack)?.[1];
   const queued = /^agent message queued(?:\r?\n|$)/.test(ack);
   const target = task || queued ? /^target: (.+)$/m.exec(ack)?.[1] : undefined;
   const split = target?.lastIndexOf(' ') ?? -1;
-  const suffix = split > 0 && target !== requestedTag ? target.slice(split + 1) : '';
+  const suffix = split > 0 && target !== tag ? target.slice(split + 1) : '';
   const id = suffix.startsWith('sess_') ? suffix : '';
   const label = id ? target.slice(0, split) : target;
   return {
-    requestedTag,
-    tag: label && label !== '-' ? label : requestedTag,
+    tag: tag || (label && label !== '-' ? label : ''),
     session: session || id,
-    direct: Boolean(session),
     task,
     fresh: Boolean(task && /^type: spawn$/m.test(ack)),
-    agent: queued && /^agent: (.+)$/m.exec(ack)?.[1],
+    agent: (queued && /^agent: (.+)$/m.exec(ack)?.[1]) || (action === 'spawn' && request.agent),
   };
 }
 
-// cancel_session_tasks cancels work by both the requested tag and the resolved session.
-// A queued direct send can identify the session independently of the deferred spawn.
-function closeAgent({ tags, sessions, tasks, waiting }, request, args, ack) {
-  if (!/^agent close: ok(?:\r?\n|$)/.test(ack)) return;
-  const session = /^sessionId: (\S+)/m.exec(ack)?.[1] || request.session;
-  const byTask = !request.requestedTag && !request.session;
-  const task = /^task_id: (\S+)/m.exec(ack)?.[1] || (byTask ? clean(args.task_id) : '');
-  if (task) waiting.delete(task);
-  const target = byTask ? tasks.get(task) : request.closing;
-  const known = sessions.get(session);
-  const released = new Set();
-  if (known) released.add(known);
-  if (target && (!session || !target.session || target.session === session)) {
-    released.add(target);
-    // A close may first reveal the session ID. Direct sends can still use it later.
-    if (session && !known) {
-      target.session = session;
-      sessions.set(session, target);
-    }
-  }
-  for (const binding of released) {
-    if (tags.get(binding.tag) === binding) tags.delete(binding.tag);
-  }
-  // JobBoard::cancel_owner_close suppresses notifications without partial output.
-  for (const id of waiting) if (released.has(tasks.get(id))) waiting.delete(id);
-}
+// A tag names one assignment at a time. Tasks keep that assignment even after
+// the tag moves. A session's role survives release and never owns a tag by itself.
+class Assignments {
+  tags = new Map();
+  sessionRoles = new Map();
+  tasks = new Map();
+  waiting = new Set();
 
-function trackAgent({ tags, sessions, tasks }, receipt, agent) {
-  const { requestedTag, tag, session, task, fresh, direct } = receipt;
-  // Select by the requested handle before considering any label in the receipt.
-  // A pending spawn without a session ID is not evidence for an arbitrary session.
-  const owner = tags.get(requestedTag);
-  const candidate = sessions.get(session) ?? owner;
-  const matched = session && candidate?.session && session !== candidate.session ? undefined : candidate;
-  // Only a tag-directed call can inherit a role across a change of session.
-  const role = agent ? roleOf(agent) : (matched?.role ?? owner?.role);
-  if (!role) return 'other';
-  // A real spawn starts a new binding, even before its session ID is available.
-  // A same-tag spawn that reuses a live session is acknowledged as a send or queued message.
-  const binding = fresh || matched?.role !== role ? { role } : matched;
-  if (session) {
-    binding.session = session;
-    sessions.set(session, binding);
+  assign(request, { tag, session, task, fresh, agent }) {
+    const owner = request.owner;
+    const role = agent ? roleOf(agent) : (this.sessionRoles.get(session) ?? owner?.role);
+    // A tag-directed acknowledgement can identify a deferred spawn. A direct
+    // send's echoed label alone cannot prove it belongs to that assignment.
+    const same =
+      !fresh &&
+      owner &&
+      (!owner.session || !session || owner.session === session) &&
+      (!owner.role || owner.role === role);
+    const assignment = same ? owner : {};
+    if (session) {
+      assignment.session = session;
+      if (role) this.sessionRoles.set(session, role);
+    }
+    if (role) assignment.role = role;
+    // A direct receipt may supply a missing label, never replace a live owner.
+    const canBind = request.session ? role && !this.tags.has(tag) : fresh || this.tags.get(tag) === owner;
+    if (tag && canBind) this.tags.set(tag, assignment);
+    if (task) {
+      this.tasks.set(task, assignment);
+      if (role === 'advisor') this.waiting.add(task);
+    }
+    return role ?? 'other';
   }
-  if (tag && (!direct || !tags.has(tag))) {
-    if (binding.tag !== tag && tags.get(binding.tag) === binding) tags.delete(binding.tag);
-    binding.tag = tag;
-    tags.set(tag, binding);
+
+  close(request, { session, task }) {
+    // A mixed close may report a separate cancelled task, even for another session.
+    if (task) this.waiting.delete(task);
+    const owner = request.tag || request.session ? request.owner : this.tasks.get(task);
+    const resolved = session || owner?.session;
+    if (owner && resolved && !owner.session) {
+      owner.session = resolved;
+      if (owner.role && !this.sessionRoles.has(resolved)) this.sessionRoles.set(resolved, owner.role);
+    }
+    // cancel_session_tasks covers both the requested assignment and confirmed
+    // session work. JobBoard can suppress cancellation notices on an owner close.
+    const released = (assignment) => (resolved ? assignment.session === resolved : assignment === owner);
+    for (const [tag, assignment] of this.tags) if (released(assignment)) this.tags.delete(tag);
+    for (const id of this.waiting) if (released(this.tasks.get(id))) this.waiting.delete(id);
   }
-  if (task) tasks.set(task, binding);
-  return role;
 }
 
 function dispatch(report, entry, agents, result) {
-  const args = entry.call.arguments ?? {};
   const { action } = entry.agent;
   const assigning = action === 'spawn' || action === 'send';
   if (!assigning && action !== 'close' && action !== 'cancel') return;
@@ -176,16 +181,11 @@ function dispatch(report, entry, agents, result) {
     if (assigning && entry.selected) report.failedDelegations++;
     return;
   }
-  // Only the acknowledgement before the blank line belongs to the tool.
-  const ack = typeof result.content === 'string' ? result.content.split(/\r?\n\r?\n/, 1)[0] : '';
-  if (!assigning) return closeAgent(agents, entry.agent, args, ack);
-  const receipt = agentReceipt(entry.agent, ack);
-  const agent = receipt.agent || (action === 'spawn' && clean(args.agent));
-  const role = trackAgent(agents, receipt, agent);
-  if (role === 'advisor') {
-    if (receipt.task) agents.waiting.add(receipt.task);
-    else if (entry.selected) report.untrackedAdvice++;
-  }
+  const receipt = agentReceipt(entry.agent, result.content);
+  if (!receipt) return;
+  if (receipt.closed) return agents.close(entry.agent, receipt);
+  const role = agents.assign(entry.agent, receipt);
+  if (role === 'advisor' && !receipt.task && entry.selected) report.untrackedAdvice++;
   if (!entry.selected) return;
   report.roles[role] ??= counters();
   report.roles[role][action]++;
@@ -213,11 +213,10 @@ function measurePositions(calls) {
 }
 
 export function measureSession(report, events, since, before) {
-  const waiting = new Set(),
-    tests = new Set(),
+  const tests = new Set(),
     pending = new Map(),
     requestCalls = [];
-  const agents = { tags: new Map(), sessions: new Map(), tasks: new Map(), waiting };
+  const agents = new Assignments();
   const header = events[0].header.inline;
   const lead = header.agent === 'lead';
   if (!lead && !header.parentSessionId) return;
@@ -286,7 +285,7 @@ export function measureSession(report, events, since, before) {
       for (const x of Array.isArray(batch) && batch.length ? batch : [b.meta?.execution]) {
         if (!x || !['completed', 'cancelled', 'failed'].includes(x.status)) continue;
         const id = x.executionId ?? x.id;
-        if (x.surface === 'agent') waiting.delete(id);
+        if (x.surface === 'agent') agents.waiting.delete(id);
         if (x.surface === 'shell' && tests.delete(id) && x.status === 'cancelled') {
           if (selected) stats.cancelledTests++;
           cancelled = true;
@@ -321,12 +320,12 @@ export function measureSession(report, events, since, before) {
     entry.edit = ['edit', 'write', 'apply_patch'].includes(call.name) && b.toolKind === 'normal';
     if (entry.edit) {
       stats.edits++;
-      if (current && waiting.size) current.writesAwaitingAdvice++;
+      if (current && agents.waiting.size) current.writesAwaitingAdvice++;
     } else if (call.name === 'shell' && writeHint.test(call.arguments?.command)) {
       stats.shellWriteHints++;
       if (current) {
         current.shellWriteHints++;
-        if (waiting.size) current.shellHintsAwaitingAdvice++;
+        if (agents.waiting.size) current.shellHintsAwaitingAdvice++;
       }
     }
   }

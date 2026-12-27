@@ -537,6 +537,10 @@ test('a tag close settles both deferred and session advice without waiting for a
   for (const followup of [
     [],
     [
+      batch('a', send('f', 'plan')),
+      result('f', { content: 'agent message queued\ntarget: plan sess_plan\nagent: advisor\nqueueDepth: 2' }),
+    ],
+    [
       batch('a', call('f', 'agent', { action: 'send', sessionId: 'sess_plan' })),
       result('f', { content: 'agent task: next\ntype: send\ntarget: plan sess_plan' }),
     ],
