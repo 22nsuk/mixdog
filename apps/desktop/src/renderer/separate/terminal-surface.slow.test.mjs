@@ -7,6 +7,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { pathToFileURL } from 'node:url';
+import puppeteer from 'puppeteer-core';
 import { appStyles } from '../test-support/app-styles.mjs';
 import { build } from '../test-support/cached-build.mjs';
 import { fakeTerminalCore } from '../test-support/fake-terminal-core.mjs';
@@ -76,7 +77,7 @@ const bundled = () =>
     write: false,
   });
 
-async function desktop(t) {
+async function desktop(t, context) {
   const folder = await mkdtemp(join(tmpdir(), 'terminal-windows-'));
   t.after(() => rm(folder, { recursive: true, force: true }));
   const file = join(folder, 'index.html');
@@ -86,7 +87,7 @@ async function desktop(t) {
      <body><div id="root" style="display:flex;width:100vw;height:100vh"></div></body></html>`
   );
   const script = (await bundled()).outputFiles[0].text;
-  const context = await freshContext(t);
+  context ??= await freshContext(t);
   const core = fakeTerminalCore({ id: FIRST, replayChars: 500 });
   const errors = [];
   return {
@@ -459,10 +460,18 @@ for (const [name, { deltaY, change }] of Object.entries({
 }
 
 test('a printing terminal stays at its end as the zoom, or its pane at a zoom, changes', async (t) => {
-  const pc = await desktop(t);
+  // The pool leases incognito contexts. Chrome settings needs a regular profile,
+  // and changing its default zoom must not affect another test.
+  const browser = await puppeteer.launch({
+    ...(process.env.CHROME_PATH ? { executablePath: process.env.CHROME_PATH } : { channel: 'chrome' }),
+    headless: true,
+    pipe: true,
+  });
+  t.after(() => browser.close());
+  const pc = await desktop(t, browser.defaultBrowserContext());
   const { core } = pc;
   const { page } = await pc.open('main', { width: 900, height: 700 });
-  const settings = await page.browser().newPage();
+  const settings = await browser.newPage();
   const zoom = async (factor) => {
     await settings.evaluate(
       (value) => new Promise((resolve) => chrome.settingsPrivate.setDefaultZoom(value, resolve)),
@@ -471,10 +480,6 @@ test('a printing terminal stays at its end as the zoom, or its pane at a zoom, c
     await page.waitForFunction((value) => Math.abs(devicePixelRatio - value) < 0.001, { polling: 20 }, factor);
   };
   await settings.goto('chrome://settings/');
-  t.after(async () => {
-    await settings.evaluate(() => new Promise((resolve) => chrome.settingsPrivate.setDefaultZoom(1, resolve)));
-    await settings.close();
-  });
   await page.bringToFront();
   await zoom(0.67);
   const pane = (height) =>
