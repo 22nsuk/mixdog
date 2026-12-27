@@ -511,6 +511,77 @@ test('a confirmed task ID settles deferred advice even after a queued send ident
   assert.deepEqual(replay('ok', '', { sessionId: 'sess_plan', task_id: 'one' }), open);
 });
 
+test('a tag close settles both deferred and session advice without waiting for a notice', () => {
+  const replay = (status, followup) =>
+    measure(
+      user('a'),
+      run('a', 1),
+      batch('a', spawn('p', 'advisor', 'plan')),
+      result('p', { content: 'agent task: one\ntype: spawn\ntarget: plan' }),
+      batch('a', call('q', 'agent', { action: 'send', sessionId: 'sess_plan' })),
+      result('q', { content: 'agent message queued\ntarget: plan sess_plan\nagent: advisor\nqueueDepth: 1' }),
+      ...followup,
+      batch('a', call('c', 'agent', { action: 'close', tag: 'plan' })),
+      result('c', { content: `agent close: ${status}\ntag: plan\nsessionId: sess_plan` }),
+      end('a', 5),
+      user('b'),
+      run('b', 10),
+      batch('b', call('e', 'edit'), call('w', 'write'), call('s', 'shell', { command: 'git apply patch' })),
+      result('e'),
+      result('w'),
+      result('s'),
+      batch('b', send('t', 'plan')),
+      result('t'),
+      end('b', 20)
+    ).rows[0];
+  for (const followup of [
+    [],
+    [
+      batch('a', call('f', 'agent', { action: 'send', sessionId: 'sess_plan' })),
+      result('f', { content: 'agent task: next\ntype: send\ntarget: plan sess_plan' }),
+    ],
+  ]) {
+    const closed = replay('ok', followup);
+    assert.equal(closed.edits, 2);
+    assert.equal(closed.shellWriteHints, 1);
+    assert.equal(closed.writesAwaitingAdvice, 0);
+    assert.equal(closed.shellHintsAwaitingAdvice, 0);
+    assert.equal(closed.other, 1);
+    const open = replay('not closed', followup);
+    assert.equal(open.writesAwaitingAdvice, 2);
+    assert.equal(open.shellHintsAwaitingAdvice, 1);
+    assert.equal(open.advice, 1);
+  }
+});
+
+test('a delayed tag close settles the original advice and preserves the replacement and unrelated advice', () => {
+  const replay = (first, last) =>
+    measure(
+      user('a'),
+      run('a', 10),
+      batch('a', spawn('p', 'advisor', 'plan'), spawn('q', 'advisor', 'check')),
+      result('p', { content: 'agent task: old\ntype: spawn\ntarget: plan' }),
+      result('q', { content: 'agent task: other\ntype: spawn\ntarget: check' }),
+      batch('a', call('s', 'agent', { action: 'send', sessionId: 'sess_old' })),
+      result('s', { content: 'agent message queued\ntarget: plan sess_old\nagent: advisor\nqueueDepth: 1' }),
+      batch('a', call('c', 'agent', { action: 'cancel', tag: 'plan' }), spawn('n', 'advisor', 'plan')),
+      result('n', { content: 'agent task: new\ntype: spawn\ntarget: plan' }),
+      result('c', { content: 'agent close: ok\ntag: plan\nsessionId: sess_old' }),
+      notify('a', 'agent', first, 'completed'),
+      batch('a', call('e', 'edit')),
+      result('e'),
+      notify('a', 'agent', last, 'completed'),
+      batch('a', call('w', 'write'), send('t', 'plan')),
+      result('w'),
+      result('t', { content: 'agent task: followup\ntype: send\ntarget: plan sess_new' }),
+      end('a', 20)
+    );
+  const r = replay('other', 'new');
+  assert.deepEqual(replay('new', 'other'), r);
+  assert.equal(r.rows[0].writesAwaitingAdvice, 1);
+  assert.equal(r.roles.advisor.send, 2);
+});
+
 test('advice overlaps follow responses and notifications even when a batch returns out of order', () => {
   const r = measure(
     user('a'),

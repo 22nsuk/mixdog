@@ -83,25 +83,19 @@ function agentAction(args) {
   if (clean(args.agent) && [args.prompt, args.message, args.file].some(clean)) return 'spawn';
 }
 
-// mixdog-tools render_task / render_queued append an optional session ID to a free-form tag.
-// Only the acknowledgement before the blank line belongs to the tool.
-function agentReceipt(args, content) {
-  const ack = typeof content === 'string' ? content.split(/\r?\n\r?\n/, 1)[0] : '';
+function agentRequest(args, tags) {
+  const action = agentAction(args);
   // resolve_bound checks the selected value for a session ID before looking up a tag.
   const selector = clean(args.tag || args.sessionId);
-  const direct = selector.startsWith('sess_');
-  const requestedTag = direct ? '' : selector;
-  const session = direct ? selector : '';
-  if (/^agent close: ok(?:\r?\n|$)/.test(ack)) {
-    return {
-      closed: true,
-      // The echoed tag can be historical. Only the requested tag identifies its owner.
-      requestedTag,
-      session: /^sessionId: (\S+)/m.exec(ack)?.[1] || session,
-      // A tag or session can close successfully even if an additional task ID was not found.
-      task: /^task_id: (\S+)/m.exec(ack)?.[1] || (selector ? '' : clean(args.task_id)),
-    };
-  }
+  const session = selector.startsWith('sess_') ? selector : '';
+  const requestedTag = session ? '' : selector;
+  // A parallel spawn can replace the owner before the close response is recorded.
+  const closing = action === 'close' || action === 'cancel' ? tags.get(requestedTag) : undefined;
+  return { action, requestedTag, session, closing };
+}
+
+// mixdog-tools render_task / render_queued append an optional session ID to a free-form tag.
+function agentReceipt({ requestedTag, session }, ack) {
   const task = /^agent task: (\S+)/.exec(ack)?.[1];
   const queued = /^agent message queued(?:\r?\n|$)/.test(ack);
   const target = task || queued ? /^target: (.+)$/m.exec(ack)?.[1] : undefined;
@@ -113,44 +107,56 @@ function agentReceipt(args, content) {
     requestedTag,
     tag: label && label !== '-' ? label : requestedTag,
     session: session || id,
-    direct,
+    direct: Boolean(session),
     task,
     fresh: Boolean(task && /^type: spawn$/m.test(ack)),
     agent: queued && /^agent: (.+)$/m.exec(ack)?.[1],
   };
 }
 
-// close_resolved_with_isolation releases the tag but leaves the session addressable.
-// A session's persisted tag can therefore name a different current owner.
-function trackAgent({ tags, sessions, tasks, waiting }, receipt, agent) {
-  const { requestedTag, tag, session, task, closed, fresh, direct } = receipt;
+// cancel_session_tasks cancels work by both the requested tag and the resolved session.
+// A queued direct send can identify the session independently of the deferred spawn.
+function closeAgent({ tags, sessions, tasks, waiting }, request, args, ack) {
+  if (!/^agent close: ok(?:\r?\n|$)/.test(ack)) return;
+  const session = /^sessionId: (\S+)/m.exec(ack)?.[1] || request.session;
+  const byTask = !request.requestedTag && !request.session;
+  const task = /^task_id: (\S+)/m.exec(ack)?.[1] || (byTask ? clean(args.task_id) : '');
+  if (task) waiting.delete(task);
+  const target = byTask ? tasks.get(task) : request.closing;
+  const known = sessions.get(session);
+  const released = new Set();
+  if (known) released.add(known);
+  if (target && (!session || !target.session || target.session === session)) {
+    released.add(target);
+    // A close may first reveal the session ID. Direct sends can still use it later.
+    if (session && !known) {
+      target.session = session;
+      sessions.set(session, target);
+    }
+  }
+  for (const binding of released) {
+    if (tags.get(binding.tag) === binding) tags.delete(binding.tag);
+  }
+  // JobBoard::cancel_owner_close suppresses notifications without partial output.
+  for (const id of waiting) if (released.has(tasks.get(id))) waiting.delete(id);
+}
+
+function trackAgent({ tags, sessions, tasks }, receipt, agent) {
+  const { requestedTag, tag, session, task, fresh, direct } = receipt;
   // Select by the requested handle before considering any label in the receipt.
   // A pending spawn without a session ID is not evidence for an arbitrary session.
   const owner = tags.get(requestedTag);
-  const candidate = sessions.get(session) ?? (closed && !requestedTag ? tasks.get(task) : owner);
+  const candidate = sessions.get(session) ?? owner;
   const matched = session && candidate?.session && session !== candidate.session ? undefined : candidate;
-  if (closed) {
-    // A queued send may have established a separate session binding after a deferred spawn.
-    // The confirmed task settles independently of which binding the session lookup found.
-    if (task) waiting.delete(task);
-    if (!matched) return;
-  }
   // Only a tag-directed call can inherit a role across a change of session.
   const role = agent ? roleOf(agent) : (matched?.role ?? owner?.role);
   if (!role) return 'other';
   // A real spawn starts a new binding, even before its session ID is available.
   // A same-tag spawn that reuses a live session is acknowledged as a send or queued message.
   const binding = fresh || matched?.role !== role ? { role } : matched;
-  // A deferred spawn may first reveal its session ID on send or close.
   if (session) {
     binding.session = session;
     sessions.set(session, binding);
-  }
-  if (closed) {
-    if (tags.get(binding.tag) === binding) tags.delete(binding.tag);
-    // JobBoard::cancel_owner_close suppresses notifications without partial output.
-    for (const id of waiting) if (tasks.get(id) === binding) waiting.delete(id);
-    return;
   }
   if (tag && (!direct || !tags.has(tag))) {
     if (binding.tag !== tag && tags.get(binding.tag) === binding) tags.delete(binding.tag);
@@ -163,19 +169,19 @@ function trackAgent({ tags, sessions, tasks, waiting }, receipt, agent) {
 
 function dispatch(report, entry, agents, result) {
   const args = entry.call.arguments ?? {};
-  const action = agentAction(args);
+  const { action } = entry.agent;
   const assigning = action === 'spawn' || action === 'send';
   if (!assigning && action !== 'close' && action !== 'cancel') return;
   if (result.toolKind !== 'normal') {
     if (assigning && entry.selected) report.failedDelegations++;
     return;
   }
-  const receipt = agentReceipt(args, result.content);
-  // Aggregate cleanup has no identities. A normal close can also report "not closed".
-  if (!assigning && !receipt.closed) return;
+  // Only the acknowledgement before the blank line belongs to the tool.
+  const ack = typeof result.content === 'string' ? result.content.split(/\r?\n\r?\n/, 1)[0] : '';
+  if (!assigning) return closeAgent(agents, entry.agent, args, ack);
+  const receipt = agentReceipt(entry.agent, ack);
   const agent = receipt.agent || (action === 'spawn' && clean(args.agent));
   const role = trackAgent(agents, receipt, agent);
-  if (!role) return;
   if (role === 'advisor') {
     if (receipt.task) agents.waiting.add(receipt.task);
     else if (entry.selected) report.untrackedAdvice++;
@@ -290,6 +296,7 @@ export function measureSession(report, events, since, before) {
     if (e.role === 'assistant') {
       for (const call of b.toolCalls ?? []) {
         const entry = { call, selected, row: selected ? row : null };
+        if (lead && call.name === 'agent') entry.agent = agentRequest(call.arguments ?? {}, agents.tags);
         pending.set(call.id, entry);
         if (entry.row) requestCalls.push(entry);
         if (selected) stats.tools++;
@@ -306,7 +313,7 @@ export function measureSession(report, events, since, before) {
     if (!entry) continue;
     pending.delete(b.toolCallId);
     const { call, row: current } = entry;
-    if (lead && call.name === 'agent') {
+    if (entry.agent) {
       entry.role = dispatch(report, entry, agents, b);
     }
     if (entry.test && b.toolMeta?.executionId) tests.add(b.toolMeta.executionId);
