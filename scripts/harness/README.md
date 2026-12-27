@@ -95,7 +95,10 @@ optional anonymous request rows in directory and log order. No prompts, paths, I
   opening a request. Charge calls to the run that issued them, even for later results.
   Maintenance is excluded.
 - `spawn` and `send` count successful Lead calls by requested action. A same-tag spawn with
-  no role inherits the role like a send, even when its response reports reuse. Role names
+  no role inherits the role like a send, even when its response reports reuse. Within
+  a batch, a task receipt reporting a fresh spawn starts a new assignment in call order.
+  This includes a send that respawns a lost tag with an explicitly requested role.
+  Dispatch counts and pending advice still begin at the response. Role names
   follow core normalization, including `review`, `heavy` and `heavyworker`. Acknowledgements can
   supply generated tags and queued roles. Within a Lead session, match the full tag, worker
   session ID and task IDs from acknowledgements. A `status` or `read` card that reports

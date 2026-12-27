@@ -635,6 +635,79 @@ test('a replacement in the closing batch owns later sends regardless of receipt 
   }
 });
 
+test('a reused spawn before an ID close cannot absorb a fresh assignment in the same batch', () => {
+  for (const selector of [{ sessionId: 'sess_old' }, { task_id: 'old' }, { tag: 'plan' }]) {
+    for (const order of [
+      [0, 1, 2, 3],
+      [3, 2, 1, 0],
+      [1, 2, 3, 0],
+    ]) {
+      const replies = [
+        result('reuse', {
+          content: 'agent message queued\nreused: true\ntarget: plan sess_old\nagent: advisor\nqueueDepth: 1',
+        }),
+        result('c', {
+          content: `agent close: ok\ntag: plan\nsessionId: sess_old${selector.task_id ? '\ntask_id: old' : ''}`,
+        }),
+        result('fresh', { content: 'agent task: new\ntype: spawn\ntarget: plan' }),
+        result('send', { content: 'agent message queued\ntarget: plan sess_new\nagent: advisor\nqueueDepth: 1' }),
+      ];
+      const r = measure(
+        user('a'),
+        run('a', 10),
+        batch('a', spawn('old', 'advisor', 'plan')),
+        result('old', { content: 'agent task: old\ntype: spawn\ntarget: plan sess_old' }),
+        batch(
+          'a',
+          spawn('reuse', 'advisor', 'plan'),
+          call('c', 'agent', { action: 'close', ...selector }),
+          spawn('fresh', 'advisor', 'plan'),
+          send('send', 'plan')
+        ),
+        ...order.map((i) => replies[i]),
+        batch('a', call('e', 'edit')),
+        result('e'),
+        batch('a', call('finish', 'agent', { action: 'close', sessionId: 'sess_new' })),
+        result('finish', { content: 'agent close: ok\ntag: plan\nsessionId: sess_new' }),
+        batch('a', call('w', 'write'), call('s', 'shell', { command: 'git apply patch' })),
+        result('w'),
+        result('s'),
+        end('a', 20)
+      );
+      assert.equal(r.rows[0].writesAwaitingAdvice, 1);
+      assert.equal(r.rows[0].shellHintsAwaitingAdvice, 0);
+    }
+  }
+});
+
+test('a send uses the requested role only when the core actually respawns the target', () => {
+  for (const respawn of [false, true]) {
+    const r = measure(
+      user('a'),
+      run('a', 10),
+      batch('a', spawn('old', 'worker', 'plan')),
+      result('old', { content: 'agent task: old\ntype: spawn\ntarget: plan sess_old' }),
+      batch('a', call('s', 'agent', { action: 'send', agent: 'advisor', tag: 'plan', message: 'advice' })),
+      result('s', {
+        content: respawn
+          ? 'agent task: next\nstatus: running\ntype: spawn\nrespawned: true\ntarget: plan'
+          : 'agent task: next\nstatus: running\ntype: send\ntarget: plan sess_old',
+      }),
+      batch('a', call('e', 'edit'), call('h', 'shell', { command: 'git apply patch' })),
+      result('e'),
+      result('h'),
+      notify('a', 'agent', 'next', 'completed'),
+      batch('a', call('w', 'write')),
+      result('w'),
+      end('a', 20)
+    );
+    assert.equal(r.roles.worker.send, Number(!respawn));
+    assert.equal(r.roles.advisor?.send ?? 0, Number(respawn));
+    assert.equal(r.rows[0].writesAwaitingAdvice, Number(respawn));
+    assert.equal(r.rows[0].shellHintsAwaitingAdvice, Number(respawn));
+  }
+});
+
 test('failed close and refused replacement leave the original tag usable', () => {
   const r = measure(
     user('a'),
@@ -679,26 +752,36 @@ test('a refused replacement cannot detach the original deferred advice from a qu
 });
 
 test('closing a new tag in its own batch leaves the later replacement pending', () => {
-  const r = measure(
-    user('a'),
-    run('a', 10),
-    batch(
-      'a',
-      spawn('p', 'advisor', 'plan'),
-      call('c', 'agent', { action: 'close', tag: 'plan' }),
-      spawn('q', 'advisor', 'plan')
-    ),
+  const replies = [
     result('p', { content: 'agent task: old\ntype: spawn\ntarget: plan' }),
     result('q', { content: 'agent task: new\ntype: spawn\ntarget: plan' }),
     result('c', { content: 'agent close: ok\ntag: plan\nsessionId: sess_old' }),
-    batch('a', call('e', 'edit')),
-    result('e'),
-    notify('a', 'agent', 'new', 'completed'),
-    batch('a', call('w', 'write')),
-    result('w'),
-    end('a', 18)
-  );
-  assert.equal(r.rows[0].writesAwaitingAdvice, 1);
+  ];
+  for (const order of [
+    [0, 1, 2],
+    [1, 2, 0],
+    [2, 0, 1],
+  ]) {
+    const r = measure(
+      user('a'),
+      run('a', 10),
+      batch(
+        'a',
+        spawn('p', 'advisor', 'plan'),
+        call('c', 'agent', { action: 'close', tag: 'plan' }),
+        spawn('q', 'advisor', 'plan')
+      ),
+      ...order.map((i) => replies[i]),
+      batch('a', call('e', 'edit')),
+      result('e'),
+      notify('a', 'agent', 'new', 'completed'),
+      batch('a', call('w', 'write')),
+      result('w'),
+      end('a', 18)
+    );
+    assert.equal(r.rows[0].writesAwaitingAdvice, 1);
+    assert.equal(r.rows[0].advice, 2);
+  }
 });
 
 test('a deferred task card can repeat a tag ending in sess_ without identifying a session', () => {

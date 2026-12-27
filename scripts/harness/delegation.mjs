@@ -84,27 +84,53 @@ function agentAction(args) {
   if (clean(args.agent) && [args.prompt, args.message, args.file].some(clean)) return 'spawn';
 }
 
-function agentRequest(args, tags, batch) {
+// Only the acknowledgement before the blank line belongs to the tool.
+function acknowledgement(content) {
+  return typeof content === 'string' ? content.split(/\r?\n\r?\n/, 1)[0] : '';
+}
+
+// A requested spawn can reuse a session, and a send can respawn a lost one.
+// Index only creation boundaries. Roles, IDs, waits and counts are still
+// applied in result order; a later result cannot start advice before an edit.
+function freshCalls(events) {
+  const calls = new Map();
+  const fresh = new WeakSet();
+  for (const e of events) {
+    if (e.k !== 'item' || e.form !== 'message') continue;
+    const body = e.body.inline;
+    if (e.role === 'assistant') {
+      for (const call of body.toolCalls ?? []) {
+        if (call.name === 'agent' && ['spawn', 'send'].includes(agentAction(call.arguments ?? {})))
+          calls.set(call.id, call);
+      }
+    } else if (e.role === 'tool' && calls.has(body.toolCallId)) {
+      const call = calls.get(body.toolCallId);
+      calls.delete(body.toolCallId);
+      if (body.toolKind !== 'normal') continue;
+      const ack = acknowledgement(body.content);
+      if (/^agent task: \S+/.test(ack) && /^type: spawn$/m.test(ack)) fresh.add(call);
+    }
+  }
+  return fresh;
+}
+
+function agentRequest(args, tags, batch, fresh) {
   const action = agentAction(args);
   // resolve_bound checks the selected value for a session ID before looking up a tag.
   const selector = clean(args.tag || args.sessionId);
   const session = selector.startsWith('sess_') ? selector : '';
   const tag = session ? '' : selector;
-  // Plan tag use in call order. A spawn begins a possible new assignment
-  // even if the previous owner is still awaiting its close acknowledgement.
-  // Only successful receipts publish ownership, in either result order.
-  if (tag && action === 'spawn') {
-    if (!batch.has(tag)) batch.set(tag, { pending: 0 });
-    batch.get(tag).pending++;
-  }
-  const group = batch.get(tag);
+  // Every actual creation starts a distinct assignment, even for the same
+  // tag and role. Capture it in call order before replies can move the tag.
+  const owner = tags.get(tag);
+  if (tag && fresh) batch.set(tag, { tag });
+  const assignment = batch.get(tag) ?? owner;
   if (action === 'close' || action === 'cancel') batch.delete(tag);
-  return { action, tag, session, owner: tags.get(tag), group, task: clean(args.task_id), agent: clean(args.agent) };
+  return { action, tag, session, owner, assignment, fresh, task: clean(args.task_id), agent: clean(args.agent) };
 }
 
-// Only the acknowledgement before the blank line belongs to the tool.
 function agentReceipt(request, content, tasks) {
-  const ack = typeof content === 'string' ? content.split(/\r?\n\r?\n/, 1)[0] : '';
+  const ack = acknowledgement(content);
   const { action, tag, session } = request;
   if (action === 'close' || action === 'cancel') {
     if (!/^agent close: ok(?:\r?\n|$)/.test(ack)) return;
@@ -133,8 +159,7 @@ function agentReceipt(request, content, tasks) {
     tag: tag || (label && label !== '-' ? label : ''),
     session: session || id,
     task,
-    fresh: Boolean(task && /^type: spawn$/m.test(ack)),
-    agent: (queued && /^agent: (.+)$/m.exec(ack)?.[1]) || (action === 'spawn' && request.agent),
+    agent: (queued && /^agent: (.+)$/m.exec(ack)?.[1]) || ((action === 'spawn' || request.fresh) && request.agent),
   };
 }
 
@@ -152,31 +177,17 @@ class Assignments {
     if (assignment.role && !this.sessionRoles.has(session)) this.sessionRoles.set(session, assignment.role);
   }
 
-  // A queued follow-up may precede a refused or reused spawn. Once all
-  // spawns have answered without creating a session, the old task still owns it.
-  settleGroup({ group, owner }) {
-    if (!group || group.pending || group.fresh || !owner) return;
-    const next = group.assignment;
-    if (next && next.role === owner.role) this.identify(owner, next.session);
-  }
-
-  assign(request, { tag, session, task, fresh, agent }) {
-    const { owner, group } = request;
-    const role = agent ? roleOf(agent) : (this.sessionRoles.get(session) ?? group?.assignment?.role ?? owner?.role);
-    // A tag-directed acknowledgement can identify a deferred spawn. A direct
-    // send's echoed label alone cannot prove it belongs to that assignment.
-    const compatible = (a) => a && (!a.session || !session || a.session === session) && (!a.role || a.role === role);
-    // An acknowledged reuse can identify the original deferred task as well.
-    // A sibling send that arrives first must not mutate the previous owner.
-    const reuse = !fresh && !group?.pending && !group?.fresh && compatible(owner);
-    const assignment = compatible(group?.assignment) ? group.assignment : reuse ? owner : { tag };
+  assign(request, { tag, session, task, agent }) {
+    const { owner, assignment: target, fresh } = request;
+    const role = agent ? roleOf(agent) : (this.sessionRoles.get(session) ?? target?.role ?? owner?.role);
+    const compatible =
+      target && (!target.session || !session || target.session === session) && (!target.role || target.role === role);
+    const assignment = compatible ? target : { tag };
     if (role) assignment.role = role;
-    this.identify(assignment, session);
-    if (group) {
-      group.assignment = assignment;
-      group.fresh ||= fresh;
-      this.settleGroup(request);
-    }
+    this.identify(assignment, session || assignment.session);
+    // A late acknowledgement still counts as a dispatch but cannot reopen
+    // the assignment a successful close already retired in this batch.
+    if (assignment.released) return role ?? 'other';
     // A direct receipt may supply a missing label, never replace a live owner.
     const canBind = request.session ? role && !this.tags.has(tag) : fresh || this.tags.get(tag) === owner;
     if (tag && canBind) this.tags.set(tag, assignment);
@@ -190,13 +201,18 @@ class Assignments {
   close(request, { session, task }) {
     // A mixed close may report a separate cancelled task, even for another session.
     if (task) this.waiting.delete(task);
-    const owner = request.tag || request.session ? (request.group?.assignment ?? request.owner) : this.tasks.get(task);
+    const owner = request.tag || request.session ? request.assignment : this.tasks.get(task);
     const resolved = session || owner?.session;
     this.identify(owner, resolved);
     // cancel_session_tasks covers both the requested assignment and confirmed
     // session work. JobBoard can suppress cancellation notices on an owner close.
     const released = (assignment) => (resolved ? assignment.session === resolved : assignment === owner);
-    for (const [tag, assignment] of this.tags) if (released(assignment)) this.tags.delete(tag);
+    if (owner && released(owner)) owner.released = true;
+    for (const [tag, assignment] of this.tags) {
+      if (!released(assignment)) continue;
+      assignment.released = true;
+      this.tags.delete(tag);
+    }
     for (const id of this.waiting) if (released(this.tasks.get(id))) this.waiting.delete(id);
   }
 }
@@ -205,9 +221,7 @@ function dispatch(report, entry, agents, result) {
   const { action } = entry.agent;
   const assigning = action === 'spawn' || action === 'send';
   if (!assigning && !['close', 'cancel', 'status', 'read'].includes(action)) return;
-  if (action === 'spawn' && entry.agent.group) entry.agent.group.pending--;
   if (result.toolKind !== 'normal') {
-    if (action === 'spawn') agents.settleGroup(entry.agent);
     if (assigning && entry.selected) report.failedDelegations++;
     return;
   }
@@ -257,6 +271,7 @@ export function measureSession(report, events, since, before) {
     if (e.k === 'run' && e.phase === 'started' && e.at >= since && e.at < before) starts.set(e.rid, e.at);
   }
   if (!starts.size) return;
+  const fresh = lead && freshCalls(events);
   report.sessions++;
   const role = lead ? 'lead' : roleOf(header.agent);
   report.roles[role] ??= counters();
@@ -327,7 +342,8 @@ export function measureSession(report, events, since, before) {
       const batch = new Map();
       for (const call of b.toolCalls ?? []) {
         const entry = { call, selected, row: selected ? row : null };
-        if (lead && call.name === 'agent') entry.agent = agentRequest(call.arguments ?? {}, agents.tags, batch);
+        if (lead && call.name === 'agent')
+          entry.agent = agentRequest(call.arguments ?? {}, agents.tags, batch, fresh.has(call));
         pending.set(call.id, entry);
         if (entry.row) requestCalls.push(entry);
         if (selected) stats.tools++;
