@@ -119,7 +119,8 @@ optional anonymous request rows in directory and log order. No prompts, paths, I
   The ten-edit bucket is for sampling, never a delegation rule.
 - Pending advice starts with a matched agent task response and ends with its terminal notification
   or a confirmed close or cancel of that assignment, even across requests and window boundaries.
-  An owner close can suppress cancellation notices. A batched wake delivers each recorded completion
+  A successful close settles the task ID it reports even if the task and session were recorded
+  separately. An owner close can suppress cancellation notices. A batched wake delivers each recorded completion
   for both agent and shell tasks. Compare write and shell responses in log order.
   Overlap warrants inspection as the work may be independent.
 - `cancelledTests` matches a test-like shell command by execution ID, including earlier launches.

@@ -481,6 +481,36 @@ test('an owner close can settle advice silently and must leave other advice pend
   }
 });
 
+test('a confirmed task ID settles deferred advice even after a queued send identified the session separately', () => {
+  const replay = (status, taskLine, target = { task_id: 'one' }) =>
+    measure(
+      user('a'),
+      run('a', 10),
+      batch('a', spawn('p', 'advisor', 'plan'), spawn('q', 'advisor', 'check')),
+      result('p', { content: 'agent task: one\ntype: spawn\ntarget: plan' }),
+      result('q', { content: 'agent task: two\ntype: spawn\ntarget: check' }),
+      batch('a', call('s', 'agent', { action: 'send', sessionId: 'sess_plan' })),
+      result('s', { content: 'agent message queued\ntarget: plan sess_plan\nagent: advisor\nqueueDepth: 1' }),
+      batch('a', call('c', 'agent', { action: 'close', ...target })),
+      result('c', { content: `agent close: ${status}\ntag: plan\nsessionId: sess_plan${taskLine}` }),
+      batch('a', call('e', 'edit')),
+      result('e'),
+      notify('a', 'agent', 'two', 'completed'),
+      batch('a', call('w', 'write'), call('h', 'shell', { command: 'git apply patch' })),
+      result('w'),
+      result('h'),
+      end('a', 20)
+    ).rows[0];
+  const closed = replay('ok', '\ntask_id: one');
+  assert.equal(closed.writesAwaitingAdvice, 1);
+  assert.equal(closed.shellHintsAwaitingAdvice, 0);
+  const open = replay('not closed', '\ntask_id: one');
+  assert.equal(open.writesAwaitingAdvice, 2);
+  assert.equal(open.shellHintsAwaitingAdvice, 1);
+  // A session close can succeed even when the supplied task wasn't found.
+  assert.deepEqual(replay('ok', '', { sessionId: 'sess_plan', task_id: 'one' }), open);
+});
+
 test('advice overlaps follow responses and notifications even when a batch returns out of order', () => {
   const r = measure(
     user('a'),

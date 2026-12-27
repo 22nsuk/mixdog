@@ -98,7 +98,8 @@ function agentReceipt(args, content) {
       // The echoed tag can be historical. Only the requested tag identifies its owner.
       requestedTag,
       session: /^sessionId: (\S+)/m.exec(ack)?.[1] || session,
-      task: /^task_id: (\S+)/m.exec(ack)?.[1] || clean(args.task_id),
+      // A tag or session can close successfully even if an additional task ID was not found.
+      task: /^task_id: (\S+)/m.exec(ack)?.[1] || (selector ? '' : clean(args.task_id)),
     };
   }
   const task = /^agent task: (\S+)/.exec(ack)?.[1];
@@ -128,7 +129,12 @@ function trackAgent({ tags, sessions, tasks, waiting }, receipt, agent) {
   const owner = tags.get(requestedTag);
   const candidate = sessions.get(session) ?? (closed && !requestedTag ? tasks.get(task) : owner);
   const matched = session && candidate?.session && session !== candidate.session ? undefined : candidate;
-  if (closed && !matched) return;
+  if (closed) {
+    // A queued send may have established a separate session binding after a deferred spawn.
+    // The confirmed task settles independently of which binding the session lookup found.
+    if (task) waiting.delete(task);
+    if (!matched) return;
+  }
   // Only a tag-directed call can inherit a role across a change of session.
   const role = agent ? roleOf(agent) : (matched?.role ?? owner?.role);
   if (!role) return 'other';
