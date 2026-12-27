@@ -74,6 +74,7 @@ export function sample({ details = false } = {}) {
   if (details)
     report.details = {
       incompleteRequests: 0,
+      agentTasks: { started: 0, fromText: 0, terminal: 0, noStart: 0, conflicts: 0 },
     };
   return report;
 }
@@ -95,40 +96,44 @@ function acknowledgement(content) {
   return typeof content === 'string' ? content.split(/\r?\n\r?\n/, 1)[0] : '';
 }
 
-// A spawn can reuse a session, a send can respawn one, and a close can
-// fail. Index only confirmed boundaries. Replay all effects in result order.
-function assignmentBoundaries(events) {
+// Only older records lack agentTaskIds. An empty list is affirmative evidence
+// that this call started no jobs, even if it sent an accepted message.
+function agentStarts(body, ack) {
+  const printed = /^agent task: (\S+)/.exec(ack)?.[1];
+  const structured = Array.isArray(body.agentTaskIds);
+  const ids = structured ? body.agentTaskIds : [printed];
+  const tasks = [...new Set(ids.map(clean).filter(Boolean))];
+  return { tasks, structured, conflict: !!printed && !tasks.includes(printed) };
+}
+
+// Resolve fresh assignments before replaying their dispatches.
+// Dispatches and terminal effects still take place in receipt order.
+function indexResults(events) {
   const calls = new Map();
-  const boundaries = new WeakSet();
+  const results = new WeakMap();
   for (const e of events) {
     if (e.k !== 'item' || e.form !== 'message') continue;
     const body = e.body.inline;
     if (e.role === 'assistant') {
       for (const wire of body.toolCalls ?? []) {
         const call = effectiveCall(wire);
-        if (call.name === 'agent') calls.set(wire.id, { wire, action: agentAction(call.arguments ?? {}) });
+        if (call.name === 'agent') calls.set(wire.id, wire);
       }
     } else if (e.role === 'tool' && calls.has(body.toolCallId)) {
-      const { wire, action } = calls.get(body.toolCallId);
+      results.set(calls.get(body.toolCallId), body);
       calls.delete(body.toolCallId);
-      if (body.toolKind !== 'normal') continue;
-      const ack = acknowledgement(body.content);
-      if (action === 'close' || action === 'cancel') {
-        if (/^agent close: ok(?:\r?\n|$)/.test(ack)) boundaries.add(wire);
-      } else if (
-        (action === 'spawn' || action === 'send') &&
-        /^agent task: \S+/.test(ack) &&
-        /^type: spawn$/m.test(ack)
-      ) {
-        boundaries.add(wire);
-      }
     }
   }
-  return boundaries;
+  return results;
 }
 
-function agentRequest(args, tags, batch, boundary) {
+function agentRequest(args, tags, batch, result) {
   const action = agentAction(args);
+  const ack = acknowledgement(result?.content);
+  const starts = (action === 'spawn' || action === 'send') && result ? agentStarts(result, ack) : undefined;
+  const success = result?.toolKind === 'normal';
+  const fresh = success && starts?.tasks.length > 0 && !starts.conflict && /^type: spawn$/m.test(ack);
+  const closed = success && (action === 'close' || action === 'cancel') && /^agent close: ok(?:\r?\n|$)/.test(ack);
   // resolve_bound checks the selected value for a session ID before looking up a tag.
   const selector = clean(args.tag || args.sessionId);
   const session = selector.startsWith('sess_') ? selector : '';
@@ -136,11 +141,9 @@ function agentRequest(args, tags, batch, boundary) {
   // Every actual creation starts a distinct assignment, even for the same
   // tag and role. Capture it in call order before replies can move the tag.
   const owner = tags.get(tag);
-  const closing = action === 'close' || action === 'cancel';
-  const fresh = boundary && !closing;
   if (tag && fresh) batch.set(tag, { tag });
   const assignment = batch.get(tag) ?? owner;
-  const closed = closing && boundary;
+
   if (closed) batch.delete(tag);
   return {
     action,
@@ -150,13 +153,14 @@ function agentRequest(args, tags, batch, boundary) {
     assignment,
     fresh,
     closed,
+    starts,
     task: clean(args.task_id),
     agent: clean(args.agent),
   };
 }
 
 function agentReceipt(request, content, tasks) {
-  const ack = acknowledgement(content);
+  const ack = request.starts?.conflict ? '' : acknowledgement(content);
   const { action, tag, session } = request;
   if (action === 'close' || action === 'cancel') {
     if (!request.closed) return;
@@ -185,7 +189,6 @@ function agentReceipt(request, content, tasks) {
   return {
     tag: tag || (label && label !== '-' ? label : ''),
     session: session || id,
-    task,
     agent: (queued && reportedAgent) || ((action === 'spawn' || request.fresh) && request.agent),
   };
 }
@@ -197,6 +200,24 @@ class Assignments {
   sessionRoles = new Map();
   tasks = new Map();
   waiting = new Set();
+  terminal = new Set();
+  started = new Set();
+
+  record({ tasks, structured, conflict }, counts) {
+    if (conflict) counts.conflicts++;
+    if (structured && !tasks.length) counts.noStart++;
+    for (const id of tasks) {
+      if (this.started.has(id)) continue;
+      this.started.add(id);
+      counts.started++;
+      if (!structured) counts.fromText++;
+    }
+  }
+
+  settle(id) {
+    this.terminal.add(id);
+    this.waiting.delete(id);
+  }
 
   identify(assignment, session, agent) {
     if (!assignment || !session || (assignment.session && assignment.session !== session)) return;
@@ -207,7 +228,7 @@ class Assignments {
     if (assignment.role && !this.sessionRoles.has(session)) this.sessionRoles.set(session, assignment.role);
   }
 
-  assign(request, { tag, session, task, agent }) {
+  assign(request, { tag, session, agent }) {
     const { owner, assignment: target, fresh } = request;
     const role = agent ? roleOf(agent) : (this.sessionRoles.get(session) ?? target?.role ?? owner?.role);
     const compatible =
@@ -221,9 +242,9 @@ class Assignments {
     // A direct receipt may supply a missing label, never replace a live owner.
     const canBind = request.session ? role && !this.tags.has(tag) : fresh || this.tags.get(tag) === owner;
     if (tag && canBind) this.tags.set(tag, assignment);
-    if (task) {
+    for (const task of request.starts.tasks) {
       this.tasks.set(task, assignment);
-      if (role === 'advisor') this.waiting.add(task);
+      if (role === 'advisor' && !this.terminal.has(task)) this.waiting.add(task);
     }
     return role ?? 'other';
   }
@@ -251,6 +272,14 @@ function dispatch(report, entry, agents, result) {
   const { action } = entry.agent;
   const assigning = action === 'spawn' || action === 'send';
   if (!assigning && !['close', 'cancel', 'status', 'read'].includes(action)) return;
+  if (
+    assigning &&
+    entry.selected &&
+    report.details &&
+    (result.toolKind === 'normal' || entry.agent.starts.structured)
+  ) {
+    agents.record(entry.agent.starts, report.details.agentTasks);
+  }
   if (result.toolKind !== 'normal') {
     if (assigning && entry.selected) report.failedDelegations++;
     return;
@@ -260,7 +289,7 @@ function dispatch(report, entry, agents, result) {
   if (receipt.observed) return agents.identify(agents.tasks.get(receipt.task), receipt.session, receipt.agent);
   if (receipt.closed) return agents.close(entry.agent, receipt);
   const role = agents.assign(entry.agent, receipt);
-  if (role === 'advisor' && !receipt.task && entry.selected) report.untrackedAdvice++;
+  if (role === 'advisor' && !entry.agent.starts.tasks.length && entry.selected) report.untrackedAdvice++;
   if (!entry.selected) return;
   report.roles[role] ??= counters();
   report.roles[role][action]++;
@@ -320,7 +349,7 @@ export function measureSession(report, events, since, before) {
     if (e.k === 'run' && e.phase === 'started' && e.at >= since && e.at < before) starts.set(e.rid, e.at);
   }
   if (!starts.size) return;
-  const boundaries = lead && assignmentBoundaries(events);
+  const results = lead && indexResults(events);
   report.sessions++;
   const role = lead ? 'lead' : roleOf(header.agent);
   report.roles[role] ??= counters();
@@ -336,7 +365,7 @@ export function measureSession(report, events, since, before) {
   // surface, so match its full execution ID against the outstanding tasks.
   function settle(id, status, selected, surface) {
     if (!id || !['completed', 'cancelled', 'failed'].includes(status)) return;
-    if (!surface || surface === 'agent') agents.waiting.delete(id);
+    if (!surface || surface === 'agent') agents.settle(id);
     if ((!surface || surface === 'shell') && tests.delete(id) && status === 'cancelled') {
       if (selected) stats.cancelledTests++;
       cancelled = true;
@@ -415,7 +444,7 @@ export function measureSession(report, events, since, before) {
         const call = effectiveCall(wire);
         const entry = { call, selected, row: selected ? row : null };
         if (lead && call.name === 'agent')
-          entry.agent = agentRequest(call.arguments ?? {}, agents.tags, batch, boundaries.has(wire));
+          entry.agent = agentRequest(call.arguments ?? {}, agents.tags, batch, results.get(wire));
         pending.set(call.id, entry);
         if (entry.row) requestCalls.push(entry);
         if (selected) stats.tools++;
@@ -453,6 +482,7 @@ export function measureSession(report, events, since, before) {
     }
   }
   for (const entry of pending.values()) if (entry.selected) report.unmatchedCalls++;
+  for (const id of agents.started) if (agents.terminal.has(id)) report.details.agentTasks.terminal++;
   for (const [request, intervals] of timings) requestTiming(request, intervals, before, report.details);
   measurePositions(requestCalls);
 }

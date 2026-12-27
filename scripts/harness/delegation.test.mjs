@@ -72,11 +72,119 @@ test('request timing separates overlapping runs, gaps and clipped or unfinished 
   assert.equal(measure(...history).rows[0].requestSpanMs, undefined);
 });
 
+test('structured starts track distinct jobs independently of sends, task cards and terminal delivery', () => {
+  const r = detailed(
+    user('a'),
+    run('a', 10),
+    batch('a', spawn('s', 'advisor', 'plan')),
+    result('s', { agentTaskIds: ['private-one', 'two', 'two'] }),
+    notify('a', 'agent', 'private-one', 'completed'),
+    notify('a', 'agent', 'private-one', 'completed'),
+    batch('a', call('edit', 'edit'), call('read', 'task'), send('q', 'plan')),
+    result('edit'),
+    result('read', { toolMeta: { code: 'task-completion', executionId: 'two', status: 'failed' } }),
+    result('q', { agentTaskIds: [], content: 'agent message queued\ntarget: plan\nagent: advisor' }),
+    batch('a', call('after', 'edit'), spawn('old', 'worker', 'w')),
+    result('after'),
+    result('old', { content: 'agent task: legacy' }),
+    notify('a', 'agent', 'legacy', 'cancelled'),
+    end('a', 20)
+  );
+  assert.equal(r.roles.advisor.send, 1);
+  assert.equal(r.rows[0].writesAwaitingAdvice, 1);
+  assert.equal(r.details.agentTasks.started, 3);
+  assert.equal(r.details.agentTasks.fromText, 1);
+  assert.equal(r.details.agentTasks.terminal, 3);
+  assert.equal(r.details.agentTasks.noStart, 1);
+  assert(!JSON.stringify(r).includes('private-one'));
+});
+
+test('an explicit empty start list or conflicting text cannot invent a waiting task', () => {
+  for (const ids of [[], ['actual']]) {
+    const r = detailed(
+      user('a'),
+      run('a', 10),
+      batch('a', spawn('s', 'advisor', 'a')),
+      result('s', { agentTaskIds: ids, content: 'agent task: wrong\ntype: spawn' }),
+      notify('a', 'agent', 'actual', 'completed'),
+      batch('a', call('e', 'write')),
+      result('e'),
+      end('a', 12)
+    );
+    assert.equal(r.rows[0].writesAwaitingAdvice, 0);
+    assert.equal(r.details.agentTasks.started, ids.length);
+    assert.equal(r.details.agentTasks.conflicts, 1);
+  }
+});
+
+test('a terminal before an acknowledgement cannot reopen advice, and a task view starts nothing', () => {
+  const r = detailed(
+    user('a'),
+    run('a', 12),
+    batch('a', spawn('s', 'advisor', 'plan')),
+    notify('a', 'agent', 'early', 'completed'),
+    result('s', { agentTaskIds: ['early'], content: 'agent task: early\ntype: spawn' }),
+    batch('a', call('edit', 'edit'), call('st', 'agent', { action: 'status', task_id: 'early' })),
+    result('st', { agentTaskIds: [], content: 'agent task: early\ntype: spawn\ntarget: plan sess_review' }),
+    result('edit'),
+    end('a', 18)
+  );
+  assert.equal(r.details.agentTasks.started, 1);
+  assert.equal(r.details.agentTasks.terminal, 1);
+  assert.equal(r.details.agentTasks.noStart, 0);
+  assert.equal(r.rows[0].writesAwaitingAdvice, 0);
+});
+
 test('a reversed clock cannot turn a completed run into a negative gap', () => {
   const r = detailed(user('a'), run('a', 15), end('a', 14));
   assert.equal(r.rows[0].elapsedMs, 0);
   assert.equal(r.rows[0].requestSpanMs, null);
   assert.equal(r.details.incompleteRequests, 1);
+});
+
+test('structured starts survive bounds and later notifications without importing old dispatches', () => {
+  const r = detailed(
+    user('old'),
+    run('old', 1),
+    batch('old', spawn('s', 'advisor', 'ask')),
+    result('s', { agentTaskIds: ['before'] }),
+    end('old', 6),
+    user('now'),
+    run('now', 10),
+    batch('now', call('e', 'edit'), send('q', 'ask')),
+    result('e'),
+    result('q', { agentTaskIds: ['selected'] }),
+    notify('now', 'agent', 'before', 'completed'),
+    batch('now', call('f', 'edit')),
+    result('f'),
+    end('now', 24),
+    notify('later', 'agent', 'selected', 'completed'),
+    run('later', 41),
+    end('later', 45)
+  );
+  assert.equal(r.rows[0].writesAwaitingAdvice, 2);
+  assert.equal(r.rows[0].crossesBefore, true);
+  assert.equal(r.rows[0].requestSpanMs, 14);
+  assert.equal(r.roles.advisor.spawn, 0);
+  assert.equal(r.roles.advisor.send, 1);
+  assert.equal(r.details.agentTasks.started, 1);
+  assert.equal(r.details.agentTasks.terminal, 1);
+});
+
+test('a failed dispatch cannot invent a job from text or hide a recorded start', () => {
+  const r = detailed(
+    user('a'),
+    run('a', 10),
+    batch('a', spawn('a', 'worker', 'x'), spawn('b', 'worker', 'y')),
+    result('a', { toolKind: 'error', content: 'agent task: fabricated' }),
+    result('b', { toolKind: 'error', agentTaskIds: ['real'] }),
+    notify('a', 'agent', 'real', 'failed'),
+    end('a', 20)
+  );
+  assert.equal(r.failedDelegations, 2);
+  assert.equal(r.withWorker, 0);
+  assert.equal(r.details.agentTasks.started, 1);
+  assert.equal(r.details.agentTasks.terminal, 1);
 });
 
 test('bounds select requests and runs, carry tag and token state, and exclude automation as a new request', () => {

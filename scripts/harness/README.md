@@ -175,3 +175,12 @@ commands, directories or absolute request times are emitted.
   null and increments `details.incompleteRequests`. The union still covers valid
   intervals. `crossesBefore` marks an observed end at or beyond the upper
   bound or a continuation starting there or later. That continuation is excluded.
+- `details.agentTasks.started` counts distinct jobs per Lead session from selected
+  spawn and send results. `agentTaskIds` identifies starts independently of
+  dispatch success. An empty list contributes to `noStart`, including a queued
+  message that starts no job. Only a missing field allows a successful text
+  acknowledgement to supply an ID (`fromText`). A printed ID outside the list
+  counts as a conflict. Structured IDs also govern pending advice. Task cards
+  never create starts. `terminal` counts these jobs with a terminal notification
+  or terminal read anywhere in the log, once per job. A silent close can settle
+  advice without such a receipt. A job ID alone cannot identify a child session.
