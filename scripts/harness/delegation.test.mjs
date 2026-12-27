@@ -559,6 +559,77 @@ test('a tag close settles both deferred and session advice without waiting for a
   }
 });
 
+test('a new tag in one batch links spawn and send receipts in either order', () => {
+  for (const reverse of [false, true]) {
+    for (const status of ['ok', 'not closed']) {
+      const replies = [
+        result('p', { content: 'agent task: job\nstatus: running\ntype: spawn\ntarget: plan' }),
+        result('s', { content: 'agent message queued\ntarget: plan sess_plan\nagent: advisor\nqueueDepth: 1' }),
+      ];
+      const r = measure(
+        user('a'),
+        run('a', 10),
+        batch('a', spawn('p', 'advisor', 'plan'), send('s', 'plan')),
+        ...(reverse ? replies.reverse() : replies),
+        batch('a', call('c', 'agent', { action: 'close', sessionId: 'sess_plan' })),
+        result('c', { content: `agent close: ${status}\ntag: plan\nsessionId: sess_plan` }),
+        batch('a', call('e', 'edit'), call('h', 'shell', { command: 'git apply patch' })),
+        result('e'),
+        result('h'),
+        end('a', 20)
+      );
+      assert.equal(r.rows[0].advice, 2);
+      assert.equal(r.rows[0].writesAwaitingAdvice, Number(status !== 'ok'));
+      assert.equal(r.rows[0].shellHintsAwaitingAdvice, Number(status !== 'ok'));
+    }
+  }
+});
+
+test('closing a new tag in its own batch leaves the later replacement pending', () => {
+  const r = measure(
+    user('a'),
+    run('a', 10),
+    batch(
+      'a',
+      spawn('p', 'advisor', 'plan'),
+      call('c', 'agent', { action: 'close', tag: 'plan' }),
+      spawn('q', 'advisor', 'plan')
+    ),
+    result('p', { content: 'agent task: old\ntype: spawn\ntarget: plan' }),
+    result('q', { content: 'agent task: new\ntype: spawn\ntarget: plan' }),
+    result('c', { content: 'agent close: ok\ntag: plan\nsessionId: sess_old' }),
+    batch('a', call('e', 'edit')),
+    result('e'),
+    notify('a', 'agent', 'new', 'completed'),
+    batch('a', call('w', 'write')),
+    result('w'),
+    end('a', 18)
+  );
+  assert.equal(r.rows[0].writesAwaitingAdvice, 1);
+});
+
+test('a deferred task card can repeat a tag ending in sess_ without identifying a session', () => {
+  const tag = 'plan sess_example';
+  for (const action of ['status', 'read']) {
+    const replay = (selector) =>
+      measure(
+        user('a'),
+        run('a', 10),
+        batch('a', spawn('p', 'advisor', tag)),
+        result('p', { content: `agent task: job\ntype: spawn\ntarget: ${tag}` }),
+        batch('a', call('v', 'agent', { action, task_id: 'job' })),
+        result('v', { content: `agent task: job\ntype: spawn\ntarget: ${tag}\nagent: advisor` }),
+        batch('a', call('c', 'agent', { action: 'close', ...selector })),
+        result('c', { content: `agent close: ok\ntag: ${tag}\nsessionId: ${selector.sessionId ?? 'sess_real'}` }),
+        batch('a', call('e', 'edit')),
+        result('e'),
+        end('a', 18)
+      ).rows[0].writesAwaitingAdvice;
+    assert.equal(replay({ tag }), 0);
+    assert.equal(replay({ sessionId: 'sess_example' }), 1);
+  }
+});
+
 test('read and status can identify a deferred task without dispatching or rebinding its tag', () => {
   const replay = (action, card, replace = false) =>
     measure(
@@ -843,7 +914,7 @@ function grouped(n, first, second, separate = false) {
   return (separate ? line(n - 1, `#gfile ${marker} {"k":"checkpoint"}`) : line(n, `#group ${marker}`)) + members;
 }
 
-function externalMeta(data, n) {
+function externalMeta(data, n, initial = false) {
   // mixdog-ai cache_tail Book v5 persists receipts by route and block:digest.
   const change = tokens(n).change.inline;
   change.unset = [];
@@ -861,7 +932,8 @@ function externalMeta(data, n) {
     receipts: { route },
     disposition: null,
   };
-  const bytes = Buffer.from(JSON.stringify(change));
+  const value = initial ? { agent: 'lead', ...change.set } : change;
+  const bytes = Buffer.from(JSON.stringify(value));
   assert(bytes.length > 256 * 1024);
   const hex = createHash('sha256').update(bytes).digest('hex');
   const dir = join(data, 'blobs', 'sha256', hex.slice(0, 2));
@@ -869,8 +941,33 @@ function externalMeta(data, n) {
   const path = join(dir, hex);
   writeFileSync(path, bytes);
   const blob = { digest: `sha256:${hex}`, bytes: bytes.length, mediaType: 'application/json' };
-  return { event: { k: 'meta', change: { blob } }, path, bytes };
+  const event = initial ? { k: 'session', header: { blob } } : { k: 'meta', change: { blob } };
+  return { event, path, bytes };
 }
+
+test('an external initial header supplies the same fork identity and baseline as an inline header', async (t) => {
+  const data = tempDirFor(t, 'fork-header');
+  const root = join(data, 'sessions');
+  mkdirSync(join(root, 'thread'), { recursive: true });
+  const { event, path } = externalMeta(data, 100, true);
+  const after = externalMeta(data, 105).event;
+  const replay = async (initial, strict = true) => {
+    const base = { session: 'parent', log_id: 'log', end_ordinal_exclusive: 42 };
+    const events = [{ ...initial, base }, user('a'), run('a', 10), after, end('a', 14)];
+    writeFileSync(join(root, 'thread', 'log.000000'), events.map((e, i) => line(42 + i, e)).join(''));
+    return measureLogs(root, 10, 20, strict);
+  };
+  const expected = await replay({
+    k: 'session',
+    header: { inline: { agent: 'lead', ...tokens(100).change.inline.set } },
+  });
+  assert.equal(expected.roles.lead.uncachedInput, 5);
+  assert.equal(expected.requests[0].output, 10);
+  assert.deepEqual(await replay(event), expected);
+  unlinkSync(path);
+  await assert.rejects(replay(event), /unreadable/);
+  assert.deepEqual(await replay(event, false), { ...sample(), unavailable: 1 });
+});
 
 test('external usage before and inside the window counts the same deltas as inline usage', async (t) => {
   const data = tempDirFor(t, 'usage');

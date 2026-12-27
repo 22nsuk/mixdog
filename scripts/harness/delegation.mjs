@@ -84,18 +84,28 @@ function agentAction(args) {
   if (clean(args.agent) && [args.prompt, args.message, args.file].some(clean)) return 'spawn';
 }
 
-function agentRequest(args, tags) {
+function agentRequest(args, tags, batch) {
   const action = agentAction(args);
   // resolve_bound checks the selected value for a session ID before looking up a tag.
   const selector = clean(args.tag || args.sessionId);
   const session = selector.startsWith('sess_') ? selector : '';
   const tag = session ? '' : selector;
-  // Capture this assignment before a parallel call can replace the tag.
-  return { action, tag, session, owner: tags.get(tag), task: clean(args.task_id), agent: clean(args.agent) };
+  // Capture existing ownership for delayed closes. For a new tag, calls in
+  // the same batch can acknowledge the session and task in either order.
+  let owner = tags.get(tag);
+  let pending;
+  if (action === 'close' || action === 'cancel') {
+    owner ??= batch.get(tag);
+    batch.delete(tag);
+  } else if (tag && !owner && (action === 'spawn' || action === 'send')) {
+    pending = batch.get(tag) ?? { tag };
+    batch.set(tag, pending);
+  }
+  return { action, tag, session, owner, pending, task: clean(args.task_id), agent: clean(args.agent) };
 }
 
 // Only the acknowledgement before the blank line belongs to the tool.
-function agentReceipt(request, content) {
+function agentReceipt(request, content, tasks) {
   const ack = typeof content === 'string' ? content.split(/\r?\n\r?\n/, 1)[0] : '';
   const { action, tag, session } = request;
   if (action === 'close' || action === 'cancel') {
@@ -111,7 +121,8 @@ function agentReceipt(request, content) {
   const queued = /^agent message queued(?:\r?\n|$)/.test(ack);
   const target = task || queued ? /^target: (.+)$/m.exec(ack)?.[1] : undefined;
   const split = target?.lastIndexOf(' ') ?? -1;
-  const suffix = split > 0 && target !== tag ? target.slice(split + 1) : '';
+  const knownTag = tasks.get(task)?.tag ?? tag;
+  const suffix = split > 0 && target !== knownTag ? target.slice(split + 1) : '';
   const id = suffix.startsWith('sess_') ? suffix : '';
   // A job view reports the original operation (even "type: spawn").
   // Only the task and session printed together identify an existing assignment.
@@ -144,20 +155,20 @@ class Assignments {
   }
 
   assign(request, { tag, session, task, fresh, agent }) {
-    const owner = request.owner;
+    const owner = request.pending ?? request.owner;
     const role = agent ? roleOf(agent) : (this.sessionRoles.get(session) ?? owner?.role);
     // A tag-directed acknowledgement can identify a deferred spawn. A direct
     // send's echoed label alone cannot prove it belongs to that assignment.
     const same =
-      !fresh &&
+      (!fresh || !request.owner) &&
       owner &&
       (!owner.session || !session || owner.session === session) &&
       (!owner.role || owner.role === role);
-    const assignment = same ? owner : {};
+    const assignment = same ? owner : { tag };
     if (role) assignment.role = role;
     this.identify(assignment, session);
     // A direct receipt may supply a missing label, never replace a live owner.
-    const canBind = request.session ? role && !this.tags.has(tag) : fresh || this.tags.get(tag) === owner;
+    const canBind = request.session ? role && !this.tags.has(tag) : fresh || this.tags.get(tag) === request.owner;
     if (tag && canBind) this.tags.set(tag, assignment);
     if (task) {
       this.tasks.set(task, assignment);
@@ -188,7 +199,7 @@ function dispatch(report, entry, agents, result) {
     if (assigning && entry.selected) report.failedDelegations++;
     return;
   }
-  const receipt = agentReceipt(entry.agent, result.content);
+  const receipt = agentReceipt(entry.agent, result.content, agents.tasks);
   if (!receipt) return;
   if (receipt.observed) return agents.identify(agents.tasks.get(receipt.task), receipt.session);
   if (receipt.closed) return agents.close(entry.agent, receipt);
@@ -301,9 +312,10 @@ export function measureSession(report, events, since, before) {
       }
     }
     if (e.role === 'assistant') {
+      const batch = new Map();
       for (const call of b.toolCalls ?? []) {
         const entry = { call, selected, row: selected ? row : null };
-        if (lead && call.name === 'agent') entry.agent = agentRequest(call.arguments ?? {}, agents.tags);
+        if (lead && call.name === 'agent') entry.agent = agentRequest(call.arguments ?? {}, agents.tags, batch);
         pending.set(call.id, entry);
         if (entry.row) requestCalls.push(entry);
         if (selected) stats.tools++;
@@ -371,9 +383,8 @@ function logParts(dir) {
     .sort();
 }
 
-// mixdog-store stores large HeaderChanges beside sessions. Resolve them before
-// replay, including changes that establish the baseline for the first selected run.
-function readMeta(dir, { digest, bytes, mediaType }) {
+// Session headers and HeaderChanges use the same mixdog-store JSON slot.
+function readHeaderBlob(dir, { digest, bytes, mediaType }) {
   const hex = typeof digest === 'string' && /^sha256:([a-f0-9]{64})$/.exec(digest)?.[1];
   if (
     !hex ||
@@ -388,10 +399,9 @@ function readMeta(dir, { digest, bytes, mediaType }) {
   if (!stat.isFile() || stat.size !== bytes) throw Error('Bad meta size');
   const body = readFileSync(path);
   if (body.length !== bytes || createHash('sha256').update(body).digest('hex') !== hex) throw Error('Bad meta content');
-  const change = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(body));
-  if (!change?.set || typeof change.set !== 'object' || Array.isArray(change.set) || !Array.isArray(change.unset))
-    throw Error('Bad meta change');
-  return change;
+  const value = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(body));
+  if (!value || typeof value !== 'object' || Array.isArray(value)) throw Error('Bad header slot');
+  return value;
 }
 
 async function readSession(dir, since, before) {
@@ -446,10 +456,15 @@ async function readSession(dir, since, before) {
   if (logParts(dir).join() !== parts.join()) throw Error('Rotated log');
   if (!events.length || !events.some((e) => e.k === 'run' && e.phase === 'started' && e.at >= since && e.at < before))
     return [];
-  if (events[0].k !== 'session' || !events[0].header?.inline) throw Error('Missing header');
+  if (events[0].k !== 'session') throw Error('Missing header');
+  if (!events[0].header?.inline) events[0].header = { inline: readHeaderBlob(dir, events[0].header?.blob) };
   if (events.some((e) => e.k === 'item' && e.form === 'message' && !e.body?.inline)) throw Error('External message');
   for (const e of events) {
-    if (e.k === 'meta' && !e.change?.inline) e.change = { inline: readMeta(dir, e.change?.blob) };
+    if (e.k !== 'meta' || e.change?.inline) continue;
+    const change = readHeaderBlob(dir, e.change?.blob);
+    if (!change.set || typeof change.set !== 'object' || Array.isArray(change.set) || !Array.isArray(change.unset))
+      throw Error('Bad meta change');
+    e.change = { inline: change };
   }
   return events;
 }

@@ -135,7 +135,7 @@ optional anonymous request rows in directory and log order. No prompts, paths, I
   Only completed, failed or interrupted runs contribute elapsed time. Provider attempts stay
   within the same run.
   Tokens are positive deltas of the recorded cumulative uncached input, cached reads and output
-  during selected runs. Missing counters contribute zero. Large metadata changes are read
+  during selected runs. Missing counters contribute zero. Large initial headers and metadata changes are read
   from the sibling `blobs/sha256` directory next to `sessions`, including changes before
   the window. The reader checks the declared size and SHA-256 digest before replay.
   These are not billing estimates.
@@ -143,7 +143,7 @@ optional anonymous request rows in directory and log order. No prompts, paths, I
   checks record order and byte lengths for inline and separate groups, without verifying
   frame checksums. It does not reconstruct inherited tag history from a parent session.
 - Use `--strict` to fail on unreadable or incomplete logs, observed size changes or rotations,
-  or selected sessions with unreadable metadata blobs or external message bodies.
+  or selected sessions with unreadable header or metadata blobs or external message bodies.
   Otherwise these sessions are excluded in full and counted in `unavailable`.
   This is a live file scan without snapshot isolation. Check `unmatchedCalls` and
   `untrackedAdvice` for missing evidence.
