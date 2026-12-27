@@ -35,6 +35,7 @@ An older hash-only record has an unknown source. If `status` reports a source ch
 the selected overlay contains the updates you want to keep. Run `install --switch-source` to migrate.
 The installer backs up the previous record and affected files under `backups/` before writing anything.
 This check includes edited, archived and deleted units, even when none of their files will be written.
+A partial edit or deletion protects the entire agent or workflow folder, even if the incoming files match that change.
 A switch keeps those units and remembers deletions even if the new overlay omits the path. Later replacing
 or restoring a unit kept from another source requires `--switch-source` again along with `--replace` or
 `--restore`. Archives stay untouched. The same source check applies to `uninstall`, which explicitly forgets

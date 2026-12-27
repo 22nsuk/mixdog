@@ -107,14 +107,19 @@ function compare(dataDir, files, recorded, source, { replace = false, restore = 
     const now = new Map(members.map((path) => [path, hashOf(join(dataDir, path))]));
     const goal = (path) => (files.has(path) ? hash(files.get(path)) : null);
     const installed = members.filter((path) => path in recorded);
-    // Older records contain just a hash. They prove content, never provenance.
-    const untouched = (path) =>
-      now.get(path) === goal(path) || now.get(path) === (recorded[path]?.hash ?? recorded[path] ?? null);
+    // An incoming file can match a local edit, and an omitted path can match
+    // a local deletion. Only the previous install can vouch for a tracked file.
+    const untouched = (path) => {
+      const current = now.get(path);
+      if (path in recorded) return current === (recorded[path].hash ?? recorded[path]);
+      return current === null || current === goal(path);
+    };
     let state = 'write';
     if (existsSync(join(dataDir, unit, '.deleted'))) state = 'archived';
-    else if (!uninstall && installed.length && members.every((path) => now.get(path) === null)) state = 'deleted';
-    else if (members.every((path) => now.get(path) === goal(path))) state = installed.length ? 'same' : 'adopt';
+    else if (installed.length && members.every((path) => now.get(path) === null))
+      state = uninstall ? 'remove' : 'deleted';
     else if (!members.every(untouched)) state = 'edited';
+    else if (members.every((path) => now.get(path) === goal(path))) state = installed.length ? 'same' : 'adopt';
     else if (members.every((path) => !files.has(path))) state = 'remove';
     const keep =
       state === 'archived' || (state === 'edited' && !replace) || (state === 'deleted' && !restore.includes(unit));

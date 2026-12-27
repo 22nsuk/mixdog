@@ -149,6 +149,36 @@ test('a protected last unit still guards the entire installation before a source
   }
 });
 
+test('a new source cannot hide a partial deletion or edit by matching it', (t) => {
+  const body = 'agents/mine/AGENT.md';
+  const settings = 'agents/mine/agent.json';
+  for (const deleted of [true, false]) {
+    const { paths, data } = rig(t);
+    apply(data, { paths });
+    if (deleted) rmSync(join(data, settings));
+    else put(data, { [body]: 'my revision' });
+
+    const next = { ...paths, overlay: join(data, '../next') };
+    put(next.overlay, { [body]: 'my revision' });
+    if (!deleted) put(next.overlay, { [settings]: '{"updated":true}' });
+    const install = (...flags) => main(['install', '--data-dir', data, ...flags], { paths: next, log() {} });
+    assert.equal(install('--switch-source'), 1);
+    assert.equal(read(data, body), deleted ? 'my agent' : 'my revision');
+    assert.equal(existsSync(join(data, settings)), !deleted);
+    if (!deleted) assert.equal(read(data, settings), '{}');
+
+    // Even an exact match with the incoming folder cannot erase evidence of a local edit.
+    put(next.overlay, { [settings]: '{}' });
+    assert.equal(install(), 1);
+    assert.equal(install('--replace'), 1);
+    assert.equal(existsSync(join(data, settings)), !deleted);
+    assert.equal(install('--switch-source', '--replace'), 0);
+    assert.equal(read(data, body), 'my revision');
+    assert.equal(read(data, settings), '{}');
+    assert.equal(install(), 0);
+  }
+});
+
 test('a deleted rule survives a round trip through an overlay without that path until restored', (t) => {
   const { data, paths } = rig(t);
   const rule = 'rules/lead/LEAD.md';
