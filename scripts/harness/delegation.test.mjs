@@ -871,6 +871,52 @@ test('a deferred task card can repeat a tag ending in sess_ without identifying 
   }
 });
 
+test('a task card supplies missing session roles for later sends without reviving completed work', () => {
+  for (const action of ['status', 'read']) {
+    for (const agent of ['advisor', 'reviewer']) {
+      const replay = (session, detail, target) =>
+        measure(
+          user('a'),
+          run('a', 1),
+          batch('a', spawn('p', agent)),
+          result('p', { content: 'agent task: origin\ntype: spawn' }),
+          notify('a', 'agent', 'origin', 'completed'),
+          batch('a', send('s', 'generated')),
+          result('s', { content: 'agent task: job\ntype: send\ntarget: generated sess_real' }),
+          batch('a', call('v', 'agent', { action, task_id: 'job' })),
+          result('v', {
+            content: `agent task: job\nstatus: running\ntype: send\ntarget: generated ${session}${detail}`,
+          }),
+          notify('a', 'agent', 'job', 'completed'),
+          end('a', 5),
+          user('b'),
+          run('b', 10),
+          batch('b', call('early', 'edit')),
+          result('early'),
+          batch('b', call('next', 'agent', { action: 'send', ...target })),
+          result('next', { content: 'agent task: followup\ntype: send\ntarget: generated sess_real' }),
+          batch('b', call('e', 'edit'), call('h', 'shell', { command: 'git apply patch' })),
+          result('e'),
+          result('h'),
+          end('b', 20)
+        ).rows[0];
+      for (const target of [{ tag: 'generated' }, { sessionId: 'sess_real' }]) {
+        const detail = `\nagent: ${agent}`;
+        const r = replay('sess_real', detail, target);
+        assert.equal(r.other, 0);
+        assert.equal(r.reviews, Number(agent === 'reviewer'));
+        assert.equal(r.reviewerFollowups, r.reviews);
+        assert.equal(r.advice, Number(agent === 'advisor'));
+        assert.equal(r.writesAwaitingAdvice, r.advice);
+        assert.equal(r.shellHintsAwaitingAdvice, r.advice);
+        assert.equal(replay('sess_real', '', target).other, 1);
+        assert.equal(replay('sess_real', `\n${detail}`, target).other, 1);
+        assert.equal(replay('sess_different', detail, target).other, 1);
+      }
+    }
+  }
+});
+
 test('read and status can identify a deferred task without dispatching or rebinding its tag', () => {
   const replay = (action, card, replace = false) =>
     measure(

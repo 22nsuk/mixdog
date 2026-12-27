@@ -186,10 +186,11 @@ function agentReceipt(request, content, tasks) {
   const knownTag = tasks.get(task)?.tag ?? tag;
   const suffix = split > 0 && target !== knownTag ? target.slice(split + 1) : '';
   const id = suffix.startsWith('sess_') ? suffix : '';
+  const reportedAgent = clean(/^agent: (.+)$/m.exec(ack)?.[1]);
   // A job view reports the original operation (even "type: spawn").
   // Only the task and session printed together identify an existing assignment.
   if (action === 'status' || action === 'read') {
-    if (task && id) return { observed: true, task, session: id };
+    if (task && id) return { observed: true, task, session: id, agent: reportedAgent };
     return;
   }
   const label = id ? target.slice(0, split) : target;
@@ -197,7 +198,7 @@ function agentReceipt(request, content, tasks) {
     tag: tag || (label && label !== '-' ? label : ''),
     session: session || id,
     task,
-    agent: (queued && /^agent: (.+)$/m.exec(ack)?.[1]) || ((action === 'spawn' || request.fresh) && request.agent),
+    agent: (queued && reportedAgent) || ((action === 'spawn' || request.fresh) && request.agent),
   };
 }
 
@@ -209,9 +210,12 @@ class Assignments {
   tasks = new Map();
   waiting = new Set();
 
-  identify(assignment, session) {
+  identify(assignment, session, agent) {
     if (!assignment || !session || (assignment.session && assignment.session !== session)) return;
     assignment.session = session;
+    // A diagnostic card can fill a missing role for future sends. It does
+    // not dispatch, acquire a tag, or reopen a completed task.
+    assignment.role ??= this.sessionRoles.get(session) ?? (agent ? roleOf(agent) : undefined);
     if (assignment.role && !this.sessionRoles.has(session)) this.sessionRoles.set(session, assignment.role);
   }
 
@@ -265,7 +269,7 @@ function dispatch(report, entry, agents, result) {
   }
   const receipt = agentReceipt(entry.agent, result.content, agents.tasks);
   if (!receipt) return;
-  if (receipt.observed) return agents.identify(agents.tasks.get(receipt.task), receipt.session);
+  if (receipt.observed) return agents.identify(agents.tasks.get(receipt.task), receipt.session, receipt.agent);
   if (receipt.closed) return agents.close(entry.agent, receipt);
   const role = agents.assign(entry.agent, receipt);
   if (role === 'advisor' && !receipt.task && entry.selected) report.untrackedAdvice++;
