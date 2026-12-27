@@ -23,10 +23,25 @@ node scripts/fork/overlay.mjs install
 - Saved models and the on or off choice of the two workers carry over. On a machine that never had them they start on, as any
   user agent does. Labels made from the id read "Advanced Worker 2" and "Senior Worker 2".
 
+## Switching overlays
+
+Use a separate worktree for each overlay. By default the installer identifies the source by a hash of the
+absolute overlay directory. If you switch branches in one directory or copy an overlay to a temporary
+directory on another machine, give each variant its own stable, nonempty label in `scripts/fork/overlay-source`.
+Keep that file beside `overlay/` and copy it with the installer. Two variants in the same directory without
+distinct labels count as the same source.
+
+An older hash-only record has an unknown source. If `status` reports a source change, first check that
+the selected overlay contains the updates you want to keep. Run `install --switch-source` to migrate.
+The installer backs up the previous record and affected files under `backups/` before writing anything.
+The same protection applies to `uninstall`. Switching sources leaves edits, deletions and archives alone
+unless you separately select an edit or deletion with `--replace` or `--restore`. Use the updated installer
+on both sides. Older versions do not check sources.
+
 ## Which files are the installer's
 
-`install` records what it wrote in `fork-overlay.json` in the data directory. A file that was already there with the same
-content is recorded too, whoever put it there: later installs update it and `uninstall` deletes it. `uninstall` makes no
+`install` records the content and source hashes for each path in `fork-overlay.json` in the data directory. A file that was already there with the same
+content is recorded too, whoever put it there: later installs update it and `uninstall` deletes it. A same-source `uninstall` makes no
 backup, since the text is in `overlay/`. A linked folder is written and emptied through the link, which itself stays. It leaves edited files alone and forgets what you had deleted, so an install after it
 starts afresh.
 

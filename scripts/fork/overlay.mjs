@@ -7,6 +7,7 @@ import {
   existsSync,
   lstatSync,
   mkdirSync,
+  mkdtempSync,
   readdirSync,
   readFileSync,
   renameSync,
@@ -70,6 +71,16 @@ export function accept(paths = DEFAULT_PATHS) {
   writeFileSync(paths.base, `${JSON.stringify(base, null, 2)}\n`);
 }
 
+// Separate worktrees are separate sources by default. A checkout shared by
+// multiple overlays can give each a persistent label beside the overlay.
+function sourceId(paths) {
+  const label = join(dirname(paths.overlay), 'overlay-source');
+  if (!existsSync(label)) return hash(`directory:${resolve(paths.overlay)}`);
+  const value = text(label).trim();
+  if (!value) throw Error('Empty overlay-source label');
+  return hash(`label:${value}`);
+}
+
 /** What the data directory should hold. */
 const wanted = (paths) => new Map(walk(paths.overlay).map((path) => [path, text(join(paths.overlay, path))]));
 
@@ -83,7 +94,10 @@ const wanted = (paths) => new Map(walk(paths.overlay).map((path) => [path, text(
  * - `remove`: no longer in the overlay
  */
 export function plan(dataDir, paths = DEFAULT_PATHS, files = wanted(paths)) {
-  const recorded = readJson(join(dataDir, RECORD), {});
+  return compare(dataDir, files, readJson(join(dataDir, RECORD), {}), sourceId(paths));
+}
+
+function compare(dataDir, files, recorded, source) {
   const units = new Map();
   for (const path of new Set([...files.keys(), ...Object.keys(recorded)])) {
     const unit = unitOf(path);
@@ -93,14 +107,17 @@ export function plan(dataDir, paths = DEFAULT_PATHS, files = wanted(paths)) {
     const now = new Map(members.map((path) => [path, hashOf(join(dataDir, path))]));
     const goal = (path) => (files.has(path) ? hash(files.get(path)) : null);
     const installed = members.filter((path) => path in recorded);
-    const untouched = (path) => now.get(path) === goal(path) || now.get(path) === (recorded[path] ?? null);
+    // Older records contain just a hash. They prove content, never provenance.
+    const sourceChanged = installed.some((path) => recorded[path]?.source !== source);
+    const untouched = (path) =>
+      now.get(path) === goal(path) || now.get(path) === (recorded[path]?.hash ?? recorded[path] ?? null);
     let state = 'write';
     if (existsSync(join(dataDir, unit, '.deleted'))) state = 'archived';
     else if (members.every((path) => now.get(path) === goal(path))) state = installed.length ? 'same' : 'adopt';
     else if (installed.length && members.every((path) => now.get(path) === null)) state = 'deleted';
     else if (!members.every(untouched)) state = 'edited';
     else if (members.every((path) => !files.has(path))) state = 'remove';
-    return { unit, state, members };
+    return { unit, state, members, sourceChanged };
   });
 }
 
@@ -126,27 +143,52 @@ function removeEmpty(dir, stop) {
   }
 }
 
+function selected({ unit, state }, replace, restore) {
+  return state !== 'archived' && (state !== 'edited' || replace) && (state !== 'deleted' || restore.includes(unit));
+}
+
 /**
  * Brings the data directory in line with `files`. What the user edited stays unless `replace`, and is then backed up first. What
  * the user deleted stays away unless `restore` names it.
  */
 export function apply(
   dataDir,
-  { paths = DEFAULT_PATHS, files = wanted(paths), replace = false, restore = [], now = new Date() } = {}
+  {
+    paths = DEFAULT_PATHS,
+    files = wanted(paths),
+    replace = false,
+    restore = [],
+    switchSource = false,
+    now = new Date(),
+  } = {}
 ) {
   const recordFile = join(dataDir, RECORD);
   const recorded = readJson(recordFile, {});
-  const units = plan(dataDir, paths, files);
-  const backup = join(dataDir, 'backups', `fork-overlay-${now.toISOString().replace(/[:.]/g, '-')}`);
-  for (const { unit, state, members } of units) {
-    if (state === 'archived' || (state === 'edited' && !replace) || (state === 'deleted' && !restore.includes(unit)))
-      continue;
-    if (state === 'edited') cpSync(join(dataDir, unit), join(backup, unit), { recursive: true, dereference: true });
+  const source = sourceId(paths);
+  const units = compare(dataDir, files, recorded, source);
+  const changes = units.filter((unit) => selected(unit, replace, restore));
+  const switching = changes.some(({ sourceChanged }) => sourceChanged);
+  if (switching && !switchSource) return { units, blocked: true, backup: null };
+
+  // Finish every backup before the first write, including units dropped by the new source.
+  let backup = null;
+  if (switching || changes.some(({ state }) => state === 'edited')) {
+    const root = join(dataDir, 'backups');
+    mkdirSync(root, { recursive: true });
+    backup = mkdtempSync(join(root, `fork-overlay-${now.toISOString().replace(/[:.]/g, '-')}-`));
+    if (switching) cpSync(recordFile, join(backup, RECORD));
+    for (const { unit, state } of changes) {
+      if ((switching || state === 'edited') && existsSync(join(dataDir, unit)))
+        cpSync(join(dataDir, unit), join(backup, unit), { recursive: true, dereference: true });
+    }
+  }
+
+  for (const { state, members } of changes) {
     for (const path of members) {
       const file = join(dataDir, path);
       if (files.has(path)) {
         if (state !== 'same' && state !== 'adopt') writeFile(file, files.get(path));
-        recorded[path] = hash(files.get(path));
+        recorded[path] = { hash: hash(files.get(path)), source };
       } else {
         rmSync(file, { force: true });
         removeEmpty(dirname(file), dataDir);
@@ -156,19 +198,20 @@ export function apply(
   }
   if (Object.keys(recorded).length) writeFile(recordFile, `${JSON.stringify(recorded, null, 2)}\n`);
   else rmSync(recordFile, { force: true });
-  return { units, backup: existsSync(backup) ? backup : null };
+  return { units, backup };
 }
 
-const USAGE = `node scripts/fork/overlay.mjs <command> [--data-dir <dir>] [--replace] [--restore <name>]...
+const USAGE = `node scripts/fork/overlay.mjs <command> [--data-dir <dir>] [--switch-source] [--replace] [--restore <name>]...
 
   check       fail when a shipped file under the overlay changed since it was last compared
   accept      record the shipped files as compared (after carrying over what matters)
   status      show how the data directory differs from the overlay; changes nothing
   install     write the overlay to the data directory; what you edited or deleted is left as it is.
               Files already there with the same content count as installed from then on
-  uninstall   delete the installed files, without a backup; files you edited are kept
+  uninstall   delete the installed files; files you edited are kept
 
   --data-dir  default: MIXDOG_DATA_DIR, else <MIXDOG_HOME or ~/.mixdog>/data
+  --switch-source  back up and switch a different or unknown installation source
   --replace   overwrite edited files too, after a copy to <data dir>/backups
   --restore   install again what you deleted, by the name status shows, such as agents/senior-worker-2`;
 
@@ -186,9 +229,11 @@ export function main(argv, { env = process.env, log = console.log, paths = DEFAU
   const [command, ...rest] = argv;
   let dataDir = env.MIXDOG_DATA_DIR || join(env.MIXDOG_HOME || join(homedir(), '.mixdog'), 'data');
   let replace = false;
+  let switchSource = false;
   const restore = [];
   for (let i = 0; i < rest.length; i++) {
     if (rest[i] === '--replace') replace = true;
+    else if (rest[i] === '--switch-source' && ['install', 'uninstall'].includes(command)) switchSource = true;
     else if (rest[i] === '--restore' && rest[i + 1]) restore.push(rest[++i]);
     else if (rest[i] === '--data-dir' && rest[i + 1]) dataDir = resolve(rest[++i]);
     else {
@@ -226,18 +271,25 @@ export function main(argv, { env = process.env, log = console.log, paths = DEFAU
     log(`Not in the overlay: ${unknown.join(', ')}`);
     return 2;
   }
-  const { units, backup } =
-    command === 'status' ? { units: plan(dataDir, paths, files) } : apply(dataDir, { paths, files, replace, restore });
-  const done = command !== 'status';
+  const { units, backup, blocked } =
+    command === 'status'
+      ? { units: plan(dataDir, paths, files) }
+      : apply(dataDir, { paths, files, replace, restore, switchSource });
+  const done = command !== 'status' && !blocked;
   log(dataDir);
-  for (const { unit, state } of units) {
+  for (const { unit, state, sourceChanged } of units) {
     const did = { write: 'written', remove: 'removed', adopt: 'already there, counts as installed from now on' };
     if (replace) did.edited = 'replaced';
     if (restore.includes(unit)) did.deleted = 'restored';
-    log(`  ${unit}: ${(done && did[state]) || WORDS[state]}`);
+    const warning = sourceChanged && !done ? ' (different or unknown source)' : '';
+    log(`  ${unit}: ${(done && did[state]) || WORDS[state]}${warning}`);
   }
-  if (backup) log(`Edited files were copied to ${backup}`);
+  if (backup) log(`Backup: ${backup}`);
   for (const path of otherRules(dataDir, paths)) log(`  ${path}: not from the overlay, and hides the shipped rule`);
+  if (blocked || (!done && units.some((unit) => unit.sourceChanged && selected(unit, replace, restore)))) {
+    log('No changes made. Check the overlay source before using --switch-source.');
+    return 1;
+  }
   if (done) log('Restart the app to use the change.');
   return units.some(({ state }) => state === 'edited') && !replace ? 1 : 0;
 }
