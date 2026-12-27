@@ -162,7 +162,9 @@ optional anonymous request rows in directory and log order. No prompts, paths, I
   or selected sessions with unreadable header or metadata blobs or external message bodies.
   Otherwise these sessions are excluded in full and counted in `unavailable`.
   This is a live file scan without snapshot isolation. Check `unmatchedCalls` and
-  `untrackedAdvice` for missing evidence.
+  `untrackedAdvice` for missing evidence. The latter counts successful Advisor
+  dispatches with neither a structured start list nor a legacy task ID.
+  An explicit empty list establishes that no job started.
 
 ## Optional delegation details
 
@@ -196,8 +198,9 @@ commands, directories or absolute request times are emitted.
   including unsuccessful attempts. Use the full ID from a resolved task view
   when available. Otherwise match the displayed short ID against observed
   execution IDs in the same session using the protocol's naming rules. Skip
-  ambiguous matches, including collisions with non-tests or recorded agent
-  job tags, including tags learned from matching agent cards. Closing a
+  ambiguous matches, including collisions with non-tests or agent job tags.
+  Replay each role's own tags, including those learned from matching agent
+  cards. Only Lead dispatches contribute to delegation counters. Closing a
   worker releases its binding but does not prove the job
   was pruned from the task board. A later resolved lookup establishes which job
   that name identifies until a new conflicting job or an explicit lookup failure.

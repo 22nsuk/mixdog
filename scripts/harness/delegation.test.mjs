@@ -99,6 +99,32 @@ test('structured starts track distinct jobs independently of sends, task cards a
   assert(!JSON.stringify(r).includes('private-one'));
 });
 
+test('an accepted Advisor send distinguishes no start from missing legacy evidence', () => {
+  for (const replay of [measure, detailed]) {
+    for (const structured of [true, false]) {
+      const r = replay(
+        user('a'),
+        run('a', 10),
+        batch('a', send('q', 'plan')),
+        result('q', {
+          content: 'agent message queued\ntarget: plan sess_plan\nagent: advisor',
+          ...(structured ? { agentTaskIds: [] } : {}),
+        }),
+        batch('a', call('e', 'write')),
+        result('e'),
+        end('a', 14)
+      );
+      assert.equal(r.untrackedAdvice, structured ? 0 : 1);
+      assert.equal(r.rows[0].advice, 1);
+      assert.equal(r.rows[0].writesAwaitingAdvice, 0);
+      if (r.details) {
+        assert.equal(r.details.agentTasks.noStart, structured ? 1 : 0);
+        assert.equal(r.details.agentTasks.started, 0);
+      }
+    }
+  }
+});
+
 test('an explicit empty start list or conflicting text cannot invent a waiting task', () => {
   for (const ids of [[], ['actual']]) {
     const r = detailed(
@@ -257,6 +283,63 @@ test('a cancel cannot infer a unique test from a tag collision or a reported amb
   assert.equal(replay('bpzv7sn', 'Error: invalid output', true), 0);
   assert.equal(replay('bpzv7sn', 'Error: invalid output', true, 'task-same'), 1);
   assert.equal(replay('worker', 'Error: "bpzv7sn" names more than one task: one, two.'), 0);
+});
+
+test('all roles use the same task names without charging child dispatches to Lead', () => {
+  const tag = 'bpzv7sn';
+  const check = (id) => call(id, 'shell', { command: 'npm test' });
+  for (const role of ['lead', 'worker', 'advanced-worker-2']) {
+    const replay = (...agentEvents) => {
+      const report = sample({ details: true });
+      measureSession(
+        report,
+        [
+          header(role),
+          run('a', 10),
+          batch('a', check('same')),
+          result('same', { toolMeta: { executionId: 'task-same' } }),
+          ...agentEvents,
+          batch('a', call('c', 'task', { action: 'cancel', task_id: tag, output: 'tail' }), check('next')),
+          result('c', { toolKind: 'error' }),
+          result('next'),
+          notify('a', 'shell', 'task-same', 'cancelled'),
+          end('a', 20),
+        ],
+        10,
+        40
+      );
+      assert.equal(report.roles[role].cancelledTests, 1);
+      if (role !== 'lead') {
+        assert.deepEqual(report.details.agentTasks, sample({ details: true }).details.agentTasks);
+        assert.equal(report.failedDelegations, 0);
+        assert.equal(report.untrackedAdvice, 0);
+        assert.equal(report.roles.advisor, undefined);
+      }
+      return report.details.testCancellations;
+    };
+    const ambiguous = { requests: 0, confirmed: 0, followedByTest: 0, sameBatch: 0, sameCommand: 0 };
+    const start = batch('a', spawn('s', 'advisor', tag));
+    assert.deepEqual(replay(start, result('s', { agentTaskIds: ['job'] })), ambiguous, role);
+    assert.deepEqual(
+      replay(
+        batch('a', call('s', 'agent', { action: 'send', sessionId: 'sess_child' })),
+        result('s', { toolKind: 'error', agentTaskIds: ['job'] }),
+        batch('a', call('v', 'agent', { action: 'status', task_id: 'job' })),
+        result('v', {
+          content: 'agent task: job\nstatus: running\ntype: send\ntarget: bpzv7sn sess_child\nagent: advisor',
+        })
+      ),
+      ambiguous,
+      role
+    );
+    assert.deepEqual(replay(start, result('s', { agentTaskIds: [] })), {
+      requests: 1,
+      confirmed: 1,
+      followedByTest: 1,
+      sameBatch: 1,
+      sameCommand: 1,
+    });
+  }
 });
 
 test('a new user request ends follow-up tracking but keeps a late cancellation receipt', () => {

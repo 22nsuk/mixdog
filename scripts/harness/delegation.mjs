@@ -109,10 +109,12 @@ function taskCard(ack) {
 // Only older records lack agentTaskIds. An empty list is affirmative evidence
 // that this call started no jobs, even if it sent an accepted message.
 function agentStarts(body, printed) {
-  const structured = Array.isArray(body.agentTaskIds);
-  const ids = structured ? body.agentTaskIds : [printed];
-  const tasks = [...new Set(ids.map(clean).filter(Boolean))];
-  return { tasks, structured, conflict: !!printed && !tasks.includes(printed) };
+  if (!Array.isArray(body.agentTaskIds)) {
+    if (body.toolKind === 'normal' && printed) return { tasks: [printed], source: 'text' };
+    return { tasks: [], source: 'missing' };
+  }
+  const tasks = [...new Set(body.agentTaskIds.map(clean).filter(Boolean))];
+  return { tasks, source: tasks.length ? 'ids' : 'empty', conflict: !!printed && !tasks.includes(printed) };
 }
 
 function cancelsTask(call) {
@@ -228,14 +230,14 @@ class Assignments {
     this.names = names;
   }
 
-  record({ tasks, structured, conflict }, counts) {
+  record({ tasks, source, conflict }, counts) {
     if (conflict) counts.conflicts++;
-    if (structured && !tasks.length) counts.noStart++;
+    if (source === 'empty') counts.noStart++;
     for (const id of tasks) {
       if (this.started.has(id)) continue;
       this.started.add(id);
       counts.started++;
-      if (!structured) counts.fromText++;
+      if (source === 'text') counts.fromText++;
     }
   }
 
@@ -323,7 +325,7 @@ class Assignments {
   // without letting the failed acknowledgement acquire or replace a tag.
   failedStart(request) {
     const { starts, assignment, session, tag, action, agent } = request;
-    if (!starts.structured || !starts.tasks.length) return;
+    if (!starts.tasks.length) return;
     const role = action === 'spawn' && agent ? roleOf(agent) : (this.sessionRoles.get(session) ?? assignment?.role);
     const target = assignment && assignment.role === role ? assignment : { tag, session, role };
     this.track(request, target);
@@ -356,39 +358,38 @@ class Assignments {
       }
     }
   }
+
+  // Replay the session's task board even when its dispatches are outside
+  // the Lead sample. A child session can have its own conflicting job tags.
+  receive(request, result) {
+    const { action, starts, card } = request;
+    if (!starts && !['close', 'cancel', 'status', 'read'].includes(action)) return;
+    if (result.toolKind !== 'normal') {
+      if (!starts) return;
+      this.failedStart(request);
+      return { action, starts, failed: true };
+    }
+    const receipt = agentReceipt(request, result.content, this.tasks);
+    if (!receipt) return;
+    if (receipt.observed) {
+      this.observe(receipt);
+      if (terminalStatus(card.status)) this.settle(receipt.task);
+      return;
+    }
+    if (receipt.closed) return this.close(request, receipt);
+    const role = this.assign(request, receipt);
+    if (terminalStatus(card.status) && starts.tasks.includes(card.task)) this.settle(card.task);
+    return { action, starts, role };
+  }
 }
 
-function dispatch(report, entry, agents, result) {
-  const { action, card } = entry.agent;
-  const assigning = action === 'spawn' || action === 'send';
-  if (!assigning && !['close', 'cancel', 'status', 'read'].includes(action)) return;
-  if (
-    assigning &&
-    entry.selected &&
-    report.details &&
-    (result.toolKind === 'normal' || entry.agent.starts.structured)
-  ) {
-    agents.record(entry.agent.starts, report.details.agentTasks);
-  }
-  if (result.toolKind !== 'normal') {
-    if (assigning) {
-      agents.failedStart(entry.agent);
-      if (entry.selected) report.failedDelegations++;
-    }
+function recordDispatch(report, entry, agents, { action, starts, role, failed }) {
+  if (report.details) agents.record(starts, report.details.agentTasks);
+  if (failed) {
+    report.failedDelegations++;
     return;
   }
-  const receipt = agentReceipt(entry.agent, result.content, agents.tasks);
-  if (!receipt) return;
-  if (receipt.observed) {
-    agents.observe(receipt);
-    if (terminalStatus(card.status)) agents.settle(receipt.task);
-    return;
-  }
-  if (receipt.closed) return agents.close(entry.agent, receipt);
-  const role = agents.assign(entry.agent, receipt);
-  if (terminalStatus(card.status) && entry.agent.starts.tasks.includes(card.task)) agents.settle(card.task);
-  if (role === 'advisor' && !entry.agent.starts.tasks.length && entry.selected) report.untrackedAdvice++;
-  if (!entry.selected) return;
+  if (role === 'advisor' && starts.source === 'missing') report.untrackedAdvice++;
   report.roles[role] ??= counters();
   report.roles[role][action]++;
   const { row } = entry;
@@ -641,7 +642,7 @@ export function measureSession(report, events, since, before) {
       for (const wire of b.toolCalls ?? []) {
         const call = effectiveCall(wire);
         const entry = { call, selected, row: selected ? row : null };
-        if (lead && call.name === 'agent')
+        if (results && call.name === 'agent')
           entry.agent = agentRequest(call.arguments ?? {}, agents.tags, batch, results.get(wire), ++agentOrder);
         pending.set(call.id, entry);
         if (entry.row) requestCalls.push(entry);
@@ -659,7 +660,8 @@ export function measureSession(report, events, since, before) {
     pending.delete(b.toolCallId);
     const { call, row: current } = entry;
     if (entry.agent) {
-      entry.role = dispatch(report, entry, agents, b);
+      const dispatch = agents.receive(entry.agent, b);
+      if (lead && entry.selected && dispatch) entry.role = recordDispatch(report, entry, agents, dispatch);
     }
     names?.receive(call, b);
     if (entry.test && b.toolMeta?.executionId) tests.register(b.toolMeta.executionId, call.arguments);
