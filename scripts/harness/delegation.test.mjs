@@ -237,6 +237,58 @@ test('a rejected cancel of the displayed shell ID still targets the same test ac
   }
 });
 
+test('a missing task name can be reused, while ambiguity survives another registration', () => {
+  // These shell jobs share a short ID (mixdog-tools task_tool.rs).
+  const name = 'bi6v2bf';
+  const read = call('read', 'task', { action: 'read', task_id: name });
+  const missing = result('read', { toolKind: 'error', content: 'Error: task not found: bi6v2bf' });
+  const ambiguous = result('read', {
+    toolKind: 'error',
+    content: 'Error: "bi6v2bf" names more than one task: one, two.',
+  });
+  const start = call('x81986', 'shell', { command: 'npm test' });
+  const launched = result('x81986', { toolMeta: { executionId: 'task-x81986' } });
+  const previous = [
+    batch('a', call('x141857', 'shell', { command: 'echo hello' })),
+    result('x141857', { toolMeta: { executionId: 'task-x141857' } }),
+  ];
+  const known = { requests: 1, confirmed: 1, followedByTest: 1, sameBatch: 1, sameCommand: 1 };
+  const unknown = { requests: 0, confirmed: 0, followedByTest: 0, sameBatch: 0, sameCommand: 0 };
+  const replay = (...events) =>
+    detailed(
+      user('a'),
+      run('a', 10),
+      ...events,
+      batch(
+        'a',
+        call('c', 'task', { action: 'cancel', task_id: name, output: 'tail' }),
+        call('next', 'shell', { command: 'npm test' })
+      ),
+      result('c', { toolKind: 'error' }),
+      result('next'),
+      notify('a', 'shell', 'task-x81986', 'cancelled'),
+      end('a', 20)
+    ).details.testCancellations;
+
+  assert.deepEqual(replay(batch('a', read), missing, batch('a', start), launched), known);
+  assert.deepEqual(replay(...previous, batch('a', read), missing, batch('a', start), launched), known);
+  assert.deepEqual(replay(batch('a', read), ambiguous, batch('a', start), launched), unknown);
+  assert.deepEqual(replay(batch('a', read, start), missing, launched), known);
+  assert.deepEqual(replay(batch('a', read, start), launched, missing), unknown);
+  // A second observation of the same job via its full ID is not a new short-name candidate.
+  assert.deepEqual(
+    replay(
+      batch('a', start),
+      launched,
+      batch('a', read),
+      missing,
+      batch('a', call('full', 'task', { action: 'read', task_id: 'task-x81986' })),
+      result('full', { toolMeta: { code: 'task-view', executionId: 'task-x81986' } })
+    ),
+    unknown
+  );
+});
+
 test('a short ID shared with a later non-test task requires a longer ID or an explicit resolution', () => {
   // Same pair as mixdog-tools/src/exec/tests/task_tool.rs.
   const replay = (task_id, toolMeta) =>

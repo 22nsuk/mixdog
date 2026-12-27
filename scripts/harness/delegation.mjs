@@ -419,6 +419,8 @@ function measurePositions(calls) {
 // on the board. A later unique lookup is stronger evidence than a guessed TTL.
 class TaskNames {
   ids = new Set();
+  // A missing key accepts the next candidate. null means multiple matches,
+  // so another registration alone cannot establish a unique target.
   byName = new Map();
 
   add(name, id) {
@@ -445,8 +447,8 @@ class TaskNames {
       if (id) return id;
     }
     const ack = acknowledgement(result?.content);
-    if (ack.startsWith(`Error: "${name}" names more than one task:`) || ack === `Error: task not found: ${name}`)
-      return null;
+    if (ack.startsWith(`Error: "${name}" names more than one task:`)) return null;
+    if (ack === `Error: task not found: ${name}`) return undefined;
     return this.byName.get(name);
   }
 
@@ -455,7 +457,10 @@ class TaskNames {
     if (id) this.register(id);
     if (call.name !== 'task') return;
     const name = clean(call.arguments?.task_id);
-    if (name) this.byName.set(name, this.resolve(name, result));
+    if (!name) return;
+    const target = this.resolve(name, result);
+    if (target === undefined) this.byName.delete(name);
+    else this.byName.set(name, target);
   }
 }
 

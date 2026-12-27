@@ -201,9 +201,12 @@ commands, directories or absolute request times are emitted.
   ambiguous matches, including collisions with non-tests or agent job tags.
   Replay each role's own tags, including those learned from matching agent
   cards. Only Lead dispatches contribute to delegation counters. Closing a
-  worker releases its binding but does not prove the job
-  was pruned from the task board. A later resolved lookup establishes which job
-  that name identifies until a new conflicting job or an explicit lookup failure.
+  worker releases its binding but does not prove the job was pruned from
+  the task board. A resolved lookup identifies the job until a new conflict
+  or an explicit lookup failure. A “task not found” reply clears that name
+  so a new job can claim it. A “more than one task” reply keeps the name
+  ambiguous even when another job appears. Apply lookup results to later
+  calls in receipt order.
   `confirmed` counts distinct targeted jobs later observed as
   cancelled, even after the window. A successful cancel reply alone is insufficient.
   For each request, `followedByTest` counts a next selected test-like call in
