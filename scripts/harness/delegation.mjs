@@ -1,0 +1,559 @@
+// Neither model text nor user-defined identifiers enter a report.
+import { createHash } from 'node:crypto';
+import { createReadStream, readdirSync, readFileSync, statSync } from 'node:fs';
+import { join } from 'node:path';
+import { createInterface } from 'node:readline';
+
+const workers = new Set(['worker', 'advanced-worker-2', 'senior-worker-2', 'heavy-worker', 'front-worker']);
+const clean = (value) => (typeof value === 'string' ? value.trim() : '');
+
+// Match mixdog-agent's scope::normalize_agent_name for the roles reported here.
+function roleOf(name) {
+  const id = clean(name)
+    .toLowerCase()
+    .replace(/[\s_]+/g, '-');
+  if (id === 'review') return 'reviewer';
+  if (id === 'heavy' || id === 'heavyworker') return 'heavy-worker';
+  return workers.has(id) || id === 'reviewer' || id === 'advisor' ? id : 'other';
+}
+
+function counters() {
+  return {
+    runs: 0,
+    completed: 0,
+    interrupted: 0,
+    elapsedMs: 0,
+    uncachedInput: 0,
+    cachedRead: 0,
+    output: 0,
+    tools: 0,
+    edits: 0,
+    shellWriteHints: 0,
+    cancelledTests: 0,
+    laterTests: 0,
+    spawn: 0,
+    send: 0,
+  };
+}
+
+function request() {
+  return {
+    runs: 0,
+    elapsedMs: 0,
+    uncachedInput: 0,
+    cachedRead: 0,
+    output: 0,
+    tools: 0,
+    edits: 0,
+    shellWriteHints: 0,
+    workerCalls: 0,
+    reviews: 0,
+    reviewerFollowups: 0,
+    advice: 0,
+    other: 0,
+    firstWorkerCall: null,
+    editsBeforeWorker: null,
+    editsBeforeReview: null,
+    writesAwaitingAdvice: 0,
+    shellHintsAwaitingAdvice: 0,
+  };
+}
+
+export function sample() {
+  return {
+    sessions: 0,
+    unavailable: 0,
+    outsideRequestRuns: 0,
+    unmatchedCalls: 0,
+    untrackedAdvice: 0,
+    failedDelegations: 0,
+    roles: {},
+    requests: [],
+  };
+}
+
+// These can include a test fixture, a dry run, or a quoted command. Never count them as edits.
+const writeHint =
+  /\b(?:writeFile(?:Sync)?|write_text|write_bytes|writeAll\w*|set-content|add-content|out-file|copy-item|move-item|remove-item|appendFile(?:Sync)?|git apply)\b|\bopen\([^,\n]{1,180},\s*['"][wax]/i;
+const testHint =
+  /\b(?:playwright\s+test|(?:npm|pnpm|cargo|node)\s+(?:run\s+)?(?:--)?test\b|pytest|unittest|nextest)\b/i;
+
+// mixdog-tools accepts legacy type and infers spawn for an agent with a brief.
+function agentAction(args) {
+  if (args.action != null || args.type != null) return args.action ?? args.type;
+  if (clean(args.agent) && [args.prompt, args.message, args.file].some(clean)) return 'spawn';
+}
+
+// Only the acknowledgement before the blank line belongs to the tool.
+function acknowledgement(content) {
+  return typeof content === 'string' ? content.split(/\r?\n\r?\n/, 1)[0] : '';
+}
+
+// The transcript retains the bridge envelope. Match CallTool::project_call's
+// single level of projection, preserving the wire ID for the tool reply.
+function effectiveCall(wire) {
+  const name = clean(wire.name).toLowerCase();
+  if (name !== 'call_tool') return name === wire.name ? wire : { ...wire, name };
+  const args = wire.arguments;
+  if (
+    !args ||
+    typeof args.name !== 'string' ||
+    Object.keys(args).length !== 2 ||
+    !args.arguments ||
+    typeof args.arguments !== 'object' ||
+    Array.isArray(args.arguments)
+  )
+    return wire;
+  return { id: wire.id, name: clean(args.name).toLowerCase(), arguments: args.arguments };
+}
+
+// A spawn can reuse a session, a send can respawn one, and a close can
+// fail. Index only confirmed boundaries. Replay all effects in result order.
+function assignmentBoundaries(events) {
+  const calls = new Map();
+  const boundaries = new WeakSet();
+  for (const e of events) {
+    if (e.k !== 'item' || e.form !== 'message') continue;
+    const body = e.body.inline;
+    if (e.role === 'assistant') {
+      for (const wire of body.toolCalls ?? []) {
+        const call = effectiveCall(wire);
+        if (call.name === 'agent') calls.set(wire.id, { wire, action: agentAction(call.arguments ?? {}) });
+      }
+    } else if (e.role === 'tool' && calls.has(body.toolCallId)) {
+      const { wire, action } = calls.get(body.toolCallId);
+      calls.delete(body.toolCallId);
+      if (body.toolKind !== 'normal') continue;
+      const ack = acknowledgement(body.content);
+      if (action === 'close' || action === 'cancel') {
+        if (/^agent close: ok(?:\r?\n|$)/.test(ack)) boundaries.add(wire);
+      } else if (
+        (action === 'spawn' || action === 'send') &&
+        /^agent task: \S+/.test(ack) &&
+        /^type: spawn$/m.test(ack)
+      ) {
+        boundaries.add(wire);
+      }
+    }
+  }
+  return boundaries;
+}
+
+function agentRequest(args, tags, batch, boundary) {
+  const action = agentAction(args);
+  // resolve_bound checks the selected value for a session ID before looking up a tag.
+  const selector = clean(args.tag || args.sessionId);
+  const session = selector.startsWith('sess_') ? selector : '';
+  const tag = session ? '' : selector;
+  // Every actual creation starts a distinct assignment, even for the same
+  // tag and role. Capture it in call order before replies can move the tag.
+  const owner = tags.get(tag);
+  const closing = action === 'close' || action === 'cancel';
+  const fresh = boundary && !closing;
+  if (tag && fresh) batch.set(tag, { tag });
+  const assignment = batch.get(tag) ?? owner;
+  const closed = closing && boundary;
+  if (closed) batch.delete(tag);
+  return {
+    action,
+    tag,
+    session,
+    owner,
+    assignment,
+    fresh,
+    closed,
+    task: clean(args.task_id),
+    agent: clean(args.agent),
+  };
+}
+
+function agentReceipt(request, content, tasks) {
+  const ack = acknowledgement(content);
+  const { action, tag, session } = request;
+  if (action === 'close' || action === 'cancel') {
+    if (!request.closed) return;
+    return {
+      closed: true,
+      session: /^sessionId: (\S+)/m.exec(ack)?.[1] || session,
+      task: /^task_id: (\S+)/m.exec(ack)?.[1] || (!tag && !session ? request.task : ''),
+    };
+  }
+  // render_task / render_queued append an optional session ID to a free-form tag.
+  const task = /^agent task: (\S+)/.exec(ack)?.[1];
+  const queued = /^agent message queued(?:\r?\n|$)/.test(ack);
+  const target = task || queued ? /^target: (.+)$/m.exec(ack)?.[1] : undefined;
+  const split = target?.lastIndexOf(' ') ?? -1;
+  const knownTag = tasks.get(task)?.tag ?? tag;
+  const suffix = split > 0 && target !== knownTag ? target.slice(split + 1) : '';
+  const id = suffix.startsWith('sess_') ? suffix : '';
+  const reportedAgent = clean(/^agent: (.+)$/m.exec(ack)?.[1]);
+  // A job view reports the original operation (even "type: spawn").
+  // Only the task and session printed together identify an existing assignment.
+  if (action === 'status' || action === 'read') {
+    if (task && id) return { observed: true, task, session: id, agent: reportedAgent };
+    return;
+  }
+  const label = id ? target.slice(0, split) : target;
+  return {
+    tag: tag || (label && label !== '-' ? label : ''),
+    session: session || id,
+    task,
+    agent: (queued && reportedAgent) || ((action === 'spawn' || request.fresh) && request.agent),
+  };
+}
+
+// A tag names one assignment at a time. Tasks keep that assignment even after
+// the tag moves. A session's role survives release and never owns a tag by itself.
+class Assignments {
+  tags = new Map();
+  sessionRoles = new Map();
+  tasks = new Map();
+  waiting = new Set();
+
+  identify(assignment, session, agent) {
+    if (!assignment || !session || (assignment.session && assignment.session !== session)) return;
+    assignment.session = session;
+    // A diagnostic card can fill a missing role for future sends. It does
+    // not dispatch, acquire a tag, or reopen a completed task.
+    assignment.role ??= this.sessionRoles.get(session) ?? (agent ? roleOf(agent) : undefined);
+    if (assignment.role && !this.sessionRoles.has(session)) this.sessionRoles.set(session, assignment.role);
+  }
+
+  assign(request, { tag, session, task, agent }) {
+    const { owner, assignment: target, fresh } = request;
+    const role = agent ? roleOf(agent) : (this.sessionRoles.get(session) ?? target?.role ?? owner?.role);
+    const compatible =
+      target && (!target.session || !session || target.session === session) && (!target.role || target.role === role);
+    const assignment = compatible ? target : { tag };
+    if (role) assignment.role = role;
+    this.identify(assignment, session || assignment.session);
+    // A late acknowledgement still counts as a dispatch but cannot reopen
+    // the assignment a successful close already retired in this batch.
+    if (assignment.released) return role ?? 'other';
+    // A direct receipt may supply a missing label, never replace a live owner.
+    const canBind = request.session ? role && !this.tags.has(tag) : fresh || this.tags.get(tag) === owner;
+    if (tag && canBind) this.tags.set(tag, assignment);
+    if (task) {
+      this.tasks.set(task, assignment);
+      if (role === 'advisor') this.waiting.add(task);
+    }
+    return role ?? 'other';
+  }
+
+  close(request, { session, task }) {
+    // A mixed close may report a separate cancelled task, even for another session.
+    if (task) this.waiting.delete(task);
+    const owner = request.tag || request.session ? request.assignment : this.tasks.get(task);
+    const resolved = session || owner?.session;
+    this.identify(owner, resolved);
+    // cancel_session_tasks covers both the requested assignment and confirmed
+    // session work. JobBoard can suppress cancellation notices on an owner close.
+    const released = (assignment) => (resolved ? assignment.session === resolved : assignment === owner);
+    if (owner && released(owner)) owner.released = true;
+    for (const [tag, assignment] of this.tags) {
+      if (!released(assignment)) continue;
+      assignment.released = true;
+      this.tags.delete(tag);
+    }
+    for (const id of this.waiting) if (released(this.tasks.get(id))) this.waiting.delete(id);
+  }
+}
+
+function dispatch(report, entry, agents, result) {
+  const { action } = entry.agent;
+  const assigning = action === 'spawn' || action === 'send';
+  if (!assigning && !['close', 'cancel', 'status', 'read'].includes(action)) return;
+  if (result.toolKind !== 'normal') {
+    if (assigning && entry.selected) report.failedDelegations++;
+    return;
+  }
+  const receipt = agentReceipt(entry.agent, result.content, agents.tasks);
+  if (!receipt) return;
+  if (receipt.observed) return agents.identify(agents.tasks.get(receipt.task), receipt.session, receipt.agent);
+  if (receipt.closed) return agents.close(entry.agent, receipt);
+  const role = agents.assign(entry.agent, receipt);
+  if (role === 'advisor' && !receipt.task && entry.selected) report.untrackedAdvice++;
+  if (!entry.selected) return;
+  report.roles[role] ??= counters();
+  report.roles[role][action]++;
+  const { row } = entry;
+  if (!row) return;
+  if (workers.has(role)) row.workerCalls++;
+  else if (role === 'reviewer') {
+    row.reviews++;
+    if (action === 'send') row.reviewerFollowups++;
+  } else if (role === 'advisor') row.advice++;
+  else row.other++;
+  return role;
+}
+
+// First dispatch positions depend on call order, even when parallel results arrive in reverse.
+function measurePositions(calls) {
+  for (const { row, edit, role } of calls) {
+    row.tools++;
+    if (edit) row.edits++;
+    if (workers.has(role)) {
+      row.firstWorkerCall ??= row.tools;
+      row.editsBeforeWorker ??= row.edits;
+    } else if (role === 'reviewer') row.editsBeforeReview ??= row.edits;
+  }
+}
+
+export function measureSession(report, events, since, before) {
+  const tests = new Set(),
+    pending = new Map(),
+    requestCalls = [];
+  const agents = new Assignments();
+  const header = events[0].header.inline;
+  const lead = header.agent === 'lead';
+  if (!lead && !header.parentSessionId) return;
+  // User items (including execution notifications) can precede their run's start record.
+  const starts = new Map();
+  for (const e of events) {
+    if (e.k === 'run' && e.phase === 'started' && e.at >= since && e.at < before) starts.set(e.rid, e.at);
+  }
+  if (!starts.size) return;
+  const boundaries = lead && assignmentBoundaries(events);
+  report.sessions++;
+  const role = lead ? 'lead' : roleOf(header.agent);
+  report.roles[role] ??= counters();
+  const stats = report.roles[role];
+  let totals = header;
+  let active;
+  let row;
+  let cancelled = false;
+  for (const e of events) {
+    if (e.k === 'run') {
+      if (e.phase === 'started') {
+        active = starts.has(e.rid) ? e.rid : undefined;
+        if (!active) continue;
+        stats.runs++;
+        if (lead) {
+          if (row) row.runs++;
+          else report.outsideRequestRuns++;
+        }
+      } else if (active === e.rid && ['completed', 'failed', 'interrupted'].includes(e.phase)) {
+        if (e.phase === 'completed') stats.completed++;
+        if (e.phase === 'interrupted') stats.interrupted++;
+        const elapsed = Math.max(0, e.at - starts.get(e.rid));
+        stats.elapsedMs += elapsed;
+        if (row) row.elapsedMs += elapsed;
+        active = undefined;
+      }
+    }
+    if (e.k === 'meta') {
+      const m = e.change.inline.set;
+      if (m?.totalInputTokens === undefined) continue;
+      if (active) {
+        for (const [key, field] of [
+          ['uncachedInput', 'totalUncachedInputTokens'],
+          ['cachedRead', 'totalCachedReadTokens'],
+          ['output', 'totalOutputTokens'],
+        ]) {
+          const delta = Math.max(0, (m[field] ?? 0) - (totals[field] ?? 0));
+          stats[key] += delta;
+          if (row) row[key] += delta;
+        }
+      }
+      totals = m;
+    }
+    if (e.k !== 'item' || e.form !== 'message') continue;
+    const b = e.body.inline;
+    const selected = starts.has(e.turn);
+    if (e.role === 'user') {
+      const transcript = b.meta?.transcript;
+      const queuedPrompt = transcript?.fromQueue === true && transcript.typed === true && e.turn !== active;
+      if (lead && (e.op?.method === 'turn/start' || queuedPrompt)) {
+        row = selected ? request() : null;
+        if (row) report.requests.push(row);
+        cancelled = false;
+      }
+      // A wake batch includes the first execution again in its list of completion spans.
+      const batch = transcript?.completions;
+      for (const x of Array.isArray(batch) && batch.length ? batch : [b.meta?.execution]) {
+        if (!x || !['completed', 'cancelled', 'failed'].includes(x.status)) continue;
+        const id = x.executionId ?? x.id;
+        if (x.surface === 'agent') agents.waiting.delete(id);
+        if (x.surface === 'shell' && tests.delete(id) && x.status === 'cancelled') {
+          if (selected) stats.cancelledTests++;
+          cancelled = true;
+        }
+      }
+    }
+    if (e.role === 'assistant') {
+      const batch = new Map();
+      for (const wire of b.toolCalls ?? []) {
+        const call = effectiveCall(wire);
+        const entry = { call, selected, row: selected ? row : null };
+        if (lead && call.name === 'agent')
+          entry.agent = agentRequest(call.arguments ?? {}, agents.tags, batch, boundaries.has(wire));
+        pending.set(call.id, entry);
+        if (entry.row) requestCalls.push(entry);
+        if (selected) stats.tools++;
+        if (call.name === 'shell' && testHint.test(call.arguments?.command)) {
+          entry.test = true;
+          if (cancelled && selected) stats.laterTests++;
+          cancelled = false;
+        }
+      }
+    }
+    // Replay task state across the whole session. Only charge the originating call's window.
+    if (e.role !== 'tool') continue;
+    const entry = pending.get(b.toolCallId);
+    if (!entry) continue;
+    pending.delete(b.toolCallId);
+    const { call, row: current } = entry;
+    if (entry.agent) {
+      entry.role = dispatch(report, entry, agents, b);
+    }
+    if (entry.test && b.toolMeta?.executionId) tests.add(b.toolMeta.executionId);
+    if (!entry.selected) continue;
+    entry.edit = ['edit', 'write', 'apply_patch'].includes(call.name) && b.toolKind === 'normal';
+    if (entry.edit) {
+      stats.edits++;
+      if (current && agents.waiting.size) current.writesAwaitingAdvice++;
+    } else if (call.name === 'shell' && writeHint.test(call.arguments?.command)) {
+      stats.shellWriteHints++;
+      if (current) {
+        current.shellWriteHints++;
+        if (agents.waiting.size) current.shellHintsAwaitingAdvice++;
+      }
+    }
+  }
+  for (const entry of pending.values()) if (entry.selected) report.unmatchedCalls++;
+  measurePositions(requestCalls);
+}
+
+export function summarize({ requests, ...sample }, includeRows = false) {
+  const count = (fn) => requests.filter(fn).length;
+  const implementationRuns = Object.entries(sample.roles).reduce(
+    (n, [role, r]) => n + (workers.has(role) ? r.completed : 0),
+    0
+  );
+  return {
+    ...sample,
+    implementationRuns,
+    requests: requests.length,
+    withWorker: count((r) => r.workerCalls),
+    reviewOnly: count((r) => r.reviews && !r.workerCalls && !r.advice && !r.other),
+    withAdvisor: count((r) => r.advice),
+    repeatedReview: count((r) => r.reviews > 1),
+    reviewerReuse: count((r) => r.reviewerFollowups > 0),
+    tenEdits: count((r) => r.edits >= 10),
+    tenEditsWithoutWorker: count((r) => r.edits >= 10 && !r.workerCalls),
+    ...(includeRows ? { rows: requests } : {}),
+  };
+}
+
+// Current session log frame: sequence, byte count, two checksums, then a UTF-8 JSON record.
+// Check framing and sequence. This is a sample reader, not the store's recovery or checksum verifier.
+function logParts(dir) {
+  return readdirSync(dir, { withFileTypes: true })
+    .filter((f) => f.isFile() && /^log\.\d{6}$/.test(f.name))
+    .map((f) => f.name)
+    .sort();
+}
+
+// Session headers and HeaderChanges use the same mixdog-store JSON slot.
+function readHeaderBlob(dir, { digest, bytes, mediaType }) {
+  const hex = typeof digest === 'string' && /^sha256:([a-f0-9]{64})$/.exec(digest)?.[1];
+  if (
+    !hex ||
+    mediaType !== 'application/json' ||
+    !Number.isSafeInteger(bytes) ||
+    bytes <= 0 ||
+    bytes > 64 * 1024 * 1024
+  )
+    throw Error('Bad meta descriptor');
+  const path = join(dir, '..', '..', 'blobs', 'sha256', hex.slice(0, 2), hex);
+  const stat = statSync(path);
+  if (!stat.isFile() || stat.size !== bytes) throw Error('Bad meta size');
+  const body = readFileSync(path);
+  if (body.length !== bytes || createHash('sha256').update(body).digest('hex') !== hex) throw Error('Bad meta content');
+  const value = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(body));
+  if (!value || typeof value !== 'object' || Array.isArray(value)) throw Error('Bad header slot');
+  return value;
+}
+
+async function readSession(dir, since, before) {
+  const parts = logParts(dir);
+  const events = [];
+  let next,
+    previous = -1;
+  for (const part of parts) {
+    const number = Number(part.slice(4));
+    const separate = number !== previous + 1;
+    if (separate && (previous < 0 || number !== previous + 2)) throw Error('Missing log');
+    previous = number;
+    const path = join(dir, part);
+    const size = statSync(path).size;
+    let remaining = 0,
+      groupEnd = 0,
+      bytes = 0;
+    const lines = createInterface({ input: createReadStream(path), crlfDelay: Infinity });
+    for await (const line of lines) {
+      const payload = line.slice(44);
+      if (
+        !/^[\da-f]{16} (?:[\da-f]{8} ){3}/.test(line) ||
+        Number.parseInt(line.slice(17, 25), 16) !== Buffer.byteLength(payload)
+      )
+        throw Error('Frame');
+      const ordinal = Number.parseInt(line.slice(0, 16), 16);
+      const head = separate && bytes === 0;
+      bytes += Buffer.byteLength(line) + 1;
+      if (head || payload.startsWith('#')) {
+        // Inline markers share their first member's ordinal. A large group follows a file
+        // number gap and carries a checkpoint with its own ordinal (mixdog-store frame_batch).
+        const marker = /^#(group|gfile) ([a-f0-9]{8}) ([a-f0-9]{16}) [a-f0-9]{64}(?: (.+))?$/.exec(payload);
+        if (remaining || !marker || ordinal !== next || head !== (marker[1] === 'gfile')) throw Error('Bad group');
+        remaining = Number.parseInt(marker[2], 16);
+        groupEnd = bytes + Number.parseInt(marker[3], 16);
+        if (remaining < 2 || groupEnd > size) throw Error('Incomplete group');
+        if (head) {
+          if (groupEnd !== size || JSON.parse(marker[4]).k !== 'checkpoint') throw Error('Bad group file');
+          next++;
+        } else if (marker[4]) throw Error('Bad marker');
+        continue;
+      }
+      const event = JSON.parse(payload);
+      if (!events.length) next = event.base?.end_ordinal_exclusive ?? 0;
+      if (!Number.isSafeInteger(next) || ordinal !== next) throw Error('Ordinal');
+      next++;
+      if (remaining && --remaining === 0 && bytes !== groupEnd) throw Error('Group size');
+      events.push(event);
+    }
+    if (!size || remaining || bytes !== size || statSync(path).size !== size) throw Error('Incomplete log');
+  }
+  if (logParts(dir).join() !== parts.join()) throw Error('Rotated log');
+  if (!events.length || !events.some((e) => e.k === 'run' && e.phase === 'started' && e.at >= since && e.at < before))
+    return [];
+  if (events[0].k !== 'session') throw Error('Missing header');
+  if (!events[0].header?.inline) events[0].header = { inline: readHeaderBlob(dir, events[0].header?.blob) };
+  if (events.some((e) => e.k === 'item' && e.form === 'message' && !e.body?.inline)) throw Error('External message');
+  for (const e of events) {
+    if (e.k !== 'meta' || e.change?.inline) continue;
+    const change = readHeaderBlob(dir, e.change?.blob);
+    if (!change.set || typeof change.set !== 'object' || Array.isArray(change.set) || !Array.isArray(change.unset))
+      throw Error('Bad meta change');
+    e.change = { inline: change };
+  }
+  return events;
+}
+
+export async function measureLogs(root, since, before, strict = false) {
+  const report = sample();
+  for (const d of readdirSync(root, { withFileTypes: true })) {
+    if (!d.isDirectory()) continue;
+    let events;
+    try {
+      events = await readSession(join(root, d.name), since, before);
+    } catch {
+      if (strict) throw Error('Session unreadable, incomplete or changed during sampling');
+      report.unavailable++;
+      continue;
+    }
+    if (!events.length) continue;
+    measureSession(report, events, since, before);
+  }
+  return report;
+}

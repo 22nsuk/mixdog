@@ -75,3 +75,80 @@ ones and follows the next browser action within the same turn and recorded route
 same-action attempts, compare normal responses over completed attempts directly and after
 one normally returned snapshot. A missing follow-up contributes to neither denominator. These
 signals cannot establish the intended target, task completion or the effect of a rule.
+
+## Delegation across completed work
+
+```sh
+node scripts/harness/delegation-metrics.mjs --since 2026-12-20T00:00:00+09:00 --before 2026-12-21T00:00:00+09:00 --strict --requests
+```
+
+Sample one host's local sessions directory (override with `--sessions <directory>`). Use explicit offsets.
+The reader selects runs by start time in [since, before), including runs in older threads. The end
+defaults to now. Run after work settles. Use the same windows and comparable projects, modes and
+rosters when comparing rule versions. Read-only, no core connection. Output contains counts and
+optional anonymous request rows in directory and log order. No prompts, paths, IDs or tool arguments.
+
+- A direct Lead `turn/start` or a typed queued prompt starting its own run opens a request.
+  Queued starts carry both `typed` and `fromQueue` in the input transcript. Steering and automatic
+  continuations stay with the current request. Runs continuing an earlier window contribute to
+  role totals (including dispatches), delegation diagnostics and `outsideRequestRuns` without
+  opening a request. Charge calls to the run that issued them, even for later results.
+  Maintenance is excluded. For the fixed tool bridge, count one `call_tool` envelope
+  as its target with the original call ID. The log cannot reconstruct the live catalog.
+- `spawn` and `send` count successful Lead calls by requested action. A same-tag spawn with
+  no role inherits the role like a send, even when its response reports reuse. Within
+  a batch, a task receipt reporting a fresh spawn starts a new assignment in call order.
+  This includes a send that respawns a lost tag with an explicitly requested role.
+  Dispatch counts and pending advice still begin at the response. Role names
+  follow core normalization, including `review`, `heavy` and `heavyworker`. Acknowledgements can
+  supply generated tags and queued roles. Within a Lead session, match the full tag, worker
+  session ID and task IDs from acknowledgements. A `status` or `read` card that reports
+  a known task and its session together can identify a deferred assignment and fill a
+  missing role for future sends. It cannot claim a tag or count as another dispatch.
+  A confirmed close or cancel releases the
+  tag but retains the session's role. A successful send directly to that session counts toward
+  its role even when the receipt echoes a tag now owned by another agent. It cannot displace
+  that agent. For a direct session send, use the known session role or the role supplied
+  by a queued reply. Without either, count it as other, even if a pending spawn has the
+  same tag. Closing an unknown session or task cannot release a different assignment by
+  its echoed tag. Cleanup reports aggregate counts, so it cannot identify which tags to
+  forget. Sends by tag or session ID cannot prove the same worker process survived.
+  Unresolved targets count as other.
+  Child completions are counted independently. Dispatches and completed runs need not match.
+  Worker counts include Front Worker and all four implementation tiers, even on investigation tasks.
+- `reviewOnly` means Reviewer was the only role dispatched. `repeatedReview` counts requests
+  with multiple Reviewer dispatches. `reviewerReuse` counts requests with a Reviewer send,
+  including follow-ups to earlier requests. Neither establishes that the same defect recurred.
+- Request rows cover Lead work. `firstWorkerCall` is the one-based tool position. Positions
+  and edits before first dispatch use call order, even when results arrive out of order.
+  Counts before a missing dispatch are null. Count normal edit/write/apply_patch responses.
+  Shell write hints can include fixtures or commands quoted as text and miss indirect writes.
+  The ten-edit bucket is for sampling, never a delegation rule.
+- Pending advice starts with a matched agent task response and ends with its terminal notification
+  or a confirmed close or cancel of that assignment, even across requests and window boundaries.
+  A successful close settles its reported task ID and session. For a close by tag, also
+  settle the assignment that held the tag at call time if its session is still unknown
+  or matches the reply. A later assignment can reuse that tag. An owner close can suppress
+  cancellation notices. A batched wake delivers each recorded completion for both agent and
+  shell tasks. Compare write and shell responses in log order.
+  Overlap warrants inspection as the work may be independent.
+- `cancelledTests` matches a test-like shell command by execution ID, including earlier launches.
+  Count the cancellation in the notifying turn, even when logged before its automatic run starts.
+  `laterTests` counts the next test-like call in its own run after cancellation (reset at new
+  Lead requests). It cannot establish the same suite ran or why a task stopped.
+- Elapsed milliseconds sum recorded run intervals, including waits and overlapping agents.
+  Only completed, failed or interrupted runs contribute elapsed time. Provider attempts stay
+  within the same run.
+  Tokens are positive deltas of the recorded cumulative uncached input, cached reads and output
+  during selected runs. Missing counters contribute zero. Large initial headers and metadata changes are read
+  from the sibling `blobs/sha256` directory next to `sessions`, including changes before
+  the window. The reader checks the declared size and SHA-256 digest before replay.
+  These are not billing estimates.
+- Forks contribute only their own records, starting at the declared base ordinal. The reader
+  checks record order and byte lengths for inline and separate groups, without verifying
+  frame checksums. It does not reconstruct inherited tag history from a parent session.
+- Use `--strict` to fail on unreadable or incomplete logs, observed size changes or rotations,
+  or selected sessions with unreadable header or metadata blobs or external message bodies.
+  Otherwise these sessions are excluded in full and counted in `unavailable`.
+  This is a live file scan without snapshot isolation. Check `unmatchedCalls` and
+  `untrackedAdvice` for missing evidence.
