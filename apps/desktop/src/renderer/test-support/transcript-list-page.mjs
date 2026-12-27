@@ -5,7 +5,7 @@ import { fileURLToPath } from 'node:url';
 import { appStyles } from './app-styles.mjs';
 import { build } from './cached-build.mjs';
 import { pageAssets } from './page-assets.mjs';
-import { freshPage } from './shared-chrome.mjs';
+import { warmPage } from './shared-chrome.mjs';
 
 const HARNESS = `
   import { useCallback, useLayoutEffect, useRef, useSyncExternalStore } from 'react';
@@ -242,12 +242,13 @@ const HARNESS = `
     pause() { pane.follow.pause(); },
     /** Each scroll of \`by\` px, one a frame: what is blank as it is painted unheard, and once it was heard. */
     async blankAfter(steps, wheel = false, look = blank) {
-      pane.follow.pause();
       const unheard = [];
       const heard = [];
       for (const by of steps) {
         // As a reader's scroll reaches the page: before its frame, not from within one.
         await new Promise(resolve => setTimeout(resolve));
+        // A frame between the two would find the view at the end and take follow back.
+        pane.follow.pause();
         if (wheel) window.fixture.wheel(Math.sign(by));
         window.fixture.scroll(by);
         unheard.push(look());
@@ -439,9 +440,9 @@ const bundle = () =>
   ));
 
 /** A conversation of `rows` rows at its followed end, its last reply streaming. `launch` starts the file's Chrome
- *  (freshPage); at a `ratio` of 0 the page has that Chrome's own. */
+ *  (warmPage); at a `ratio` of 0 the page has that Chrome's own. */
 export async function openedList(t, rows, { launch, ratio = 1, items = [], style = 'full' } = {}) {
-  const page = await freshPage(t, { launch, replyStyle: style });
+  const page = await warmPage(t, { launch, replyStyle: style });
   const errors = [];
   page.on('pageerror', (error) => errors.push(String(error.stack ?? error)));
   t.after(() => assert.deepEqual(errors, []));

@@ -258,7 +258,6 @@ export type Snapshot = RecordValue & {
   /** Setup tool `open`: navigate to the settings surface named by this slash
    *  command. `seq` increases per request so a repeat of the same command
    *  still fires. */
-  uiOpenRequest?: { command: string; seq: number; at?: number } | null;
   setupUiRequest?: { id: string; at: number } | null;
   /** Setup tool mutation: settings readers re-read; `seq` increases per change. */
   setupChanged?: { action: string; seq: number; at?: number } | null;
@@ -283,7 +282,6 @@ export type Snapshot = RecordValue & {
   contextTokens?: number;
   contextDefaultPercent?: number;
   selectedContextWindow?: number;
-  thinking?: unknown;
   spinner?: RecordValue | null;
   /** The session's open turn loop (the core's runtime `turnLoop`), absent while none is open: its start and what holds it. */
   turnLoop?: {

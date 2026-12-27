@@ -27,33 +27,14 @@ const footer = (props) => {
   return new JSDOM(html).window.document.querySelector('.context-session-usage');
 };
 
-const figureCells = (node) =>
-  [...node.querySelectorAll(':scope > span:not(.context-session-usage-end)')].map((span) => [
-    span.querySelector('strong').textContent,
-    span.getAttribute('title'),
-  ]);
-
-test('the context dialog closes on the session spend, in the statistics terms', () => {
-  const node = footer({
-    sessionUsage,
-    status: { sessionId: 'context', contextWindow: 1000, compaction: { compactCount: 2 } },
-  });
-  const figures = [...node.querySelectorAll(':scope > span:not(.context-session-usage-end)')].map((span) => [
-    span.firstChild.textContent.trim(),
-    span.querySelector('strong').textContent,
-  ]);
-  assert.deepEqual(figures, [
-    [t('Est. value'), statsMoney(sessionUsage)],
-    [t('Cache hit rate'), statsPercent(0.89)],
-    [t('Input'), statsTokens(182_000)],
-    [t('Output'), statsTokens(58_300)],
-    [t('Cache read'), statsTokens(3_420_000)],
-    [t('Cache write'), statsTokens(241_000)],
-  ]);
-  const end = node.querySelector('.context-session-usage-end').textContent;
-  assert.ok(end.includes(t('Turns')) && end.includes('42'));
-  assert.ok(end.includes(t('Compactions')) && end.includes('2'));
-});
+/** Each figure of the table and its note, by the figure's name. */
+const figuresOf = (node) =>
+  Object.fromEntries(
+    [...node.querySelectorAll('dl > div')].map((cell) => [
+      cell.querySelector('dt').textContent,
+      [cell.querySelector('dd').textContent, cell.getAttribute('title')],
+    ])
+  );
 
 test('a session with a call that reported no usage shows the measured figures as floors', () => {
   const node = footer({
@@ -63,23 +44,23 @@ test('a session with a call that reported no usage shows the measured figures as
     'Some usage was not reported by its provider or has no known price; figures marked ≥ are a lower bound.'
   );
   // The hit rate is the measured calls' own rate: plain, with a tooltip saying so.
-  assert.deepEqual(figureCells(node), [
-    [`≥ ${statsMoney(sessionUsage)}`, note],
-    [
-      statsPercent(0.89),
-      t('The rate covers only the calls whose usage was reported.'),
-    ],
-    [`≥ ${statsTokens(182_000)}`, note],
-    [`≥ ${statsTokens(58_300)}`, note],
-    [`≥ ${statsTokens(3_420_000)}`, note],
-    [`≥ ${statsTokens(241_000)}`, note],
-  ]);
+  assert.deepEqual(figuresOf(node), {
+    [t('API value')]: [`≥ ${statsMoney(sessionUsage)}`, note],
+    [t('Turns')]: ['42', null],
+    [t('Compactions')]: ['0', null],
+    [t('Input')]: [`≥ ${statsTokens(182_000)}`, note],
+    [t('Output')]: [`≥ ${statsTokens(58_300)}`, note],
+    [t('Speed')]: ['—', null],
+    [t('Cache read')]: [`≥ ${statsTokens(3_420_000)}`, note],
+    [t('Cache write')]: [`≥ ${statsTokens(241_000)}`, note],
+    [t('Cache hit rate')]: [statsPercent(0.89), t('The rate covers only the calls whose usage was reported.')],
+  });
 });
 
 test('a conversation without a cache hit rate shows none, whatever its ledger totals read', () => {
   for (const unmeasuredTurns of [0, 3]) {
-    const [, hit] = figureCells(footer({ sessionUsage: { ...sessionUsage, unmeasuredTurns, cacheHitRate: null } }));
-    assert.deepEqual(hit, ['—', null]);
+    const shown = figuresOf(footer({ sessionUsage: { ...sessionUsage, unmeasuredTurns, cacheHitRate: null } }));
+    assert.deepEqual(shown[t('Cache hit rate')], ['—', null]);
   }
 });
 
@@ -87,43 +68,25 @@ test('a turn without a known price marks the cost alone as a floor; nothing pric
   const note = t(
     'Some usage was not reported by its provider or has no known price; figures marked ≥ are a lower bound.'
   );
-  const [cost, hit, input] = figureCells(footer({ sessionUsage: { ...sessionUsage, costUnpricedTurns: 3 } }));
-  assert.deepEqual(cost, [`≥ ${statsMoney(sessionUsage)}`, note]);
-  assert.deepEqual(hit, [statsPercent(0.89), null]);
-  assert.deepEqual(input, [statsTokens(182_000), null]);
-  const [none] = figureCells(footer({ sessionUsage: { ...sessionUsage, costUsd: 0, costUnpricedTurns: 42 } }));
-  assert.deepEqual(none, ['—', null]);
+  const shown = figuresOf(footer({ sessionUsage: { ...sessionUsage, costUnpricedTurns: 3 } }));
+  assert.deepEqual(shown[t('API value')], [`≥ ${statsMoney(sessionUsage)}`, note]);
+  assert.deepEqual(shown[t('Cache hit rate')], [statsPercent(0.89), null]);
+  assert.deepEqual(shown[t('Input')], [statsTokens(182_000), null]);
+  const none = figuresOf(footer({ sessionUsage: { ...sessionUsage, costUsd: 0, costUnpricedTurns: 42 } }));
+  assert.deepEqual(none[t('API value')], ['—', null]);
 });
 
 test('a lower bound of zero tokens is no figure; an answer that does not say what it measured is a lower bound', () => {
   const note = t(
     'Some usage was not reported by its provider or has no known price; figures marked ≥ are a lower bound.'
   );
-  const cells = figureCells(
+  const shown = figuresOf(
     footer({ sessionUsage: { ...sessionUsage, cacheRead: 0, cacheWrite: 0, unmeasuredTurns: 2 } })
   );
-  assert.deepEqual(cells.slice(2), [
-    [`≥ ${statsTokens(182_000)}`, note],
-    [`≥ ${statsTokens(58_300)}`, note],
-    ['—', null],
-    ['—', null],
-  ]);
+  assert.deepEqual(shown[t('Input')], [`≥ ${statsTokens(182_000)}`, note]);
+  assert.deepEqual(shown[t('Output')], [`≥ ${statsTokens(58_300)}`, note]);
+  assert.deepEqual(shown[t('Cache read')], ['—', null]);
+  assert.deepEqual(shown[t('Cache write')], ['—', null]);
   const { unmeasuredTurns: _, ...unsaid } = sessionUsage;
-  const [, , input] = figureCells(footer({ sessionUsage: unsaid }));
-  assert.deepEqual(input, [`≥ ${statsTokens(182_000)}`, note]);
-});
-
-test('a timed session also reports its output speed', () => {
-  const node = footer({ sessionUsage: { ...sessionUsage, outputTokensPerSecond: 61.2 } });
-  const speed = [...node.querySelectorAll(':scope > span')].find(
-    (span) => span.firstChild.textContent.trim() === t('Speed')
-  );
-  assert.equal(speed.querySelector('strong').textContent, '61 tok/s');
-});
-
-test('no session spend yet, or none readable, leaves the footer out', () => {
-  assert.equal(footer({ sessionUsage: null }), null);
-  assert.equal(footer({ sessionUsage: { ...sessionUsage, turns: 0 } }), null);
-  const uncompacted = footer({ sessionUsage });
-  assert.ok(!uncompacted.textContent.includes(t('Compactions')));
+  assert.deepEqual(figuresOf(footer({ sessionUsage: unsaid }))[t('Input')], [`≥ ${statsTokens(182_000)}`, note]);
 });

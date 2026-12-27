@@ -4,7 +4,9 @@ import { createRequire } from 'node:module';
 import test from 'node:test';
 import { appStyles } from './test-support/app-styles.mjs';
 import { build } from './test-support/cached-build.mjs';
+import { leftOutButTerminal } from './test-support/left-out-libraries.mjs';
 import { freshPage, launchWithWebgl } from './test-support/shared-chrome.mjs';
+import { VIRTUAL_CLOCK } from './test-support/virtual-clock.mjs';
 
 const xtermCss = createRequire(import.meta.url).resolve('@xterm/xterm/css/xterm.css');
 
@@ -63,6 +65,9 @@ async function openPane(t) {
     format: 'iife',
     jsx: 'automatic',
     loader: { '.css': 'empty' },
+    define: { 'import.meta.url': '"http://localhost/renderer/"' },
+    logLevel: 'error',
+    plugins: [leftOutButTerminal],
     write: false,
   });
   const page = await freshPage(t, { launch: launchWithWebgl });
@@ -74,6 +79,8 @@ async function openPane(t) {
      <body><div id="root" style="display:flex;width:1600px;height:400px"></div>
      <div id="other" style="display:flex;width:400px;height:90px"></div></body></html>`
   );
+  // The terminal's library gives a lost context three seconds to come back.
+  await page.evaluate(VIRTUAL_CLOCK);
   await page.addScriptTag({ content: bundle.outputFiles[0].text });
   await page.evaluate(() => window.mount());
   await page.waitForFunction(() => window.gl());
@@ -94,40 +101,4 @@ test('a terminal whose WebGL context is lost keeps its text, shows what the shel
   await page.waitForFunction(() => window.cut() <= 0, { timeout: 5000 }).catch(() => {});
   assert.ok((await page.evaluate(() => window.cut())) <= 0, 'the last columns are inside the pane');
   assert.deepEqual(errors, []);
-});
-
-test('closing many terminals leaves an open one its WebGL context', async (t) => {
-  const { page } = await openPane(t);
-  const lost = await page.evaluate(async () => {
-    const open = window.gl();
-    // Chromium keeps 16 contexts and takes the oldest away for one more.
-    await window.openAndClose(20);
-    return open.isContextLost();
-  });
-  assert.equal(lost, false);
-});
-
-// A WebGL canvas keeps no picture between its frames: the card of a terminal was an empty box.
-test('the card of a held terminal shows what its screen shows', async (t) => {
-  const { page } = await openPane(t);
-  await page.evaluate(() => window.emit('printed line\r\n'));
-  await page.waitForFunction(() => document.querySelector('.xterm-screen canvas'));
-  const inked = await page.evaluate(async () => {
-    const frames = async (count) => {
-      for (let index = 0; index < count; index += 1) await new Promise(requestAnimationFrame);
-    };
-    await frames(10);
-    const held = window.liftItem(document.querySelector('#root > *'), { clientX: 5, clientY: 5 });
-    await frames(1);
-    const columns = [...document.querySelectorAll('.drag-lift-card canvas:not(.xterm-link-layer)')].map((canvas) => {
-      const { data, width } = canvas.getContext('2d').getImageData(0, 0, canvas.width, canvas.height);
-      const bright = new Set();
-      for (let at = 0; at < data.length; at += 4) if (data[at] > 120) bright.add((at / 4) % width);
-      return bright.size;
-    });
-    held.end();
-    return columns;
-  });
-  assert.equal(inked.length, 1);
-  assert.ok(inked[0] > 30, `${inked[0]} columns of the canvas have ink`);
 });

@@ -1,10 +1,14 @@
 # Verification
 
-- Before calling work done, check the result against the request through its
-  real entry point, the narrowest check first, covering affected contracts and
-  project requirements; inspect non-behavioral edits too. A review alone does
-  not verify it. Respect the user's test preferences; supplied commands run
-  unchanged except inputs.
+- Finish planned edits, then check the result against the request through its
+  real entry point. Run the narrowest covering tests first. Repeat or widen
+  for a change, failure, open question or required check. Use changed screens
+  for real and say if you could not see them. Inspect non-behavioral edits too.
+  Respect the user's test preferences. Run supplied commands unchanged except
+  for inputs.
+- Follow project test rules. Otherwise keep a new test only for an uncovered
+  failure worth interrupting work for, one that recurred, or one that harms
+  data, money, permissions, secrets, work or recovery.
 - Derive expected results independently and keep the mechanism under test
   intact; show a bug before fixing it when useful and feasible. Reuse a pass
   only while the code, check, inputs, dependencies, and environment it covered

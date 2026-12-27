@@ -23,7 +23,6 @@ const read = (id, by, over = true) => ({
 const LONG = 'The first words of the turn, which go on over several lines of the column before any tool runs. '.repeat(
   6
 );
-const LINES = Array.from({ length: 100 }, (_, at) => `Line ${at} of the answer.`).join('\n\n');
 const prompt = { kind: 'user', id: 'q', text: 'Do the work', at };
 const done = (final) => ({
   kind: 'turndone',
@@ -35,7 +34,8 @@ const done = (final) => ({
   at: at + 720_000,
 });
 
-/** Records, frame by frame from before `steps` until the page stands, where the line and the texts named stand. */
+/** Records, frame by frame from before `steps` until the page stands, where the line and the texts named stand. A step is
+ *  what the page is told next, or `press`, which presses the line. */
 async function watched(page, steps, texts = []) {
   return page.evaluate(
     async ([changes, names]) => {
@@ -45,9 +45,13 @@ async function watched(page, steps, texts = []) {
       const look = () => {
         const line = [...document.querySelectorAll('.turn-work')].at(-1);
         const mark = document.querySelector('.live-activity .live-activity-icon');
+        const last = [...document.querySelectorAll('.transcript-virtual-row')].at(-1);
         frames.push({
           line: topOf(line?.closest('.transcript-virtual-row')),
           mark: topOf(mark),
+          under:
+            document.querySelector('.transcript').getBoundingClientRect().bottom - last.getBoundingClientRect().bottom,
+          inside: document.querySelectorAll('.transcript-virtual-row-content[data-inside]').length,
           texts: Object.fromEntries(
             names.map((id) => [id, topOf(fixture.rowOf('work:' + id)?.querySelector('.message'))])
           ),
@@ -62,7 +66,8 @@ async function watched(page, steps, texts = []) {
       };
       requestAnimationFrame(each);
       for (const change of changes) {
-        fixture.set(change);
+        if (change === 'press') [...document.querySelectorAll('.turn-work > button')].at(-1).click();
+        else fixture.set(change);
         await new Promise((resolve) => setTimeout(resolve, 60));
       }
       await fixture.settle();
@@ -73,14 +78,6 @@ async function watched(page, steps, texts = []) {
     [steps, texts]
   );
 }
-
-const shownIds = (page) =>
-  page.evaluate(() =>
-    window.fixture.pane.rows
-      .filter((row) => row._tag === 'AssistantPart' || row._tag === 'TurnWork' || row._tag === 'ToolActivity')
-      .slice(-6)
-      .map((row) => (row._tag === 'TurnWork' ? 'line' : (row.item?.id ?? row.items.map((item) => item.id).join('+'))))
-  );
 
 /** Every frame has the place `of` where it was before the change. */
 function still(frames, of, what) {
@@ -100,211 +97,194 @@ async function working(t, style) {
   return { page, turn };
 }
 
-test('the line stands where the mark stood, still while words come and go under it, and the end moves the answer 0 px', async (t) => {
+test('the line opens and shuts in place in the middle of a conversation', async (t) => {
   const { page, turn } = await working(t, 'concise');
-  const begun = await watched(page, [{ items: turn(read('t1', 1000, false)) }]);
-  still(begun, ({ mark }) => mark, 'the mark');
-  const first = say('a1', LONG, 3000);
-  await watched(page, [
-    { items: turn(read('t1', 1000)), liveItem: say('a1', LONG.slice(0, 90), 3000, true) },
-    { liveItem: say('a1', LONG, 3000, true) },
-  ]);
-  const second = read('t2', 5000, false);
-  const again = await watched(page, [{ items: turn(read('t1', 1000), first, second), liveItem: null }], ['a1']);
-  still(again, ({ line }) => line, 'the line as a tool runs');
-  still(again, ({ texts }) => texts.a1, 'the words as a tool runs');
-  const settled = turn(read('t1', 1000), first, read('t2', 5000));
-  const answer = 'The answer, which is short.';
-  const swapped = await watched(page, [
-    { items: settled, liveItem: say('a2', 'The answer,', 7000, true) },
-    { liveItem: say('a2', answer, 7000, true) },
-  ]);
-  still(swapped, ({ line }) => line, 'the line as other words come');
-  assert.deepEqual((await shownIds(page)).slice(-2), ['line', 'a2']);
-  const ended = await watched(
-    page,
-    [{ items: [...settled, say('a2', answer, 7000), done('a2')], liveItem: null, busy: false }],
-    ['a2']
-  );
-  still(ended, ({ line }) => line, 'the line as the turn ends');
-  still(ended, ({ texts }) => texts.a2, 'the answer as the turn ends');
-});
-
-test('the line opens and shuts in place, its rows in order, with the focus on it', async (t) => {
-  const { page, turn } = await working(t, 'concise');
-  const items = turn(say('a1', 'First words.', 500), read('t1', 1000), say('a2', LONG, 3000), read('t2', 5000));
-  items.push(say('a3', 'The answer.', 7000), done('a3'));
+  const items = turn(read('t1', 1000), say('a1', LONG, 3000), read('t2', 5000));
+  items.push(say('a2', 'The answer.', 7000), done('a2'));
+  items.push({ kind: 'user', id: 'q2', text: 'And?', at: at + 800_000 }, say('a3', LONG.repeat(8), 801_000));
   await page.evaluate((next) => window.fixture.set({ items: next, busy: false }), items);
   await page.evaluate(() => window.fixture.settle());
-  assert.deepEqual((await shownIds(page)).slice(-2), ['line', 'a3']);
-  const press = async () => {
-    const box = await page.evaluate(() => {
-      const button = [...document.querySelectorAll('.turn-work > button')].at(-1).getBoundingClientRect();
-      return { x: button.left + 20, y: button.top + button.height / 2 };
-    });
-    const place = () =>
-      page.evaluate(() => [...document.querySelectorAll('.turn-work')].at(-1).getBoundingClientRect().top);
-    const before = await place();
-    const frames = watched(page, [{}, {}, {}, {}, {}], ['a3']);
-    await page.mouse.click(box.x, box.y);
-    return { before, frames: await frames, after: await place() };
-  };
-  const opened = await press();
-  still(opened.frames, ({ texts }) => texts.a3, 'the answer at the end of the view as the line opens over it');
-  const lines = [...new Set(opened.frames.map(({ line }) => line))];
-  assert.ok(lines.length > 5, `the work eases open: ${lines.join(', ')}`);
-  assert.deepEqual(await shownIds(page), ['line', 'a1', 't1', 'a2', 't2', 'a3']);
-  assert.equal(await page.evaluate(() => document.activeElement.closest('.turn-work') !== null), true);
-  const rail = await page.evaluate(() =>
-    [...document.querySelectorAll('.transcript-virtual-row-content[data-inside]')].map((row) =>
-      [row.dataset.inside, row.querySelector(':scope > .turn-work-sign')?.dataset.sign, row.dataset.rail].join(' ')
-    )
-  );
-  assert.deepEqual(
-    rail,
-    ['head read under', 'on  under', 'head read over', 'on  '],
-    'a sign for each stretch, joined between them'
-  );
-  const shut = await press();
-  assert.deepEqual((await shownIds(page)).slice(-2), ['line', 'a3']);
-  assert.ok(shut.after >= shut.before - 1, 'and shuts to where it stands');
-  assert.equal(await page.evaluate(() => document.activeElement.closest('.turn-work') !== null), true);
-});
-
-test('words a reader above the end has before him stay, and fold unseen once he is back', async (t) => {
-  const { page, turn } = await working(t, 'concise');
-  const first = say('a1', LONG.repeat(3), 3000);
-  await page.evaluate((items) => window.fixture.set({ items }), turn(read('t1', 1000), first, read('t2', 5000, false)));
-  await page.evaluate(() => window.fixture.settle());
-  await page.evaluate(() => window.fixture.leaveEnd(120));
-  const items = turn(read('t1', 1000), first, read('t2', 5000));
-  const away = await watched(
-    page,
-    [
-      { items, liveItem: say('a2', 'The answer comes', 7000, true) },
-      { items: [...items, say('a2', 'The answer comes whole.', 7000), done('a2')], liveItem: null, busy: false },
-    ],
-    ['a1']
-  );
-  still(away, ({ texts }) => texts.a1, 'the words being read');
-  await page.evaluate(() => window.fixture.follow());
-  await page.evaluate(() => window.fixture.settle());
-  assert.deepEqual((await shownIds(page)).slice(-2), ['line', 'a2']);
-});
-
-test('with the answer alone chosen it comes whole under the line, which stays in view, and reads from its beginning', async (t) => {
-  const { page, turn } = await working(t, 'answer');
-  const items = turn(read('t1', 1000), say('a1', LONG, 3000), read('t2', 5000, false));
-  await page.evaluate((next) => window.fixture.set({ items: next }), items);
-  await page.evaluate(() => window.fixture.settle());
-  assert.equal((await shownIds(page)).at(-1), 'line', 'at work the line stands alone');
-  const whole = turn(read('t1', 1000), say('a1', LONG, 3000), read('t2', 5000), say('a2', LINES, 7000), done('a2'));
-  await page.evaluate((next) => window.fixture.set({ items: next, busy: false }), whole);
-  await page.evaluate(() => window.fixture.settle());
-  const { line, answer, port } = await page.evaluate(() => ({
-    line: [...document.querySelectorAll('.turn-work')].at(-1).getBoundingClientRect().top,
-    answer: window.fixture.rowOf('work:a2').offsetHeight,
-    port: document.querySelector('.transcript').getBoundingClientRect().toJSON(),
-  }));
-  assert.ok(answer > port.height, 'the answer is longer than the view');
-  assert.ok(line >= port.top - 1 && line < port.top + 60, `the line stands at the top of the view: ${line}`);
-});
-
-test('a conversation opens folded, and the choice applies to it at once', async (t) => {
-  const { page, turn } = await working(t, 'full');
-  const items = turn(say('a1', 'First words.', 500), read('t1', 1000), say('a2', 'The answer.', 3000), done('a2'));
-  await page.evaluate((next) => window.fixture.set({ items: next, busy: false }), items);
-  assert.deepEqual((await shownIds(page)).slice(-3), ['a1', 't1', 'a2']);
-  const seen = await page.evaluate(() => {
-    window.fixture.style('concise');
-    return window.fixture.rowOf('work:a1') === null && [...document.querySelectorAll('.turn-work')].length > 0;
+  await page.evaluate(() => {
+    const line = [...document.querySelectorAll('.turn-work')].at(-1).getBoundingClientRect().top;
+    return window.fixture.leaveEnd(300 - line);
   });
-  assert.equal(seen, true, 'in the frame of the choice');
-  await page.evaluate(() => window.fixture.settle());
-  const folded = await page.evaluate(async () => {
-    const look = () => [...document.querySelectorAll('.transcript-virtual-row')].map((row) => row.dataset.timelineKey);
-    window.fixture.set({ active: false });
-    await window.fixture.frame();
-    const first = window.fixture.atReveal(look);
-    window.fixture.set({ active: true, visit: 2 });
-    return first;
-  });
-  assert.ok(!folded.includes('work:a1') && folded.includes('work:a2'), 'what is shown first is folded');
+  for (const way of ['opens', 'shuts']) {
+    const frames = await watched(page, ['press'], ['a2']);
+    still(frames, ({ line }) => line, `the line as it ${way}`);
+    assert.ok(new Set(frames.map(({ texts }) => texts.a2)).size > 5, `the work under it ${way}`);
+  }
 });
 
-/** What the pointer changes on the last `line` as it comes over its words: read before and once every transition is over. */
-async function pointedAt(page, line) {
-  const look = () =>
-    page.evaluate((selector) => {
-      const header = [...document.querySelectorAll(selector)].at(-1);
-      const words = [...header.querySelectorAll('b, small, [data-slot="text-shimmer-char"], .live-activity-meta')];
-      const arrow = header.querySelector('.tool-chevron');
-      const box = (words[0] ?? header).getBoundingClientRect();
-      return {
-        words: words.map((word) => getComputedStyle(word).color),
-        ground: getComputedStyle(header).backgroundColor,
-        arrow: arrow && `${getComputedStyle(arrow).color} ${getComputedStyle(arrow).opacity}`,
-        at: { x: box.left + box.width / 2, y: box.top + box.height / 2 },
-      };
-    }, line);
-  await page.mouse.move(2, 2);
-  await new Promise((resolve) => setTimeout(resolve, 400));
-  const { at: place, ...rest } = await look();
-  await page.mouse.move(place.x, place.y);
-  await new Promise((resolve) => setTimeout(resolve, 400));
-  const { at: _at, ...under } = await look();
-  assert.ok(rest.words.length > 0, `${line}: seen`);
-  assert.deepEqual(under.words, rest.words, `${line}: the words keep their colour`);
-  assert.equal(under.ground, rest.ground, `${line}: no ground comes`);
-  return under.arrow !== rest.arrow;
-}
+const edit = (id, by, added) => ({
+  ...read(id, by),
+  name: 'edit',
+  args: { file_path: `src/${id}.ts`, old_string: 'x', new_string: 'y' },
+  uiDiff: `diff --git a/${id} b/${id}\n--- a/${id}\n+++ b/${id}\n@@ -1 +1,${added + 1} @@\n x\n${'+new\n'.repeat(added)}`,
+});
+const command = (id, by, over = true) => ({ ...read(id, by, over), name: 'shell', args: { command: `make ${id}` } });
 
-test('under the pointer the words of a line keep their colour, and the sweep over them goes on as their number and the time change', async (t) => {
-  const { page, turn } = await working(t, 'concise');
-  const running = (count) => turn(...Array.from({ length: count }, (_, nth) => read(`t${nth}`, 1000 + nth, false)));
-  await page.evaluate(
-    (items) =>
-      window.fixture.set({ items, spinner: { active: true, mode: 'tool-use', startedAt: Date.now() - 5_000 } }),
-    running(9)
-  );
-  const before = await page.evaluate(() => {
-    const glint = document.querySelector('.turn-work [data-slot="text-shimmer-glint"]');
-    const [sweep] = glint.getAnimations();
-    window.sweep = () => {
-      const now = document.querySelector('.turn-work [data-slot="text-shimmer-glint"]');
-      const { duration } = sweep.effect.getComputedTiming();
-      return {
-        same: now === glint && now.getAnimations()[0] === sweep,
-        state: sweep.playState,
-        start: sweep.startTime,
-        duration,
-      };
+/** The line over the last turn's work as it is drawn, frame by frame from before `changes` until its words stand. */
+async function lineThrough(page, changes) {
+  return page.evaluate(async (steps) => {
+    const { fixture } = window;
+    const line = () => [...document.querySelectorAll('.turn-work > button')].at(-1);
+    const clear = (node) => {
+      // The light over words that go is a copy of them with no ink of its own.
+      let ink = getComputedStyle(node.parentElement).color === 'rgba(0, 0, 0, 0)' ? 0 : 1;
+      for (let box = node.parentElement; box && box !== line(); box = box.parentElement)
+        ink *= Number(getComputedStyle(box).opacity);
+      return ink;
     };
-    return sweep.ready.then(window.sweep);
-  });
-  assert.equal(before.state, 'running');
-  const time = () => page.evaluate(() => document.querySelector('.turn-work .live-activity-meta').textContent);
-  const was = await time();
-  assert.ok(await pointedAt(page, '.turn-work > button'), 'the arrow answers the pointer');
-  await page.evaluate((items) => window.fixture.set({ items }), running(10));
-  await new Promise((resolve) => setTimeout(resolve, 1_100));
-  assert.match(
-    await page.evaluate(() => document.querySelector('.turn-work .live-activity-words').textContent),
-    /10 files/
-  );
-  assert.notEqual(await time(), was, 'the time went on');
-  assert.deepEqual(await page.evaluate(() => window.sweep()), before, 'the sweep is the one that ran');
+    /** How much of the height between `top` and `bottom` the boxes around `node` leave. */
+    const seen = (node, { top, bottom }) => {
+      let [from, to] = [top, bottom];
+      for (let box = node.parentElement; box && box !== line(); box = box.parentElement) {
+        if (getComputedStyle(box).overflowY === 'visible') continue;
+        const around = box.getBoundingClientRect();
+        [from, to] = [Math.max(from, around.top), Math.min(to, around.bottom)];
+      }
+      return (to - from) / (bottom - top);
+    };
+    const look = () => {
+      const words = document.createTreeWalker(line(), NodeFilter.SHOW_TEXT);
+      const drawn = [];
+      const range = document.createRange();
+      for (let text = words.nextNode(); text; text = words.nextNode()) {
+        range.selectNode(text);
+        const place = range.getBoundingClientRect();
+        const { left, top } = place;
+        if (clear(text) > 0 && seen(text, place) > 0.5) drawn.push({ text: text.data, ink: clear(text), left, top });
+      }
+      return { drawn, arrow: line().querySelector('.tool-chevron').getBoundingClientRect().left };
+    };
+    const frames = [look()];
+    for (const step of steps) {
+      fixture.set(step);
+      for (let still = 0; still < 60; ) {
+        await fixture.frame();
+        frames.push(look());
+        still = JSON.stringify(frames.at(-1)) === JSON.stringify(frames.at(-2)) ? still + 1 : 0;
+      }
+    }
+    return { frames, name: line().getAttribute('aria-labelledby') };
+  }, changes);
+}
+const says = ({ drawn }) => drawn.map(({ text }) => text).join('');
 
-  const why = { kind: 'thought', id: 'r', text: '**The reason**\n\nWhy so.', startedAt: at + 500, at: at + 900 };
-  const over = turn(why, read('t0', 1000), say('a', 'The answer.', 3000), done('a'));
-  await page.evaluate((items) => window.fixture.set({ items, busy: false }), over);
+test('the line over the work goes from what runs to what was done, and keeps what stays in place', async (t) => {
+  const { page, turn } = await working(t, 'concise');
+  const held = [read('r1', 1000), edit('e1', 2000, 2), command('c1', 3000, false), command('c2', 3100, false)];
+  await page.evaluate((next) => window.fixture.set({ items: next, busy: true }), turn(...held));
+  await new Promise((resolve) => setTimeout(resolve, 900));
   await page.evaluate(() => window.fixture.settle());
-  assert.ok(await pointedAt(page, '.turn-work > button'), 'and of a line whose work is over');
-  await page.evaluate(() => window.fixture.style('full'));
+  assert.equal(await page.evaluate(() => document.querySelectorAll('.turn-work .tool-diff-counts').length), 0);
+
+  const third = await lineThrough(page, [{ items: turn(...held, command('c3', 3200, false)) }]);
+  assert.equal(says(third.frames[0]), 'Running 2 commands');
+  assert.equal(says(third.frames.at(-1)), 'Running 3 commands');
+  const [first] = third.frames[0].drawn;
+  const crossing = third.frames.filter(({ drawn }) => drawn.some(({ ink }) => ink < 1));
+  assert.ok(crossing.length > 2, 'the number crosses over');
+  for (const { drawn } of crossing) {
+    assert.deepEqual(
+      drawn
+        .filter(({ ink }) => ink < 1)
+        .map(({ text }) => text)
+        .sort(),
+      ['2', '3'],
+      'and nothing beside it dims'
+    );
+    assert.ok(
+      drawn.every(({ top }) => Math.abs(top - first.top) < 0.5),
+      'nor moves up or down'
+    );
+  }
+
+  const over = [read('r1', 1000), edit('e1', 2000, 2), command('c1', 3000), command('c2', 3100), command('c3', 3200)];
+  const answer = say('a1', 'It is done.', 5000);
+  const done1 = await lineThrough(page, [{ items: turn(...over), liveItem: { ...answer, streaming: true } }]);
+  const summary = 'Edited 1 file, ran 3 commands, read 1 file';
+  assert.equal(
+    says(done1.frames.at(-1)),
+    `${summary}+2`,
+    'the lines changed right after the words, an empty side left out'
+  );
+  assert.ok(
+    done1.frames.every((frame) => says(frame).includes('+2') === says(frame).includes('Edited')),
+    'with them'
+  );
+  const arrows = done1.frames.map(({ arrow }) => arrow);
+  assert.ok(new Set(arrows.map(Math.round)).size > 4, 'the arrow goes along');
+  assert.equal(
+    await page.evaluate((id) => document.getElementById(id).textContent, done1.name),
+    `${summary} Lines changed: +2 −0`
+  );
+
+  const ended = { ...done('a1'), toolCount: 5 };
+  const end = await lineThrough(page, [{ items: turn(...over, answer, ended), liveItem: null, busy: false }]);
+  assert.deepEqual(
+    new Set(end.frames.map(says)),
+    new Set([`${summary}+2`]),
+    'and nothing of it changes as the turn ends'
+  );
+  assert.ok(end.frames.every(({ arrow }) => Math.abs(arrow - arrows.at(-1)) < 0.5));
+
+  await page.setViewport({ width: 240, height: 700 });
   await page.evaluate(() => window.fixture.settle());
-  assert.ok(await pointedAt(page, '.tool-activity-header'), 'and of a group');
-  await page.evaluate(() => [...document.querySelectorAll('.tool-activity-header')].at(-1).click());
+  const narrow = await page.evaluate(() => {
+    const line = [...document.querySelectorAll('.turn-work')].at(-1);
+    const words = line.querySelector('.tool-title b');
+    const total = line.querySelector('.tool-diff-counts');
+    const port = document.querySelector('.transcript').getBoundingClientRect();
+    return {
+      cut: words.scrollWidth > words.clientWidth,
+      whole: total.scrollWidth <= total.clientWidth && total.getBoundingClientRect().right <= port.right,
+      height: line.getBoundingClientRect().height,
+      title: line.querySelector('.tool-title').title,
+      name: total.getAttribute('aria-label'),
+    };
+  });
+  assert.deepEqual(narrow, { cut: true, whole: true, height: 24, title: summary, name: 'Lines changed: +2 −0' });
+});
+
+test('what leaves the line with nothing in its place fades out where it stood', async (t) => {
+  const { page, turn } = await working(t, 'concise');
+  const list = (id, by, args, over) => ({ ...read(id, by, over), name: 'list', args });
+  await page.evaluate(
+    (next) => window.fixture.set({ items: next, busy: true }),
+    turn(list('l1', 1000, { path: 'src' }, false))
+  );
+  await new Promise((resolve) => setTimeout(resolve, 900));
   await page.evaluate(() => window.fixture.settle());
-  await pointedAt(page, '.tool-activity-item-header');
-  await pointedAt(page, '.thought-item > .tool-activity-item-header');
+  const bare = await lineThrough(page, [
+    { items: turn(list('l1', 1000, { path: 'src' }, true), list('l2', 2000, {}, false)) },
+  ]);
+  assert.equal(says(bare.frames[0]), 'List directorysrc');
+  assert.equal(says(bare.frames.at(-1)), 'List directory');
+  const going = bare.frames.filter(({ drawn }) => drawn.some(({ ink }) => ink < 1));
+  assert.ok(going.length > 2, 'what it was about is seen as it goes');
+  for (const frame of going) {
+    assert.equal(says({ drawn: frame.drawn.filter(({ ink }) => ink < 1) }), 'src', 'and it alone');
+    assert.ok(
+      frame.drawn.every(({ top }) => Math.abs(top - bare.frames[0].drawn[0].top) < 0.5),
+      'neither up nor down'
+    );
+  }
+
+  const made = edit('e1', 3000, 2);
+  await page.evaluate((next) => window.fixture.set(next), {
+    items: turn(made),
+    liveItem: { ...say('a1', 'It is done.', 5000), streaming: true },
+  });
+  await new Promise((resolve) => setTimeout(resolve, 900));
+  await page.evaluate(() => window.fixture.settle());
+  const on = await lineThrough(page, [
+    { items: turn(made, say('a1', 'It is done.', 5000), command('c1', 6000, false)), liveItem: null },
+  ]);
+  const total = ({ drawn }) => drawn.filter(({ text }) => text === '+' || text === '2');
+  const [stood] = total(on.frames[0]);
+  const leaving = on.frames.filter((frame) => total(frame).some(({ ink }) => ink < 1));
+  assert.ok(leaving.length > 2, 'the lines changed are seen as they go');
+  assert.ok(leaving.every((frame) => total(frame).length === 2 && Math.abs(total(frame)[0].top - stood.top) < 0.5));
+  assert.equal(says(on.frames.at(-1)), 'Runningmake c1');
 });

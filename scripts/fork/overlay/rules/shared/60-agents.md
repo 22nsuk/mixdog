@@ -17,8 +17,10 @@
   owned and excluded paths, constraints, edit permission, done-when and
   output language if different. Give an exact command for a lookup, a
   question for an investigation, a location and expected result for a known
-  fix, or symptoms and invariants for an unknown cause. Name any skill
-  that governs the work. Omit shared rules unless correcting a violation.
+  fix, or symptoms and invariants for an unknown cause. State known failure
+  modes and their impact. Leave new tests to the implementer under project
+  rules unless the user requires them. Name applicable skills. Omit shared
+  rules unless correcting a violation.
   Keep essential context even for short replies. Lead owns commits, full builds,
   whole suites and cross-feature checks.
 - Use task-specific tags. Pick a new tag if another session owns it.

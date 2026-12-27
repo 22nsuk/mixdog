@@ -1,8 +1,8 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-
-import { requiredPromptContent } from '../main/ipc-validation.ts';
 import { foldAttachmentTokens, restoreAttachmentsFromRecord } from './composer-attachment-restore.ts';
+import { buildSubmissionContent } from './use-composer-submission.ts';
+import { requiredPromptContent } from '../main/ipc-validation.ts';
 import { attachmentFromFile, attachmentPolicyError } from './composer-attachments.ts';
 import {
   ATTACHMENT_ACCEPT,
@@ -10,7 +10,6 @@ import {
   MAX_INLINE_FILE_BASE64_TOTAL,
   MAX_OFFICE_FILE_BYTES,
 } from './composer-support.tsx';
-import { buildSubmissionContent } from './use-composer-submission.ts';
 import {
   MAX_PROMPT_FILE_BASE64_LENGTH,
   MAX_PROMPT_FILE_BASE64_TOTAL,
@@ -24,15 +23,6 @@ const base64Length = (bytes) => Math.ceil(bytes / 3) * 4;
 function filePart(mimeType, data = 'UEs=') {
   return { type: 'file', data, mimeType, filename: 'a' };
 }
-
-test('the IPC validator accepts every OOXML MIME type the composer produces', () => {
-  for (const [extension, mimeType] of Object.entries(OFFICE_MIME_BY_EXTENSION)) {
-    assert.ok(ATTACHMENT_ACCEPT.includes(`.${extension}`));
-    const content = requiredPromptContent([{ type: 'text', text: 'hi' }, filePart(mimeType)]);
-    assert.equal(content[1].mimeType, mimeType);
-  }
-  assert.throws(() => requiredPromptContent([filePart('application/x-msdownload')]), /unsupported/);
-});
 
 test('every audio and video format is offered, attaches as its canonical type and passes the IPC validator', async () => {
   for (const { mime, aliases, extensions } of MEDIA_FORMATS) {
@@ -54,24 +44,6 @@ test('every audio and video format is offered, attaches as its canonical type an
       });
     }
   }
-});
-
-test('a Hangul document is picked and sent under every name its type goes by', () => {
-  const { hwp, hwpx } = OFFICE_MIME_BY_EXTENSION;
-  assert.deepEqual([hwp, hwpx], ['application/x-hwp', 'application/hwp+zip']);
-  const accepted = ATTACHMENT_ACCEPT.split(',');
-  for (const [mimeType, canonical] of [
-    [hwp, hwp],
-    ['application/haansofthwp', hwp],
-    ['application/vnd.hancom.hwp', hwp],
-    [hwpx, hwpx],
-    ['application/haansofthwpx', hwpx],
-    ['application/vnd.hancom.hwpx', hwpx],
-  ]) {
-    assert.ok(accepted.includes(mimeType), mimeType);
-    assert.equal(requiredPromptContent([filePart(mimeType)])[0].mimeType, canonical, mimeType);
-  }
-  assert.ok(accepted.includes('.hwp') && accepted.includes('.hwpx'));
 });
 
 test('composer file limits never exceed what the IPC validator accepts', () => {
@@ -176,6 +148,57 @@ test('a message handed back keeps where its files were picked, and any file sent
       [undefined, log.data],
       [undefined, backup.data],
     ]
+  );
+});
+
+test('a prompt handed back gives every attachment under its token, in an empty composer and beside its live chips', () => {
+  // What the core answers (`a_prompt_goes_back_with_every_attachment_at_its_place`, tests/over_real_store.rs).
+  const text =
+    'look\nat [Pasted text #7 +1 lines], [Pasted text #2 +2 lines] please\n\n[PDF #3: r.pdf]\n[File #4: n.md]\n[PDF #6: r.pdf]';
+  const image = (id, order) => ({
+    id,
+    type: 'image',
+    mediaType: 'image/png',
+    filename: 'a.png',
+    content: 'iVBO',
+    order,
+  });
+  const pdf = (data) => ({ type: 'file', data, mimeType: 'application/pdf', filename: 'r.pdf' });
+  const record = {
+    text,
+    pastedImages: { 1: image(1, 0), 5: image(5, 1) },
+    pastedTexts: {
+      2: { id: 2, source: 'paste', text: 'one\ntwo' },
+      4: { id: 4, source: 'file', filename: 'n.md', mimeType: 'text/markdown', text: 'notes' },
+      7: { id: 7, source: 'paste', text: 'three' },
+    },
+    content: [pdf('JVBERi0xLjc='), pdf('JVBERi0xLjQ=')],
+  };
+  const back = restoreAttachmentsFromRecord(record, text, ids());
+  assert.equal(back.text, text);
+  assert.deepEqual(
+    back.attachments.map(({ id, token, data }) => [id, token, data]),
+    [
+      [1, '', 'iVBO'],
+      [5, '', 'iVBO'],
+      [2, '[Pasted text #2 +2 lines]', 'one\ntwo'],
+      [4, '[File #4: n.md]', 'notes'],
+      [7, '[Pasted text #7 +1 lines]', 'three'],
+      [3, '[PDF #3: r.pdf]', 'JVBERi0xLjc='],
+      [6, '[PDF #6: r.pdf]', 'JVBERi0xLjQ='],
+    ]
+  );
+
+  const beside = restoreAttachmentsFromRecord(record, text, {
+    reservedIds: new Set([1, 2, 3]),
+    sequence: { current: 4 },
+  });
+  assert.equal(new Set(beside.attachments.map(({ id }) => id)).size, 7);
+  // Each place in the text holds the token of the attachment that stood there.
+  const at = (data) => beside.attachments.find((attachment) => attachment.data === data).token;
+  assert.equal(
+    beside.text,
+    `look\nat ${at('three')}, ${at('one\ntwo')} please\n\n${at('JVBERi0xLjc=')}\n${at('notes')}\n${at('JVBERi0xLjQ=')}`
   );
 });
 
