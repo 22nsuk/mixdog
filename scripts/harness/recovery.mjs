@@ -1,4 +1,4 @@
-import { modelBucket, routeKey } from './usage-quality.ts';
+import { effectiveCall, modelBucket, routeKey } from './usage-quality.ts';
 
 // Observations within one page. Do not retain model text, action targets, IDs or arguments.
 export function recoverySample() {
@@ -57,7 +57,9 @@ export function measureRecovery({ context, astraBrowser: browser }, messages) {
         signal = undefined;
         continue;
       }
-      const calls = (message.toolCalls ?? []).filter((c) => ['browser', 'browser_devtools'].includes(c.name));
+      const calls = (message.toolCalls ?? [])
+        .map(effectiveCall)
+        .filter((c) => ['browser', 'browser_devtools'].includes(c.name));
       browser.calls += calls.length;
       if (calls.length > 1) signal = undefined;
       for (const call of calls) pending.set(call.id, { call, single: calls.length === 1 });

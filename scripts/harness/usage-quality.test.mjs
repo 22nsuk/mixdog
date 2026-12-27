@@ -16,6 +16,41 @@ function sample(messages) {
   return out;
 }
 
+test('bridge targets use the same retry keys, model and legacy groups as direct calls', () => {
+  const replay = (wrap) =>
+    sample([
+      wrap('a', 'grep', { pattern: 'x' }),
+      result('a', 'error'),
+      call('b', 'grep', { pattern: 'x' }),
+      result('b'),
+      wrap('c', 'Skill', {}),
+      result('c'),
+      wrap('d', 'github', {}),
+      result('d'),
+    ]);
+  const direct = replay(call);
+  assert.equal(direct.counts.unchangedAfterError, 1);
+  assert.equal(direct.counts['calls.Skill'], 1);
+  assert.equal(direct.legacy.counts['calls.github'], 1);
+  assert.deepEqual(
+    replay((id, name, args) => call(id, 'call_tool', { name, arguments: args })),
+    direct
+  );
+});
+
+test('malformed and recursive bridge calls stay outside target metrics', () => {
+  const target = { name: 'browser', arguments: { action: 'click' } };
+  const invalid = [
+    { ...target, extra: true },
+    { name: 'browser', arguments: [] },
+    { name: 'browser' },
+    { name: 'call_tool', arguments: target },
+    { name: 'load_tool', arguments: target },
+  ];
+  const { counts } = sample(invalid.map((args, i) => call(String(i), 'call_tool', args)));
+  assert.equal(counts['calls.other'], invalid.length);
+});
+
 test('a changed retry needs a known result, and a route change cannot claim a recovery', () => {
   const {
     legacy: { counts, byModel },

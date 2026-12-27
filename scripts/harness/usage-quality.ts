@@ -38,6 +38,35 @@ export function qualitySample() {
 export type QualitySample = ReturnType<typeof qualitySample>;
 
 type Call = { id: string; name: string; arguments?: Record<string, unknown> };
+
+// The session catalog looks up a trimmed name ignoring case. Skill is the
+// one mixed-case name in the harness buckets.
+function canonical(value: unknown) {
+  const name = typeof value === 'string' ? value.trim().toLowerCase() : '';
+  return name === 'skill' ? 'Skill' : name;
+}
+
+// Match the shape checks in CallTool::project_call. The wire ID, not a
+// target argument, joins the projected call to its recorded result.
+export function effectiveCall(wire: Call): Call {
+  const name = canonical(wire.name);
+  if (name !== 'call_tool') return name === wire.name ? wire : { ...wire, name };
+  const args = wire.arguments;
+  const target = canonical(args?.name);
+  if (
+    !args ||
+    !target ||
+    target.length > 256 ||
+    ['call_tool', 'load_tool', 'tool_search'].includes(target) ||
+    Object.keys(args).length !== 2 ||
+    !args.arguments ||
+    typeof args.arguments !== 'object' ||
+    Array.isArray(args.arguments)
+  )
+    return wire;
+  return { id: wire.id, name: target, arguments: args.arguments as Record<string, unknown> };
+}
+
 type Message = {
   role: string;
   toolCalls?: Call[];
@@ -307,7 +336,8 @@ export function measurePage(sample: QualitySample, page: Page, compactions = 0) 
       finishBatch();
       const id = routeKey(message.meta?.transcript);
       const model = modelBucket(message.meta?.transcript?.modelId);
-      const current: Attempt[] = (message.toolCalls ?? []).map((call) => {
+      const current: Attempt[] = (message.toolCalls ?? []).map((wire) => {
+        const call = effectiveCall(wire);
         const name = toolBucket(call.name);
         const group = name === 'git' || name === 'github' ? sample.legacy : sample;
         return {

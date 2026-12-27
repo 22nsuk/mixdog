@@ -3,6 +3,7 @@ import { createHash } from 'node:crypto';
 import { createReadStream, readdirSync, readFileSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { createInterface } from 'node:readline';
+import { effectiveCall } from './usage-quality.ts';
 
 const workers = new Set(['worker', 'advanced-worker-2', 'senior-worker-2', 'heavy-worker', 'front-worker']);
 const clean = (value) => (typeof value === 'string' ? value.trim() : '');
@@ -87,24 +88,6 @@ function agentAction(args) {
 // Only the acknowledgement before the blank line belongs to the tool.
 function acknowledgement(content) {
   return typeof content === 'string' ? content.split(/\r?\n\r?\n/, 1)[0] : '';
-}
-
-// The transcript retains the bridge envelope. Match CallTool::project_call's
-// single level of projection, preserving the wire ID for the tool reply.
-function effectiveCall(wire) {
-  const name = clean(wire.name).toLowerCase();
-  if (name !== 'call_tool') return name === wire.name ? wire : { ...wire, name };
-  const args = wire.arguments;
-  if (
-    !args ||
-    typeof args.name !== 'string' ||
-    Object.keys(args).length !== 2 ||
-    !args.arguments ||
-    typeof args.arguments !== 'object' ||
-    Array.isArray(args.arguments)
-  )
-    return wire;
-  return { id: wire.id, name: clean(args.name).toLowerCase(), arguments: args.arguments };
 }
 
 // A spawn can reuse a session, a send can respawn one, and a close can
@@ -322,6 +305,18 @@ export function measureSession(report, events, since, before) {
   let active;
   let row;
   let cancelled = false;
+
+  // A terminal task read consumes the same completion as a wake. It has no
+  // surface, so match its full execution ID against the outstanding tasks.
+  function settle(id, status, selected, surface) {
+    if (!id || !['completed', 'cancelled', 'failed'].includes(status)) return;
+    if (!surface || surface === 'agent') agents.waiting.delete(id);
+    if ((!surface || surface === 'shell') && tests.delete(id) && status === 'cancelled') {
+      if (selected) stats.cancelledTests++;
+      cancelled = true;
+    }
+  }
+
   for (const e of events) {
     if (e.k === 'run') {
       if (e.phase === 'started') {
@@ -371,13 +366,7 @@ export function measureSession(report, events, since, before) {
       // A wake batch includes the first execution again in its list of completion spans.
       const batch = transcript?.completions;
       for (const x of Array.isArray(batch) && batch.length ? batch : [b.meta?.execution]) {
-        if (!x || !['completed', 'cancelled', 'failed'].includes(x.status)) continue;
-        const id = x.executionId ?? x.id;
-        if (x.surface === 'agent') agents.waiting.delete(id);
-        if (x.surface === 'shell' && tests.delete(id) && x.status === 'cancelled') {
-          if (selected) stats.cancelledTests++;
-          cancelled = true;
-        }
+        if (x?.surface) settle(x.executionId ?? x.id, x.status, selected, x.surface);
       }
     }
     if (e.role === 'assistant') {
@@ -400,6 +389,9 @@ export function measureSession(report, events, since, before) {
     // Replay task state across the whole session. Only charge the originating call's window.
     if (e.role !== 'tool') continue;
     const entry = pending.get(b.toolCallId);
+    if (b.toolMeta?.code === 'task-completion') {
+      settle(clean(b.toolMeta.executionId), b.toolMeta.status, entry?.selected ?? selected);
+    }
     if (!entry) continue;
     pending.delete(b.toolCallId);
     const { call, row: current } = entry;
