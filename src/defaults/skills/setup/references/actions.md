@@ -55,7 +55,7 @@ change timing, or diagnosing MCP, plugin, or built-in failures.
 - `set_heartbeat_interval` — How often the heartbeat checks: `minutes` 30, 60 (default), 120 or 240; applies from the next tick, counted from the last check
 - `set_reactions_enabled` — Bots' emoji reactions on the user's messages (on by default; `status features` reports `reactions.enabled`)
 - `set_worktree_settings` — Worktree defaults: new tasks on the current branch or a new worktree, branch prefix, large-repository warning size, automatic cleanup
-- `set_network_proxy` — Network proxy for AI services: follow the system / proxy variables, a manual proxy address with exceptions, or always direct (`status network-proxy` reports the mode and the route in effect)
+- `set_network_proxy` — AI proxy (system, manual or direct). `status network-proxy` shows the mode and effective route.
 - `forget_provider_auth` — Remove stored provider authentication (one OAuth account at a time, or an API-key provider's key)
 - `set_provider_account` — Select, rename, or reorder OAuth accounts, set automatic switching or the switching policy, allow paid credits, or cap one account's usage (`usageCap: {id, percent}`, both required: `percent` 10–90 in steps of 10; `100` or `null` removes the cap)
 - `set_developer_option` — Developer options (approvals, risk-gated providers); `allowAllActions` can only be turned off
@@ -72,7 +72,7 @@ change timing, or diagnosing MCP, plugin, or built-in failures.
 - `set_plugin_enabled` — Enable or disable a plugin
 - `remove_plugin` — Remove a plugin
 - `enable_plugin_mcp` — Turn back on and reconnect every MCP server a plugin declares
-- `list_models` — Hosted model catalog: provider index, one provider's paged model rows, or one model's full options
+- `list_models` — Hosted model catalog (see Read and navigate)
 - `set_orchestration_mode` — Default delegation/orchestration mode (`none`/Solo, `focused`, `balanced`, `swarm`), independent of workflow instructions (Harness configuration → Delegation mode; mode texts are saved with `save_harness_text`)
 - `get_mcp_server` — Safe MCP edit metadata, excluding raw connection/credential values
 - `read_definition` — Read a workflow, agent, or skill definition (workflows/agents also under Harness configuration → Project workflow / Agent roles); agent `lead` is Mixy's instructions and persona with their revisions
@@ -85,8 +85,8 @@ change timing, or diagnosing MCP, plugin, or built-in failures.
 - `set_automation_enabled` — Enable/disable (pause/resume) a schedule/webhook
 - `run_automation` — Run a schedule once now, or re-run a webhook on its latest received payload; the result posts into the owning agent's thread
 - `set_webhook_config` — Webhook listener enabled state, port, or domain
-- `set_desktop_settings` — Desktop keep-awake, run in background after window close, notification volume (Windows), usage pin, usage rail short + long bars, usage rail percentage (`usageRailPercent`), expanded usage accounts, usage rail slots (three / all), Computer observe-only, Browser auto sign-in, saving logins entered in chat, browser HID device connections, session auto-archive / auto-delete days and checkpoint cleanup, status bar Auto cleanup (`autoCleanupFinished`), or the representative bot overlay (`desktop.botOverlay`)
-- `set_appearance` — Desktop theme, imported color theme, UI/code font, UI size, code size and ligatures, chat text size, skin transparency (outer or main panels), display language, time format, side panels and their position, markdown default view, link previews, tool activity expansion (`toolActivityExpansion`, Settings → Display), reply style (`replyStyle`, Settings → General), next message suggestion, start screen, session tabs, or terminal scrollback
+- `set_desktop_settings` — Keep awake, run in background after window close, Windows notification volume, usage pin and rail (short/long bars, percent, expanded accounts, three/all slots), Computer observe-only, Browser auto sign-in, saving chat logins and HID devices, session retention and checkpoint cleanup, status bar cleanup, bot overlay
+- `set_appearance` — Themes, fonts, sizes, ligatures, skin transparency, display language, time format, side panels, Markdown view, link previews, tool activity expansion (`toolActivityExpansion`, Display), reply style (`replyStyle`, General), next message suggestion, start screen, tabs and terminal scrollback
 - `set_dictation_vocabulary` — Dictation vocabulary (the whole list)
 - `set_notification_preferences` — A paired device's notification scope, events and quiet hours
 - `add_hook_rule` — Add a before-tool hook rule
@@ -528,14 +528,8 @@ markers are read with `status desktop`.
   prefer `sessionAutoArchiveDays` (restorable) when the user only wants a
   tidier list. Favorite and bot sessions, running or open sessions,
   scheduled-task targets and sessions with unread replies are never archived.
-- `sessionAutoDeleteCheckpoints` defaults on. With automatic deletion
-  enabled it removes unshared checkpoints when sessions are auto-deleted.
-  Archiving alone keeps them. Preserve the current retention period and
-  cleanup choice unless asked to change them. A new profile defaults to
-  30 days after archiving. Older profiles may retain 90 days.
-  Clearing all checkpoints manually affects every session sharing that
-  checkout and can break Undo/Reapply. Confirm the checkout and require
-  an explicit request for that scope.
+- `sessionAutoDeleteCheckpoints` (default on) removes unshared checkpoints only on auto-delete, never on archive. Keep both retention and cleanup settings unless asked. New profiles default to deletion 30 days after archiving, older ones may use 90.
+  Manual clearing can break Undo/Reapply for all sessions sharing the checkout. Confirm the checkout and require an explicit request for that scope.
 - `set_network_proxy`: `networkProxy` takes any of `mode` (`system` default, `manual`,
   `off`), `url` and `exceptions`; only the given fields change and nothing is stored
   unless all of it is valid. `manual` needs a `url` with its scheme (`http://`,

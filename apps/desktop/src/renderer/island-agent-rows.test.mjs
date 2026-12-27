@@ -27,7 +27,7 @@ const child = (id, extra = {}) => ({
 });
 const ids = (pool) => islandAgentRows(pool, LEAD).map((row) => row.node.sessionId);
 
-test('only an agent that finished its work wears the check: a failed or cancelled one has the cross', async (t) => {
+test('the island distinguishes completed, failed and cancelled agents', async (t) => {
   installTestDom(t);
   const root = createRoot(document.getElementById('root'));
   const glyphs = [];
@@ -50,7 +50,7 @@ test('only an agent that finished its work wears the check: a failed or cancelle
     glyphs.push(document.querySelector('.agent-row-ring [data-glyph]')?.getAttribute('data-glyph'));
   }
   await act(async () => root.unmount());
-  assert.deepEqual(glyphs, ['complete', 'dropped', 'dropped']);
+  assert.deepEqual(glyphs, ['complete', 'failed', 'dropped']);
 });
 test('agents the Lead closed drop out of the island rows and its count', () => {
   const pool = [lead, child('a'), child('b', { released: true }), child('c')];

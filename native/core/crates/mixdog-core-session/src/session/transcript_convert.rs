@@ -690,7 +690,7 @@ mod tests {
         let queued = "shell admission wait exceeded 20ms; queued as background task [task_id: t1] that starts when an execution slot frees.";
         for (told, whole, short) in [
             (moved, "moved to background after the 1s hold; still running. Its result is delivered automatically when it finishes.", "in background after 1s"),
-            (queued, queued, "queued, starts when a slot frees"),
+            (queued, queued, "queued for a slot, start unconfirmed. Session shutdown or cancellation may stop it."),
         ] {
             let text = block("", "", told);
             let body = json!({ "role": "tool", "toolCallId": "c1", "content": text,
