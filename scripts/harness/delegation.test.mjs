@@ -30,6 +30,552 @@ const measure = (...events) => {
   return summarize(report, true);
 };
 
+const detailed = (...events) => {
+  const report = sample({ details: true });
+  measureSession(report, [header(), ...events], 10, 40);
+  return summarize(report, true);
+};
+
+test('request timing separates overlapping runs, gaps and clipped or unfinished work', () => {
+  const history = [
+    user('a'),
+    run('a', 10),
+    run('a', 11, 'attempt'),
+    run('b', 12),
+    end('b', 15),
+    end('a', 17),
+    run('c', 20),
+    run('c', 24, 'interrupted'),
+    user('d'),
+    run('d', 25),
+    run('d', 28, 'failed'),
+    user('e'),
+    run('e', 30),
+    end('e', 44),
+    run('f', 45),
+    end('f', 48),
+  ];
+  const r = detailed(...history);
+  assert.equal(r.rows[0].elapsedMs, 14);
+  assert.equal(r.rows[0].requestSpanMs, 14);
+  assert.equal(r.rows[0].leadRunUnionMs, 11);
+  assert.equal(r.rows[0].betweenLeadRunsMs, 3);
+  assert.equal(r.rows[1].requestSpanMs, 3);
+  assert.equal(r.rows[2].requestSpanMs, 14);
+  assert.equal(r.rows[2].crossesBefore, true);
+  const open = detailed(user('a'), run('a', 10), end('a', 15), run('b', 18));
+  assert.equal(open.details.incompleteRequests, 1);
+  assert.equal(open.rows[0].requestSpanMs, null);
+  assert.equal(open.rows[0].betweenLeadRunsMs, null);
+  assert.equal(open.rows[0].leadRunUnionMs, 5);
+  assert.equal(measure(...history).details, undefined);
+  assert.equal(measure(...history).rows[0].requestSpanMs, undefined);
+});
+
+test('structured starts track distinct jobs independently of sends, task cards and terminal delivery', () => {
+  const r = detailed(
+    user('a'),
+    run('a', 10),
+    batch('a', spawn('s', 'advisor', 'plan')),
+    result('s', { agentTaskIds: ['private-one', 'two', 'two'] }),
+    notify('a', 'agent', 'private-one', 'completed'),
+    notify('a', 'agent', 'private-one', 'completed'),
+    batch('a', call('edit', 'edit'), call('read', 'task'), send('q', 'plan')),
+    result('edit'),
+    result('read', { toolMeta: { code: 'task-completion', executionId: 'two', status: 'failed' } }),
+    result('q', { agentTaskIds: [], content: 'agent message queued\ntarget: plan\nagent: advisor' }),
+    batch('a', call('after', 'edit'), spawn('old', 'worker', 'w')),
+    result('after'),
+    result('old', { content: 'agent task: legacy' }),
+    notify('a', 'agent', 'legacy', 'cancelled'),
+    end('a', 20)
+  );
+  assert.equal(r.roles.advisor.send, 1);
+  assert.equal(r.rows[0].writesAwaitingAdvice, 1);
+  assert.equal(r.details.agentTasks.started, 3);
+  assert.equal(r.details.agentTasks.fromText, 1);
+  assert.equal(r.details.agentTasks.terminal, 3);
+  assert.equal(r.details.agentTasks.noStart, 1);
+  assert(!JSON.stringify(r).includes('private-one'));
+});
+
+test('an accepted Advisor send distinguishes no start from missing legacy evidence', () => {
+  for (const replay of [measure, detailed]) {
+    for (const structured of [true, false]) {
+      const r = replay(
+        user('a'),
+        run('a', 10),
+        batch('a', send('q', 'plan')),
+        result('q', {
+          content: 'agent message queued\ntarget: plan sess_plan\nagent: advisor',
+          ...(structured ? { agentTaskIds: [] } : {}),
+        }),
+        batch('a', call('e', 'write')),
+        result('e'),
+        end('a', 14)
+      );
+      assert.equal(r.untrackedAdvice, structured ? 0 : 1);
+      assert.equal(r.rows[0].advice, 1);
+      assert.equal(r.rows[0].writesAwaitingAdvice, 0);
+      if (r.details) {
+        assert.equal(r.details.agentTasks.noStart, structured ? 1 : 0);
+        assert.equal(r.details.agentTasks.started, 0);
+      }
+    }
+  }
+});
+
+test('an explicit empty start list or conflicting text cannot invent a waiting task', () => {
+  for (const ids of [[], ['actual']]) {
+    const r = detailed(
+      user('a'),
+      run('a', 10),
+      batch('a', spawn('s', 'advisor', 'a')),
+      result('s', { agentTaskIds: ids, content: 'agent task: wrong\ntype: spawn' }),
+      notify('a', 'agent', 'actual', 'completed'),
+      batch('a', call('e', 'write')),
+      result('e'),
+      end('a', 12)
+    );
+    assert.equal(r.rows[0].writesAwaitingAdvice, 0);
+    assert.equal(r.details.agentTasks.started, ids.length);
+    assert.equal(r.details.agentTasks.conflicts, 1);
+  }
+});
+
+test('cancel requests follow call order, terminal cancellation follows receipt order', () => {
+  const check = (id, cwd = 'a') => call(id, 'shell', { command: 'npm test', cwd });
+  const cancel = (id, task_id) => call(id, 'task', { action: 'cancel', task_id });
+  const r = detailed(
+    user('a'),
+    run('a', 10),
+    batch('a', check('a')),
+    result('a', { toolMeta: { executionId: 'job' } }),
+    batch('a', cancel('c', 'job'), check('b')),
+    result('b', { toolMeta: { executionId: 'next' } }),
+    result('c'),
+    notify('a', 'shell', 'job', 'cancelled'),
+    batch('a', cancel('d', 'next')),
+    result('d', { toolKind: 'error' }),
+    batch('a', check('x', 'different')),
+    result('x'),
+    end('a', 17)
+  );
+  assert.equal(r.roles.lead.cancelledTests, 1);
+  assert.equal(r.roles.lead.laterTests, 1);
+  assert.equal(r.details.testCancellations.requests, 2);
+  assert.equal(r.details.testCancellations.followedByTest, 2);
+  assert.equal(r.details.testCancellations.sameBatch, 1);
+  assert.equal(r.details.testCancellations.sameCommand, 1);
+  assert.equal(r.details.testCancellations.confirmed, 1);
+});
+
+test('a shortened cancellation uses the resolved job without moving a notification ahead of its call', () => {
+  const check = (id) => call(id, 'shell', { command: 'npm test' });
+  const r = detailed(
+    user('a'),
+    run('a', 1),
+    batch('a', check('start')),
+    result('start', { toolMeta: { executionId: 'private-full' } }),
+    end('a', 3),
+    run('wake', 11),
+    batch(
+      'wake',
+      call('c', 'call_tool', { name: 'task', arguments: { action: 'CANCEL', task_id: 'short' } }),
+      check('again')
+    ),
+    result('again'),
+    result('c', { toolMeta: { code: 'task-view', executionId: 'private-full' } }),
+    notify('wake', 'shell', 'private-full', 'cancelled'),
+    end('wake', 14),
+    user('new'),
+    run('new', 16),
+    batch('new', check('later')),
+    result('later'),
+    end('new', 19)
+  );
+  assert.equal(r.roles.lead.laterTests, 0);
+  assert.equal(r.outsideRequestRuns, 1);
+  assert.equal(r.details.testCancellations.requests, 1);
+  assert.equal(r.details.testCancellations.sameBatch, 1);
+  assert.equal(r.details.testCancellations.confirmed, 1);
+  assert(!JSON.stringify(r).includes('private'));
+});
+
+test('a rejected cancel of the displayed shell ID still targets the same test across runs', () => {
+  for (const role of ['lead', 'worker']) {
+    const replay = (task_id) => {
+      const report = sample({ details: true });
+      const check = (id) => call(id, 'shell', { command: 'npm test', cwd: 'app' });
+      measureSession(
+        report,
+        [
+          header(role),
+          run('old', 1),
+          batch('old', check('same')),
+          result('same', { toolMeta: { executionId: 'task-same' } }),
+          batch('old', call('read', 'task', { action: 'read', task_id: 'bpzv7sn' })),
+          result('read', { toolMeta: { code: 'task-view', executionId: 'task-same' } }),
+          end('old', 4),
+          run('a', 11),
+          batch('a', call('c', 'task', { action: 'cancel', task_id, output: 'tail' }), check('next')),
+          result('c', { toolKind: 'error' }),
+          result('next'),
+          notify('a', 'shell', 'task-same', 'cancelled'),
+          end('a', 16),
+        ],
+        10,
+        40
+      );
+      assert.equal(report.roles[role].cancelledTests, 1);
+      return report.details.testCancellations;
+    };
+    const full = replay('task-same');
+    assert.deepEqual(full, { requests: 1, confirmed: 1, followedByTest: 1, sameBatch: 1, sameCommand: 1 });
+    assert.deepEqual(replay(' bpzv7sn '), full);
+    assert.equal(replay('bpzv7s').requests, 0);
+  }
+});
+
+test('a missing task name can be reused, while ambiguity survives another registration', () => {
+  // These shell jobs share a short ID (mixdog-tools task_tool.rs).
+  const name = 'bi6v2bf';
+  const read = call('read', 'task', { action: 'read', task_id: name });
+  const missing = result('read', { toolKind: 'error', content: 'Error: task not found: bi6v2bf' });
+  const ambiguous = result('read', {
+    toolKind: 'error',
+    content: 'Error: "bi6v2bf" names more than one task: one, two.',
+  });
+  const start = call('x81986', 'shell', { command: 'npm test' });
+  const launched = result('x81986', { toolMeta: { executionId: 'task-x81986' } });
+  const previous = [
+    batch('a', call('x141857', 'shell', { command: 'echo hello' })),
+    result('x141857', { toolMeta: { executionId: 'task-x141857' } }),
+  ];
+  const known = { requests: 1, confirmed: 1, followedByTest: 1, sameBatch: 1, sameCommand: 1 };
+  const unknown = { requests: 0, confirmed: 0, followedByTest: 0, sameBatch: 0, sameCommand: 0 };
+  const replay = (...events) =>
+    detailed(
+      user('a'),
+      run('a', 10),
+      ...events,
+      batch(
+        'a',
+        call('c', 'task', { action: 'cancel', task_id: name, output: 'tail' }),
+        call('next', 'shell', { command: 'npm test' })
+      ),
+      result('c', { toolKind: 'error' }),
+      result('next'),
+      notify('a', 'shell', 'task-x81986', 'cancelled'),
+      end('a', 20)
+    ).details.testCancellations;
+
+  assert.deepEqual(replay(batch('a', read), missing, batch('a', start), launched), known);
+  assert.deepEqual(replay(...previous, batch('a', read), missing, batch('a', start), launched), known);
+  assert.deepEqual(replay(batch('a', read), ambiguous, batch('a', start), launched), unknown);
+  assert.deepEqual(replay(batch('a', read, start), missing, launched), known);
+  assert.deepEqual(replay(batch('a', read, start), launched, missing), unknown);
+  // A second observation of the same job via its full ID is not a new short-name candidate.
+  assert.deepEqual(
+    replay(
+      batch('a', start),
+      launched,
+      batch('a', read),
+      missing,
+      batch('a', call('full', 'task', { action: 'read', task_id: 'task-x81986' })),
+      result('full', { toolMeta: { code: 'task-view', executionId: 'task-x81986' } })
+    ),
+    unknown
+  );
+});
+
+test('a short ID shared with a later non-test task requires a longer ID or an explicit resolution', () => {
+  // Same pair as mixdog-tools/src/exec/tests/task_tool.rs.
+  const replay = (task_id, toolMeta) =>
+    detailed(
+      user('a'),
+      run('a', 10),
+      batch('a', call('x81986', 'shell', { command: 'npm test' })),
+      result('x81986', { toolMeta: { executionId: 'task-x81986' } }),
+      batch('a', call('read', 'task', { action: 'read', task_id: 'bi6v2bf' })),
+      result('read', { toolMeta: { code: 'task-view', executionId: 'task-x81986' } }),
+      batch('a', call('x141857', 'shell', { command: 'echo hello' })),
+      result('x141857', { toolMeta: { executionId: 'task-x141857' } }),
+      batch('a', call('c', 'task', { action: 'cancel', task_id })),
+      result('c', { toolKind: toolMeta ? 'normal' : 'error', toolMeta }),
+      end('a', 20)
+    ).details.testCancellations.requests;
+  assert.equal(replay('bi6v2bf'), 0);
+  assert.equal(replay('bi6v2bfw'), 0);
+  assert.equal(replay('bi6v2bfl4k1hd2'), 1);
+  assert.equal(replay('bi6v2bf', { code: 'task-view', executionId: 'task-x81986' }), 1);
+});
+
+test('a cancel cannot infer a unique test from a tag collision or a reported ambiguity', () => {
+  const replay = (tag, content, close = false, task_id = 'bpzv7sn') =>
+    detailed(
+      user('a'),
+      run('a', 10),
+      batch('a', call('same', 'shell', { command: 'npm test' }), spawn('s', 'worker', tag)),
+      result('same', { toolMeta: { executionId: 'task-same' } }),
+      result('s', { agentTaskIds: ['worker-job'] }),
+      ...(close
+        ? [
+            batch('a', call('end', 'agent', { action: 'close', tag })),
+            result('end', { content: 'agent close: ok\nsessionId: sess_old\ntask_id: worker-job' }),
+            notify('a', 'agent', 'worker-job', 'cancelled'),
+          ]
+        : []),
+      batch('a', call('c', 'task', { action: 'cancel', task_id })),
+      result('c', { toolKind: 'error', content }),
+      end('a', 20)
+    ).details.testCancellations.requests;
+  assert.equal(replay('worker'), 1);
+  assert.equal(replay('bpzv7sn'), 0);
+  assert.equal(replay('bpzv7sn', 'Error: invalid output', true), 0);
+  assert.equal(replay('bpzv7sn', 'Error: invalid output', true, 'task-same'), 1);
+  assert.equal(replay('worker', 'Error: "bpzv7sn" names more than one task: one, two.'), 0);
+});
+
+test('all roles use the same task names without charging child dispatches to Lead', () => {
+  const tag = 'bpzv7sn';
+  const check = (id) => call(id, 'shell', { command: 'npm test' });
+  for (const role of ['lead', 'worker', 'advanced-worker-2']) {
+    const replay = (...agentEvents) => {
+      const report = sample({ details: true });
+      measureSession(
+        report,
+        [
+          header(role),
+          run('a', 10),
+          batch('a', check('same')),
+          result('same', { toolMeta: { executionId: 'task-same' } }),
+          ...agentEvents,
+          batch('a', call('c', 'task', { action: 'cancel', task_id: tag, output: 'tail' }), check('next')),
+          result('c', { toolKind: 'error' }),
+          result('next'),
+          notify('a', 'shell', 'task-same', 'cancelled'),
+          end('a', 20),
+        ],
+        10,
+        40
+      );
+      assert.equal(report.roles[role].cancelledTests, 1);
+      if (role !== 'lead') {
+        assert.deepEqual(report.details.agentTasks, sample({ details: true }).details.agentTasks);
+        assert.equal(report.failedDelegations, 0);
+        assert.equal(report.untrackedAdvice, 0);
+        assert.equal(report.roles.advisor, undefined);
+      }
+      return report.details.testCancellations;
+    };
+    const ambiguous = { requests: 0, confirmed: 0, followedByTest: 0, sameBatch: 0, sameCommand: 0 };
+    const start = batch('a', spawn('s', 'advisor', tag));
+    assert.deepEqual(replay(start, result('s', { agentTaskIds: ['job'] })), ambiguous, role);
+    assert.deepEqual(
+      replay(
+        batch('a', call('s', 'agent', { action: 'send', sessionId: 'sess_child' })),
+        result('s', { toolKind: 'error', agentTaskIds: ['job'] }),
+        batch('a', call('v', 'agent', { action: 'status', task_id: 'job' })),
+        result('v', {
+          content: 'agent task: job\nstatus: running\ntype: send\ntarget: bpzv7sn sess_child\nagent: advisor',
+        })
+      ),
+      ambiguous,
+      role
+    );
+    assert.deepEqual(replay(start, result('s', { agentTaskIds: [] })), {
+      requests: 1,
+      confirmed: 1,
+      followedByTest: 1,
+      sameBatch: 1,
+      sameCommand: 1,
+    });
+  }
+});
+
+test('a new user request ends follow-up tracking but keeps a late cancellation receipt', () => {
+  const r = detailed(
+    user('a'),
+    run('a', 11),
+    batch('a', call('start', 'shell', { command: 'pytest' })),
+    result('start', { toolMeta: { executionId: 'job' } }),
+    batch('a', call('cancel', 'task', { action: 'cancel', task_id: 'job' })),
+    result('cancel'),
+    end('a', 12),
+    user('b'),
+    run('b', 15),
+    batch('b', call('new', 'shell', { command: 'pytest' })),
+    result('new'),
+    notify('b', 'shell', 'job', 'cancelled'),
+    notify('b', 'shell', 'job', 'cancelled'),
+    end('b', 25)
+  );
+  assert.equal(r.details.testCancellations.followedByTest, 0);
+  assert.equal(r.details.testCancellations.confirmed, 1);
+});
+
+test('a terminal before an acknowledgement cannot reopen advice, and a task view starts nothing', () => {
+  const r = detailed(
+    user('a'),
+    run('a', 12),
+    batch('a', spawn('s', 'advisor', 'plan')),
+    notify('a', 'agent', 'early', 'completed'),
+    result('s', { agentTaskIds: ['early'], content: 'agent task: early\ntype: spawn' }),
+    batch('a', call('edit', 'edit'), call('st', 'agent', { action: 'status', task_id: 'early' })),
+    result('st', { agentTaskIds: [], content: 'agent task: early\ntype: spawn\ntarget: plan sess_review' }),
+    result('edit'),
+    end('a', 18)
+  );
+  assert.equal(r.details.agentTasks.started, 1);
+  assert.equal(r.details.agentTasks.terminal, 1);
+  assert.equal(r.details.agentTasks.noStart, 0);
+  assert.equal(r.rows[0].writesAwaitingAdvice, 0);
+});
+
+test('a reversed clock cannot turn a completed run into a negative gap', () => {
+  const r = detailed(user('a'), run('a', 15), end('a', 14));
+  assert.equal(r.rows[0].elapsedMs, 0);
+  assert.equal(r.rows[0].requestSpanMs, null);
+  assert.equal(r.details.incompleteRequests, 1);
+});
+
+test('structured starts survive bounds and later notifications without importing old dispatches', () => {
+  const r = detailed(
+    user('old'),
+    run('old', 1),
+    batch('old', spawn('s', 'advisor', 'ask')),
+    result('s', { agentTaskIds: ['before'] }),
+    end('old', 6),
+    user('now'),
+    run('now', 10),
+    batch('now', call('e', 'edit'), send('q', 'ask')),
+    result('e'),
+    result('q', { agentTaskIds: ['selected'] }),
+    notify('now', 'agent', 'before', 'completed'),
+    batch('now', call('f', 'edit')),
+    result('f'),
+    end('now', 24),
+    notify('later', 'agent', 'selected', 'completed'),
+    run('later', 41),
+    end('later', 45)
+  );
+  assert.equal(r.rows[0].writesAwaitingAdvice, 2);
+  assert.equal(r.rows[0].crossesBefore, true);
+  assert.equal(r.rows[0].requestSpanMs, 14);
+  assert.equal(r.roles.advisor.spawn, 0);
+  assert.equal(r.roles.advisor.send, 1);
+  assert.equal(r.details.agentTasks.started, 1);
+  assert.equal(r.details.agentTasks.terminal, 1);
+});
+
+test('a failed send can start real advice without becoming a successful dispatch', () => {
+  for (const replay of [measure, detailed]) {
+    for (const target of [{ sessionId: 'sess_plan' }, { tag: 'plan' }, { sessionId: 'sess_unknown' }]) {
+      const args = { action: 'send', ...target };
+      const r = replay(
+        user('old'),
+        run('old', 1),
+        batch('old', spawn('s', 'advisor', 'plan')),
+        result('s', { content: 'agent task: first\ntype: spawn\ntarget: plan sess_plan' }),
+        notify('old', 'agent', 'first', 'completed'),
+        end('old', 4),
+        user('a'),
+        run('a', 10),
+        batch('a', target.tag ? call('f', 'agent', args) : call('f', 'call_tool', { name: 'agent', arguments: args })),
+        result('f', { toolKind: 'error', agentTaskIds: ['real'], content: 'Error: rewritten' }),
+        batch('a', call('e', 'write'), call('h', 'shell', { command: 'git apply patch' })),
+        result('e'),
+        result('h'),
+        notify('a', 'agent', 'real', 'completed'),
+        batch('a', call('after', 'edit')),
+        result('after'),
+        end('a', 16)
+      );
+      const expected = Number(target.sessionId !== 'sess_unknown');
+      assert.equal(r.failedDelegations, 1);
+      assert.equal(r.withAdvisor, 0);
+      assert.equal(r.roles.advisor, undefined);
+      assert.equal(r.rows[0].writesAwaitingAdvice, expected);
+      assert.equal(r.rows[0].shellHintsAwaitingAdvice, expected);
+      if (r.details) assert.equal(r.details.agentTasks.terminal, 1);
+    }
+  }
+});
+
+test('only the matching terminal agent card settles a job at the time of the read', () => {
+  for (const action of ['read', 'status']) {
+    const replay = (content, task_id = 'job', toolKind = 'normal', late = false) =>
+      detailed(
+        user('a'),
+        run('a', 10),
+        batch('a', spawn('s', 'advisor', 'plan')),
+        result('s', { agentTaskIds: ['job'] }),
+        batch('a', call('v', 'agent', { action, task_id })),
+        result('v', { content, toolKind, agentTaskIds: [] }),
+        batch('a', call('e', 'edit'), call('h', 'shell', { command: 'git apply patch' })),
+        result('e'),
+        result('h'),
+        ...(late ? [notify('a', 'agent', 'job', 'completed')] : []),
+        end('a', 19)
+      );
+    const card = 'agent task: job\r\nstatus: completed\r\ntype: spawn\r\ntarget: plan\r\n\r\nreport';
+    for (const r of [
+      replay(card),
+      replay(card, 'job', 'normal', true),
+      replay(card.replace('completed', 'failed')),
+      replay(card.replace('completed', 'cancelled')),
+    ]) {
+      assert.equal(r.details.agentTasks.terminal, 1);
+      assert.equal(r.rows[0].writesAwaitingAdvice, 0);
+      assert.equal(r.rows[0].shellHintsAwaitingAdvice, 0);
+    }
+    for (const r of [
+      replay(card, 'another'),
+      replay(card.replace('job', 'other')),
+      replay(card, 'job', 'error'),
+      replay(`agent task: job\nstatus: running\n\n${card}`),
+      replay('agent task: job\ntype: spawn\nstatus: completed'),
+    ]) {
+      assert.equal(r.details.agentTasks.terminal, 0);
+      assert.equal(r.rows[0].writesAwaitingAdvice, 1);
+    }
+  }
+});
+
+test('an already finished start card settles only its own structured job', () => {
+  for (const printed of ['first', 'unrelated']) {
+    const r = detailed(
+      user('a'),
+      run('a', 10),
+      batch('a', spawn('s', 'advisor', 'plan')),
+      result('s', { agentTaskIds: ['first', 'second'], content: `agent task: ${printed}\nstatus: completed` }),
+      notify('a', 'agent', 'second', 'failed'),
+      batch('a', call('e', 'edit')),
+      result('e'),
+      end('a', 12)
+    );
+    assert.equal(r.details.agentTasks.terminal, printed === 'first' ? 2 : 1);
+    assert.equal(r.rows[0].writesAwaitingAdvice, Number(printed !== 'first'));
+  }
+});
+
+test('a failed dispatch cannot invent a job from text or hide a recorded start', () => {
+  const r = detailed(
+    user('a'),
+    run('a', 10),
+    batch('a', spawn('a', 'worker', 'x'), spawn('b', 'worker', 'y')),
+    result('a', { toolKind: 'error', content: 'agent task: fabricated' }),
+    result('b', { toolKind: 'error', agentTaskIds: ['real'] }),
+    notify('a', 'agent', 'real', 'failed'),
+    end('a', 20)
+  );
+  assert.equal(r.failedDelegations, 2);
+  assert.equal(r.withWorker, 0);
+  assert.equal(r.details.agentTasks.started, 1);
+  assert.equal(r.details.agentTasks.terminal, 1);
+});
+
 test('bounds select requests and runs, carry tag and token state, and exclude automation as a new request', () => {
   const r = measure(
     user('a'),
@@ -771,6 +1317,247 @@ test('a send uses the requested role only when the core actually respawns the ta
     assert.equal(r.rows[0].writesAwaitingAdvice, Number(respawn));
     assert.equal(r.rows[0].shellHintsAwaitingAdvice, Number(respawn));
   }
+});
+
+test('a tag close cancels earlier deferred jobs without claiming their tag or settling a replacement', () => {
+  for (const replay of [measure, detailed]) {
+    for (const includeCard of [true, false]) {
+      const runCase = (target) =>
+        replay(
+          user('a'),
+          run('a', 10),
+          batch('a', spawn('p', 'advisor', 'plan')),
+          result('p', { toolKind: 'error', agentTaskIds: ['old'] }),
+          ...(includeCard
+            ? [
+                batch('a', call('v', 'agent', { action: 'status', task_id: 'old' })),
+                result('v', { content: 'agent task: old\nstatus: running\ntype: spawn\ntarget: plan\nagent: advisor' }),
+              ]
+            : []),
+          batch('a', call('end', 'agent', { action: 'close', ...target }), spawn('q', 'advisor', 'plan')),
+          result('q', { content: 'agent task: next\ntype: spawn\ntarget: plan' }),
+          result('end', { content: 'agent close: ok\ntag: plan\nsessionId: sess_new' }),
+          batch('a', call('e', 'edit')),
+          result('e'),
+          notify('a', 'agent', 'next', 'completed'),
+          batch('a', call('w', 'write'), call('h', 'shell', { command: 'git apply patch' })),
+          result('w'),
+          result('h'),
+          end('a', 18)
+        );
+      const closed = runCase({ tag: 'plan' });
+      assert.equal(closed.failedDelegations, 1);
+      assert.equal(closed.roles.advisor.spawn, 1);
+      assert.equal(closed.rows[0].writesAwaitingAdvice, 1);
+      assert.equal(closed.rows[0].shellHintsAwaitingAdvice, 0);
+      assert.equal(runCase({ sessionId: 'sess_new' }).rows[0].writesAwaitingAdvice, 2);
+    }
+  }
+});
+
+test('a later card can link a deferred start to an earlier session close without another terminal', () => {
+  for (const session of ['sess_closed', 'sess_other']) {
+    const r = detailed(
+      user('a'),
+      run('a', 10),
+      batch('a', spawn('s', 'advisor', 'plan')),
+      result('s', { toolKind: 'error', agentTaskIds: ['deferred'] }),
+      batch('a', call('c', 'agent', { action: 'close', sessionId: 'sess_closed' })),
+      result('c', { content: 'agent close: ok\ntag: plan\nsessionId: sess_closed' }),
+      batch('a', call('v', 'agent', { action: 'read', task_id: 'deferred' })),
+      result('v', {
+        content: `agent task: deferred\nstatus: running\ntype: spawn\ntarget: plan ${session}\nagent: advisor`,
+      }),
+      batch('a', call('e', 'write')),
+      result('e'),
+      end('a', 17)
+    );
+    assert.equal(r.rows[0].writesAwaitingAdvice, Number(session !== 'sess_closed'));
+    assert.equal(r.details.agentTasks.terminal, 0);
+  }
+});
+
+test('a fresh job with the same role still belongs to its newly confirmed session', () => {
+  const card = 'agent task: next\nstatus: running\ntype: spawn\nrespawned: true\ntarget: plan sess_new\nagent: advisor';
+  for (const action of ['spawn', 'send']) {
+    for (const view of ['read', 'status']) {
+      for (const response of [{ toolKind: 'error' }, { content: 'agent task: next\nstatus: running' }]) {
+        const r = detailed(
+          user('a'),
+          run('a', 10),
+          batch('a', spawn('old', 'advisor', 'plan')),
+          result('old', { content: 'agent task: first\ntype: spawn\ntarget: plan sess_old' }),
+          notify('a', 'agent', 'first', 'completed'),
+          batch('a', call('s', 'agent', { action, agent: 'advisor', tag: 'plan', message: 'work' })),
+          result('s', { ...response, agentTaskIds: ['next'] }),
+          ...(view === 'status'
+            ? [
+                batch('a', call('old-close', 'agent', { action: 'close', sessionId: 'sess_old' })),
+                result('old-close', { content: 'agent close: ok\nsessionId: sess_old' }),
+              ]
+            : []),
+          batch('a', call('v', 'agent', { action: view, task_id: 'next' })),
+          result('v', { content: card }),
+          batch('a', call('active', 'edit')),
+          result('active'),
+          batch('a', call('close', 'agent', { action: 'close', sessionId: 'sess_new' })),
+          result('close', { content: 'agent close: ok\nsessionId: sess_new' }),
+          batch('a', call('e', 'write'), call('h', 'shell', { command: 'git apply patch' })),
+          result('e'),
+          result('h'),
+          end('a', 19)
+        );
+        assert.equal(r.failedDelegations, Number(!!response.toolKind));
+        assert.equal(r.rows[0].writesAwaitingAdvice, 1);
+        assert.equal(r.rows[0].shellHintsAwaitingAdvice, 0);
+        assert.equal(r.details.agentTasks.terminal, 1);
+      }
+    }
+  }
+});
+
+test('a unique task read supersedes an old tag collision until a new candidate appears', () => {
+  const tag = 'bpzv7sn';
+  const replay = (...after) =>
+    detailed(
+      user('old'),
+      run('old', 1),
+      batch('old', spawn('old', 'worker', tag)),
+      result('old', { agentTaskIds: ['old-job'] }),
+      batch('old', call('end', 'agent', { action: 'close', tag })),
+      result('end', { content: 'agent close: ok\nsessionId: sess_old\ntask_id: old-job' }),
+      end('old', 4),
+      user('a'),
+      run('a', 10),
+      batch('a', call('gone', 'agent', { action: 'status', task_id: 'old-job' })),
+      result('gone', { toolKind: 'error', content: 'Error: agent read/status: task "old-job" not found' }),
+      batch('a', call('same', 'shell', { command: 'npm test' })),
+      result('same', { toolMeta: { executionId: 'task-same' } }),
+      batch('a', call('read', 'task', { action: 'read', task_id: tag })),
+      result('read', { toolMeta: { code: 'task-view', executionId: 'task-same' } }),
+      ...after,
+      batch(
+        'a',
+        call('c', 'task', { action: 'cancel', task_id: tag, output: 'tail' }),
+        call('next', 'shell', { command: 'npm test' })
+      ),
+      result('c', { toolKind: 'error' }),
+      result('next'),
+      notify('a', 'shell', 'task-same', 'cancelled'),
+      end('a', 19)
+    ).details.testCancellations;
+  assert.deepEqual(replay(), { requests: 1, confirmed: 1, followedByTest: 1, sameBatch: 1, sameCommand: 1 });
+  const bySession = (label, session) =>
+    replay(
+      batch('a', call('s', 'agent', { action: 'send', sessionId: 'sess_worker' })),
+      result('s', { toolKind: 'error', agentTaskIds: ['sent'] }),
+      batch('a', call('view', 'agent', { action: 'status', task_id: 'sent' })),
+      result('view', {
+        content: `agent task: sent\nstatus: running\ntype: send\ntarget: ${label} ${session}\nagent: worker`,
+      })
+    ).requests;
+  assert.equal(bySession(tag, 'sess_worker'), 0);
+  assert.equal(bySession(tag, 'sess_unrelated'), 1);
+  assert.equal(bySession('other', 'sess_worker'), 1);
+  assert.equal(
+    replay(batch('a', spawn('new', 'worker', tag)), result('new', { agentTaskIds: ['new-job'] })).requests,
+    0
+  );
+  assert.equal(
+    replay(batch('a', spawn('new', 'worker', 'elsewhere')), result('new', { agentTaskIds: ['new-job'] })).requests,
+    1
+  );
+  assert.equal(
+    replay(
+      batch('a', call('v', 'task', { action: 'read', task_id: tag })),
+      result('v', { toolKind: 'error', content: 'Error: "bpzv7sn" names more than one task: one, two.' })
+    ).requests,
+    0
+  );
+});
+
+test('a respawn card corrects only its provisional job after a failed tag send', () => {
+  for (const prior of ['worker', 'advisor']) {
+    const agent = prior === 'advisor' ? 'worker' : 'advisor';
+    for (const action of ['read', 'status']) {
+      const replay = (card, before = [], response = { toolKind: 'error' }) =>
+        detailed(
+          user('a'),
+          run('a', 10),
+          batch('a', spawn('old', prior, 'plan')),
+          result('old', { content: 'agent task: first\ntype: spawn\ntarget: plan sess_old' }),
+          notify('a', 'agent', 'first', 'completed'),
+          batch('a', call('s', 'agent', { action: 'send', agent, tag: 'plan', message: 'work' })),
+          result('s', { ...response, agentTaskIds: ['next'] }),
+          ...before,
+          batch('a', call('v', 'agent', { action, task_id: 'next' })),
+          result('v', { content: card }),
+          batch('a', call('e', 'write'), call('h', 'shell', { command: 'git apply patch' })),
+          result('e'),
+          result('h'),
+          notify('a', 'agent', 'next', 'completed'),
+          batch('a', call('old-again', 'agent', { action: 'send', sessionId: 'sess_old' })),
+          result('old-again'),
+          end('a', 19)
+        );
+      const card = `agent task: next\nstatus: running\ntype: spawn\nrespawned: true\ntarget: plan sess_new\nagent: ${agent}`;
+      const r = replay(card);
+      const close = (sessionId) => [
+        batch('a', call('c', 'agent', { action: 'close', sessionId })),
+        result('c', { content: `agent close: ok\nsessionId: ${sessionId}` }),
+      ];
+      const afterOldClose = replay(card, close('sess_old'));
+      assert.equal(afterOldClose.rows[0].writesAwaitingAdvice, Number(agent === 'advisor'));
+      assert.equal(afterOldClose.rows[0].shellHintsAwaitingAdvice, Number(agent === 'advisor'));
+      assert.equal(replay(card, close('sess_new')).rows[0].writesAwaitingAdvice, 0);
+      assert.equal(r.failedDelegations, 1);
+      assert.equal(r.roles[prior].send, 1);
+      assert.equal(r.roles[agent], undefined);
+      assert.equal(r.details.agentTasks.terminal, 2);
+      assert.equal(r.rows[0].writesAwaitingAdvice, Number(agent === 'advisor'));
+      assert.equal(r.rows[0].shellHintsAwaitingAdvice, Number(agent === 'advisor'));
+      const partial = replay(card, [], { content: 'agent task: next\nstatus: running' });
+      assert.equal(partial.failedDelegations, 0);
+      assert.equal(partial.rows[0].writesAwaitingAdvice, Number(agent === 'advisor'));
+      for (const stale of [
+        card.replace('next', 'other'),
+        card.replace('plan ', 'other '),
+        card.replace('sess_new', 'sess_old'),
+        card.replace('respawned: true', '\nrespawned: true'),
+      ]) {
+        assert.equal(replay(stale).rows[0].writesAwaitingAdvice, Number(prior === 'advisor'));
+      }
+      assert.equal(replay(card, [notify('a', 'agent', 'next', 'completed')]).rows[0].writesAwaitingAdvice, 0);
+      assert.equal(
+        replay(card, [
+          batch('a', call('c', 'agent', { action: 'close', task_id: 'next' })),
+          result('c', { content: 'agent close: ok\ntask_id: next' }),
+        ]).rows[0].writesAwaitingAdvice,
+        0
+      );
+    }
+  }
+});
+
+test('closing an unconfirmed task by ID cannot retire another assignment sharing the tag', () => {
+  const r = detailed(
+    user('a'),
+    run('a', 10),
+    batch('a', spawn('old', 'advisor', 'plan')),
+    result('old', { content: 'agent task: first\ntype: spawn\ntarget: plan sess_old' }),
+    batch('a', send('s', 'plan')),
+    result('s', { toolKind: 'error', agentTaskIds: ['next'] }),
+    batch('a', call('close', 'agent', { action: 'close', task_id: 'next' })),
+    result('close', { content: 'agent close: ok\ntask_id: next' }),
+    batch('a', call('e', 'edit')),
+    result('e'),
+    notify('a', 'agent', 'first', 'completed'),
+    batch('a', call('after', 'edit')),
+    result('after'),
+    end('a', 20)
+  );
+  assert.equal(r.rows[0].writesAwaitingAdvice, 1);
+  assert.equal(r.details.agentTasks.terminal, 1);
 });
 
 test('failed close and refused replacement leave the original tag usable', () => {

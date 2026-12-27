@@ -16,6 +16,22 @@ function sample(messages) {
   return out;
 }
 
+test('Opus 5.6 groups prefixed IDs without joining different retry routes', () => {
+  const id = 'claude-opus-5-6';
+  const r = sample([
+    call('a', 'read', {}, 'private/Claude-Opus-5-6'),
+    result('a', 'error'),
+    call('b', 'read', {}, id),
+    result('b', 'error'),
+    call('c', 'read', {}, id),
+    result('c'),
+  ]);
+  assert.equal(r.byModel[id].calls, 3);
+  assert.equal(r.byModel[id].unchangedAfterError, 1);
+  assert.equal(r.counts.calls, 3);
+  assert(!JSON.stringify(r).includes('private'));
+});
+
 test('bridge targets use the same retry keys, model and legacy groups as direct calls', () => {
   const replay = (wrap) =>
     sample([

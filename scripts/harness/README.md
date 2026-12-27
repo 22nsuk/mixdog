@@ -37,7 +37,7 @@ thread without printing a report.
 - Top-level tool counters and model groups exclude retired standalone `git` and `github`.
   Their counters live under `legacy`. Git commands run with `shell` stay in the main group.
   The lowercase final segment of the recorded model ID determines the group, including
-  prefixed Astra IDs. Missing IDs are `unknown`, unlisted IDs are `other`. Matching across
+  prefixed Astra and Opus 5.6 IDs. Missing IDs are `unknown`, unlisted IDs are `other`. Matching across
   batches requires the same nonempty original provider and model ID, even within a group.
 - `rates` gives the shares to compare by, for all sampled calls, by model and under `legacy`:
   `errors` (and `errors.<tool>`), `unchangedRetriesPerError`, `normalAfterArgumentChange`,
@@ -106,7 +106,11 @@ optional anonymous request rows in directory and log order. No prompts, paths, I
   supply generated tags and queued roles. Within a Lead session, match the full tag, worker
   session ID and task IDs from acknowledgements. A `status` or `read` card that reports
   a known task and its session together can identify a deferred assignment and fill a
-  missing role for future sends. It cannot claim a tag or count as another dispatch.
+  missing role for future sends. If a spawn or send lost its operation or target,
+  a matching spawn card with a new session and role corrects the job's provisional
+  assignment for subsequent overlap checks. A close of the previous session
+  does not settle a job later identified with another session. The card cannot
+  claim a tag, override an explicit task close or count as another dispatch.
   A confirmed close or cancel releases the
   tag but retains the session's role. A successful send directly to that session counts toward
   its role even when the receipt echoes a tag now owned by another agent. It cannot displace
@@ -126,12 +130,15 @@ optional anonymous request rows in directory and log order. No prompts, paths, I
   Counts before a missing dispatch are null. Count normal edit/write/apply_patch responses.
   Shell write hints can include fixtures or commands quoted as text and miss indirect writes.
   The ten-edit bucket is for sampling, never a delegation rule.
-- Pending advice starts with a matched agent task response and ends with its terminal notification,
-  a terminal task read, or a confirmed close or cancel of that assignment, even across requests
-  and window boundaries.
-  A successful close settles its reported task ID and session. For a close by tag, also
-  settle the assignment that held the tag at call time if its session is still unknown
-  or matches the reply. A later assignment can reuse that tag. An owner close can suppress
+- Pending advice starts with a matched agent task response. A failed dispatch with a
+  structured start and a known Advisor role can still leave work pending. It counts
+  as a failed dispatch and cannot claim a tag. A terminal notification, a terminal
+  task read, a matching terminal agent card or a confirmed close or cancel ends the
+  wait, even across requests and window boundaries.
+  A successful close settles its reported task ID and session. When a close by
+  tag resolves a session, it also cancels earlier jobs with that tag, even if
+  they have no session ID yet. Use call order to protect later jobs that reuse
+  the tag. A label echoed by a session close is insufficient. An owner close can suppress
   cancellation notices. A batched wake delivers each recorded completion for both agent and
   shell tasks. Compare write and shell responses in log order.
   Overlap warrants inspection as the work may be independent.
@@ -155,4 +162,55 @@ optional anonymous request rows in directory and log order. No prompts, paths, I
   or selected sessions with unreadable header or metadata blobs or external message bodies.
   Otherwise these sessions are excluded in full and counted in `unavailable`.
   This is a live file scan without snapshot isolation. Check `unmatchedCalls` and
-  `untrackedAdvice` for missing evidence.
+  `untrackedAdvice` for missing evidence. The latter counts successful Advisor
+  dispatches with neither a structured start list nor a legacy task ID.
+  An explicit empty list establishes that no job started.
+
+## Optional delegation details
+
+```sh
+node scripts/harness/delegation-metrics.mjs --since 2026-12-20T00:00:00+09:00 --strict --requests --details
+```
+
+`--details` adds aggregate diagnostics. Combine it with `--requests` for timing on
+each anonymous row. The selection still uses run start times. No task IDs,
+commands, directories or absolute request times are emitted.
+
+- `requestSpanMs` runs from the first selected Lead start to the last selected
+  Lead end for that request. `elapsedMs` sums intervals. `leadRunUnionMs` covers
+  their union and `betweenLeadRunsMs` is the difference between span and union.
+  Gaps can contain child runs, shell work or waits. These times cannot establish
+  when the user saw an answer. A missing or reversed end makes span and gap
+  null and increments `details.incompleteRequests`. The union still covers valid
+  intervals. `crossesBefore` marks an observed end at or beyond the upper
+  bound or a continuation starting there or later. That continuation is excluded.
+- `details.agentTasks.started` counts distinct jobs per Lead session from selected
+  spawn and send results. `agentTaskIds` identifies starts independently of
+  dispatch success. An empty list contributes to `noStart`, including a queued
+  message that starts no job. Only a missing field allows a successful text
+  acknowledgement to supply an ID (`fromText`). A printed ID outside the list
+  counts as a conflict. Structured IDs also govern pending advice. Task cards
+  never create starts. `terminal` counts these jobs with a terminal notification,
+  task read or matching agent card header anywhere in the log, once per job. A silent close can settle
+  advice without such a receipt. A job ID alone cannot identify a child session.
+- `details.testCancellations` covers all sampled roles. `requests` counts selected
+  task cancel calls against outstanding test-like jobs in the same session,
+  including unsuccessful attempts. Use the full ID from a resolved task view
+  when available. Otherwise match the displayed short ID against observed
+  execution IDs in the same session using the protocol's naming rules. Skip
+  ambiguous matches, including collisions with non-tests or agent job tags.
+  Replay each role's own tags, including those learned from matching agent
+  cards. Only Lead dispatches contribute to delegation counters. Closing a
+  worker releases its binding but does not prove the job was pruned from
+  the task board. A resolved lookup identifies the job until a new conflict
+  or an explicit lookup failure. A “task not found” reply clears that name
+  so a new job can claim it. A “more than one task” reply keeps the name
+  ambiguous even when another job appears. Apply lookup results to later
+  calls in receipt order.
+  `confirmed` counts distinct targeted jobs later observed as
+  cancelled, even after the window. A successful cancel reply alone is insufficient.
+  For each request, `followedByTest` counts a next selected test-like call in
+  call order before a new Lead request. `sameBatch` and `sameCommand` are
+  overlapping subsets for the same assistant batch and for identical command
+  and cwd arguments. Neither proves the same suite executed. The existing
+  `laterTests` follows terminal receipt order instead.
