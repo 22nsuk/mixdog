@@ -63,7 +63,10 @@ async fn saturated_shell_queues_as_background_task_and_runs_when_slot_frees() {
             serde_json::json!({"code": "shell-report", "executionId": "task-q1", "card": {"label": "echo queued-ok", "started": mixdog_js::time::iso_from_ms(started as i64)}})
         )
     );
+    let meta = queued.as_ref().unwrap().meta.clone().unwrap();
     let queued_text = body(queued);
+    let shown = mixdog_protocol::short_note::short_result(&queued_text, &meta).expect("the model sees a short task note");
+    assert!(shown.contains("queued for a slot, start unconfirmed") && shown.contains("shutdown or cancellation may stop it"), "{shown}");
     assert!(queued_text.contains("task_id: task-q1"), "{queued_text}");
     assert!(queued_text.contains("queued as background task [task_id: task-q1] that starts when an execution slot frees"), "{queued_text}");
     // Started means queued: nothing claims the command runs or names the run limit it would have.

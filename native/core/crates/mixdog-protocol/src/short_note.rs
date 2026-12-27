@@ -259,7 +259,7 @@ fn moved(line: &str) -> Option<String> {
         return Some("in background".to_owned());
     }
     if found.get(5).is_some() {
-        return Some("queued, starts when a slot frees".to_owned());
+        return Some("queued for a slot, start unconfirmed. Session shutdown or cancellation may stop it.".to_owned());
     }
     let why = match (found.get(2), found.get(4)) {
         (Some(" at timeout"), _) => " (timeout)",
@@ -659,7 +659,7 @@ mod tests {
             ),
             (
                 "shell admission wait exceeded 20ms; queued as background task [task_id: b344] that starts when an execution slot frees.",
-                "task b344: queued, starts when a slot frees",
+                "task b344: queued for a slot, start unconfirmed. Session shutdown or cancellation may stop it.",
             ),
         ] {
             for (before, after, rest) in
