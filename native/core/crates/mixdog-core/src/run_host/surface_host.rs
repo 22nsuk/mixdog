@@ -110,6 +110,7 @@ use super::tool_pool::model_surface::model_internal_tools;
 use super::tool_pool::model_surface::workflow_allows_agents;
 use super::tool_pool::model_surface::workflow_disallows_agent_tool;
 use super::tool_surface::ApplyOptions;
+use super::tool_surface::ENTRY_KEYS;
 use super::tool_surface::SurfaceHost as ToolSurfaceHost;
 use super::tool_surface::ToolSurface;
 use super::tool_surface::clean;
@@ -1072,15 +1073,7 @@ impl LeadSurfaceHost {
             project: None,
             preview: false,
         };
-        Ok((self.for_held_tools(request, header, &[]), denied))
-    }
-
-    /// The prompt composition over the workflow and orchestration mode the thread's header pins, and the tools that
-    /// workflow and the live gates deny (`liveDeniedTools`), which the prompt was composed without.
-    async fn composed(&self, thread: &ThreadId, header: &Header) -> Result<(SessionPrompt, Vec<String>), String> {
-        let (request, denied) = self.rebuild_request(thread, header).await?;
-        let prompt = self.sources.prompt.rebuild(request).await?;
-        Ok((prompt, denied))
+        Ok((request, denied))
     }
 
     /// The prompt rebuilt from current sources and written to the header, at `point`. A turn start folds only where the
@@ -1095,7 +1088,7 @@ impl LeadSurfaceHost {
         &self,
         thread: &ThreadId,
         point: FoldPoint,
-        mut precomposed: Option<(Header, SessionPrompt, Vec<String>)>,
+        mut precomposed: Option<(RebuildRequest, SessionPrompt, Vec<String>)>,
     ) -> Result<Option<Header>, CoreError> {
         let s = &self.sources;
         loop {
@@ -1105,17 +1098,12 @@ impl LeadSurfaceHost {
                     Some(reason) => reason,
                     None => return Ok(None),
                 },
+                FoldPoint::RouteChange if !self.rule_route_changed(thread, &header) => return Ok(None),
                 FoldPoint::RouteChange => "route",
                 FoldPoint::Compacted => "compaction",
             };
-            let (composed, denied) = match precomposed.take() {
-                Some((for_header, composed, denied)) if for_header == header => (composed, denied),
-                _ => self.composed(thread, &header).await.map_err(|message| failed("tools", message))?,
-            };
             let owed = matches!(point, FoldPoint::TurnStart { owed: true }) || sent_list::owed(&header);
-            let current = if owed { Some(self.served_definitions(thread, &header).await.map_err(|message| failed("tools", message))?) } else { None };
-            let (next, moved) =
-                self.folded_prompt(thread, &header, &composed, &denied, current.as_deref(), point).map_err(|message| failed("tools", message))?;
+            let (next, moved) = self.folded_prompt(thread, &header, point, owed, precomposed.take()).await.map_err(|message| failed("tools", message))?;
             let change = header_diff(&header, &next);
             // The stored header may already be the folded one (another writer's fold, or this one's after a lost race): the
             // caller holds its own copy of the prompt and compares with that.
@@ -1133,17 +1121,19 @@ impl LeadSurfaceHost {
     }
 
     /// Why a turn that starts on `header` writes its front anew, tools and prompt alike; `None` while the sent one stays. A
-    /// thread that sent nothing yet is folded only where its tools are owed.
+    /// thread that sent nothing yet takes pending changes immediately.
     async fn front_lost(&self, thread: &ThreadId, header: &Header, owed: bool) -> Result<Option<&'static str>, CoreError> {
         let s = &self.sources;
-        if let Some(reason) = sent_list::lost(header, s.sent_prefix.as_ref()).filter(|reason| owed || *reason != sent_list::UNSENT) {
+        if let Some(reason) = sent_list::lost(header, s.sent_prefix.as_ref())
+            .filter(|reason| *reason != sent_list::UNSENT || owed || truthy(header.get("promptFoldPending")) || !self.holds_rules(thread, header))
+        {
             return Ok(Some(reason));
         }
         if sent_list::difference(header).is_some() && s.sent_prefix.account_moved(thread, header).await {
             return Ok(Some("account"));
         }
-        if !self.holds_rules(thread, header) {
-            return Ok(Some("rules"));
+        if self.rule_route_changed(thread, header) {
+            return Ok(Some("route"));
         }
         Ok(self.reminder_dropped(thread, header).await?.then_some("reminder"))
     }
@@ -1168,38 +1158,59 @@ impl LeadSurfaceHost {
         Ok(dropped.iter().any(|content| !holds(content)))
     }
 
-    /// The header with the prompt folded in, and whether the request's prefix (system text or tools) moved. `current`: the
-    /// definitions served now, where the sent list is replaced too.
-    fn folded_prompt(
+    /// Compose on the surface that this fold will publish, and report whether the request prefix moved.
+    async fn folded_prompt(
         &self,
         thread: &ThreadId,
         header: &Header,
-        composed: &SessionPrompt,
-        denied: &[String],
-        current: Option<&[Value]>,
         point: FoldPoint,
+        owed: bool,
+        precomposed: Option<(RebuildRequest, SessionPrompt, Vec<String>)>,
     ) -> Result<(Header, bool), String> {
         let s = &self.sources;
-        let (provider, model) = self.seated_route(thread, header);
-        let surface = self.surface();
-        let mut session = Value::Object(header.clone());
-        deny_tools(&mut session, denied);
-        if let Some(current) = current {
-            self.apply_list(&mut session, header, current, denied, (provider, model.clone()));
+        // Apply the list once. The rules and the manifest must both describe the surface we are about to store.
+        let (mut request, denied, ready) = match precomposed {
+            Some((request, prompt, denied)) if !owed && request.header == *header => (request, denied, Some(prompt)),
+            _ => {
+                let (request, denied) = self.rebuild_request(thread, header).await?;
+                (request, denied, None)
+            }
+        };
+        let mut session = Value::Object(std::mem::take(&mut request.header));
+        deny_tools(&mut session, &denied);
+        if owed {
+            let current = self.served_definitions(thread, header).await?;
+            self.apply_list(&mut session, header, &current, &denied, self.seated_route(thread, header));
         } else {
-            surface.repair(&mut session);
+            self.surface().repair(&mut session);
         }
+        let held = session.as_object().expect("session");
+        let composed = match ready {
+            Some(prompt)
+                if held.get("schemaAllowedTools") == header.get("schemaAllowedTools") && ENTRY_KEYS.iter().all(|key| held.get(*key) == header.get(*key)) =>
+            {
+                prompt
+            }
+            _ => {
+                request.header = held.clone();
+                request.denied = rule_omissions(held, &denied);
+                request.allow = self.honored_allowlist(held);
+                s.prompt.rebuild(self.for_held_tools(request, held, &[])).await?
+            }
+        };
+        let (_, model) = self.seated_route(thread, header);
+        let surface = self.surface();
         session["messages"] = Value::Array(composed.blocks.node_messages());
         let pool = surface.pool_tool_names(&session);
         apply_initial_manifest(&mut session, &pool, true, s.clock.as_ref());
         surface.fold_late_deferred_tools(&mut session);
-        land_prompt(&mut session, composed.clone(), &model)?;
-        let mut next = session.as_object().cloned().ok_or_else(|| "the folded session is not an object".to_owned())?;
+        let sections = land_prompt(&mut session, composed, &model)?;
+        let Value::Object(mut next) = session else { return Err("the folded session is not an object".to_owned()) };
         next.shift_remove("messages");
         for key in POLICY_OVERLAY_KEYS {
             next.shift_remove(key);
         }
-        note_presented(&mut next, &composed.sections);
+        note_presented(&mut next, &sections);
         sent_list::drop_told_by_list(&mut next);
         sent_list::stamp_front(&mut next);
         let moved = request_prefix(header) != request_prefix(&next);
@@ -1246,8 +1257,6 @@ impl LeadSurfaceHost {
                     next.insert("harnessFoldPending".to_owned(), Value::Bool(true));
                 }
             }
-            // A server's tools join the catalog without moving a gate.
-            self.owe_moved_rules(thread, &header, &mut next).await?;
             let change = header_diff(&header, &next);
             if change.set.is_empty() && change.unset.is_empty() {
                 return Ok(Staged { moved, connectors, header });
@@ -1354,13 +1363,15 @@ impl LeadSurfaceHost {
             }
             let current = self.served_definitions(thread, &header).await.map_err(|message| failed("tools", message))?;
             let tell = !self.prefix_gone(thread, &header).await;
-            let next = self.compared_list(&header, current, resumed, tell, staged.moved.as_ref(), &denied_before);
+            let mut next = self.compared_list(&header, current, resumed, tell, staged.moved.as_ref(), &denied_before);
+            self.note_rule_change(thread, &mut next);
+            sent_list::note_difference(&mut next, s.clock.now_ms());
             let owed = sent_list::owed(&next);
             let change = header_diff(&header, &next);
             if change.set.is_empty() && change.unset.is_empty() {
                 return Ok(owed);
             }
-            let expect = expected(&header, &change);
+            let expect = expecting_rule_sources(expected(&header, &change), &header);
             if s.threads.patch_header_if(thread, expect, change.set, change.unset).await.map_err(|error| port(thread, error))?.is_none() {
                 sent_list::log_held(thread, &header, &next);
                 return Ok(owed);
@@ -1503,14 +1514,15 @@ impl TurnSettings for LeadSurfaceHost {
         // an identity has no sections (`settings` undefined).
         let (sections, settings, precomposed) = if identity {
             let (request, denied) = self.rebuild_request(thread, &header).await?;
+            let request = self.for_held_tools(request, &header, &[]);
             if let Some(sections) = s.prompt.sections(&request).await? {
                 let revision = sections.record().get("revision").and_then(Value::as_str).unwrap_or_default().to_owned();
                 (Some(sections), revision, None)
             } else {
-                let composed = s.prompt.rebuild(request).await?;
+                let composed = s.prompt.rebuild(request.clone()).await?;
                 let revision = composed.prompt_settings.get("revision").and_then(Value::as_str).unwrap_or_default().to_owned();
                 let sections = composed.sections.clone();
-                (Some(sections), revision, Some((header.clone(), composed, denied)))
+                (Some(sections), revision, Some((request, composed, denied)))
             }
         } else {
             (None, String::new(), None)
@@ -1524,8 +1536,7 @@ impl TurnSettings for LeadSurfaceHost {
         let owed = sent_list::owed(&header) | self.stage_list(thread, resumed, &header, &staged).await.map_err(described)?;
         // After the gates: a tool opened since the compaction is in the catalog the fold builds from.
         if identity {
-            let pre = if owed { None } else { precomposed };
-            self.fold_prompt_with(thread, FoldPoint::TurnStart { owed }, pre).await.map_err(described)?;
+            self.fold_prompt_with(thread, FoldPoint::TurnStart { owed }, precomposed).await.map_err(described)?;
         } else if owed && self.prefix_gone(thread, &staged.header).await {
             self.fold_list(thread, FoldPoint::TurnStart { owed }).await.map_err(described)?;
         }
@@ -2283,7 +2294,7 @@ fn roster_revision(target: &WorkflowTarget) -> String {
     hash.finalize().iter().take(12).map(|byte| format!("{byte:02x}")).collect()
 }
 
-fn land_prompt(session: &mut Value, mut composed: SessionPrompt, model: &str) -> Result<(), String> {
+fn land_prompt(session: &mut Value, mut composed: SessionPrompt, model: &str) -> Result<OwnedSections, String> {
     let messages = session.get("messages").and_then(Value::as_array).cloned().unwrap_or_default();
     composed.blocks = SystemBlocks::from_node_messages(&messages).map_err(|error| format!("{error:?}"))?;
     let header = session.as_object_mut().ok_or_else(|| "the session is not an object".to_owned())?;
@@ -2292,7 +2303,7 @@ fn land_prompt(session: &mut Value, mut composed: SessionPrompt, model: &str) ->
     routed.insert("model".to_owned(), json!(model));
     let patch = refresh_environment(&routed, &SystemBlocks::from_header(&routed));
     apply_change(header, patch.change);
-    Ok(())
+    Ok(composed.sections)
 }
 #[cfg(test)]
 pub(crate) mod tests;

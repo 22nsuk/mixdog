@@ -1,4 +1,4 @@
-//! The rules a conversation carries follow its tools and its route, and are composed again only when their text changes.
+//! The rules a conversation carries follow its tools and its route, at the same renewal as its sent list.
 
 use super::*;
 use crate::run_host::rules::build_base_rules;
@@ -99,6 +99,8 @@ async fn warm(composer: &Arc<impl PromptRebuild>, tools: &[&str], marks: Value) 
     let schema = json!({ "type": "object", "properties": {} });
     let doc = |name: &&str| json!({ "name": name, "description": format!("{name}."), "inputSchema": schema });
     let mut header = compacted(marks);
+    // Without a spec or allowlist, a resume would offer the entire registered pool.
+    header.insert("schemaAllowedTools".into(), json!([tools, &["mcp__demo__ping"]].concat()));
     header.insert("tools".into(), tools.iter().map(doc).collect());
     header.insert("compactionFoldPending".into(), json!(true));
     let store = Arc::new(Store(Mutex::new(header)));
@@ -108,6 +110,18 @@ async fn warm(composer: &Arc<impl PromptRebuild>, tools: &[&str], marks: Value) 
     // The turn it started was sent.
     store.0.lock().unwrap().retain(|key, _| !matches!(key.as_str(), "pendingCacheBreakIntent" | "thinkingRebindPending"));
     (store, gates, host)
+}
+
+/// Gates take effect immediately. Neither a turn start nor its first request may rewrite
+/// a warm prefix. A compaction then renews the prompt and its tool list together.
+async fn renew(store: &Store, host: &LeadSurfaceHost) -> Header {
+    let before = prefix(&stored(store));
+    let held = host.reconcile(&thread(), true).await.unwrap();
+    assert_eq!(prefix(&held), before, "the turn start kept the sent prefix");
+    host.migrate_exposure_with_pending(&thread(), false).await.unwrap();
+    assert_eq!(prefix(&stored(store)), before, "the request boundary kept it too");
+    store.0.lock().unwrap().insert("compactionFoldPending".into(), json!(true));
+    host.reconcile(&thread(), true).await.unwrap()
 }
 
 fn closed(tools: &[&str]) -> GateSnapshot {
@@ -120,21 +134,34 @@ fn route_to(store: &Store, provider: &str, model: &str) {
     header.insert("model".into(), json!(model));
 }
 
-/// A feature tool switched off takes its rules with it at the next turn start and brings them back when it is switched on
-/// again, each once.
+/// A feature switch is enforced and announced immediately. Its rules follow at renewal.
 #[tokio::test]
-async fn a_feature_tool_switched_off_or_on_moves_its_rules_once_at_the_next_turn() {
+async fn a_feature_tool_switched_off_or_on_moves_its_rules_once_at_renewal() {
     let composer = RoutedRules::new();
     let (store, gates, host) = warm(&composer, &["read", "web_search", "explore"], json!({ "toolMode": "lead" })).await;
     let before = stored(&store);
     assert_eq!(rules(&before), ["COMMON", "SEARCH", "EXPLORE"]);
     for (off, left) in [(&["web_search"][..], &["COMMON", "EXPLORE"][..]), (&["web_search", "explore"], &["COMMON"]), (&[], &["COMMON", "SEARCH", "EXPLORE"])] {
         gates.set(closed(off));
-        let moved = host.reconcile(&thread(), true).await.unwrap();
+        let staged = host.reconcile(&thread(), true).await.unwrap();
+        assert_eq!(strings(staged.get("disallowedTools")), off);
+        assert!(staged.contains_key("pendingDeferredToolDelta"));
+        let moved = renew(&store, &host).await;
         assert_eq!(rules(&moved), left, "{off:?} switched off");
         assert_eq!(prefix(&host.reconcile(&thread(), true).await.unwrap()), prefix(&moved), "{off:?}: composed once");
     }
     assert_eq!(stored(&store)["promptBase"], before["promptBase"], "the rules are the ones they were");
+}
+
+/// Before the first send there is no prefix to preserve, even for a feature-only change.
+#[tokio::test]
+async fn a_gate_changed_before_the_first_send_updates_the_first_prompt() {
+    let (store, gates, host) = warm(&RoutedRules::new(), &["read", "web_search"], json!({"toolMode":"lead"})).await;
+    store.0.lock().unwrap().shift_remove("lastProviderSendAt");
+    gates.set(closed(&["web_search"]));
+    let first = host.reconcile(&thread(), true).await.unwrap();
+    assert_eq!(rules(&first), ["COMMON"]);
+    assert_eq!(strings(first.get("disallowedTools")), ["web_search"]);
 }
 
 /// A tool no rule is for moves nothing the provider has cached, whether or not a rule file was edited since the prompt was
@@ -168,7 +195,7 @@ async fn a_role_files_passage_follows_its_tool() {
         assert_eq!(passages(&stored(&store)), ["ROLE", "TIDY"], "{file}");
         for (off, left) in [(&["tidy"][..], &["ROLE"][..]), (&[], &["ROLE", "TIDY"])] {
             gates.set(closed(off));
-            assert_eq!(passages(&host.reconcile(&thread(), true).await.unwrap()), left, "{file}: {off:?} switched off");
+            assert_eq!(passages(&renew(&store, &host).await), left, "{file}: {off:?} switched off");
         }
     }
 }
@@ -185,7 +212,7 @@ async fn a_gate_a_workflow_switch_applied_moves_its_rules_and_agent_does_not() {
     assert_eq!(prefix(&host.reconcile(&thread(), true).await.unwrap()), prefix(&before));
     switched(json!(["agent", "web_search"]));
     gates.set(closed(&["web_search"]));
-    assert!(!rules(&host.reconcile(&thread(), true).await.unwrap()).contains(&"SEARCH"));
+    assert!(!rules(&renew(&store, &host).await).contains(&"SEARCH"));
 }
 
 /// A warm conversation moved to a model of the other edit dialect is refolded at its turn start with that dialect's rules,
@@ -226,14 +253,14 @@ async fn a_fallback_request_takes_its_routes_rules_once_its_calls_are_answered()
     assert!(host.migrate_exposure_with_pending(&thread(), false).await.unwrap().is_none());
 }
 
-/// Entering and leaving readonly refreshes a warm conversation's rules once each way.
+/// Entering and leaving readonly updates the rules at the next renewal each way.
 #[tokio::test]
 async fn a_warm_conversation_refreshes_its_rules_once_per_readonly_transition() {
     let store = Arc::new(Store(Mutex::new(compacted(json!({ "toolSpec": "full", "tools": [{ "name": "read" }] })))));
     for (mode, content) in [("readonly", "restricted core"), ("full", "unrestricted core")] {
         store.0.lock().unwrap().insert("toolMode".into(), json!(mode));
         let host = host_with(store.clone(), Arc::new(Composed(content)), Arc::new(PlainWorkflow));
-        let refreshed = host.reconcile(&thread(), true).await.unwrap();
+        let refreshed = renew(&store, &host).await;
         assert_eq!(refreshed["bp3CoreContext"], content);
         assert_eq!(refreshed["promptIdentity"].get("readonlyTools").is_some(), mode == "readonly");
         let resumed = host_with(store.clone(), Arc::new(Composed("unexpected refresh")), Arc::new(PlainWorkflow));
@@ -288,11 +315,11 @@ async fn a_servers_tool_has_its_rules_before_its_server_connects() {
     assert_eq!(prefix(&resumed.reconcile(&thread(), true).await.unwrap()), prefix(&before), "and moved nothing");
     for (off, left) in [(&["mcp__demo__ping"][..], &["COMMON"][..]), (&[], &["COMMON", "TICKETS"])] {
         gates.set(GateSnapshot { harness: off.iter().map(|name| (*name).to_owned()).collect(), ..GateSnapshot::default() });
-        assert_eq!(rules(&resumed.reconcile(&thread(), true).await.unwrap()), left, "{off:?} switched off");
+        assert_eq!(rules(&renew(&store, &resumed).await), left, "{off:?} switched off");
     }
 }
 
-/// A server's tool a readonly thread refuses once it connects takes its rules with it at the next turn start, once.
+/// A server's tool a readonly thread refuses once it connects takes its rules with it at the next renewal, once.
 #[tokio::test]
 async fn a_readonly_thread_drops_the_rules_of_a_servers_tool_it_refuses() {
     let composer = ticket_rules();
@@ -304,7 +331,7 @@ async fn a_readonly_thread_drops_the_rules_of_a_servers_tool_it_refuses() {
     servers.0.lock().unwrap().push(mcp_ping());
     host.reconcile(&thread(), true).await.unwrap();
     assert_eq!(names(&stored(&store), "deferredLateToolCatalog"), ["mcp__demo__ping"], "the server connected");
-    let after = host.reconcile(&thread(), true).await.unwrap();
+    let after = renew(&store, &host).await;
     assert_eq!(rules(&after), ["COMMON"]);
     assert_eq!(prefix(&host.reconcile(&thread(), true).await.unwrap()), prefix(&after), "once");
 }
@@ -341,7 +368,7 @@ async fn an_older_variant_is_composed_again_once_whatever_tools_the_thread_holds
             servers.0.lock().unwrap().push(mcp_ping());
         }
         let resumed = host_with_servers(store.clone(), composer.clone(), gates, pool(), servers);
-        let repaired = resumed.reconcile(&thread(), true).await.unwrap();
+        let repaired = renew(&store, &resumed).await;
         assert_eq!(rules(&repaired), ["COMMON", "SEARCH", "TICKETS"], "{case}");
         let variant = repaired["promptIdentity"]["ruleVariant"].as_object().unwrap();
         assert_eq!(variant.keys().collect::<Vec<_>>(), ["provider", "model", "denied"], "{case}");
@@ -376,13 +403,51 @@ async fn a_built_in_that_arrives_without_a_gate_brings_its_rules_once() {
     let (store, gates, _) = warm(&composer, &["read"], json!({ "toolMode": "lead" })).await;
     let before = stored(&store);
     assert_eq!(rules(&before), ["COMMON"]);
-    for (arrived, left) in [("tidy", &["COMMON"][..]), ("web_search", &["COMMON", "SEARCH"])] {
-        store.0.lock().unwrap()["deferredToolCatalog"].as_array_mut().unwrap().push(json!({ "name": arrived, "description": "", "inputSchema": {} }));
-        let resumed = host_with_harness(store.clone(), composer.clone(), gates.clone(), pool());
-        let after = resumed.reconcile(&thread(), true).await.unwrap();
-        assert_eq!(rules(&after), left, "{arrived}");
-        assert_eq!(prefix(&after) == prefix(&before), arrived == "tidy", "{arrived}: only new text moves the prefix");
-        assert_eq!(prefix(&resumed.reconcile(&thread(), true).await.unwrap()), prefix(&after), "{arrived}: once");
+    // A new build offers these built-ins on resume, without a gate change.
+    store.0.lock().unwrap().insert("schemaAllowedTools".into(), json!(["read", "tidy", "web_search"]));
+    let resumed = host_with_harness(store.clone(), composer, gates, pool());
+    let held = resumed.reconcile(&thread(), true).await.unwrap();
+    assert_eq!(prefix(&held), prefix(&before));
+    assert!(names(&held, "deferredLateToolCatalog").contains(&"web_search".to_owned()));
+    assert_eq!(held.get("promptFoldPending"), Some(&json!(true)), "recorded in the same turn");
+    let after = renew(&store, &resumed).await;
+    assert_eq!(rules(&after), ["COMMON", "SEARCH"]);
+    assert_eq!(prefix(&resumed.reconcile(&thread(), true).await.unwrap()), prefix(&after), "once");
+}
+
+/// A replacement list can restore a built-in even on the same host, where the staging
+/// pass offers no new definitions. Rules must use the replacement, not the previous list.
+#[tokio::test]
+async fn a_replaced_list_and_its_rules_agree_on_the_first_request() {
+    let (store, gates, host) = warm(&RoutedRules::new(), &["read", "tidy"], json!({ "toolMode": "lead" })).await;
+    assert_eq!(rules(&stored(&store)), ["COMMON"]);
+    store.0.lock().unwrap().insert("schemaAllowedTools".into(), json!(["read", "web_search", "tidy"]));
+    gates.set(GateSnapshot { harness: vec!["tidy".into()], ..GateSnapshot::default() });
+    let after = renew(&store, &host).await;
+    assert!(known_name(&after, "web_search"));
+    assert!(!known_name(&after, "explore"));
+    assert_eq!(rules(&after), ["COMMON", "SEARCH"]);
+    assert_eq!(prefix(&host.reconcile(&thread(), true).await.unwrap()), prefix(&after));
+}
+
+/// Real profile and tool-spec limits apply even when the previous list was incomplete.
+#[tokio::test]
+async fn a_renewal_respects_the_profile_and_tool_spec_with_no_schema_allowlist() {
+    for (marks, expected) in [
+        (json!({}), vec!["COMMON", "SEARCH", "EXPLORE", "EDIT", "AGENTS", "MEMORY"]),
+        (json!({"toolProfile":"headless"}), vec!["COMMON", "SEARCH", "EDIT"]),
+        (json!({"toolSpec":["tools:readonly"]}), vec!["COMMON"]),
+    ] {
+        let mut header = compacted(marks.clone());
+        header.insert("tools".into(), json!([{"name":"read"}]));
+        header.insert("compactionFoldPending".into(), json!(true));
+        let store = Arc::new(Store(Mutex::new(header)));
+        let host = host_with_harness(store, RoutedRules::new(), ScriptedGates::new(GateSnapshot::default()), pool());
+        let after = host.reconcile(&thread(), true).await.unwrap();
+        assert_eq!(rules(&after), expected, "{marks}");
+        for (name, rule) in [("web_search", "SEARCH"), ("explore", "EXPLORE"), ("edit", "EDIT"), ("agent", "AGENTS"), ("memory", "MEMORY")] {
+            assert_eq!(known_name(&after, name), expected.contains(&rule), "{marks}: {name}");
+        }
     }
 }
 

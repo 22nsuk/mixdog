@@ -70,6 +70,11 @@ pub(super) fn was_sent(header: &Header) -> bool {
     sent_at(header).is_some()
 }
 
+/// A fallback can move the route between requests, before a turn start checks the rest of the prefix.
+pub(super) fn route_changed_since_send(header: &Header) -> bool {
+    sent_at(header).is_some_and(|sent| mixdog_js::to_number_of(header.get(ROUTE_CHANGED_AT)) >= sent)
+}
+
 /// [`SentPrefix`] by a clock and the header's own last send.
 pub struct ByLastSend(pub Arc<dyn Clock>);
 
@@ -219,8 +224,10 @@ pub(super) fn lost(header: &Header, prefix: &dyn SentPrefix) -> Option<&'static 
     if !safe(header) {
         return Some("safety");
     }
-    let Some(sent) = sent_at(header) else { return Some(UNSENT) };
-    if mixdog_js::to_number_of(header.get(ROUTE_CHANGED_AT)) >= sent {
+    if !was_sent(header) {
+        return Some(UNSENT);
+    }
+    if route_changed_since_send(header) {
         return Some("route");
     }
     if prefix.lapsed(header) {
@@ -481,7 +488,6 @@ pub(super) fn stage(header: &mut Header, served: &Served<'_>, now: i64) {
     }
     next.write(header);
     keep_input_unions(header);
-    note_difference(header, now);
 }
 
 /// The connected servers' `live` definitions against those the session holds (`shown`): which the model's copy of is out of

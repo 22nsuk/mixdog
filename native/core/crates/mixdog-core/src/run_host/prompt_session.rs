@@ -530,12 +530,6 @@ fn rule_slices(input: &SessionPromptInput, plan: &Plan<'_>, paths: &PromptPaths,
     (injected_rules, role_fields(input, plan, paths, sources))
 }
 
-/// The text [`compose_session_prompt`]'s prompt takes from the rule files, role files included, and nothing else of it.
-pub fn compose_session_rules(input: &SessionPromptInput, paths: &PromptPaths, sources: &dyn PromptSources) -> String {
-    let (base, role) = rule_slices(input, &Plan::of(input), paths, sources);
-    [base, role.role_rules, role.mixy_rules, role.identity_context].join(PART_SEPARATOR)
-}
-
 /// `composeSessionSystem` + `seedSessionMessages` (without the reference-files messages, which
 /// are conversation rows): the four blocks and the prompt's header fields.
 pub fn compose_session_prompt(input: &SessionPromptInput, paths: &PromptPaths, sources: &dyn PromptSources) -> SessionPrompt {
