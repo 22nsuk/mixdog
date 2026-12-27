@@ -227,13 +227,13 @@ test('aggregate cleanup leaves surviving reviewer tags usable until a new spawn 
 });
 
 test('a session send resolves the whole target tag even when another agent owns its first word', () => {
-  const replay = (target) =>
+  const replay = (target, initial = 'code review sess_read') =>
     measure(
       user('a'),
       run('a', 1),
       batch('a', spawn('w', 'worker', 'code'), spawn('r', 'reviewer', 'code review')),
       result('w', { content: 'agent task: first\ntarget: code sess_worker' }),
-      result('r', { content: 'agent task: second\ntarget: code review' }),
+      result('r', { content: `agent task: second\ntarget: ${initial}` }),
       end('a', 5),
       user('b'),
       run('b', 10),
@@ -245,6 +245,7 @@ test('a session send resolves the whole target tag even when another agent owns 
     );
   const byTag = replay({ tag: 'code review' });
   assert.deepEqual(replay({ sessionId: 'sess_read' }), byTag);
+  assert.deepEqual(replay({ tag: 'code review' }, 'code review'), byTag);
   assert.equal(byTag.roles.reviewer.send, 2);
   assert.equal(byTag.reviewOnly, 1);
   assert(!JSON.stringify(byTag).includes('sess_read'));
@@ -341,20 +342,59 @@ test('a direct send to a released session never borrows or takes back its reassi
   assert.deepEqual(replay(queued, 'code review'), r);
 });
 
-test('an unknown session cannot inherit another role from a shared label', () => {
-  const r = measure(
-    user('a'),
-    run('a', 10),
-    batch('a', spawn('w', 'worker', 'read')),
-    result('w', { content: 'agent task: w\ntarget: read sess_worker' }),
-    batch('a', call('s', 'agent', { action: 'send', sessionId: 'sess_unknown' })),
-    result('s', { content: 'agent task: s\ntarget: read sess_unknown' }),
-    batch('a', send('t', 'read')),
-    result('t'),
-    end('a', 20)
-  );
-  assert.equal(r.roles.other.send, 1);
-  assert.equal(r.roles.worker.send, 1);
+test('a direct send needs session evidence even if the current tag owner has no ID yet', () => {
+  const replay = (target, selector, response) =>
+    measure(
+      user('a'),
+      run('a', 1),
+      batch('a', spawn('w', 'worker', 'read')),
+      result('w', { content: `agent task: w\ntype: spawn\ntarget: ${target}` }),
+      end('a', 5),
+      user('b'),
+      run('b', 10),
+      batch('b', call('s', 'agent', { action: 'send', ...selector })),
+      result('s', { content: response }),
+      batch('b', call('u', 'agent', { action: 'send', sessionId: 'sess_unknown' })),
+      result('u', { content: 'agent task: u\ntarget: - sess_unknown' }),
+      end('b', 15),
+      user('c'),
+      run('c', 20),
+      batch('c', send('t', 'read')),
+      result('t'),
+      end('c', 25)
+    );
+  for (const target of ['read sess_worker', 'read']) {
+    for (const selector of [{ sessionId: 'sess_unknown' }, { tag: 'sess_unknown' }]) {
+      const r = replay(target, selector, 'agent task: s\ntarget: read sess_unknown');
+      assert.equal(r.roles.other?.send, 2);
+      assert.equal(r.roles.worker.send, 1);
+      assert.equal(r.rows[0].firstWorkerCall, null);
+      assert.equal(r.withWorker, 1);
+      const q = replay(target, selector, 'agent message queued\ntarget: read sess_unknown\nagent: reviewer');
+      assert.equal(q.roles.reviewer.send, 2);
+      assert.equal(q.roles.worker.send, 1);
+      assert.equal(q.reviewOnly, 1);
+    }
+  }
+});
+
+test('closing an unknown session or task cannot release a pending spawn with the same label', () => {
+  for (const target of [{ sessionId: 'sess_old' }, { task_id: 'old' }]) {
+    const r = measure(
+      user('a'),
+      run('a', 10),
+      batch('a', spawn('w', 'worker', 'read')),
+      result('w', { content: 'agent task: new\ntype: spawn\ntarget: read' }),
+      batch('a', call('c', 'agent', { action: 'close', ...target })),
+      result('c', {
+        content: `agent close: ok\ntag: read\nsessionId: sess_old${target.task_id ? '\ntask_id: old' : ''}`,
+      }),
+      batch('a', send('s', 'read')),
+      result('s', { content: 'agent task: s\ntype: send\ntarget: read sess_new' }),
+      end('a', 20)
+    );
+    assert.equal(r.roles.worker.send, 1);
+  }
 });
 
 test('late closes cannot release a replacement with the same tag and role', () => {
@@ -408,6 +448,37 @@ test('advice survives the lower bound without importing earlier dispatches or re
   assert.equal(r.roles.advisor, undefined);
   assert.equal(r.rows[0].writesAwaitingAdvice, 1);
   assert.equal(r.rows[0].edits, 2);
+});
+
+test('an owner close can settle advice silently and must leave other advice pending', () => {
+  const replay = (target, status) =>
+    measure(
+      user('a'),
+      run('a', 1),
+      batch('a', spawn('p', 'advisor', 'plan'), spawn('q', 'advisor', 'check')),
+      result('p', { content: 'agent task: one\ntarget: plan sess_plan' }),
+      result('q', { content: 'agent task: two\ntarget: check sess_check' }),
+      batch('a', call('c', 'agent', { action: 'cancel', ...target })),
+      result('c', { content: `agent close: ${status}\ntag: plan\nsessionId: sess_plan` }),
+      end('a', 5),
+      user('b'),
+      run('b', 10),
+      batch('b', call('e', 'edit')),
+      result('e'),
+      notify('b', 'agent', 'two', 'completed'),
+      batch('b', call('w', 'write'), call('s', 'shell', { command: 'git apply patch' })),
+      result('w'),
+      result('s'),
+      end('b', 20)
+    ).rows[0];
+  for (const target of [{ tag: 'plan' }, { sessionId: 'sess_plan' }, { task_id: 'one' }]) {
+    const closed = replay(target, 'ok');
+    assert.equal(closed.writesAwaitingAdvice, 1);
+    assert.equal(closed.shellHintsAwaitingAdvice, 0);
+    const open = replay(target, 'not closed');
+    assert.equal(open.writesAwaitingAdvice, 2);
+    assert.equal(open.shellHintsAwaitingAdvice, 1);
+  }
 });
 
 test('advice overlaps follow responses and notifications even when a batch returns out of order', () => {

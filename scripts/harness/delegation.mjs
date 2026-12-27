@@ -88,14 +88,15 @@ function agentAction(args) {
 function agentReceipt(args, content) {
   const ack = typeof content === 'string' ? content.split(/\r?\n\r?\n/, 1)[0] : '';
   // resolve_bound checks the selected value for a session ID before looking up a tag.
-  const selector = clean(args.tag) || clean(args.sessionId);
+  const selector = clean(args.tag || args.sessionId);
   const direct = selector.startsWith('sess_');
-  const tag = direct ? '' : selector;
+  const requestedTag = direct ? '' : selector;
   const session = direct ? selector : '';
   if (/^agent close: ok(?:\r?\n|$)/.test(ack)) {
     return {
       closed: true,
-      tag: /^tag: (.+)$/m.exec(ack)?.[1] || tag,
+      // The echoed tag can be historical. Only the requested tag identifies its owner.
+      requestedTag,
       session: /^sessionId: (\S+)/m.exec(ack)?.[1] || session,
       task: /^task_id: (\S+)/m.exec(ack)?.[1] || clean(args.task_id),
     };
@@ -104,12 +105,13 @@ function agentReceipt(args, content) {
   const queued = /^agent message queued(?:\r?\n|$)/.test(ack);
   const target = task || queued ? /^target: (.+)$/m.exec(ack)?.[1] : undefined;
   const split = target?.lastIndexOf(' ') ?? -1;
-  const suffix = split > 0 && target !== tag ? target.slice(split + 1) : '';
-  const id = suffix.startsWith('sess_') || suffix === session ? suffix : '';
+  const suffix = split > 0 && target !== requestedTag ? target.slice(split + 1) : '';
+  const id = suffix.startsWith('sess_') ? suffix : '';
   const label = id ? target.slice(0, split) : target;
   return {
-    tag: label && label !== '-' ? label : tag,
-    session: id || session,
+    requestedTag,
+    tag: label && label !== '-' ? label : requestedTag,
+    session: session || id,
     direct,
     task,
     fresh: Boolean(task && /^type: spawn$/m.test(ack)),
@@ -119,13 +121,16 @@ function agentReceipt(args, content) {
 
 // close_resolved_with_isolation releases the tag but leaves the session addressable.
 // A session's persisted tag can therefore name a different current owner.
-function trackAgent({ tags, sessions, tasks }, { tag, session, task, closed, fresh, direct }, agent) {
-  const owner = tags.get(tag);
-  const candidate = sessions.get(session) ?? (closed ? tasks.get(task) : undefined) ?? owner;
+function trackAgent({ tags, sessions, tasks, waiting }, receipt, agent) {
+  const { requestedTag, tag, session, task, closed, fresh, direct } = receipt;
+  // Select by the requested handle before considering any label in the receipt.
+  // A pending spawn without a session ID is not evidence for an arbitrary session.
+  const owner = tags.get(requestedTag);
+  const candidate = sessions.get(session) ?? (closed && !requestedTag ? tasks.get(task) : owner);
   const matched = session && candidate?.session && session !== candidate.session ? undefined : candidate;
   if (closed && !matched) return;
   // Only a tag-directed call can inherit a role across a change of session.
-  const role = agent ? roleOf(agent) : (matched?.role ?? (direct ? undefined : owner?.role));
+  const role = agent ? roleOf(agent) : (matched?.role ?? owner?.role);
   if (!role) return 'other';
   // A real spawn starts a new binding, even before its session ID is available.
   // A same-tag spawn that reuses a live session is acknowledged as a send or queued message.
@@ -137,9 +142,11 @@ function trackAgent({ tags, sessions, tasks }, { tag, session, task, closed, fre
   }
   if (closed) {
     if (tags.get(binding.tag) === binding) tags.delete(binding.tag);
+    // JobBoard::cancel_owner_close suppresses notifications without partial output.
+    for (const id of waiting) if (tasks.get(id) === binding) waiting.delete(id);
     return;
   }
-  if (tag && (!direct || !owner)) {
+  if (tag && (!direct || !tags.has(tag))) {
     if (binding.tag !== tag && tags.get(binding.tag) === binding) tags.delete(binding.tag);
     binding.tag = tag;
     tags.set(tag, binding);

@@ -101,7 +101,10 @@ optional anonymous request rows in directory and log order. No prompts, paths, I
   session ID and task IDs from acknowledgements. A confirmed close or cancel releases the
   tag but retains the session's role. A successful send directly to that session counts toward
   its role even when the receipt echoes a tag now owned by another agent. It cannot displace
-  that agent. Cleanup reports aggregate counts, so it cannot identify which tags to
+  that agent. For a direct session send, use the known session role or the role supplied
+  by a queued reply. Without either, count it as other, even if a pending spawn has the
+  same tag. Closing an unknown session or task cannot release a different assignment by
+  its echoed tag. Cleanup reports aggregate counts, so it cannot identify which tags to
   forget. Sends by tag or session ID cannot prove the same worker process survived.
   Unresolved targets count as other.
   Child completions are counted independently. Dispatches and completed runs need not match.
@@ -114,8 +117,9 @@ optional anonymous request rows in directory and log order. No prompts, paths, I
   Counts before a missing dispatch are null. Count normal edit/write/apply_patch responses.
   Shell write hints can include fixtures or commands quoted as text and miss indirect writes.
   The ten-edit bucket is for sampling, never a delegation rule.
-- Pending advice starts with a matched agent task response and ends with its terminal notification,
-  even across requests and window boundaries. A batched wake delivers each recorded completion
+- Pending advice starts with a matched agent task response and ends with its terminal notification
+  or a confirmed close or cancel of that assignment, even across requests and window boundaries.
+  An owner close can suppress cancellation notices. A batched wake delivers each recorded completion
   for both agent and shell tasks. Compare write and shell responses in log order.
   Overlap warrants inspection as the work may be independent.
 - `cancelledTests` matches a test-like shell command by execution ID, including earlier launches.
