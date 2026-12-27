@@ -662,15 +662,16 @@ impl Tool for EditTool {
         if in_list && replaced.text == content {
             return Err(fail(ToolErrorCode::Conflict { matches: 0 }, format!("Error: the edits leave {full} unchanged")));
         }
-        let (next, applied) = (replaced.text, replaced.count);
-        let after = encode_text(&next, codec);
+        let applied = replaced.count;
+        let after = encode_text(&replaced.text, codec);
         let written = self.written_digest(&after);
         let observed = Observed { stat, bytes, pre };
         let note = if replaced.typographic { " (matched after typographic normalization)" } else { "" };
         let mut text = format!("Updated {shown} ({applied} replacement{}){note}", if applied == 1 { "" } else { "s" });
-        if let Some(preview) = super::edit_preview::replacement(&full, &content, &next, &replaced.splices, old, new) {
+        if let Some(preview) = super::edit_preview::replacement(&full, &content, &replaced, old, new) {
             text.push_str(&preview);
         }
+        let next = replaced.text;
         let before_arc = std::sync::Arc::new(content);
         let mut output = text_output(text);
         output.edit_before = Some(std::sync::Arc::clone(&before_arc));

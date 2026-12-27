@@ -1093,6 +1093,9 @@ async fn edit_reports_corrected_text_or_bounded_original_positions() {
     for (before, old, new, summary) in [
         ("old\n", "old", "first  \nlast", "1 replacement)\n@@ 1\n-old\n+first\n+last"),
         ("old\r\nnext\r\n", "old\nnext", "a\nb", "1 replacement)"),
+        ("ABAB", "AB", "CD", "2 replacements) at lines 1, 1"),
+        ("AB AB", "AB", "CD", "2 replacements) at lines 1, 1"),
+        ("AB\nAB\n", "AB\n", "CD\n", "2 replacements) at lines 1, 2"),
         ("old\n".repeat(10).as_str(), "old", "first\nlast", "10 replacements) at lines 1, 2, 3, 4, 5, 6, 7, 8, …"),
     ] {
         std::fs::write(root.as_path().join("a.txt"), before).unwrap();
@@ -1100,6 +1103,24 @@ async fn edit_reports_corrected_text_or_bounded_original_positions() {
         let (failed, text) = text_of(EditTool::new().call(&ctx, args).await);
         assert!(!failed, "{text}");
         assert_eq!(text, format!("Updated a.txt ({summary}"));
+    }
+}
+
+#[tokio::test]
+async fn sequential_edit_positions_only_name_distinct_original_ranges() {
+    let (_dir, root, _review, ctx) = reviewed_workspace().await;
+    let path = root.as_path().join("a.txt");
+    for (before, second, after, hint) in
+        [("AB\nEF", "EF", "CD\nGH", " at lines 1, 2"), ("ABEF", "EF", "CDGH", ""), ("ABEF", "DE", "CGHF", ""), ("AB", "CD", "GH", "")]
+    {
+        std::fs::write(&path, before).unwrap();
+        let args = serde_json::json!({"file_path":"a.txt","edits":[
+            {"old_string":"AB","new_string":"CD"}, {"old_string":second,"new_string":"GH"}
+        ]});
+        let (failed, text) = text_of(EditTool::new().call(&ctx, args).await);
+        assert!(!failed, "{text}");
+        assert_eq!(text, format!("Updated a.txt (2 replacements){hint}"));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), after);
     }
 }
 

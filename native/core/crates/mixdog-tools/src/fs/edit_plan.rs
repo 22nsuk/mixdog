@@ -316,7 +316,8 @@ pub(super) fn replace_each(
             text: next.text,
             count: done.count + next.count,
             typographic: done.typographic || next.typographic,
-            splices: joined_splices(&done.splices, &next.splices),
+            // The first edit already names original positions. Keep even adjacent matches distinct.
+            splices: if i == 0 { next.splices } else { joined_splices(&done.splices, &next.splices) },
         };
     }
     Ok(done)
