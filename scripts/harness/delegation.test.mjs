@@ -559,6 +559,71 @@ test('a tag close settles both deferred and session advice without waiting for a
   }
 });
 
+test('the call_tool bridge counts each effective call once with the original result ID', () => {
+  const replay = (wrap) =>
+    measure(
+      user('a'),
+      run('a', 10),
+      batch('a', wrap(spawn('p', 'advisor', 'plan')), wrap(spawn('err', 'worker', 'w'))),
+      result('p', { content: 'agent task: job\ntype: spawn\ntarget: plan' }),
+      result('err', { toolKind: 'error' }),
+      batch('a', wrap(call('e', 'edit')), wrap(call('h', 'shell', { command: 'git apply patch' }))),
+      result('e'),
+      result('h'),
+      batch('a', wrap(send('s', 'plan'))),
+      result('s', { content: 'agent message queued\ntarget: plan sess_plan\nagent: advisor\nqueueDepth: 1' }),
+      batch('a', wrap(call('c', 'agent', { action: 'close', sessionId: 'sess_plan' }))),
+      result('c', { content: 'agent close: ok\ntag: plan\nsessionId: sess_plan' }),
+      batch('a', wrap(call('w', 'write'))),
+      result('w'),
+      end('a', 20)
+    );
+  const direct = replay((c) => c);
+  const bridge = ({ id, name, arguments: args }) => call(id, 'call_tool', { name, arguments: args });
+  assert.equal(direct.roles.advisor.spawn, 1);
+  assert.equal(direct.roles.advisor.send, 1);
+  assert.equal(direct.rows[0].writesAwaitingAdvice, 1);
+  assert.equal(direct.rows[0].shellHintsAwaitingAdvice, 1);
+  assert.equal(direct.failedDelegations, 1);
+  assert.equal(direct.rows[0].tools, 7);
+  assert.deepEqual(replay(bridge), direct);
+  assert.deepEqual(
+    replay((c) => (c.name === 'agent' ? bridge(c) : c)),
+    direct
+  );
+  const invalid = replay((c) => bridge(bridge(c)));
+  assert.equal(invalid.withAdvisor, 0);
+  assert.equal(invalid.failedDelegations, 0);
+});
+
+test('an unsuccessful close does not split the new assignment inside a batch', () => {
+  for (const refusal of [{ toolKind: 'error' }, { content: 'agent close: not closed\ntag: plan' }]) {
+    const r = measure(
+      user('a'),
+      run('a', 10),
+      batch(
+        'a',
+        spawn('p', 'advisor', 'plan'),
+        call('c', 'agent', { action: 'close', tag: 'plan' }),
+        send('s', 'plan')
+      ),
+      result('p', { content: 'agent task: job\ntype: spawn\ntarget: plan' }),
+      result('c', refusal),
+      result('s', { content: 'agent message queued\ntarget: plan sess_plan\nagent: advisor\nqueueDepth: 1' }),
+      batch('a', call('e', 'edit')),
+      result('e'),
+      batch('a', call('f', 'agent', { action: 'close', sessionId: 'sess_plan' })),
+      result('f', { content: 'agent close: ok\ntag: plan\nsessionId: sess_plan' }),
+      batch('a', call('w', 'write'), call('h', 'shell', { command: 'git apply patch' })),
+      result('w'),
+      result('h'),
+      end('a', 20)
+    );
+    assert.equal(r.rows[0].writesAwaitingAdvice, 1);
+    assert.equal(r.rows[0].shellHintsAwaitingAdvice, 0);
+  }
+});
+
 test('a new tag in one batch links spawn and send receipts in either order', () => {
   for (const next of [send('s', 'plan'), spawn('s', 'advisor', 'plan')]) {
     for (const reverse of [false, true]) {

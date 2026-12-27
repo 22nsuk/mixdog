@@ -93,7 +93,8 @@ optional anonymous request rows in directory and log order. No prompts, paths, I
   continuations stay with the current request. Runs continuing an earlier window contribute to
   role totals (including dispatches), delegation diagnostics and `outsideRequestRuns` without
   opening a request. Charge calls to the run that issued them, even for later results.
-  Maintenance is excluded.
+  Maintenance is excluded. For the fixed tool bridge, count one `call_tool` envelope
+  as its target with the original call ID. The log cannot reconstruct the live catalog.
 - `spawn` and `send` count successful Lead calls by requested action. A same-tag spawn with
   no role inherits the role like a send, even when its response reports reuse. Within
   a batch, a task receipt reporting a fresh spawn starts a new assignment in call order.

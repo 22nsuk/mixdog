@@ -89,32 +89,57 @@ function acknowledgement(content) {
   return typeof content === 'string' ? content.split(/\r?\n\r?\n/, 1)[0] : '';
 }
 
-// A requested spawn can reuse a session, and a send can respawn a lost one.
-// Index only creation boundaries. Roles, IDs, waits and counts are still
-// applied in result order; a later result cannot start advice before an edit.
-function freshCalls(events) {
+// The transcript retains the bridge envelope. Match CallTool::project_call's
+// single level of projection, preserving the wire ID for the tool reply.
+function effectiveCall(wire) {
+  const name = clean(wire.name).toLowerCase();
+  if (name !== 'call_tool') return name === wire.name ? wire : { ...wire, name };
+  const args = wire.arguments;
+  if (
+    !args ||
+    typeof args.name !== 'string' ||
+    Object.keys(args).length !== 2 ||
+    !args.arguments ||
+    typeof args.arguments !== 'object' ||
+    Array.isArray(args.arguments)
+  )
+    return wire;
+  return { id: wire.id, name: clean(args.name).toLowerCase(), arguments: args.arguments };
+}
+
+// A spawn can reuse a session, a send can respawn one, and a close can
+// fail. Index only confirmed boundaries. Replay all effects in result order.
+function assignmentBoundaries(events) {
   const calls = new Map();
-  const fresh = new WeakSet();
+  const boundaries = new WeakSet();
   for (const e of events) {
     if (e.k !== 'item' || e.form !== 'message') continue;
     const body = e.body.inline;
     if (e.role === 'assistant') {
-      for (const call of body.toolCalls ?? []) {
-        if (call.name === 'agent' && ['spawn', 'send'].includes(agentAction(call.arguments ?? {})))
-          calls.set(call.id, call);
+      for (const wire of body.toolCalls ?? []) {
+        const call = effectiveCall(wire);
+        if (call.name === 'agent') calls.set(wire.id, { wire, action: agentAction(call.arguments ?? {}) });
       }
     } else if (e.role === 'tool' && calls.has(body.toolCallId)) {
-      const call = calls.get(body.toolCallId);
+      const { wire, action } = calls.get(body.toolCallId);
       calls.delete(body.toolCallId);
       if (body.toolKind !== 'normal') continue;
       const ack = acknowledgement(body.content);
-      if (/^agent task: \S+/.test(ack) && /^type: spawn$/m.test(ack)) fresh.add(call);
+      if (action === 'close' || action === 'cancel') {
+        if (/^agent close: ok(?:\r?\n|$)/.test(ack)) boundaries.add(wire);
+      } else if (
+        (action === 'spawn' || action === 'send') &&
+        /^agent task: \S+/.test(ack) &&
+        /^type: spawn$/m.test(ack)
+      ) {
+        boundaries.add(wire);
+      }
     }
   }
-  return fresh;
+  return boundaries;
 }
 
-function agentRequest(args, tags, batch, fresh) {
+function agentRequest(args, tags, batch, boundary) {
   const action = agentAction(args);
   // resolve_bound checks the selected value for a session ID before looking up a tag.
   const selector = clean(args.tag || args.sessionId);
@@ -123,17 +148,30 @@ function agentRequest(args, tags, batch, fresh) {
   // Every actual creation starts a distinct assignment, even for the same
   // tag and role. Capture it in call order before replies can move the tag.
   const owner = tags.get(tag);
+  const closing = action === 'close' || action === 'cancel';
+  const fresh = boundary && !closing;
   if (tag && fresh) batch.set(tag, { tag });
   const assignment = batch.get(tag) ?? owner;
-  if (action === 'close' || action === 'cancel') batch.delete(tag);
-  return { action, tag, session, owner, assignment, fresh, task: clean(args.task_id), agent: clean(args.agent) };
+  const closed = closing && boundary;
+  if (closed) batch.delete(tag);
+  return {
+    action,
+    tag,
+    session,
+    owner,
+    assignment,
+    fresh,
+    closed,
+    task: clean(args.task_id),
+    agent: clean(args.agent),
+  };
 }
 
 function agentReceipt(request, content, tasks) {
   const ack = acknowledgement(content);
   const { action, tag, session } = request;
   if (action === 'close' || action === 'cancel') {
-    if (!/^agent close: ok(?:\r?\n|$)/.test(ack)) return;
+    if (!request.closed) return;
     return {
       closed: true,
       session: /^sessionId: (\S+)/m.exec(ack)?.[1] || session,
@@ -271,7 +309,7 @@ export function measureSession(report, events, since, before) {
     if (e.k === 'run' && e.phase === 'started' && e.at >= since && e.at < before) starts.set(e.rid, e.at);
   }
   if (!starts.size) return;
-  const fresh = lead && freshCalls(events);
+  const boundaries = lead && assignmentBoundaries(events);
   report.sessions++;
   const role = lead ? 'lead' : roleOf(header.agent);
   report.roles[role] ??= counters();
@@ -340,10 +378,11 @@ export function measureSession(report, events, since, before) {
     }
     if (e.role === 'assistant') {
       const batch = new Map();
-      for (const call of b.toolCalls ?? []) {
+      for (const wire of b.toolCalls ?? []) {
+        const call = effectiveCall(wire);
         const entry = { call, selected, row: selected ? row : null };
         if (lead && call.name === 'agent')
-          entry.agent = agentRequest(call.arguments ?? {}, agents.tags, batch, fresh.has(call));
+          entry.agent = agentRequest(call.arguments ?? {}, agents.tags, batch, boundaries.has(wire));
         pending.set(call.id, entry);
         if (entry.row) requestCalls.push(entry);
         if (selected) stats.tools++;
