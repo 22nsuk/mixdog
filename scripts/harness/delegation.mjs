@@ -147,7 +147,8 @@ function agentRequest(args, tags, batch, result) {
   const success = result?.toolKind === 'normal';
   const card = taskCard(ack);
   const starts = (action === 'spawn' || action === 'send') && result ? agentStarts(result, card.task) : undefined;
-  const fresh = success && starts?.tasks.length > 0 && !starts.conflict && /^type: spawn$/m.test(ack);
+  const operation = success && !starts?.conflict && /^type: (spawn|send)$/m.exec(ack)?.[1];
+  const fresh = starts?.tasks.length > 0 && operation === 'spawn';
   const closed = success && (action === 'close' || action === 'cancel') && /^agent close: ok(?:\r?\n|$)/.test(ack);
   // resolve_bound checks the selected value for a session ID before looking up a tag.
   const selector = clean(args.tag || args.sessionId);
@@ -169,6 +170,7 @@ function agentRequest(args, tags, batch, result) {
     fresh,
     closed,
     card,
+    operation,
     starts,
     task: clean(args.task_id),
     agent: clean(args.agent),
@@ -200,8 +202,7 @@ function agentReceipt(request, content, tasks) {
   const label = id ? target.slice(0, split) : target;
   if (action === 'status' || action === 'read') {
     if (!task || !tasks.has(task) || (request.task && request.task !== task)) return;
-    const respawned = /^type: spawn$/m.test(ack) && /^respawned: true$/m.test(ack);
-    return { observed: true, task, session: id, tag: label, agent: reportedAgent, respawned };
+    return { observed: true, task, session: id, tag: label, agent: reportedAgent, operation: request.operation };
   }
   return {
     tag: tag || (label && label !== '-' ? label : ''),
@@ -219,6 +220,10 @@ class Assignments {
   pending = new Set();
   terminal = new Set();
   started = new Set();
+
+  constructor(names) {
+    this.names = names;
+  }
 
   record({ tasks, structured, conflict }, counts) {
     if (conflict) counts.conflicts++;
@@ -241,21 +246,17 @@ class Assignments {
     return false;
   }
 
-  // JobBoard.tagged can still resolve a finished job after the worker closes.
-  namesTask(name) {
-    if (this.tags.has(name) || this.tasks.has(name)) return true;
-    for (const { assignment } of this.tasks.values()) if (assignment.tag === name) return true;
-    return false;
-  }
-
-  observe({ task, session, tag, agent, respawned }) {
+  observe({ task, session, tag, agent, operation }) {
     const job = this.tasks.get(task);
-    // An error can hide the fresh assignment of a dead-tag send. Correct
-    // only this job, never the previous session or a later owner of the tag.
-    if (job.provisional && respawned) {
-      if (!session || !agent || tag !== job.assignment.tag || session === job.assignment.session) return;
-      job.assignment = { tag };
-      job.provisional = false;
+    // A respawn card can correct just this job without mutating the previous
+    // session or a later owner of the tag.
+    if (job.provisional && operation) {
+      if (!session || tag !== job.assignment.tag) return;
+      if (operation === 'spawn' && session !== job.assignment.session) {
+        if (!agent) return;
+        job.assignment = { tag };
+      }
+      if (!job.assignment.session || job.assignment.session === session) job.provisional = false;
     }
     this.identify(job.assignment, session, agent);
   }
@@ -283,35 +284,40 @@ class Assignments {
     // A direct receipt may supply a missing label, never replace a live owner.
     const canBind = request.session ? role && !this.tags.has(tag) : fresh || this.tags.get(tag) === owner;
     if (tag && canBind) this.tags.set(tag, assignment);
-    const unconfirmed = request.starts.conflict || !request.card.task;
-    this.track(request.starts.tasks, assignment, request.action === 'send' && !!request.tag && unconfirmed);
+    this.track(request, assignment, session);
     return role ?? 'other';
   }
 
-  track(tasks, assignment, provisional) {
-    for (const task of tasks) {
+  track({ starts, tag, card, operation }, assignment, reportedSession) {
+    for (const task of starts.tasks) {
       if (this.tasks.has(task)) continue;
+      // A role match does not establish session identity. A hook can erase
+      // the actual operation of either a spawn or a send.
+      const provisional = !!tag && (card.task !== task || (!operation && !reportedSession));
       this.tasks.set(task, { assignment, provisional });
+      this.names?.register(task, assignment.tag);
       if (!assignment.released && !this.terminal.has(task)) this.pending.add(task);
     }
   }
 
   // A post-tool hook can turn a real start into an error. Keep its job evidence
   // without letting the failed acknowledgement acquire or replace a tag.
-  failedStart({ starts, assignment, session, tag, action, agent }) {
+  failedStart(request) {
+    const { starts, assignment, session, tag, action, agent } = request;
     if (!starts.structured || !starts.tasks.length) return;
     const role = action === 'spawn' && agent ? roleOf(agent) : (this.sessionRoles.get(session) ?? assignment?.role);
     const target = assignment && assignment.role === role ? assignment : { tag, session, role };
-    this.track(starts.tasks, target, action === 'send' && !!tag);
+    this.track(request, target);
   }
 
   close(request, { session, task }) {
     // A mixed close may report a separate cancelled task, even for another session.
     if (task) this.pending.delete(task);
-    // The earlier tag owner of an unconfirmed send is not proof of which
+    // The earlier tag owner of an unconfirmed start is not proof of which
     // session a task-only close released. An explicit session still resolves it.
     const job = this.tasks.get(task);
-    const owner = request.tag || request.session ? request.assignment : job?.provisional ? undefined : job?.assignment;
+    const jobOwner = job?.provisional ? undefined : job?.assignment;
+    const owner = request.tag || request.session ? request.assignment : jobOwner;
     const resolved = session || owner?.session;
     this.identify(owner, resolved);
     // cancel_session_tasks covers both the requested assignment and confirmed
@@ -383,15 +389,59 @@ function measurePositions(calls) {
   }
 }
 
+// Task lookup spans shell IDs and agent tags. A worker close leaves its jobs
+// on the board. A later unique lookup is stronger evidence than a guessed TTL.
+class TaskNames {
+  ids = new Set();
+  byName = new Map();
+
+  add(name, id) {
+    const previous = this.byName.get(name);
+    this.byName.set(name, previous === undefined || previous === id ? id : null);
+  }
+
+  register(id, tag) {
+    if (tag) this.add(tag, id);
+    if (this.ids.has(id)) return;
+    this.ids.add(id);
+    this.add(id, id);
+    const whole = wholeTaskId(id);
+    if (!whole) return;
+    for (let n = shortTaskIdOf(whole).length; n <= whole.length; n++) this.add(whole.slice(0, n), id);
+  }
+
+  // A result can identify its own call early. Only publish that resolution
+  // for other calls when the result actually arrives.
+  resolve(name, result) {
+    const meta = result?.toolMeta;
+    if (meta?.code === 'task-view' || meta?.code === 'task-completion') {
+      const id = clean(meta.executionId);
+      if (id) return id;
+    }
+    const ack = acknowledgement(result?.content);
+    if (ack.startsWith(`Error: "${name}" names more than one task:`) || ack === `Error: task not found: ${name}`)
+      return null;
+    return this.byName.get(name);
+  }
+
+  receive(call, result) {
+    const id = clean(result.toolMeta?.executionId);
+    if (id) this.register(id);
+    if (call.name !== 'task') return;
+    const name = clean(call.arguments?.task_id);
+    if (name) this.byName.set(name, this.resolve(name, result));
+  }
+}
+
 // Call order answers "was another test requested?". Only a terminal event
 // answers "was the job cancelled?". A cancel reply alone cannot establish that.
 class TestRuns {
   jobs = new Map();
-  names = new Map();
   pending = [];
   cancelled = false;
 
-  constructor(stats, counts) {
+  constructor(stats, counts, names) {
+    this.names = names;
     this.stats = stats;
     this.counts = counts;
   }
@@ -401,31 +451,12 @@ class TestRuns {
     this.cancelled = false;
   }
 
-  // A validation error can precede task lookup. Resolve the displayed ID
-  // against this session's history, including non-tests and retained jobs.
-  target(given, result, agents) {
-    const meta = result?.toolMeta;
-    const resolved = meta?.code === 'task-view' && clean(meta.executionId);
-    if (resolved) return this.jobs.get(resolved);
-    if (!given || agents.namesTask(given)) return;
-    if (acknowledgement(result?.content).startsWith(`Error: "${given}" names more than one task:`)) return;
-    if (this.jobs.has(given)) return this.jobs.get(given);
-    const short = shortTaskIdOf(given);
-    let match;
-    for (const [id, whole] of this.names) {
-      if (!whole.startsWith(given) || shortTaskIdOf(whole) !== short) continue;
-      if (match) return;
-      match = id;
-    }
-    return this.jobs.get(match);
-  }
-
-  observe(entry, batch, result, agents) {
+  observe(entry, batch, result) {
     const { stats, counts } = this;
     const { call, selected } = entry;
     const args = call.arguments;
     if (counts && selected && cancelsTask(call)) {
-      const job = this.target(clean(args.task_id), result, agents);
+      const job = this.jobs.get(this.names.resolve(clean(args.task_id), result));
       if (job) {
         counts.requests++;
         job.requested = true;
@@ -445,12 +476,8 @@ class TestRuns {
     this.reset();
   }
 
-  register(id, entry) {
-    if (this.counts && !this.names.has(id)) this.names.set(id, wholeTaskId(id));
-    if (entry.test) {
-      const { command, cwd } = entry.call.arguments;
-      this.jobs.set(id, { command, cwd });
-    }
+  register(id, { command, cwd }) {
+    this.jobs.set(id, { command, cwd });
   }
 
   settle(id, status, selected) {
@@ -486,7 +513,8 @@ function requestTiming(row, intervals, before, details) {
 export function measureSession(report, events, since, before) {
   const pending = new Map(),
     requestCalls = [];
-  const agents = new Assignments();
+  const names = report.details && new TaskNames();
+  const agents = new Assignments(names);
   const header = events[0].header.inline;
   const lead = header.agent === 'lead';
   if (!lead && !header.parentSessionId) return;
@@ -506,7 +534,7 @@ export function measureSession(report, events, since, before) {
   const running = new Map();
   const timings = new Map();
   let row;
-  const tests = new TestRuns(stats, report.details?.testCancellations);
+  const tests = new TestRuns(stats, report.details?.testCancellations, names);
 
   // A terminal task read consumes the same completion as a wake. It has no
   // surface, so match its full execution ID against the outstanding tasks.
@@ -592,7 +620,7 @@ export function measureSession(report, events, since, before) {
         pending.set(call.id, entry);
         if (entry.row) requestCalls.push(entry);
         if (selected) stats.tools++;
-        tests.observe(entry, b, results?.get(wire), agents);
+        tests.observe(entry, b, results?.get(wire));
       }
     }
     // Replay task state across the whole session. Only charge the originating call's window.
@@ -607,8 +635,8 @@ export function measureSession(report, events, since, before) {
     if (entry.agent) {
       entry.role = dispatch(report, entry, agents, b);
     }
-    const executionId = clean(b.toolMeta?.executionId);
-    if (executionId) tests.register(executionId, entry);
+    names?.receive(call, b);
+    if (entry.test && b.toolMeta?.executionId) tests.register(b.toolMeta.executionId, call.arguments);
     if (!entry.selected) continue;
     entry.edit = ['edit', 'write', 'apply_patch'].includes(call.name) && b.toolKind === 'normal';
     if (entry.edit) {

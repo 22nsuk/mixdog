@@ -106,8 +106,8 @@ optional anonymous request rows in directory and log order. No prompts, paths, I
   supply generated tags and queued roles. Within a Lead session, match the full tag, worker
   session ID and task IDs from acknowledgements. A `status` or `read` card that reports
   a known task and its session together can identify a deferred assignment and fill a
-  missing role for future sends. If a tag send lost its acknowledgement, a
-  matching respawn card with a new session and role corrects the job's provisional
+  missing role for future sends. If a spawn or send lost its operation or target,
+  a matching spawn card with a new session and role corrects the job's provisional
   assignment for subsequent overlap checks. It cannot claim a tag, reopen a
   settled job or count as another dispatch.
   A confirmed close or cancel releases the
@@ -196,7 +196,8 @@ commands, directories or absolute request times are emitted.
   execution IDs in the same session using the protocol's naming rules. Skip
   ambiguous matches, including collisions with non-tests or recorded agent
   job tags. Closing a worker releases its binding but does not prove the job
-  was pruned from the task board.
+  was pruned from the task board. A later resolved lookup establishes which job
+  that name identifies until a new conflicting job or an explicit lookup failure.
   `confirmed` counts distinct targeted jobs later observed as
   cancelled, even after the window. A successful cancel reply alone is insufficient.
   For each request, `followedByTest` counts a next selected test-like call in

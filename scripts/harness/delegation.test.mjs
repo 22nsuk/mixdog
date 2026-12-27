@@ -1184,11 +1184,92 @@ test('a send uses the requested role only when the core actually respawns the ta
   }
 });
 
+test('a fresh job with the same role still belongs to its newly confirmed session', () => {
+  const card = 'agent task: next\nstatus: running\ntype: spawn\nrespawned: true\ntarget: plan sess_new\nagent: advisor';
+  for (const action of ['spawn', 'send']) {
+    for (const view of ['read', 'status']) {
+      for (const response of [{ toolKind: 'error' }, { content: 'agent task: next\nstatus: running' }]) {
+        const r = detailed(
+          user('a'),
+          run('a', 10),
+          batch('a', spawn('old', 'advisor', 'plan')),
+          result('old', { content: 'agent task: first\ntype: spawn\ntarget: plan sess_old' }),
+          notify('a', 'agent', 'first', 'completed'),
+          batch('a', call('s', 'agent', { action, agent: 'advisor', tag: 'plan', message: 'work' })),
+          result('s', { ...response, agentTaskIds: ['next'] }),
+          batch('a', call('v', 'agent', { action: view, task_id: 'next' })),
+          result('v', { content: card }),
+          batch('a', call('active', 'edit')),
+          result('active'),
+          batch('a', call('close', 'agent', { action: 'close', sessionId: 'sess_new' })),
+          result('close', { content: 'agent close: ok\nsessionId: sess_new' }),
+          batch('a', call('e', 'write'), call('h', 'shell', { command: 'git apply patch' })),
+          result('e'),
+          result('h'),
+          end('a', 19)
+        );
+        assert.equal(r.failedDelegations, Number(!!response.toolKind));
+        assert.equal(r.rows[0].writesAwaitingAdvice, 1);
+        assert.equal(r.rows[0].shellHintsAwaitingAdvice, 0);
+        assert.equal(r.details.agentTasks.terminal, 1);
+      }
+    }
+  }
+});
+
+test('a unique task read supersedes an old tag collision until a new candidate appears', () => {
+  const tag = 'bpzv7sn';
+  const replay = (...after) =>
+    detailed(
+      user('old'),
+      run('old', 1),
+      batch('old', spawn('old', 'worker', tag)),
+      result('old', { agentTaskIds: ['old-job'] }),
+      batch('old', call('end', 'agent', { action: 'close', tag })),
+      result('end', { content: 'agent close: ok\nsessionId: sess_old\ntask_id: old-job' }),
+      end('old', 4),
+      user('a'),
+      run('a', 10),
+      batch('a', call('gone', 'agent', { action: 'status', task_id: 'old-job' })),
+      result('gone', { toolKind: 'error', content: 'Error: agent read/status: task "old-job" not found' }),
+      batch('a', call('same', 'shell', { command: 'npm test' })),
+      result('same', { toolMeta: { executionId: 'task-same' } }),
+      batch('a', call('read', 'task', { action: 'read', task_id: tag })),
+      result('read', { toolMeta: { code: 'task-view', executionId: 'task-same' } }),
+      ...after,
+      batch(
+        'a',
+        call('c', 'task', { action: 'cancel', task_id: tag, output: 'tail' }),
+        call('next', 'shell', { command: 'npm test' })
+      ),
+      result('c', { toolKind: 'error' }),
+      result('next'),
+      notify('a', 'shell', 'task-same', 'cancelled'),
+      end('a', 19)
+    ).details.testCancellations;
+  assert.deepEqual(replay(), { requests: 1, confirmed: 1, followedByTest: 1, sameBatch: 1, sameCommand: 1 });
+  assert.equal(
+    replay(batch('a', spawn('new', 'worker', tag)), result('new', { agentTaskIds: ['new-job'] })).requests,
+    0
+  );
+  assert.equal(
+    replay(batch('a', spawn('new', 'worker', 'elsewhere')), result('new', { agentTaskIds: ['new-job'] })).requests,
+    1
+  );
+  assert.equal(
+    replay(
+      batch('a', call('v', 'task', { action: 'read', task_id: tag })),
+      result('v', { toolKind: 'error', content: 'Error: "bpzv7sn" names more than one task: one, two.' })
+    ).requests,
+    0
+  );
+});
+
 test('a respawn card corrects only its provisional job after a failed tag send', () => {
   for (const prior of ['worker', 'advisor']) {
     const agent = prior === 'advisor' ? 'worker' : 'advisor';
     for (const action of ['read', 'status']) {
-      const replay = (card, before = []) =>
+      const replay = (card, before = [], response = { toolKind: 'error' }) =>
         detailed(
           user('a'),
           run('a', 10),
@@ -1196,7 +1277,7 @@ test('a respawn card corrects only its provisional job after a failed tag send',
           result('old', { content: 'agent task: first\ntype: spawn\ntarget: plan sess_old' }),
           notify('a', 'agent', 'first', 'completed'),
           batch('a', call('s', 'agent', { action: 'send', agent, tag: 'plan', message: 'work' })),
-          result('s', { toolKind: 'error', agentTaskIds: ['next'] }),
+          result('s', { ...response, agentTaskIds: ['next'] }),
           ...before,
           batch('a', call('v', 'agent', { action, task_id: 'next' })),
           result('v', { content: card }),
@@ -1216,6 +1297,9 @@ test('a respawn card corrects only its provisional job after a failed tag send',
       assert.equal(r.details.agentTasks.terminal, 2);
       assert.equal(r.rows[0].writesAwaitingAdvice, Number(agent === 'advisor'));
       assert.equal(r.rows[0].shellHintsAwaitingAdvice, Number(agent === 'advisor'));
+      const partial = replay(card, [], { content: 'agent task: next\nstatus: running' });
+      assert.equal(partial.failedDelegations, 0);
+      assert.equal(partial.rows[0].writesAwaitingAdvice, Number(agent === 'advisor'));
       for (const stale of [
         card.replace('next', 'other'),
         card.replace('plan ', 'other '),
