@@ -184,3 +184,13 @@ commands, directories or absolute request times are emitted.
   never create starts. `terminal` counts these jobs with a terminal notification
   or terminal read anywhere in the log, once per job. A silent close can settle
   advice without such a receipt. A job ID alone cannot identify a child session.
+- `details.testCancellations` covers all sampled roles. `requests` counts selected
+  task cancel calls against outstanding test-like jobs in the same session,
+  including unsuccessful attempts. Use the full ID from a resolved task view
+  when available. `confirmed` counts distinct targeted jobs later observed as
+  cancelled, even after the window. A successful cancel reply alone is insufficient.
+  For each request, `followedByTest` counts a next selected test-like call in
+  call order before a new Lead request. `sameBatch` and `sameCommand` are
+  overlapping subsets for the same assistant batch and for identical command
+  and cwd arguments. Neither proves the same suite executed. The existing
+  `laterTests` follows terminal receipt order instead.

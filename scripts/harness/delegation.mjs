@@ -75,6 +75,7 @@ export function sample({ details = false } = {}) {
     report.details = {
       incompleteRequests: 0,
       agentTasks: { started: 0, fromText: 0, terminal: 0, noStart: 0, conflicts: 0 },
+      testCancellations: { requests: 0, confirmed: 0, followedByTest: 0, sameBatch: 0, sameCommand: 0 },
     };
   return report;
 }
@@ -106,7 +107,12 @@ function agentStarts(body, ack) {
   return { tasks, structured, conflict: !!printed && !tasks.includes(printed) };
 }
 
-// Resolve fresh assignments before replaying their dispatches.
+function cancelsTask(call) {
+  const action = call.arguments?.action;
+  return call.name === 'task' && typeof action === 'string' && action.toLowerCase() === 'cancel';
+}
+
+// Resolve call-time identities (fresh assignments and shortened task IDs).
 // Dispatches and terminal effects still take place in receipt order.
 function indexResults(events) {
   const calls = new Map();
@@ -117,7 +123,7 @@ function indexResults(events) {
     if (e.role === 'assistant') {
       for (const wire of body.toolCalls ?? []) {
         const call = effectiveCall(wire);
-        if (call.name === 'agent') calls.set(wire.id, wire);
+        if (call.name === 'agent' || cancelsTask(call)) calls.set(wire.id, wire);
       }
     } else if (e.role === 'tool' && calls.has(body.toolCallId)) {
       results.set(calls.get(body.toolCallId), body);
@@ -316,6 +322,64 @@ function measurePositions(calls) {
   }
 }
 
+// Call order answers "was another test requested?". Only a terminal event
+// answers "was the job cancelled?". A cancel reply alone cannot establish that.
+class TestRuns {
+  jobs = new Map();
+  pending = [];
+  cancelled = false;
+
+  constructor(stats, counts) {
+    this.stats = stats;
+    this.counts = counts;
+  }
+
+  reset() {
+    this.pending = [];
+    this.cancelled = false;
+  }
+
+  observe(entry, batch, result) {
+    const { stats, counts } = this;
+    const { call, selected } = entry;
+    const args = call.arguments;
+    if (counts && selected && cancelsTask(call)) {
+      const resolved = result?.toolMeta?.code === 'task-view' && clean(result.toolMeta.executionId);
+      const job = this.jobs.get(resolved || clean(args.task_id));
+      if (job) {
+        counts.requests++;
+        job.requested = true;
+        this.pending.push({ job, batch });
+      }
+    }
+    if (call.name !== 'shell' || !testHint.test(args?.command)) return;
+    entry.test = true;
+    if (selected) {
+      if (this.cancelled) stats.laterTests++;
+      for (const prior of this.pending) {
+        counts.followedByTest++;
+        if (prior.batch === batch) counts.sameBatch++;
+        if (prior.job.command === args.command && prior.job.cwd === args.cwd) counts.sameCommand++;
+      }
+    }
+    this.reset();
+  }
+
+  register(id, { command, cwd }) {
+    this.jobs.set(id, { command, cwd });
+  }
+
+  settle(id, status, selected) {
+    const job = this.jobs.get(id);
+    if (!job) return;
+    this.jobs.delete(id);
+    if (status !== 'cancelled') return;
+    if (selected) this.stats.cancelledTests++;
+    if (job.requested) this.counts.confirmed++;
+    this.cancelled = true;
+  }
+}
+
 // Runs can overlap. Keep the summed counter, but subtract the union from the
 // observed request span. Missing terminals cannot give a reliable last end.
 function requestTiming(row, intervals, before, details) {
@@ -336,8 +400,7 @@ function requestTiming(row, intervals, before, details) {
 }
 
 export function measureSession(report, events, since, before) {
-  const tests = new Set(),
-    pending = new Map(),
+  const pending = new Map(),
     requestCalls = [];
   const agents = new Assignments();
   const header = events[0].header.inline;
@@ -349,7 +412,7 @@ export function measureSession(report, events, since, before) {
     if (e.k === 'run' && e.phase === 'started' && e.at >= since && e.at < before) starts.set(e.rid, e.at);
   }
   if (!starts.size) return;
-  const results = lead && indexResults(events);
+  const results = lead || report.details ? indexResults(events) : undefined;
   report.sessions++;
   const role = lead ? 'lead' : roleOf(header.agent);
   report.roles[role] ??= counters();
@@ -359,17 +422,14 @@ export function measureSession(report, events, since, before) {
   const running = new Map();
   const timings = new Map();
   let row;
-  let cancelled = false;
+  const tests = new TestRuns(stats, report.details?.testCancellations);
 
   // A terminal task read consumes the same completion as a wake. It has no
   // surface, so match its full execution ID against the outstanding tasks.
   function settle(id, status, selected, surface) {
     if (!id || !['completed', 'cancelled', 'failed'].includes(status)) return;
     if (!surface || surface === 'agent') agents.settle(id);
-    if ((!surface || surface === 'shell') && tests.delete(id) && status === 'cancelled') {
-      if (selected) stats.cancelledTests++;
-      cancelled = true;
-    }
+    if (!surface || surface === 'shell') tests.settle(id, status, selected);
   }
 
   for (const e of events) {
@@ -430,7 +490,7 @@ export function measureSession(report, events, since, before) {
           report.requests.push(row);
           if (report.details) timings.set(row, []);
         }
-        cancelled = false;
+        tests.reset();
       }
       // A wake batch includes the first execution again in its list of completion spans.
       const batch = transcript?.completions;
@@ -448,11 +508,7 @@ export function measureSession(report, events, since, before) {
         pending.set(call.id, entry);
         if (entry.row) requestCalls.push(entry);
         if (selected) stats.tools++;
-        if (call.name === 'shell' && testHint.test(call.arguments?.command)) {
-          entry.test = true;
-          if (cancelled && selected) stats.laterTests++;
-          cancelled = false;
-        }
+        tests.observe(entry, b, results?.get(wire));
       }
     }
     // Replay task state across the whole session. Only charge the originating call's window.
@@ -467,7 +523,7 @@ export function measureSession(report, events, since, before) {
     if (entry.agent) {
       entry.role = dispatch(report, entry, agents, b);
     }
-    if (entry.test && b.toolMeta?.executionId) tests.add(b.toolMeta.executionId);
+    if (entry.test && b.toolMeta?.executionId) tests.register(b.toolMeta.executionId, call.arguments);
     if (!entry.selected) continue;
     entry.edit = ['edit', 'write', 'apply_patch'].includes(call.name) && b.toolKind === 'normal';
     if (entry.edit) {

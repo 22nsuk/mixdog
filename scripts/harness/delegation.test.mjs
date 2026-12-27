@@ -117,6 +117,86 @@ test('an explicit empty start list or conflicting text cannot invent a waiting t
   }
 });
 
+test('cancel requests follow call order, terminal cancellation follows receipt order', () => {
+  const check = (id, cwd = 'a') => call(id, 'shell', { command: 'npm test', cwd });
+  const cancel = (id, task_id) => call(id, 'task', { action: 'cancel', task_id });
+  const r = detailed(
+    user('a'),
+    run('a', 10),
+    batch('a', check('a')),
+    result('a', { toolMeta: { executionId: 'job' } }),
+    batch('a', cancel('c', 'job'), check('b')),
+    result('b', { toolMeta: { executionId: 'next' } }),
+    result('c'),
+    notify('a', 'shell', 'job', 'cancelled'),
+    batch('a', cancel('d', 'next')),
+    result('d', { toolKind: 'error' }),
+    batch('a', check('x', 'different')),
+    result('x'),
+    end('a', 17)
+  );
+  assert.equal(r.roles.lead.cancelledTests, 1);
+  assert.equal(r.roles.lead.laterTests, 1);
+  assert.equal(r.details.testCancellations.requests, 2);
+  assert.equal(r.details.testCancellations.followedByTest, 2);
+  assert.equal(r.details.testCancellations.sameBatch, 1);
+  assert.equal(r.details.testCancellations.sameCommand, 1);
+  assert.equal(r.details.testCancellations.confirmed, 1);
+});
+
+test('a shortened cancellation uses the resolved job without moving a notification ahead of its call', () => {
+  const check = (id) => call(id, 'shell', { command: 'npm test' });
+  const r = detailed(
+    user('a'),
+    run('a', 1),
+    batch('a', check('start')),
+    result('start', { toolMeta: { executionId: 'private-full' } }),
+    end('a', 3),
+    run('wake', 11),
+    batch(
+      'wake',
+      call('c', 'call_tool', { name: 'task', arguments: { action: 'CANCEL', task_id: 'short' } }),
+      check('again')
+    ),
+    result('again'),
+    result('c', { toolMeta: { code: 'task-view', executionId: 'private-full' } }),
+    notify('wake', 'shell', 'private-full', 'cancelled'),
+    end('wake', 14),
+    user('new'),
+    run('new', 16),
+    batch('new', check('later')),
+    result('later'),
+    end('new', 19)
+  );
+  assert.equal(r.roles.lead.laterTests, 0);
+  assert.equal(r.outsideRequestRuns, 1);
+  assert.equal(r.details.testCancellations.requests, 1);
+  assert.equal(r.details.testCancellations.sameBatch, 1);
+  assert.equal(r.details.testCancellations.confirmed, 1);
+  assert(!JSON.stringify(r).includes('private'));
+});
+
+test('a new user request ends follow-up tracking but keeps a late cancellation receipt', () => {
+  const r = detailed(
+    user('a'),
+    run('a', 11),
+    batch('a', call('start', 'shell', { command: 'pytest' })),
+    result('start', { toolMeta: { executionId: 'job' } }),
+    batch('a', call('cancel', 'task', { action: 'cancel', task_id: 'job' })),
+    result('cancel'),
+    end('a', 12),
+    user('b'),
+    run('b', 15),
+    batch('b', call('new', 'shell', { command: 'pytest' })),
+    result('new'),
+    notify('b', 'shell', 'job', 'cancelled'),
+    notify('b', 'shell', 'job', 'cancelled'),
+    end('b', 25)
+  );
+  assert.equal(r.details.testCancellations.followedByTest, 0);
+  assert.equal(r.details.testCancellations.confirmed, 1);
+});
+
 test('a terminal before an acknowledgement cannot reopen advice, and a task view starts nothing', () => {
   const r = detailed(
     user('a'),
