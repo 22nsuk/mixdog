@@ -5,7 +5,14 @@ const tools = new Set(
   )
 );
 const searches = new Set(['grep', 'glob', 'find', 'code_graph']);
-const models = new Set(['claude-mythos-5-2', 'claude-opus-5-5', 'claude-haiku-5-5', 'gpt-6.2-sol', 'gpt-6.3-astra']);
+const models = new Set([
+  'claude-mythos-5-2',
+  'claude-opus-5-5',
+  'claude-opus-5-6',
+  'claude-haiku-5-5',
+  'gpt-6.2-sol',
+  'gpt-6.3-astra',
+]);
 
 // Only the display bucket is normalized. Never aggregate or persist the route key.
 export function modelBucket(id?: string) {

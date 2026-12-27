@@ -37,7 +37,7 @@ thread without printing a report.
 - Top-level tool counters and model groups exclude retired standalone `git` and `github`.
   Their counters live under `legacy`. Git commands run with `shell` stay in the main group.
   The lowercase final segment of the recorded model ID determines the group, including
-  prefixed Astra IDs. Missing IDs are `unknown`, unlisted IDs are `other`. Matching across
+  prefixed Astra and Opus 5.6 IDs. Missing IDs are `unknown`, unlisted IDs are `other`. Matching across
   batches requires the same nonempty original provider and model ID, even within a group.
 - `rates` gives the shares to compare by, for all sampled calls, by model and under `legacy`:
   `errors` (and `errors.<tool>`), `unchangedRetriesPerError`, `normalAfterArgumentChange`,
