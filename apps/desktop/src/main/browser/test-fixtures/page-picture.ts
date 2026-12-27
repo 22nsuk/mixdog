@@ -62,9 +62,13 @@ const field = new Promise<void>((resolve) => {
   fieldThere = resolve;
 });
 
+let frameRequested = false;
 const server = createServer((request, response) => {
   const path = new URL(request.url ?? '/', 'http://localhost').pathname;
-  if (path === '/never') return;
+  if (path === '/never') {
+    frameRequested = true;
+    return;
+  }
   if (path === '/field-there') {
     fieldThere();
     response.writeHead(404).end();
@@ -182,6 +186,8 @@ async function run(): Promise<unknown> {
     // Its load never ends, so nothing waits for the command either.
     async hanging() {
       void open('/hanging').catch(() => undefined);
+      // Start the picture wait when the browser has actually reached the stalled frame.
+      if (!(await until(() => frameRequested))) throw new Error('the hanging frame was never requested');
       return picture('/hanging');
     },
     async password() {

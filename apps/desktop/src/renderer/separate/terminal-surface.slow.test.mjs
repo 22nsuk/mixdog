@@ -249,7 +249,9 @@ test('a printing terminal moves out and back with its scrollback, place, selecti
   await until(main.page, () => window.strip().length === 1);
   assert.deepEqual(await main.page.evaluate(() => window.strip()), [second]);
 
-  // Typing goes to the shell at once, and brings the view to its end.
+  // The transferred selection can paint before the new pane receives focus.
+  // Send the key to the terminal, then check that typing keeps focus and follows output.
+  await until(separate.page, () => document.activeElement?.classList.contains('xterm-helper-textarea'));
   await separate.page.keyboard.type('x');
   await until(separate.page, () => document.activeElement?.classList.contains('xterm-helper-textarea'));
   await until(
