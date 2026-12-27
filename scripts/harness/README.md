@@ -99,7 +99,9 @@ optional anonymous request rows in directory and log order. No prompts, paths, I
   follow core normalization, including `review`, `heavy` and `heavyworker`. Acknowledgements can
   supply generated tags and queued roles. Within a Lead session, match the full tag, worker
   session ID and task IDs from acknowledgements. A confirmed close or cancel releases the
-  matching assignment. Cleanup reports aggregate counts, so it cannot identify which tags to
+  tag but retains the session's role. A successful send directly to that session counts toward
+  its role even when the receipt echoes a tag now owned by another agent. It cannot displace
+  that agent. Cleanup reports aggregate counts, so it cannot identify which tags to
   forget. Sends by tag or session ID cannot prove the same worker process survived.
   Unresolved targets count as other.
   Child completions are counted independently. Dispatches and completed runs need not match.

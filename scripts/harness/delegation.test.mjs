@@ -268,7 +268,7 @@ test('only a confirmed tag close removes role attribution', () => {
   }
 });
 
-test('confirmed closes release the same binding by tag, session or task, even across the lower bound', () => {
+test('confirmed closes release the tag but retain the session role across the lower bound', () => {
   const replay = (target, fields) =>
     measure(
       user('a'),
@@ -280,18 +280,81 @@ test('confirmed closes release the same binding by tag, session or task, even ac
       end('a', 5),
       user('b'),
       run('b', 10),
-      batch('b', send('s', 'code review'), call('t', 'agent', { action: 'send', sessionId: 'sess_read' })),
+      batch('b', send('s', 'code review')),
       result('s'),
+      end('b', 15),
+      user('c'),
+      run('c', 16),
+      batch('c', call('t', 'agent', { action: 'send', sessionId: 'sess_read' })),
       result('t', { content: 'agent task: next\ntarget: - sess_read' }),
-      end('b', 20)
+      end('c', 20)
     );
   const closed = replay({ tag: 'code review' }, 'tag: code review');
-  assert.equal(closed.reviewerReuse, 0);
-  assert.equal(closed.roles.other.send, 2);
+  assert.equal(closed.rows[0].reviewerFollowups, 0);
+  assert.equal(closed.rows[0].other, 1);
+  assert.equal(closed.rows[1].reviewerFollowups, 1);
+  assert.equal(closed.reviewerReuse, 1);
+  assert.equal(closed.roles.reviewer.send, 1);
   assert.deepEqual(replay({ sessionId: 'sess_read' }, 'tag: code review\nsessionId: sess_read'), closed);
   assert.deepEqual(replay({ sessionId: 'sess_read' }, 'sessionId: sess_read'), closed);
   assert.deepEqual(replay({ task_id: 'job' }, 'tag: code review\ntask_id: job'), closed);
   assert.deepEqual(replay({ task_id: 'job' }, 'task_id: job'), closed);
+});
+
+test('a direct send to a released session never borrows or takes back its reassigned tag', () => {
+  const replay = (reply, initialTarget) =>
+    measure(
+      user('a'),
+      run('a', 1),
+      batch('a', spawn('r', 'reviewer', 'code review')),
+      result('r', { content: `agent task: old\ntype: spawn\ntarget: ${initialTarget}` }),
+      batch('a', call('c', 'agent', { action: 'close', tag: 'code review' })),
+      result('c', { content: 'agent close: ok\ntag: code review\nsessionId: sess_old' }),
+      batch('a', spawn('w', 'worker', 'code review')),
+      result('w', { content: 'agent task: new\ntype: spawn\ntarget: code review sess_new' }),
+      end('a', 5),
+      user('b'),
+      run('b', 10),
+      batch('b', call('s', 'agent', { action: 'send', sessionId: 'sess_old' })),
+      result('s', { content: reply }),
+      end('b', 15),
+      user('c'),
+      run('c', 16),
+      batch('c', send('t', 'code review')),
+      result('t'),
+      batch('c', call('again', 'agent', { action: 'close', sessionId: 'sess_old' })),
+      result('again', { content: 'agent close: ok\ntag: code review\nsessionId: sess_old' }),
+      batch('c', send('u', 'code review')),
+      result('u'),
+      end('c', 20)
+    );
+  const normal = 'agent task: next\ntype: send\ntarget: code review sess_old';
+  const queued = 'agent message queued\ntarget: code review sess_old\nagent: reviewer\nqueueDepth: 1';
+  const r = replay(normal, 'code review sess_old');
+  assert.equal(r.rows[0].reviewerFollowups, 1);
+  assert.equal(r.reviewOnly, 1);
+  assert.equal(r.rows[1].workerCalls, 2);
+  assert.equal(r.roles.worker.send, 2);
+  assert.deepEqual(replay(queued, 'code review sess_old'), r);
+  // A deferred spawn can first reveal its session ID in the close acknowledgement.
+  assert.deepEqual(replay(normal, 'code review'), r);
+  assert.deepEqual(replay(queued, 'code review'), r);
+});
+
+test('an unknown session cannot inherit another role from a shared label', () => {
+  const r = measure(
+    user('a'),
+    run('a', 10),
+    batch('a', spawn('w', 'worker', 'read')),
+    result('w', { content: 'agent task: w\ntarget: read sess_worker' }),
+    batch('a', call('s', 'agent', { action: 'send', sessionId: 'sess_unknown' })),
+    result('s', { content: 'agent task: s\ntarget: read sess_unknown' }),
+    batch('a', send('t', 'read')),
+    result('t'),
+    end('a', 20)
+  );
+  assert.equal(r.roles.other.send, 1);
+  assert.equal(r.roles.worker.send, 1);
 });
 
 test('late closes cannot release a replacement with the same tag and role', () => {

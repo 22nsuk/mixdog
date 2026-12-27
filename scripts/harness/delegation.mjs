@@ -87,8 +87,11 @@ function agentAction(args) {
 // Only the acknowledgement before the blank line belongs to the tool.
 function agentReceipt(args, content) {
   const ack = typeof content === 'string' ? content.split(/\r?\n\r?\n/, 1)[0] : '';
-  const tag = clean(args.tag);
-  const session = clean(args.sessionId);
+  // resolve_bound checks the selected value for a session ID before looking up a tag.
+  const selector = clean(args.tag) || clean(args.sessionId);
+  const direct = selector.startsWith('sess_');
+  const tag = direct ? '' : selector;
+  const session = direct ? selector : '';
   if (/^agent close: ok(?:\r?\n|$)/.test(ack)) {
     return {
       closed: true,
@@ -107,36 +110,39 @@ function agentReceipt(args, content) {
   return {
     tag: label && label !== '-' ? label : tag,
     session: id || session,
+    direct,
     task,
     fresh: Boolean(task && /^type: spawn$/m.test(ack)),
     agent: queued && /^agent: (.+)$/m.exec(ack)?.[1],
   };
 }
 
-// A deferred spawn can acquire a session ID on a later send. Keep the same binding for
-// all of its tasks, so closing an old task cannot delete a newer owner of the tag.
-function trackAgent({ tags, sessions, tasks }, { tag, session, task, closed, fresh }, agent) {
-  const existing = sessions.get(session) ?? (closed ? tasks.get(task) : undefined) ?? tags.get(tag);
-  const differentSession = session && existing?.session && session !== existing.session;
-  if (closed) {
-    if (!existing || differentSession) return;
-    if (tags.get(existing.tag) === existing) tags.delete(existing.tag);
-    if (sessions.get(existing.session) === existing) sessions.delete(existing.session);
-    return;
-  }
-  const role = agent ? roleOf(agent) : existing?.role;
+// close_resolved_with_isolation releases the tag but leaves the session addressable.
+// A session's persisted tag can therefore name a different current owner.
+function trackAgent({ tags, sessions, tasks }, { tag, session, task, closed, fresh, direct }, agent) {
+  const owner = tags.get(tag);
+  const candidate = sessions.get(session) ?? (closed ? tasks.get(task) : undefined) ?? owner;
+  const matched = session && candidate?.session && session !== candidate.session ? undefined : candidate;
+  if (closed && !matched) return;
+  // Only a tag-directed call can inherit a role across a change of session.
+  const role = agent ? roleOf(agent) : (matched?.role ?? (direct ? undefined : owner?.role));
   if (!role) return 'other';
   // A real spawn starts a new binding, even before its session ID is available.
   // A same-tag spawn that reuses a live session is acknowledged as a send or queued message.
-  const binding = fresh || differentSession || existing?.role !== role ? { role } : existing;
-  if (tag) {
-    if (binding.tag !== tag && tags.get(binding.tag) === binding) tags.delete(binding.tag);
-    binding.tag = tag;
-    tags.set(tag, binding);
-  }
+  const binding = fresh || matched?.role !== role ? { role } : matched;
+  // A deferred spawn may first reveal its session ID on send or close.
   if (session) {
     binding.session = session;
     sessions.set(session, binding);
+  }
+  if (closed) {
+    if (tags.get(binding.tag) === binding) tags.delete(binding.tag);
+    return;
+  }
+  if (tag && (!direct || !owner)) {
+    if (binding.tag !== tag && tags.get(binding.tag) === binding) tags.delete(binding.tag);
+    binding.tag = tag;
+    tags.set(tag, binding);
   }
   if (task) tasks.set(task, binding);
   return role;
