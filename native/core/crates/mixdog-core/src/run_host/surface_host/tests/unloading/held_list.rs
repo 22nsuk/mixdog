@@ -654,6 +654,28 @@ async fn a_retired_deferred_tool_is_told_where_the_list_itself_matches() {
     assert_eq!(new.turn().await.1, "", "told once");
 }
 
+/// An official build can have the same version and tools, but no record of the fork's rules.
+#[tokio::test]
+async fn an_official_prompt_of_the_same_build_renews_once_after_seven_days() {
+    const WEEK: i64 = 7 * 24 * 3_600_000;
+    let core = sent_by_v1(ROUTES[1], json!({ "frontBuild": mixdog_rt::app_version() })).await;
+    let sent = core.request().await;
+    let header = core.header();
+    assert!(header["promptIdentity"].get("ruleVariant").is_none());
+    assert!(!header.contains_key(TOOL_LIST_OWED));
+    assert_eq!(header.get("promptFoldPending"), Some(&json!(true)));
+    assert_eq!(header.get("frontHeldSince"), Some(&json!(0)));
+    core.cache.now.store(WEEK - 1, Ordering::SeqCst);
+    assert_eq!(core.turn().await.0, sent);
+    core.cache.now.store(WEEK, Ordering::SeqCst);
+    let renewed = core.turn().await.0;
+    assert_ne!(renewed, sent);
+    assert!(core.header()["promptIdentity"]["ruleVariant"].is_object());
+    assert_eq!(core.turn().await.0, renewed);
+    assert!(!core.header().contains_key("frontHeldSince"));
+    assert!(!core.header().contains_key("promptFoldPending"));
+}
+
 /// A front that differs is renewed seven days after it first did, whatever is sent or changed meanwhile.
 #[tokio::test]
 async fn a_front_that_differs_is_held_seven_days_at_most() {
@@ -661,7 +683,11 @@ async fn a_front_that_differs_is_held_seven_days_at_most() {
     for mut marks in [json!({}), json!({ "owner": "agent", "agent": "worker" })] {
         marks["frontBuild"] = json!(mixdog_rt::app_version());
         let core = sent_by_v1(ROUTES[1], marks).await;
-        let sent = core.request().await;
+        // Start with this build's own rules so the first difference is the memory change on day one.
+        core.cache.lapsed.store(true, Ordering::SeqCst);
+        let sent = core.turn().await.0;
+        core.cache.lapsed.store(false, Ordering::SeqCst);
+        assert!(!core.header().contains_key("frontHeldSince"));
         *core.memory.0.lock().expect("memory") = "";
         for day in 1..=7 {
             core.cache.now.store(day * DAY, Ordering::SeqCst);

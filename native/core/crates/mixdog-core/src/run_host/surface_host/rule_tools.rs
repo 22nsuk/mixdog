@@ -114,9 +114,12 @@ impl LeadSurfaceHost {
         if truthy(header.get("promptFoldPending")) {
             return;
         }
-        let Some(variant) = header.get("promptIdentity").and_then(|id| id.get("ruleVariant")) else { return };
+        // An official prompt may share our build number but lack a variant.
+        // Only the tool comparison needs a stamp. holds_rules still detects its absence.
         let changed = || {
-            let Some(denied) = variant.get("denied") else { return false };
+            let Some(denied) = header.get("promptIdentity").and_then(|id| id.get("ruleVariant")).and_then(|variant| variant.get("denied")) else {
+                return false;
+            };
             let mut live = rule_omissions(header, &strings(header.get("disallowedTools")));
             push_unique(&mut live, self.out_of_reach(header, &[]));
             // The workflow's own notice accounts for delegation changes.
