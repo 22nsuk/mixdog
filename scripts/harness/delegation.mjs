@@ -191,18 +191,18 @@ function agentReceipt(request, content, tasks) {
   const queued = /^agent message queued(?:\r?\n|$)/.test(ack);
   const target = task || queued ? /^target: (.+)$/m.exec(ack)?.[1] : undefined;
   const split = target?.lastIndexOf(' ') ?? -1;
-  const knownTag = tasks.get(task)?.tag ?? tag;
+  const knownTag = tasks.get(task)?.assignment.tag ?? tag;
   const suffix = split > 0 && target !== knownTag ? target.slice(split + 1) : '';
   const id = suffix.startsWith('sess_') ? suffix : '';
   const reportedAgent = clean(/^agent: (.+)$/m.exec(ack)?.[1]);
   // A job view reports the original operation (even "type: spawn").
   // A known ID can settle the job. Learning its session also requires a target line.
-  if (action === 'status' || action === 'read') {
-    if (task && tasks.has(task) && (!request.task || request.task === task))
-      return { observed: true, task, session: id, agent: reportedAgent };
-    return;
-  }
   const label = id ? target.slice(0, split) : target;
+  if (action === 'status' || action === 'read') {
+    if (!task || !tasks.has(task) || (request.task && request.task !== task)) return;
+    const respawned = /^type: spawn$/m.test(ack) && /^respawned: true$/m.test(ack);
+    return { observed: true, task, session: id, tag: label, agent: reportedAgent, respawned };
+  }
   return {
     tag: tag || (label && label !== '-' ? label : ''),
     session: session || id,
@@ -216,7 +216,7 @@ class Assignments {
   tags = new Map();
   sessionRoles = new Map();
   tasks = new Map();
-  waiting = new Set();
+  pending = new Set();
   terminal = new Set();
   started = new Set();
 
@@ -233,7 +233,31 @@ class Assignments {
 
   settle(id) {
     this.terminal.add(id);
-    this.waiting.delete(id);
+    this.pending.delete(id);
+  }
+
+  awaitingAdvice() {
+    for (const id of this.pending) if (this.tasks.get(id).assignment.role === 'advisor') return true;
+    return false;
+  }
+
+  // JobBoard.tagged can still resolve a finished job after the worker closes.
+  namesTask(name) {
+    if (this.tags.has(name) || this.tasks.has(name)) return true;
+    for (const { assignment } of this.tasks.values()) if (assignment.tag === name) return true;
+    return false;
+  }
+
+  observe({ task, session, tag, agent, respawned }) {
+    const job = this.tasks.get(task);
+    // An error can hide the fresh assignment of a dead-tag send. Correct
+    // only this job, never the previous session or a later owner of the tag.
+    if (job.provisional && respawned) {
+      if (!session || !agent || tag !== job.assignment.tag || session === job.assignment.session) return;
+      job.assignment = { tag };
+      job.provisional = false;
+    }
+    this.identify(job.assignment, session, agent);
   }
 
   identify(assignment, session, agent) {
@@ -259,15 +283,16 @@ class Assignments {
     // A direct receipt may supply a missing label, never replace a live owner.
     const canBind = request.session ? role && !this.tags.has(tag) : fresh || this.tags.get(tag) === owner;
     if (tag && canBind) this.tags.set(tag, assignment);
-    this.track(request.starts.tasks, assignment);
+    const unconfirmed = request.starts.conflict || !request.card.task;
+    this.track(request.starts.tasks, assignment, request.action === 'send' && !!request.tag && unconfirmed);
     return role ?? 'other';
   }
 
-  track(tasks, assignment) {
-    if (assignment.released) return;
+  track(tasks, assignment, provisional) {
     for (const task of tasks) {
-      this.tasks.set(task, assignment);
-      if (assignment.role === 'advisor' && !this.terminal.has(task)) this.waiting.add(task);
+      if (this.tasks.has(task)) continue;
+      this.tasks.set(task, { assignment, provisional });
+      if (!assignment.released && !this.terminal.has(task)) this.pending.add(task);
     }
   }
 
@@ -276,13 +301,17 @@ class Assignments {
   failedStart({ starts, assignment, session, tag, action, agent }) {
     if (!starts.structured || !starts.tasks.length) return;
     const role = action === 'spawn' && agent ? roleOf(agent) : (this.sessionRoles.get(session) ?? assignment?.role);
-    this.track(starts.tasks, assignment && assignment.role === role ? assignment : { tag, session, role });
+    const target = assignment && assignment.role === role ? assignment : { tag, session, role };
+    this.track(starts.tasks, target, action === 'send' && !!tag);
   }
 
   close(request, { session, task }) {
     // A mixed close may report a separate cancelled task, even for another session.
-    if (task) this.waiting.delete(task);
-    const owner = request.tag || request.session ? request.assignment : this.tasks.get(task);
+    if (task) this.pending.delete(task);
+    // The earlier tag owner of an unconfirmed send is not proof of which
+    // session a task-only close released. An explicit session still resolves it.
+    const job = this.tasks.get(task);
+    const owner = request.tag || request.session ? request.assignment : job?.provisional ? undefined : job?.assignment;
     const resolved = session || owner?.session;
     this.identify(owner, resolved);
     // cancel_session_tasks covers both the requested assignment and confirmed
@@ -294,7 +323,7 @@ class Assignments {
       assignment.released = true;
       this.tags.delete(tag);
     }
-    for (const id of this.waiting) if (released(this.tasks.get(id))) this.waiting.delete(id);
+    for (const id of this.pending) if (released(this.tasks.get(id).assignment)) this.pending.delete(id);
   }
 }
 
@@ -320,7 +349,7 @@ function dispatch(report, entry, agents, result) {
   const receipt = agentReceipt(entry.agent, result.content, agents.tasks);
   if (!receipt) return;
   if (receipt.observed) {
-    agents.identify(agents.tasks.get(receipt.task), receipt.session, receipt.agent);
+    agents.observe(receipt);
     if (terminalStatus(card.status)) agents.settle(receipt.task);
     return;
   }
@@ -374,11 +403,11 @@ class TestRuns {
 
   // A validation error can precede task lookup. Resolve the displayed ID
   // against this session's history, including non-tests and retained jobs.
-  target(given, result, tags) {
+  target(given, result, agents) {
     const meta = result?.toolMeta;
     const resolved = meta?.code === 'task-view' && clean(meta.executionId);
     if (resolved) return this.jobs.get(resolved);
-    if (!given || tags.has(given)) return;
+    if (!given || agents.namesTask(given)) return;
     if (acknowledgement(result?.content).startsWith(`Error: "${given}" names more than one task:`)) return;
     if (this.jobs.has(given)) return this.jobs.get(given);
     const short = shortTaskIdOf(given);
@@ -391,12 +420,12 @@ class TestRuns {
     return this.jobs.get(match);
   }
 
-  observe(entry, batch, result, tags) {
+  observe(entry, batch, result, agents) {
     const { stats, counts } = this;
     const { call, selected } = entry;
     const args = call.arguments;
     if (counts && selected && cancelsTask(call)) {
-      const job = this.target(clean(args.task_id), result, tags);
+      const job = this.target(clean(args.task_id), result, agents);
       if (job) {
         counts.requests++;
         job.requested = true;
@@ -563,7 +592,7 @@ export function measureSession(report, events, since, before) {
         pending.set(call.id, entry);
         if (entry.row) requestCalls.push(entry);
         if (selected) stats.tools++;
-        tests.observe(entry, b, results?.get(wire), agents.tags);
+        tests.observe(entry, b, results?.get(wire), agents);
       }
     }
     // Replay task state across the whole session. Only charge the originating call's window.
@@ -584,12 +613,12 @@ export function measureSession(report, events, since, before) {
     entry.edit = ['edit', 'write', 'apply_patch'].includes(call.name) && b.toolKind === 'normal';
     if (entry.edit) {
       stats.edits++;
-      if (current && agents.waiting.size) current.writesAwaitingAdvice++;
+      if (current && agents.awaitingAdvice()) current.writesAwaitingAdvice++;
     } else if (call.name === 'shell' && writeHint.test(call.arguments?.command)) {
       stats.shellWriteHints++;
       if (current) {
         current.shellWriteHints++;
-        if (agents.waiting.size) current.shellHintsAwaitingAdvice++;
+        if (agents.awaitingAdvice()) current.shellHintsAwaitingAdvice++;
       }
     }
   }
