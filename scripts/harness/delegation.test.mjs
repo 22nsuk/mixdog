@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -776,6 +777,66 @@ function grouped(n, first, second, separate = false) {
   const marker = `00000002 ${size} ${'0'.repeat(64)}`;
   return (separate ? line(n - 1, `#gfile ${marker} {"k":"checkpoint"}`) : line(n, `#group ${marker}`)) + members;
 }
+
+function externalMeta(data, n) {
+  // mixdog-ai cache_tail Book v5 persists receipts by route and block:digest.
+  const change = tokens(n).change.inline;
+  change.unset = [];
+  const route = {};
+  for (let i = 0; i < 2100; i++) {
+    const digest = createHash('sha256').update(String(i)).digest('hex');
+    route[`${i}:${digest}`] = { ttlMs: 3600000, touchedAt: 1800000000000, extent: null };
+  }
+  change.set.cacheTailBook = {
+    v: 5,
+    generation: 0,
+    rebuilt: false,
+    sent: true,
+    lastSendAt: 1800000000000,
+    receipts: { route },
+    disposition: null,
+  };
+  const bytes = Buffer.from(JSON.stringify(change));
+  assert(bytes.length > 256 * 1024);
+  const hex = createHash('sha256').update(bytes).digest('hex');
+  const dir = join(data, 'blobs', 'sha256', hex.slice(0, 2));
+  mkdirSync(dir, { recursive: true });
+  const path = join(dir, hex);
+  writeFileSync(path, bytes);
+  const blob = { digest: `sha256:${hex}`, bytes: bytes.length, mediaType: 'application/json' };
+  return { event: { k: 'meta', change: { blob } }, path, bytes };
+}
+
+test('external usage before and inside the window counts the same deltas as inline usage', async (t) => {
+  const data = tempDirFor(t, 'usage');
+  const root = join(data, 'sessions');
+  mkdirSync(join(root, 'thread'), { recursive: true });
+  const replay = async (previous, current) => {
+    const events = [
+      header(),
+      user('a'),
+      run('a', 1),
+      previous,
+      end('a', 4),
+      user('b'),
+      run('b', 10),
+      current,
+      end('b', 14),
+    ];
+    writeFileSync(join(root, 'thread', 'log.000000'), events.map((e, i) => line(i, e)).join(''));
+    return measureLogs(root, 10, 20, true);
+  };
+  const expected = await replay(tokens(100), tokens(105));
+  for (const stats of [expected.roles.lead, expected.requests[0]]) {
+    assert.equal(stats.uncachedInput, 5);
+    assert.equal(stats.output, 10);
+  }
+  const before = externalMeta(data, 100).event;
+  const after = externalMeta(data, 105).event;
+  assert.deepEqual(await replay(before, tokens(105)), expected);
+  assert.deepEqual(await replay(tokens(100), after), expected);
+  assert.deepEqual(await replay(before, after), expected);
+});
 
 test('a fork starts at its declared base ordinal and counts only its own runs', async (t) => {
   const dir = tempDirFor(t, 'fork');

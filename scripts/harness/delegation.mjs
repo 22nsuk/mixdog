@@ -1,5 +1,6 @@
-// Read only the recorded inline messages. Neither model text nor user-defined identifiers enter a report.
-import { createReadStream, readdirSync, statSync } from 'node:fs';
+// Neither model text nor user-defined identifiers enter a report.
+import { createHash } from 'node:crypto';
+import { createReadStream, readdirSync, readFileSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { createInterface } from 'node:readline';
 
@@ -254,7 +255,7 @@ export function measureSession(report, events, since, before) {
       }
     }
     if (e.k === 'meta') {
-      const m = e.change?.inline?.set;
+      const m = e.change.inline.set;
       if (m?.totalInputTokens === undefined) continue;
       if (active) {
         for (const [key, field] of [
@@ -363,6 +364,29 @@ function logParts(dir) {
     .sort();
 }
 
+// mixdog-store stores large HeaderChanges beside sessions. Resolve them before
+// replay, including changes that establish the baseline for the first selected run.
+function readMeta(dir, { digest, bytes, mediaType }) {
+  const hex = typeof digest === 'string' && /^sha256:([a-f0-9]{64})$/.exec(digest)?.[1];
+  if (
+    !hex ||
+    mediaType !== 'application/json' ||
+    !Number.isSafeInteger(bytes) ||
+    bytes <= 0 ||
+    bytes > 64 * 1024 * 1024
+  )
+    throw Error('Bad meta descriptor');
+  const path = join(dir, '..', '..', 'blobs', 'sha256', hex.slice(0, 2), hex);
+  const stat = statSync(path);
+  if (!stat.isFile() || stat.size !== bytes) throw Error('Bad meta size');
+  const body = readFileSync(path);
+  if (body.length !== bytes || createHash('sha256').update(body).digest('hex') !== hex) throw Error('Bad meta content');
+  const change = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(body));
+  if (!change?.set || typeof change.set !== 'object' || Array.isArray(change.set) || !Array.isArray(change.unset))
+    throw Error('Bad meta change');
+  return change;
+}
+
 async function readSession(dir, since, before) {
   const parts = logParts(dir);
   const events = [];
@@ -417,6 +441,9 @@ async function readSession(dir, since, before) {
     return [];
   if (events[0].k !== 'session' || !events[0].header?.inline) throw Error('Missing header');
   if (events.some((e) => e.k === 'item' && e.form === 'message' && !e.body?.inline)) throw Error('External message');
+  for (const e of events) {
+    if (e.k === 'meta' && !e.change?.inline) e.change = { inline: readMeta(dir, e.change?.blob) };
+  }
   return events;
 }
 
