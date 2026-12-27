@@ -90,18 +90,16 @@ function agentRequest(args, tags, batch) {
   const selector = clean(args.tag || args.sessionId);
   const session = selector.startsWith('sess_') ? selector : '';
   const tag = session ? '' : selector;
-  // Capture existing ownership for delayed closes. For a new tag, calls in
-  // the same batch can acknowledge the session and task in either order.
-  let owner = tags.get(tag);
-  let pending;
-  if (action === 'close' || action === 'cancel') {
-    owner ??= batch.get(tag);
-    batch.delete(tag);
-  } else if (tag && !owner && (action === 'spawn' || action === 'send')) {
-    pending = batch.get(tag) ?? { tag };
-    batch.set(tag, pending);
+  // Plan tag use in call order. A spawn begins a possible new assignment
+  // even if the previous owner is still awaiting its close acknowledgement.
+  // Only successful receipts publish ownership, in either result order.
+  if (tag && action === 'spawn') {
+    if (!batch.has(tag)) batch.set(tag, { pending: 0 });
+    batch.get(tag).pending++;
   }
-  return { action, tag, session, owner, pending, task: clean(args.task_id), agent: clean(args.agent) };
+  const group = batch.get(tag);
+  if (action === 'close' || action === 'cancel') batch.delete(tag);
+  return { action, tag, session, owner: tags.get(tag), group, task: clean(args.task_id), agent: clean(args.agent) };
 }
 
 // Only the acknowledgement before the blank line belongs to the tool.
@@ -154,21 +152,33 @@ class Assignments {
     if (assignment.role && !this.sessionRoles.has(session)) this.sessionRoles.set(session, assignment.role);
   }
 
+  // A queued follow-up may precede a refused or reused spawn. Once all
+  // spawns have answered without creating a session, the old task still owns it.
+  settleGroup({ group, owner }) {
+    if (!group || group.pending || group.fresh || !owner) return;
+    const next = group.assignment;
+    if (next && next.role === owner.role) this.identify(owner, next.session);
+  }
+
   assign(request, { tag, session, task, fresh, agent }) {
-    const owner = request.pending ?? request.owner;
-    const role = agent ? roleOf(agent) : (this.sessionRoles.get(session) ?? owner?.role);
+    const { owner, group } = request;
+    const role = agent ? roleOf(agent) : (this.sessionRoles.get(session) ?? group?.assignment?.role ?? owner?.role);
     // A tag-directed acknowledgement can identify a deferred spawn. A direct
     // send's echoed label alone cannot prove it belongs to that assignment.
-    const same =
-      (!fresh || !request.owner) &&
-      owner &&
-      (!owner.session || !session || owner.session === session) &&
-      (!owner.role || owner.role === role);
-    const assignment = same ? owner : { tag };
+    const compatible = (a) => a && (!a.session || !session || a.session === session) && (!a.role || a.role === role);
+    // An acknowledged reuse can identify the original deferred task as well.
+    // A sibling send that arrives first must not mutate the previous owner.
+    const reuse = !fresh && !group?.pending && !group?.fresh && compatible(owner);
+    const assignment = compatible(group?.assignment) ? group.assignment : reuse ? owner : { tag };
     if (role) assignment.role = role;
     this.identify(assignment, session);
+    if (group) {
+      group.assignment = assignment;
+      group.fresh ||= fresh;
+      this.settleGroup(request);
+    }
     // A direct receipt may supply a missing label, never replace a live owner.
-    const canBind = request.session ? role && !this.tags.has(tag) : fresh || this.tags.get(tag) === request.owner;
+    const canBind = request.session ? role && !this.tags.has(tag) : fresh || this.tags.get(tag) === owner;
     if (tag && canBind) this.tags.set(tag, assignment);
     if (task) {
       this.tasks.set(task, assignment);
@@ -180,7 +190,7 @@ class Assignments {
   close(request, { session, task }) {
     // A mixed close may report a separate cancelled task, even for another session.
     if (task) this.waiting.delete(task);
-    const owner = request.tag || request.session ? request.owner : this.tasks.get(task);
+    const owner = request.tag || request.session ? (request.group?.assignment ?? request.owner) : this.tasks.get(task);
     const resolved = session || owner?.session;
     this.identify(owner, resolved);
     // cancel_session_tasks covers both the requested assignment and confirmed
@@ -195,7 +205,9 @@ function dispatch(report, entry, agents, result) {
   const { action } = entry.agent;
   const assigning = action === 'spawn' || action === 'send';
   if (!assigning && !['close', 'cancel', 'status', 'read'].includes(action)) return;
+  if (action === 'spawn' && entry.agent.group) entry.agent.group.pending--;
   if (result.toolKind !== 'normal') {
+    if (action === 'spawn') agents.settleGroup(entry.agent);
     if (assigning && entry.selected) report.failedDelegations++;
     return;
   }

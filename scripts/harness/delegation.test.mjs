@@ -560,28 +560,121 @@ test('a tag close settles both deferred and session advice without waiting for a
 });
 
 test('a new tag in one batch links spawn and send receipts in either order', () => {
-  for (const reverse of [false, true]) {
-    for (const status of ['ok', 'not closed']) {
-      const replies = [
-        result('p', { content: 'agent task: job\nstatus: running\ntype: spawn\ntarget: plan' }),
-        result('s', { content: 'agent message queued\ntarget: plan sess_plan\nagent: advisor\nqueueDepth: 1' }),
-      ];
-      const r = measure(
-        user('a'),
-        run('a', 10),
-        batch('a', spawn('p', 'advisor', 'plan'), send('s', 'plan')),
-        ...(reverse ? replies.reverse() : replies),
-        batch('a', call('c', 'agent', { action: 'close', sessionId: 'sess_plan' })),
-        result('c', { content: `agent close: ${status}\ntag: plan\nsessionId: sess_plan` }),
-        batch('a', call('e', 'edit'), call('h', 'shell', { command: 'git apply patch' })),
-        result('e'),
-        result('h'),
-        end('a', 20)
-      );
-      assert.equal(r.rows[0].advice, 2);
-      assert.equal(r.rows[0].writesAwaitingAdvice, Number(status !== 'ok'));
-      assert.equal(r.rows[0].shellHintsAwaitingAdvice, Number(status !== 'ok'));
+  for (const next of [send('s', 'plan'), spawn('s', 'advisor', 'plan')]) {
+    for (const reverse of [false, true]) {
+      for (const status of ['ok', 'not closed']) {
+        const replies = [
+          result('p', { content: 'agent task: job\nstatus: running\ntype: spawn\ntarget: plan' }),
+          result('s', { content: 'agent message queued\ntarget: plan sess_plan\nagent: advisor\nqueueDepth: 1' }),
+        ];
+        const r = measure(
+          user('a'),
+          run('a', 10),
+          batch('a', spawn('p', 'advisor', 'plan'), next),
+          ...(reverse ? replies.reverse() : replies),
+          batch('a', call('c', 'agent', { action: 'close', sessionId: 'sess_plan' })),
+          result('c', { content: `agent close: ${status}\ntag: plan\nsessionId: sess_plan` }),
+          batch('a', call('e', 'edit'), call('h', 'shell', { command: 'git apply patch' })),
+          result('e'),
+          result('h'),
+          end('a', 20)
+        );
+        assert.equal(r.rows[0].advice, 2);
+        assert.equal(r.rows[0].writesAwaitingAdvice, Number(status !== 'ok'));
+        assert.equal(r.rows[0].shellHintsAwaitingAdvice, Number(status !== 'ok'));
+      }
     }
+  }
+});
+
+test('a replacement in the closing batch owns later sends regardless of receipt order', () => {
+  const replay = (previous, order, selector, status) => {
+    const replies = {
+      close: result('c', { content: 'agent close: ok\ntag: plan\nsessionId: sess_old' }),
+      spawn: result('p', { content: 'agent task: new\ntype: spawn\ntarget: plan' }),
+      send: result('s', { content: 'agent message queued\ntarget: plan sess_new\nagent: advisor\nqueueDepth: 1' }),
+    };
+    return measure(
+      user('a'),
+      run('a', 10),
+      batch('a', spawn('old', previous, 'plan')),
+      result('old', { content: 'agent task: old\ntype: spawn\ntarget: plan sess_old' }),
+      batch(
+        'a',
+        call('c', 'agent', { action: 'close', ...selector }),
+        spawn('p', 'advisor', 'plan'),
+        send('s', 'plan')
+      ),
+      ...order.map((key) => replies[key]),
+      batch('a', call('finish', 'agent', { action: 'close', sessionId: 'sess_new' })),
+      result('finish', { content: `agent close: ${status}\ntag: plan\nsessionId: sess_new` }),
+      batch('a', call('e', 'edit'), call('h', 'shell', { command: 'git apply patch' })),
+      result('e'),
+      result('h'),
+      end('a', 20)
+    ).rows[0];
+  };
+  for (const previous of ['worker', 'advisor']) {
+    for (const selector of [{ tag: 'plan' }, { sessionId: 'sess_old' }, { task_id: 'old' }]) {
+      for (const order of [
+        ['close', 'spawn', 'send'],
+        ['send', 'spawn', 'close'],
+        ['spawn', 'close', 'send'],
+        ['close', 'send', 'spawn'],
+        ['send', 'close', 'spawn'],
+        ['spawn', 'send', 'close'],
+      ]) {
+        for (const status of ['ok', 'not closed']) {
+          const row = replay(previous, order, selector, status);
+          assert.equal(row.advice, previous === 'advisor' ? 3 : 2);
+          assert.equal(row.writesAwaitingAdvice, Number(status !== 'ok'));
+          assert.equal(row.shellHintsAwaitingAdvice, Number(status !== 'ok'));
+        }
+      }
+    }
+  }
+});
+
+test('failed close and refused replacement leave the original tag usable', () => {
+  const r = measure(
+    user('a'),
+    run('a', 10),
+    batch('a', spawn('old', 'worker', 'plan')),
+    result('old', { content: 'agent task: old\ntype: spawn\ntarget: plan sess_old' }),
+    batch('a', call('c', 'agent', { action: 'close', tag: 'plan' }), spawn('p', 'advisor', 'plan'), send('s', 'plan')),
+    result('c', { content: 'agent close: not closed\ntag: plan\nsessionId: sess_old' }),
+    result('p', { toolKind: 'error' }),
+    result('s', { content: 'agent task: next\ntype: send\ntarget: plan sess_old' }),
+    batch('a', send('t', 'plan')),
+    result('t'),
+    end('a', 20)
+  );
+  assert.equal(r.roles.worker.send, 2);
+  assert.equal(r.roles.advisor, undefined);
+  assert.equal(r.failedDelegations, 1);
+});
+
+test('a refused replacement cannot detach the original deferred advice from a queued follow-up', () => {
+  for (const reverse of [false, true]) {
+    const results = [
+      result('p', { toolKind: 'error' }),
+      result('s', { content: 'agent message queued\ntarget: plan sess_old\nagent: advisor\nqueueDepth: 1' }),
+    ];
+    const r = measure(
+      user('a'),
+      run('a', 10),
+      batch('a', spawn('old', 'advisor', 'plan')),
+      result('old', { content: 'agent task: old\ntype: spawn\ntarget: plan' }),
+      batch('a', call('c', 'agent', { action: 'close', tag: 'plan' }), spawn('p', 'worker', 'plan'), send('s', 'plan')),
+      result('c', { content: 'agent close: not closed\ntag: plan\nsessionId: sess_old' }),
+      ...(reverse ? results.reverse() : results),
+      batch('a', call('f', 'agent', { action: 'close', sessionId: 'sess_old' })),
+      result('f', { content: 'agent close: ok\ntag: plan\nsessionId: sess_old' }),
+      batch('a', call('e', 'edit')),
+      result('e'),
+      end('a', 20)
+    );
+    assert.equal(r.rows[0].writesAwaitingAdvice, 0);
   }
 });
 
