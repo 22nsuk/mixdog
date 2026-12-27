@@ -189,7 +189,10 @@ commands, directories or absolute request times are emitted.
 - `details.testCancellations` covers all sampled roles. `requests` counts selected
   task cancel calls against outstanding test-like jobs in the same session,
   including unsuccessful attempts. Use the full ID from a resolved task view
-  when available. `confirmed` counts distinct targeted jobs later observed as
+  when available. Otherwise match the displayed short ID against observed
+  execution IDs in the same session using the protocol's naming rules. Skip
+  ambiguous matches, including collisions with non-tests or known agent tags.
+  `confirmed` counts distinct targeted jobs later observed as
   cancelled, even after the window. A successful cancel reply alone is insufficient.
   For each request, `followedByTest` counts a next selected test-like call in
   call order before a new Lead request. `sameBatch` and `sameCommand` are

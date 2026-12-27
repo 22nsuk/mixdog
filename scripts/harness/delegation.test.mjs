@@ -176,6 +176,80 @@ test('a shortened cancellation uses the resolved job without moving a notificati
   assert(!JSON.stringify(r).includes('private'));
 });
 
+test('a rejected cancel of the displayed shell ID still targets the same test across runs', () => {
+  for (const role of ['lead', 'worker']) {
+    const replay = (task_id) => {
+      const report = sample({ details: true });
+      const check = (id) => call(id, 'shell', { command: 'npm test', cwd: 'app' });
+      measureSession(
+        report,
+        [
+          header(role),
+          run('old', 1),
+          batch('old', check('same')),
+          result('same', { toolMeta: { executionId: 'task-same' } }),
+          batch('old', call('read', 'task', { action: 'read', task_id: 'bpzv7sn' })),
+          result('read', { toolMeta: { code: 'task-view', executionId: 'task-same' } }),
+          end('old', 4),
+          run('a', 11),
+          batch('a', call('c', 'task', { action: 'cancel', task_id, output: 'tail' }), check('next')),
+          result('c', { toolKind: 'error' }),
+          result('next'),
+          notify('a', 'shell', 'task-same', 'cancelled'),
+          end('a', 16),
+        ],
+        10,
+        40
+      );
+      assert.equal(report.roles[role].cancelledTests, 1);
+      return report.details.testCancellations;
+    };
+    const full = replay('task-same');
+    assert.deepEqual(full, { requests: 1, confirmed: 1, followedByTest: 1, sameBatch: 1, sameCommand: 1 });
+    assert.deepEqual(replay(' bpzv7sn '), full);
+    assert.equal(replay('bpzv7s').requests, 0);
+  }
+});
+
+test('a short ID shared with a later non-test task requires a longer ID or an explicit resolution', () => {
+  // Same pair as mixdog-tools/src/exec/tests/task_tool.rs.
+  const replay = (task_id, toolMeta) =>
+    detailed(
+      user('a'),
+      run('a', 10),
+      batch('a', call('x81986', 'shell', { command: 'npm test' })),
+      result('x81986', { toolMeta: { executionId: 'task-x81986' } }),
+      batch('a', call('read', 'task', { action: 'read', task_id: 'bi6v2bf' })),
+      result('read', { toolMeta: { code: 'task-view', executionId: 'task-x81986' } }),
+      batch('a', call('x141857', 'shell', { command: 'echo hello' })),
+      result('x141857', { toolMeta: { executionId: 'task-x141857' } }),
+      batch('a', call('c', 'task', { action: 'cancel', task_id })),
+      result('c', { toolKind: toolMeta ? 'normal' : 'error', toolMeta }),
+      end('a', 20)
+    ).details.testCancellations.requests;
+  assert.equal(replay('bi6v2bf'), 0);
+  assert.equal(replay('bi6v2bfw'), 0);
+  assert.equal(replay('bi6v2bfl4k1hd2'), 1);
+  assert.equal(replay('bi6v2bf', { code: 'task-view', executionId: 'task-x81986' }), 1);
+});
+
+test('a cancel cannot infer a unique test from a tag collision or a reported ambiguity', () => {
+  const replay = (tag, content) =>
+    detailed(
+      user('a'),
+      run('a', 10),
+      batch('a', call('same', 'shell', { command: 'npm test' }), spawn('s', 'worker', tag)),
+      result('same', { toolMeta: { executionId: 'task-same' } }),
+      result('s', { agentTaskIds: ['worker-job'] }),
+      batch('a', call('c', 'task', { action: 'cancel', task_id: 'bpzv7sn' })),
+      result('c', { toolKind: 'error', content }),
+      end('a', 20)
+    ).details.testCancellations.requests;
+  assert.equal(replay('worker'), 1);
+  assert.equal(replay('bpzv7sn'), 0);
+  assert.equal(replay('worker', 'Error: "bpzv7sn" names more than one task: one, two.'), 0);
+});
+
 test('a new user request ends follow-up tracking but keeps a late cancellation receipt', () => {
   const r = detailed(
     user('a'),

@@ -3,6 +3,7 @@ import { createHash } from 'node:crypto';
 import { createReadStream, readdirSync, readFileSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { createInterface } from 'node:readline';
+import { shortTaskIdOf, wholeTaskId } from '../../packages/protocol-client/src/shared/task-id.mjs';
 import { effectiveCall } from './usage-quality.ts';
 
 const workers = new Set(['worker', 'advanced-worker-2', 'senior-worker-2', 'heavy-worker', 'front-worker']);
@@ -357,6 +358,7 @@ function measurePositions(calls) {
 // answers "was the job cancelled?". A cancel reply alone cannot establish that.
 class TestRuns {
   jobs = new Map();
+  names = new Map();
   pending = [];
   cancelled = false;
 
@@ -370,13 +372,31 @@ class TestRuns {
     this.cancelled = false;
   }
 
-  observe(entry, batch, result) {
+  // A validation error can precede task lookup. Resolve the displayed ID
+  // against this session's history, including non-tests and retained jobs.
+  target(given, result, tags) {
+    const meta = result?.toolMeta;
+    const resolved = meta?.code === 'task-view' && clean(meta.executionId);
+    if (resolved) return this.jobs.get(resolved);
+    if (!given || tags.has(given)) return;
+    if (acknowledgement(result?.content).startsWith(`Error: "${given}" names more than one task:`)) return;
+    if (this.jobs.has(given)) return this.jobs.get(given);
+    const short = shortTaskIdOf(given);
+    let match;
+    for (const [id, whole] of this.names) {
+      if (!whole.startsWith(given) || shortTaskIdOf(whole) !== short) continue;
+      if (match) return;
+      match = id;
+    }
+    return this.jobs.get(match);
+  }
+
+  observe(entry, batch, result, tags) {
     const { stats, counts } = this;
     const { call, selected } = entry;
     const args = call.arguments;
     if (counts && selected && cancelsTask(call)) {
-      const resolved = result?.toolMeta?.code === 'task-view' && clean(result.toolMeta.executionId);
-      const job = this.jobs.get(resolved || clean(args.task_id));
+      const job = this.target(clean(args.task_id), result, tags);
       if (job) {
         counts.requests++;
         job.requested = true;
@@ -396,8 +416,12 @@ class TestRuns {
     this.reset();
   }
 
-  register(id, { command, cwd }) {
-    this.jobs.set(id, { command, cwd });
+  register(id, entry) {
+    if (this.counts && !this.names.has(id)) this.names.set(id, wholeTaskId(id));
+    if (entry.test) {
+      const { command, cwd } = entry.call.arguments;
+      this.jobs.set(id, { command, cwd });
+    }
   }
 
   settle(id, status, selected) {
@@ -539,7 +563,7 @@ export function measureSession(report, events, since, before) {
         pending.set(call.id, entry);
         if (entry.row) requestCalls.push(entry);
         if (selected) stats.tools++;
-        tests.observe(entry, b, results?.get(wire));
+        tests.observe(entry, b, results?.get(wire), agents.tags);
       }
     }
     // Replay task state across the whole session. Only charge the originating call's window.
@@ -554,7 +578,8 @@ export function measureSession(report, events, since, before) {
     if (entry.agent) {
       entry.role = dispatch(report, entry, agents, b);
     }
-    if (entry.test && b.toolMeta?.executionId) tests.register(b.toolMeta.executionId, call.arguments);
+    const executionId = clean(b.toolMeta?.executionId);
+    if (executionId) tests.register(executionId, entry);
     if (!entry.selected) continue;
     entry.edit = ['edit', 'write', 'apply_patch'].includes(call.name) && b.toolKind === 'normal';
     if (entry.edit) {
