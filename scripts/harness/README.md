@@ -108,8 +108,9 @@ optional anonymous request rows in directory and log order. No prompts, paths, I
   a known task and its session together can identify a deferred assignment and fill a
   missing role for future sends. If a spawn or send lost its operation or target,
   a matching spawn card with a new session and role corrects the job's provisional
-  assignment for subsequent overlap checks. It cannot claim a tag, reopen a
-  settled job or count as another dispatch.
+  assignment for subsequent overlap checks. A close of the previous session
+  does not settle a job later identified with another session. The card cannot
+  claim a tag, override an explicit task close or count as another dispatch.
   A confirmed close or cancel releases the
   tag but retains the session's role. A successful send directly to that session counts toward
   its role even when the receipt echoes a tag now owned by another agent. It cannot displace

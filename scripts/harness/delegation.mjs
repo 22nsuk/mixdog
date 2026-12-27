@@ -219,7 +219,7 @@ class Assignments {
   tags = new Map();
   sessionRoles = new Map();
   tasks = new Map();
-  pending = new Set();
+  unsettled = new Set();
   closedThrough = new Map();
   terminal = new Set();
   started = new Set();
@@ -241,11 +241,19 @@ class Assignments {
 
   settle(id) {
     this.terminal.add(id);
-    this.pending.delete(id);
+    this.unsettled.delete(id);
   }
 
+  // Only a terminal or explicit task close settles the ID itself. Match
+  // indirect closes against the best assignment known at each edit: a later
+  // card can disprove a provisional session match without reviving a closed ID.
   awaitingAdvice() {
-    for (const id of this.pending) if (this.tasks.get(id).assignment.role === 'advisor') return true;
+    for (const id of this.unsettled) {
+      const { assignment, tag, order } = this.tasks.get(id);
+      if (assignment.role !== 'advisor' || assignment.released) continue;
+      if (this.closedThrough.get(tag) > order || this.closedThrough.get(assignment.session) > order) continue;
+      return true;
+    }
     return false;
   }
 
@@ -269,11 +277,6 @@ class Assignments {
   indexJob(task, job, tag) {
     if (tag) job.tag = tag;
     this.names?.register(task, tag);
-    if (this.wasClosed(job)) this.pending.delete(task);
-  }
-
-  wasClosed({ tag, assignment, order }) {
-    return this.closedThrough.get(tag) > order || this.closedThrough.get(assignment.session) > order;
   }
 
   identify(assignment, session, agent) {
@@ -295,11 +298,11 @@ class Assignments {
     this.identify(assignment, session || assignment.session);
     // A late acknowledgement still counts as a dispatch but cannot reopen
     // the assignment a successful close already retired in this batch.
+    this.track(request, assignment, session);
     if (assignment.released) return role ?? 'other';
     // A direct receipt may supply a missing label, never replace a live owner.
     const canBind = request.session ? role && !this.tags.has(tag) : fresh || this.tags.get(tag) === owner;
     if (tag && canBind) this.tags.set(tag, assignment);
-    this.track(request, assignment, session);
     return role ?? 'other';
   }
 
@@ -311,7 +314,7 @@ class Assignments {
       const provisional = !!tag && (card.task !== task || (!operation && !reportedSession));
       const job = { assignment, provisional, order };
       this.tasks.set(task, job);
-      if (!assignment.released && !this.terminal.has(task)) this.pending.add(task);
+      if (!this.terminal.has(task)) this.unsettled.add(task);
       this.indexJob(task, job, assignment.tag);
     }
   }
@@ -328,7 +331,7 @@ class Assignments {
 
   close(request, { session, task }) {
     // A mixed close may report a separate cancelled task, even for another session.
-    if (task) this.pending.delete(task);
+    if (task) this.unsettled.delete(task);
     // The earlier tag owner of an unconfirmed start is not proof of which
     // session a task-only close released. An explicit session still resolves it.
     const job = this.tasks.get(task);
@@ -351,10 +354,6 @@ class Assignments {
       for (const key of [session, request.tag]) {
         if (key) this.closedThrough.set(key, Math.max(request.order, this.closedThrough.get(key) ?? 0));
       }
-    }
-    for (const id of this.pending) {
-      const job = this.tasks.get(id);
-      if (released(job.assignment) || this.wasClosed(job)) this.pending.delete(id);
     }
   }
 }

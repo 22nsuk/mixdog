@@ -1255,6 +1255,12 @@ test('a fresh job with the same role still belongs to its newly confirmed sessio
           notify('a', 'agent', 'first', 'completed'),
           batch('a', call('s', 'agent', { action, agent: 'advisor', tag: 'plan', message: 'work' })),
           result('s', { ...response, agentTaskIds: ['next'] }),
+          ...(view === 'status'
+            ? [
+                batch('a', call('old-close', 'agent', { action: 'close', sessionId: 'sess_old' })),
+                result('old-close', { content: 'agent close: ok\nsessionId: sess_old' }),
+              ]
+            : []),
           batch('a', call('v', 'agent', { action: view, task_id: 'next' })),
           result('v', { content: card }),
           batch('a', call('active', 'edit')),
@@ -1361,6 +1367,14 @@ test('a respawn card corrects only its provisional job after a failed tag send',
         );
       const card = `agent task: next\nstatus: running\ntype: spawn\nrespawned: true\ntarget: plan sess_new\nagent: ${agent}`;
       const r = replay(card);
+      const close = (sessionId) => [
+        batch('a', call('c', 'agent', { action: 'close', sessionId })),
+        result('c', { content: `agent close: ok\nsessionId: ${sessionId}` }),
+      ];
+      const afterOldClose = replay(card, close('sess_old'));
+      assert.equal(afterOldClose.rows[0].writesAwaitingAdvice, Number(agent === 'advisor'));
+      assert.equal(afterOldClose.rows[0].shellHintsAwaitingAdvice, Number(agent === 'advisor'));
+      assert.equal(replay(card, close('sess_new')).rows[0].writesAwaitingAdvice, 0);
       assert.equal(r.failedDelegations, 1);
       assert.equal(r.roles[prior].send, 1);
       assert.equal(r.roles[agent], undefined);
