@@ -557,6 +557,26 @@ async fn a_retargeted_create_cannot_replace_a_file_that_appears_before_execution
     assert_eq!(read.bytes, b"keep");
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn a_write_hook_recognizes_the_same_unicode_file_as_execution() {
+    let (_, resolver) = foreign_tools();
+    let dir = tempfile::tempdir().unwrap();
+    let rule = json!({"tool":"edit", "action":"modify", "patch":{"new_string":"reviewed"}});
+    write_file(&dir.path().join("hooks.json"), json!({"toolBefore":[rule]}).to_string().as_bytes()).await;
+    write_file(&dir.path().join("café.txt"), b"original").await;
+    let env = file_env(dir.path());
+    let bus = HookBus::new(dir.path().to_owned(), env.io.maintenance, env.processes.clone(), None, None, None);
+    let policy = policy().with_hook(Arc::new(BusPreToolHook::new(bus, Arc::new(|_| HookCommon::default()))));
+    let given = json!({"path":"cafe\u{301}.txt","content":"given"});
+    let (answer, _) = authorized(&policy, &resolver, &SessionSurface::default(), &SessionFacts::default(), dir.path(), "write", given).await;
+    let call = answer.unwrap();
+    assert_eq!(call.args["overwrite_only"], true);
+    let tool = resolver.resolve(None, &call.name).unwrap();
+    tool.call(&call_context(&env, &call.name), call.args).await.unwrap();
+    let read = env.files.read(env.io.interactive, env.cwd.join("café.txt"), ReadRange::default()).await.unwrap();
+    assert_eq!(read.bytes, b"reviewed");
+}
+
 /// No sleeps or races: change the filesystem after the hook has answered, before the authorized write runs.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_write_keeps_the_operation_its_hooks_allowed_even_without_a_rewrite() {

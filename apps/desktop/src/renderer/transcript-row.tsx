@@ -63,8 +63,9 @@ import { AgentTaskLine } from './agent-task-line';
 import { MessageReactions, messageReactionsOf } from './message-reactions';
 import { asRecord } from './text-format';
 import { draftWithReplyQuotes, splitLeadingQuotes } from './reply-quotes';
-import { isUndoTarget, useMessageUndo } from './message-undo';
+import { isForkTarget, isUndoTarget, useMessageUndo } from './message-undo';
 import { FoldedFindHint } from './conversation-find-hint';
+import { PromptMoreMenu, ReplyMoreMenu } from './message-more-menu';
 
 export { routineNoticeText };
 export { loadAttachmentThumbnail, ReturnedAttachments } from './transcript-attachments';
@@ -250,8 +251,10 @@ function readsVisible(item: TranscriptItem): boolean {
     return !isTranscriptUndrawnToolRow(item) && !hiddenAggregate;
   }
   if (item.kind === 'statusdone' || item.kind === 'turndone' || item.kind === 'notice') return true;
+  // A thought whose words its provider keeps to itself still says how long it took.
+  if (item.kind === 'thought' && item.redacted === true) return true;
   // A reply of only whitespace has no row after a reload either.
-  if (item.kind === 'assistant') return Boolean(String(item.text ?? '').trim());
+  if (item.kind === 'assistant' || item.kind === 'thought') return Boolean(String(item.text ?? '').trim());
   if (item.kind !== 'user') return false;
   const metadataRecord =
     item.metadata && typeof item.metadata === 'object' ? (item.metadata as Record<string, unknown>) : null;
@@ -388,6 +391,7 @@ export function TranscriptResponseFooter({
       {trailingAction}
       {endedAt ? <MessageTime at={endedAt} className="response-time" /> : null}
       {text && <CopyControl value={text} label="Copy response" className="message-actions response-copy" />}
+      <ReplyMoreMenu text={text} forkPosition={historyPositionOf(item) ?? historyPositionOf(completion)} />
     </footer>
   );
 }
@@ -572,7 +576,11 @@ function userCopyText(
 function UserMessageActions({ item, copyText }: { item?: TranscriptItem; copyText: string }) {
   const undo = useMessageUndo();
   const position = item && undo?.available && isUndoTarget(item) ? historyPositionOf(item) : undefined;
-  if (!copyText && !position) return null;
+  const fork = item && undo?.fork && isForkTarget(item) ? undo.fork : undefined;
+  const forkFrom = fork && item ? historyPositionOf(item) : undefined;
+  // Only the reader's own words go back to the composer.
+  const restore = Boolean(item && isUndoTarget(item));
+  if (!copyText && !position && !forkFrom) return null;
   const openUndo = (anchor: HTMLElement | null) => {
     if (position) undo?.open({ position, text: copyText }, anchor);
   };
@@ -592,6 +600,7 @@ function UserMessageActions({ item, copyText }: { item?: TranscriptItem; copyTex
           <Undo2 size={14} aria-hidden="true" />
         </button>
       )}
+      {fork && forkFrom && <PromptMoreMenu onFork={() => fork({ beforePosition: forkFrom }, restore)} />}
     </div>
   );
 }
@@ -656,7 +665,7 @@ export const TranscriptRow = memo(
       followed,
       rowRef
     );
-    const { menuProps, menuElement } = useAttachmentContextMenu(useContext(MarkdownOpenFileContext));
+    const { menuProps, menuElement, pressOf } = useAttachmentContextMenu(useContext(MarkdownOpenFileContext));
     if (item.kind === 'tool') return <ToolCard item={item} disclosureScope={disclosureScope} />;
     if (item.kind === 'statusdone' || item.kind === 'turndone') {
       return <CompletionStatus item={item} />;
@@ -732,6 +741,7 @@ export const TranscriptRow = memo(
                 pastedRecords={pastedTokenRecords.filter((_, index) => pastedTexts[index] === undefined)}
                 fileChips={fileFold.chips}
                 menuProps={menuProps}
+                pressOf={pressOf}
               />
             )}
           {menuElement}

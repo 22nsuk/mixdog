@@ -79,9 +79,25 @@ Each rule below was a slow or intermittent test in this repository. The general 
   itself exits 0 on it). An explicit `--test-concurrency` wins over the environment
   budget. Example:
   `node scripts/test-direct.mjs --test-name-pattern=parsing src/example.test.mjs`.
+- On a developer's PC (no `CI` in the environment) all runs of one user, from any worktree or session, share one number
+  of places: a fifth of the threads for `.slow`, `.electron` and `.live` files, one file each, and two fifths for fast
+  files, in groups of at most 16 (4 and 8 on 20 threads). One more starts at a time, up to 12 and 19 there, while the
+  idle processor time and free memory of the PC cover it. `MIXDOG_TEST_HEAVY_PLACES` and `MIXDOG_TEST_FAST_PLACES`
+  fix the number; `--test-concurrency` and `MIXDOG_TEST_CONCURRENCY` only make one run take fewer. A run that waits says so,
+  and a file's timeout starts with the file. Such a run is at below-normal priority, browsers included, and ends with
+  its files and browsers when the process that started it ends or nobody reads its output; one whose output goes to
+  a file completes (`scripts/lib/test-places.mjs`, `scripts/lib/test-run-owner.mjs`).
 - The console summary omits passing test names; failures, warnings, skip/todo
   reasons, totals and slow-file timings remain. `Full test log:` points to an
   unfiltered report in a unique temporary directory.
+- A `[slowdown]` line names a test file, lane or crate that has become clearly
+  slower than its own recent runs, with both times. It never fails a run. Tests
+  are compared by the CPU time of their process, then by elapsed time relative to
+  the run's other files, so a busy machine names nothing; the history is
+  `node_modules/.cache/mixdog-test-history.jsonl` of the package. The local build
+  gate compares the CPU time of the crates it compiled and names a proc macro that
+  keeps libraries out of the shared build cache (`scripts/build-slowdown.mjs`).
+  Every limit is in `LIMITS`, `scripts/lib/duration-history.mjs`.
 - The runner supplies a temporary `MIXDOG_TEST_OOXML_CACHE_DIR` for the pinned
   Office schema validator; downloads are lazy and serialized across processes.
 - The desktop tests that bundle the renderer call `build` from
@@ -420,6 +436,12 @@ What a rehearsal does not cover, and why:
 The rehearsal's npm package names `DRAFT_TAG` where a release's names `vX.Y.Z`; the rest of what it builds is what a release of
 the same commit builds.
 
+## The project's own Linux machine
+
+Its two runners share one user, and each test process that composes a core opens its own file watcher. Linux's default of 128 inotify
+instances per user is too few for both (`Too many open files (os error 24)`): `/etc/sysctl.d/60-mixdog-ci.conf` sets
+`fs.inotify.max_user_instances = 1024`.
+
 ## Kept build folders
 
 The project's own machines keep the Rust build folder between runs (`release-gate.yml` core-build, `mixdogd-linux` and `mixdogd-windows`, `mixdogd-build.yml`), emptied
@@ -515,6 +537,11 @@ the call selects no lane and runs the release's own checks: the inventory the pr
 programs (`core-real` on the three systems, `relay-rust`). When either does not hold, or cannot be read, the call is the full
 gate: a resumed deploy, a base whose run a newer push cancelled, a deploy that published a native asset (its manifest is
 source the core compiles in), and a release commit carrying anything else but the stamp are all tested in full.
+
+A manual run with `full_gate` of a commit that already passed the full gate adds no check: `changes` finds that run with the same
+script, names it in the summary and selects nothing. Beside a push that changed no shared input it is not a repeat: that push
+tested Linux by path, and the manual run adds macOS, Windows, every other lane and the reconciliation a release needs. To run a
+passed gate again, re-run all jobs of that run.
 
 The core inputs are `scripts/ci/core-inputs.mjs` `CORE_INPUTS`: `native/core`, the native trees its workspace builds or reads, the
 toolchain pin, this workflow, its actions and scripts (`scripts/ci`, `scripts/rust-core`), and every path outside `native/` a core
@@ -716,6 +743,17 @@ third only points.
 - `suite-health.yml` runs every `test:*`/`smoke:*` script weekly through the
   opt-out enumeration in `scripts/suite-health.mjs` (stale exclusions fail
   closed, new scripts join) and opens a tracked issue on failure.
+- It also holds the time of every finished Release Gate and Deploy run against
+  `scripts/ci/timing-budgets.json`, the one place a budget is changed: the normal
+  minutes of each critical-path job and its steps, for main and for pull requests.
+  A job more than 25% and 2 minutes over is a warning in that Suite Health run's
+  summary, with the step that grew and the time it queued. Weekly the medians of
+  the last ten successful runs (three of Deploy, however old; never fewer than three) are compared the same way, and the issue "CI jobs
+  over their time budget" is opened, updated or closed. Nothing fails. When a job
+  is slower for a good reason, or faster for good, change its budget with it.
+- `windows-deps-cache.yml` keeps the compiled packages of the Windows dev
+  `mixdogd` in the cache pull requests restore; no gate waits for it.
+  `linux-deps-cache.yml` does the same for the whole core on Linux.
 
 ## Deliberate exceptions
 

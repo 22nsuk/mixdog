@@ -13,8 +13,10 @@ import { updaterBusyNotice } from '../use-desktop-updater';
 import { AboutPanel } from './about-panel';
 import { AuthPanel } from './auth-panel';
 import { BuiltInFeaturesPanel } from './built-in-features-panel';
+import { ComposerStudioPanel } from './composer-studio';
 import { ConnectionPanel } from './connection-panel';
 import { DeveloperPanel } from './developer-panel';
+import { CreditsPanel } from './credits-panel';
 import { writeDesktopStatus } from './desktop-status-cache';
 import { useDesktopStatus } from './use-desktop-status';
 import { DisplayPanel, GeneralPanel, WorkPanel } from './general-panel';
@@ -24,20 +26,13 @@ import { HarnessDelegationPanel, HarnessOutputStylePanel } from './harness-style
 import { HarnessSystemPanel } from './harness-system-panel';
 import { HarnessToolsPanel } from './harness-tools-panel';
 import { SkinPanel } from './skin-panel';
+import { StoragePanel } from './storage-panel';
 import { BotsPanel } from './desktop-pet-toggle';
 import { NotificationsPanel } from './notification-panel';
 import { NetworkProxyGroup } from './network-proxy-settings';
 import { WorktreesPanel } from './worktrees-panel';
 
-import {
-  ActionButton,
-  AutoSaveRow,
-  CompactSwitch,
-  Group,
-  ResourceRow,
-  SelectRow,
-  ToggleRow,
-} from './capability-controls';
+import { AutoSaveRow, ResourceRow, SelectRow, ToggleRow } from './capability-controls';
 import { setScrollJumpLogEnabled, useScrollJumpLogEnabled } from '../transcript-scroll-jump-log';
 import { durationTextInput, rows, type CapabilityCategory, type PanelContext } from './capability-data';
 import { formatElapsed } from '../text-format';
@@ -47,6 +42,9 @@ import { PhoneUpdatePanel } from './phone-app-update-group';
 import { ProvidersPanel } from './provider-panel';
 import { ModelManagementPanel } from './model-management-panel';
 import { desktopBridge } from './desktop-bridge';
+import { Group } from '../ui/group';
+import { Button } from '../ui/primitives';
+import { Switch } from '../ui/switch';
 
 export { OAuthControl } from './provider-panel';
 
@@ -67,13 +65,16 @@ export function CategoryPanel({ category, context }: { category: CapabilityCateg
   if (category === 'user-skills') return <SkillsPanel {...context} />;
   if (category === 'context') return <ContextPanel {...context} />;
   if (category === 'system') return <SystemPanel {...context} />;
+  if (category === 'storage') return <StoragePanel active={context.active} />;
   if (category === 'shortcuts') return <ShortcutsPanel />;
   if (category === 'connection') return <ConnectionPanel api={context.api} active={context.active} />;
   if (category === 'auth') return <AuthPanel api={context.api} active={context.active} />;
   if (category === 'notifications') return <NotificationsPanel api={context.api} openCategory={context.openCategory} />;
   if (category === 'developer') return <DeveloperPanel {...context} />;
+  if (category === 'credits') return <CreditsPanel />;
   if (category === 'about') return <AboutPanel active={context.active} />;
   if (category === 'display') return <DisplayPanel {...context} />;
+  if (category === 'composer') return <ComposerStudioPanel {...context} />;
   if (category === 'skin') return <SkinPanel {...context} />;
   if (category === 'bots') return <BotsPanel {...context} />;
   if (category === 'work') return <WorkPanel {...context} />;
@@ -135,15 +136,15 @@ export const SHORTCUT_GROUPS: ReadonlyArray<
 ];
 
 function ShortcutsPanel() {
-  // The keymap closes no tab in single-tab mode.
-  const unbound = useSessionTabMode() === 'single' ? 'Close tab' : '';
+  // Single-tab mode closes no tab by key and draws no strip to move one in.
+  const unbound = useSessionTabMode() === 'single' ? ['Close tab', 'Move tab'] : [];
   return (
     <>
       {SHORTCUT_GROUPS.map(([title, shortcuts]) => (
         <Group key={title} title={t(title)}>
           <div className="settings-shortcut-list">
             {shortcuts
-              .filter(([, action]) => action !== unbound)
+              .filter(([, action]) => !unbound.includes(action))
               .map(([keys, action]) => (
                 <div className="settings-shortcut-row" key={action}>
                   <span>{t(action)}</span>
@@ -187,7 +188,7 @@ function UpdatePanel({
   api,
   data,
   pending,
-  run,
+  save,
   updaterState,
   checkDesktopUpdate,
   installDesktopUpdate,
@@ -217,12 +218,12 @@ function UpdatePanel({
         title={t('Mixdog {{version}}', { version: current || t('unknown') })}
         meta={versionMeta}
         actions={
-          <ActionButton
+          <Button
             disabled={busy || updaterState.status === 'disabled' || !api.checkForDesktopUpdate}
             onClick={() => void checkDesktopUpdate()}
           >
             {onHost ? t('Check on host computer') : t('Check now')}
-          </ActionButton>
+          </Button>
         }
       />
       {typeof update.autoUpdate === 'boolean' ? (
@@ -232,7 +233,7 @@ function UpdatePanel({
           showDescription
           checked={update.autoUpdate}
           disabled={Boolean(pending) || updaterState.status === 'disabled'}
-          onChange={(enabled) => void run('setAutoUpdate', [enabled])}
+          onChange={(enabled) => save('setAutoUpdate', [enabled])}
         />
       ) : (
         <ResourceRow title={t('Auto-update')} meta={t('Unavailable')} />
@@ -244,12 +245,9 @@ function UpdatePanel({
           title={onHost ? t('Install update on host computer') : t('Install update')}
           meta={updaterState.status === 'ready' && held ? updaterBusyNotice(updaterState.busyTasks ?? null) : undefined}
           actions={
-            <ActionButton
-              disabled={busy || updaterState.status !== 'ready'}
-              onClick={() => void installDesktopUpdate(held)}
-            >
+            <Button disabled={busy || updaterState.status !== 'ready'} onClick={() => void installDesktopUpdate(held)}>
               {held ? t('Install anyway') : installLabel}
-            </ActionButton>
+            </Button>
           }
         />
       )}
@@ -266,7 +264,7 @@ function autoClearSource(autoClear: ReturnType<typeof record>): string {
   return t('{{value0}} default', { value0: String(autoClear.provider || 'default') });
 }
 
-function CacheWarmingGroup({ enabled, busy, run }: { enabled: boolean; busy: boolean; run: PanelContext['run'] }) {
+function CacheWarmingGroup({ enabled, busy, save }: { enabled: boolean; busy: boolean; save: PanelContext['save'] }) {
   return (
     <Group
       title={t('Anthropic cache warming')}
@@ -278,7 +276,7 @@ function CacheWarmingGroup({ enabled, busy, run }: { enabled: boolean; busy: boo
         description={t('Learns each chat’s pace and warms only when it pays off.')}
         checked={enabled}
         disabled={busy}
-        onChange={(on) => void run('setCacheWarmingEnabled', [on])}
+        onChange={(on) => save('setCacheWarmingEnabled', [on])}
       />
     </Group>
   );
@@ -286,7 +284,7 @@ function CacheWarmingGroup({ enabled, busy, run }: { enabled: boolean; busy: boo
 
 // Context management: ONE page owns how a session's context
 // evolves — auto-compact, idle auto-clear, and the memory that carries over.
-function ContextPanel({ data, pending, run }: PanelContext) {
+function ContextPanel({ data, pending, run, save }: PanelContext) {
   const autoClear = record(data.autoClear);
   const compaction = record(data.compaction);
   const sessionTitles = record(data.sessionTitles);
@@ -300,19 +298,17 @@ function ContextPanel({ data, pending, run }: PanelContext) {
       <Group title={t('Session names')}>
         <ToggleRow
           title={t('Let AI rename sessions')}
-          description={t('Allow the assistant to give a session a descriptive title.')}
           checked={sessionTitles.aiSessionTitles !== false}
           disabled={busy}
-          onChange={(enabled) => void run('setAiSessionTitles', [enabled])}
+          onChange={(enabled) => save('setAiSessionTitles', [enabled])}
         />
       </Group>
       <Group title={t('Compaction')}>
         <ToggleRow
           title={t('Auto-compact')}
-          description={t('Compact automatically as the active context reaches its limit.')}
           checked={compaction.auto !== false}
           disabled={busy}
-          onChange={(enabled) => void run('setCompactionSettings', [{ auto: enabled }])}
+          onChange={(enabled) => save('setCompactionSettings', [{ auto: enabled }])}
         />
         <ToggleRow
           title={t('Background compaction')}
@@ -348,7 +344,7 @@ function ContextPanel({ data, pending, run }: PanelContext) {
           onChange={(summaryMode) => void run('setCompactionSettings', [{ summaryMode }])}
         />
       </Group>
-      <CacheWarmingGroup enabled={cacheWarming.enabled === true} busy={busy} run={run} />
+      <CacheWarmingGroup enabled={cacheWarming.enabled === true} busy={busy} save={save} />
       <Group
         title={t('Idle session cleanup')}
         description={t('Auto-clears idle sessions; set per-provider times below.')}
@@ -373,7 +369,7 @@ function ContextPanel({ data, pending, run }: PanelContext) {
           }
           checked={autoClear.enabled !== false}
           disabled={busy}
-          onChange={(enabled) => void run('setAutoClear', [{ enabled }])}
+          onChange={(enabled) => save('setAutoClear', [{ enabled }])}
         />
         {providerDefaults.map((entry) => (
           <AutoSaveRow
@@ -397,7 +393,7 @@ function ContextPanel({ data, pending, run }: PanelContext) {
             actions={
               <>
                 {entry.unlimited !== true && (
-                  <ActionButton
+                  <Button
                     disabled={busy}
                     onClick={() =>
                       void run(
@@ -408,10 +404,10 @@ function ContextPanel({ data, pending, run }: PanelContext) {
                     }
                   >
                     {t('Unlimited')}
-                  </ActionButton>
+                  </Button>
                 )}
                 {Boolean(entry.custom) && (
-                  <ActionButton
+                  <Button
                     disabled={busy}
                     onClick={() =>
                       void run(
@@ -422,7 +418,7 @@ function ContextPanel({ data, pending, run }: PanelContext) {
                     }
                   >
                     {t('Reset')}
-                  </ActionButton>
+                  </Button>
                 )}
               </>
             }
@@ -450,7 +446,7 @@ function DesktopPowerGroup() {
     );
   };
   return (
-    <Group title={t('Power')} description={t('Prevent sleep while agents work so long runs don’t stall.')}>
+    <Group title={t('Power')}>
       <ToggleRow
         title={t('Keep system awake while working')}
         checked={keepAwake}
@@ -476,7 +472,7 @@ function ScrollJumpLogRow() {
     <ResourceRow
       title={t('Log transcript scroll jumps')}
       actions={
-        <CompactSwitch
+        <Switch
           label={t('Log transcript scroll jumps')}
           checked={on}
           optimistic={false}
@@ -498,7 +494,7 @@ function SystemPanel(context: PanelContext) {
       <Group title={t('Diagnostics')}>
         <ResourceRow
           title={t('Runtime, providers and installation')}
-          actions={<ActionButton onClick={requestOpenDoctor}>{t('Run diagnostics')}</ActionButton>}
+          actions={<Button onClick={requestOpenDoctor}>{t('Run diagnostics')}</Button>}
         />
         <ScrollJumpLogRow />
       </Group>

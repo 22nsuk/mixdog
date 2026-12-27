@@ -22,7 +22,7 @@ import { aggregateToolCategoryEntry, classifyToolCategory, formatToolSurface, to
 import { parseMcpToolName, titleCaseMcpServer } from '../../../../packages/protocol-client/src/rows/tool-primitives.mjs';
 // biome-ignore format: @ts-expect-error must precede the specifier
 // @ts-expect-error The shared runtime module is plain ESM and has no declaration file.
-import { deriveToolOutcomeTone } from '../../../../packages/protocol-client/src/rows/tool-card-model.mjs';
+import { agentCallTitle, deriveToolOutcomeTone, namedTask } from '../../../../packages/protocol-client/src/rows/tool-card-model.mjs';
 // biome-ignore format: @ts-expect-error must precede the specifier
 // @ts-expect-error The shared runtime module is plain ESM and has no declaration file.
 import { cancelledCallWasStopped, toolResultControlStatus } from '../../../../packages/protocol-client/src/rows/tool-status.mjs';
@@ -164,7 +164,7 @@ export function toolActivityItemTone(item: TranscriptItem): ToolCallTone {
 function localizedToolActivityCategory(category: string): string {
   if (category === 'Read') return t('File reading');
   if (category === 'Search') return t('Search');
-  if (category === 'Load') return t('Tool loading');
+  if (category === 'Load') return t('Tools');
   if (category === 'MCP') return t('MCP tools');
   if (category === 'Skill') return t('Skills');
   if (category === 'Web Research') return t('Web research');
@@ -173,15 +173,15 @@ function localizedToolActivityCategory(category: string): string {
   if (category === 'Patch') return t('File editing');
   if (category === 'Git') return t('Git');
   if (category === 'Shell') return t('Command execution');
-  if (category === 'Agent') return t('Agents');
-  if (category === 'Task') return t('Tasks');
+  if (category === 'Agent') return t('Agent');
+  if (category === 'Task') return t('Background task');
   if (category === 'Setup') return t('Setup');
   if (category === 'Goal') return t('Goal');
   if (category === 'Browser') return t('Browser Use');
   if (category === 'Computer') return t('Computer Use');
   if (category === 'Terminal') return t('Terminal');
   if (category === 'Office') return t('Document work');
-  if (category === 'Media') return t('Media generation');
+  if (category === 'Media') return t('Media');
   if (category === 'Tidy') return t('Code Tidy');
   if (category === 'Visualize') return t('Visualize');
   return t('External tools');
@@ -199,8 +199,6 @@ function localizedToolActivityUnit(category: string, done: string, noun: string)
       return t('Image viewing');
     case 'Read|Read|resource':
       return t('MCP resource reading');
-    case 'Read|Read|code map':
-      return t('Code structure');
     case 'Search|Searched|pattern':
       return t('Content search');
     case 'Search|Found|glob':
@@ -209,21 +207,8 @@ function localizedToolActivityUnit(category: string, done: string, noun: string)
       return t('Path lookup');
     case 'Search|Listed|directory':
       return t('Folder listing');
-    case 'Search|Mapped|symbol':
-      return t('Symbol lookup');
-    case 'Patch|Created|file':
-      return t('File creation');
     case 'Patch|Edited|file':
       return t('File editing');
-    case 'Patch|Deleted|file':
-      return t('File deletion');
-    case 'Patch|Changed|file':
-      return t('File changes');
-    case 'Patch|Checked|file':
-      return t('Patch check');
-    case 'Load|Loaded|tool':
-    case 'Load|Loaded|query':
-      return t('Tool loading');
     case 'Skill|Loaded|skill':
       return t('Skills');
     case 'MCP':
@@ -238,111 +223,96 @@ function localizedToolActivityUnit(category: string, done: string, noun: string)
       return t('Memory lookup');
     case 'Memory|Wrote|memory item':
       return t('Memory saving');
-    case 'Memory|Deleted|memory item':
-      return t('Memory deletion');
-    case 'Memory|Listed|memory item':
-      return t('Memory listing');
     case 'Shell|Ran|command':
       return t('Command execution');
     case 'Git|Ran|Git command':
       return t('Git commands');
     case 'Git|Staged|change':
       return t('Git staging');
-    case 'Agent|Called|agent':
-      return t('Agent calls');
-    case 'Agent|Checked|agent':
-      return t('Agent status');
-    case 'Agent|Completed|agent':
-      return t('Agent responses');
-    case 'Agent|Failed|agent':
-      return t('Agent failures');
-    case 'Agent|Cancelled|agent':
-      return t('Agent cancellations');
-    case 'Agent|Ended|agent':
-      return t('Ended agents');
-    case 'Task|Checked|task':
-      return t('Task status');
-    case 'Task|Waited for|task':
-      return t('Task waiting');
-    case 'Task|Listed|task':
-      return t('Task listing');
-    case 'Task|Cancelled|task':
-      return t('Task cancellation');
-    case 'Setup|Selected|project':
-      return t('Project selection');
-    case 'Setup|Listed|project':
-      return t('Project listing');
-    case 'Terminal|Listed|terminal tab':
-      return t('Terminal tabs');
-    case 'Terminal|Read|terminal output':
-      return t('Terminal output');
-    case 'Terminal|Ran|terminal command':
-      return t('Terminal commands');
-    case 'Media|Generated|image':
-      return t('Image generation');
-    case 'Media|Generated|video':
-      return t('Video generation');
-    case 'Media|Checked|media job':
-      return t('Media status');
-    case 'Media|Cancelled|media job':
-      return t('Media cancellation');
-    case 'Media|Listed|media catalog':
-      return t('Media catalog');
-    case 'Office|Read|document action':
-      return t('Document reading');
-    case 'Tidy|Previewed|cleanup pass':
-      return t('Tidy preview');
-    case 'Tidy|Installed|cleanup engine':
-      return t('Tidy install');
-    case 'Tidy|Scanned|project':
-      return t('Tidy scan');
-    case 'Tidy|Checked|cleanup action':
-      return t('Tidy check');
-    case 'Tidy|Read|cleanup rules':
-      return t('Tidy rules');
-    case 'Tidy|Read|cleanup results':
-      return t('Tidy results');
-    case 'Setup|Checked|working directory':
-      return t('Project check');
     case 'Setup|Asked|user':
       return t('Questions');
     case 'Setup|Updated|plan':
       return t('Plan updates');
-    case 'Setup|Viewed|plan':
-      return t('Plan view');
     case 'Setup|Reacted|message':
       return t('Reaction');
     case 'Setup|Handed over|step to user':
       return t('Hand off to user');
-    case 'Setup|Listed|worktree':
-      return t('Worktree management');
     case 'Setup|Listed|MCP resource':
       return t('MCP resource listing');
     case 'Setup|Listed|MCP resource template':
       return t('MCP template listing');
+    case 'Setup|Selected|project':
+      return t('Project selection');
+    case 'Setup|Listed|project':
+      return t('Project listing');
+    case 'Setup|Checked|working directory':
+      return t('Project check');
     case 'Git|Managed|worktree':
       return t('Worktree management');
-    case 'Setup|Created|session':
-      return t('Session creation');
-    case 'Setup|Sent to|session':
-      return t('Session message');
-    case 'Setup|Sent|report':
-      return t('Result delivery');
-    case 'Setup|Checked|session':
-      return t('Session status');
-    case 'Setup|Renamed|session':
-    case 'Setup|Closed|session':
-    case 'Setup|Forked|session':
-    case 'Setup|Cancelled|session':
-    case 'Setup|Deleted|session':
-    case 'Setup|Favorited|session':
-    case 'Setup|Unfavorited|session':
-    case 'Setup|Archived|session':
-    case 'Setup|Unarchived|session':
-    case 'Setup|Scheduled|compaction':
-      return t('Session management');
+    case 'Task|Checked|result':
+      return t('Check result');
+    case 'Task|Checked|running task list':
+      return t('Check running tasks');
+    case 'Task|Stopped|command':
+      return t('Stop command');
+    case 'Task|Stopped|agent':
+      return t('Stop agent');
+    case 'Task|Stopped|background task':
+      return t('Stop background task');
     default:
       return localizedToolActivityCategory(category);
+  }
+}
+
+/** Tools that are one unit whatever the action, which the subject names. */
+const TOOL_NAMED_UNITS: Record<string, () => string> = {
+  // Repository, PR and issue calls are named apart from local Git.
+  github: () => 'GitHub',
+  memory: () => t('Memory'),
+  session: () => t('Session'),
+  todo: () => t('Plan'),
+  code_graph: () => t('Code graph'),
+};
+
+const AGENT_CALL_UNIT = 'Agent|call';
+const AGENT_REPLY_UNIT = 'Agent|reply';
+const COMMAND_REPORT_UNIT = 'Shell|Finished|command';
+
+/** What a call counts as in its group: the report that a command ended in the background is no command run. */
+function summaryUnit(
+  item: TranscriptItem,
+  kind: StartedTaskKind | undefined
+): ReturnType<typeof desktopToolActivityUnit> {
+  const unit = desktopToolActivityUnit(item.name, item.args, kind, item.result);
+  const { type, status } = asRecord(item.args) ?? {};
+  const ended = unit.category === 'Shell' && type === 'result' && status !== 'check-in';
+  return ended ? { ...unit, unitKey: COMMAND_REPORT_UNIT } : unit;
+}
+
+/** What a call of the agent tool did, whoever the agent was: its details name it. */
+function agentActivityUnit(args: Record<string, unknown>, result: unknown): { unitKey: string; label: string } {
+  // A finished call whose arguments were never read does not say what it did.
+  const unread = result != null && !Object.keys(args).length;
+  const title = agentCallTitle(args, result);
+  switch (unread && title === 'Agent call' ? '' : title) {
+    case 'Agent call':
+      return { unitKey: AGENT_CALL_UNIT, label: t('Agent call') };
+    case 'Agent reply':
+      return { unitKey: AGENT_REPLY_UNIT, label: t('Agent reply') };
+    case 'Stop agent':
+      return { unitKey: 'Task|Stopped|agent', label: t('Stop agent') };
+    case 'List agents':
+      return { unitKey: 'Agent|list', label: t('List agents') };
+    case 'Check agent status':
+      return { unitKey: 'Agent|status', label: t('Check agent status') };
+    case 'Check agent result':
+      return { unitKey: 'Agent|read', label: t('Check agent result') };
+    case 'Clean up agents':
+      return { unitKey: 'Agent|cleanup', label: t('Clean up agents') };
+    case 'Merge agent changes':
+      return { unitKey: 'Agent|integrate', label: t('Merge agent changes') };
+    default:
+      return { unitKey: 'Agent', label: t('Agent') };
   }
 }
 
@@ -351,7 +321,8 @@ function namedToolActivityUnit(
   args: unknown,
   category: string,
   done: string,
-  noun: string
+  noun: string,
+  result: unknown
 ): { unitKey: string; label: string } {
   const modeledName = desktopToolActivityModeledName(name, args);
   const surface = formatToolSurface(modeledName, args);
@@ -362,6 +333,7 @@ function namedToolActivityUnit(
     // server or skill name in the summary line looked like a versioned token.
     if (server) return { unitKey: `MCP|${mcp.server}`, label: t('MCP {{value0}}', { value0: server }) };
   }
+  if (category === 'Agent') return agentActivityUnit(asRecord(surface.args) ?? {}, result);
   if (category === 'Skill') {
     const skills = toolLoadingTargets(modeledName, surface.args);
     const skill = skills.join(', ');
@@ -372,8 +344,8 @@ function namedToolActivityUnit(
   if (category === 'Browser' || category === 'Computer' || category === 'Visualize') {
     return { unitKey: category, label: localizedToolActivityCategory(category) };
   }
-  // Repository, PR and issue calls are one unit, named apart from local Git.
-  if (surface.normalizedName === 'github') return { unitKey: 'GitHub', label: 'GitHub' };
+  const named = TOOL_NAMED_UNITS[surface.normalizedName];
+  if (named) return { unitKey: surface.normalizedName, label: named() };
   if (category === 'Other') {
     const label = String(surface.label || modeledName || t('Tool'));
     return { unitKey: `Other|${surface.normalizedName}`, label };
@@ -429,13 +401,10 @@ type ToolActivitySurface = { normalizedName: string; args: Record<string, unknow
 /** A call's surface, by its arguments object: read once, and for as long as the call's row holds those arguments. */
 const toolSurfaces = new WeakMap<object, { name: unknown; surface: ToolActivitySurface }>();
 
+/** The call's category and icon, by its tool alone: its arguments arrive after the row is painted. */
 export function desktopToolActivityCategory(rawName: unknown, rawArgs: unknown): string {
   const { name, args } = desktopToolDisplayIdentity(rawName, rawArgs);
-  const modeledName = desktopToolActivityModeledName(name, args);
-  const surface = formatToolSurface(modeledName, args);
-  if (surface.normalizedName === 'browser' || surface.normalizedName === 'browser_devtools') return 'Browser';
-  if (surface.normalizedName === 'computer') return 'Computer';
-  return String(classifyToolCategory(modeledName, surface.args) || 'Other');
+  return String(classifyToolCategory(desktopToolActivityModeledName(name, args)) || 'Other');
 }
 
 /** The report card of a generation that ended in the background as the call it reports, by the kind, file and options its
@@ -452,20 +421,21 @@ export function reportedGeneration(item: TranscriptItem): TranscriptItem {
   return { ...item, name: 'media', args };
 }
 
-/** `generate_image` / `generate_video` name a generation like `generate` with a
- *  kind; the shared unit table would count them as a media status check. */
-function mediaGenerateArgs(surface: { normalizedName: string; args: unknown }): unknown {
-  if (surface.normalizedName !== 'media') return surface.args;
-  const args = asRecord(surface.args) ?? {};
-  const match = /^generate[_-]?(image|video)$/i.exec(String(args.action || ''));
-  return match ? { ...args, action: 'generate', kind: match[1].toLowerCase() } : args;
-}
+/** What went on in the background: a command, an agent's work, or another tool's call. */
+export type StartedTaskKind = 'command' | 'agent' | 'tool';
 
+/** Tools no session has any more: their rows come from old transcripts, their arguments whole. */
+const RETIRED_TOOLS = /^(?:git|cwd)$/;
+
+/** What a call is titled and counted as. A row is painted while the model still writes the call's arguments, so its words
+ *  come from the tool alone and only the count reads them. A report card (`type: 'result'`) and a retired tool's row are
+ *  created whole: their words may read the arguments. The action of a `task` or `agent` call is its verb, and
+ *  `startedKind` what the task a `task` call names is, where the transcript or the call's result tells it. */
 function desktopToolActivityUnit(
   rawName: unknown,
   rawArgs: unknown,
-  /** The call's output describes tools (`ToolOutputBasics.described`): a bridge load_tool describes, it never loads. */
-  described = false
+  startedKind?: StartedTaskKind,
+  result?: unknown
 ): {
   category: string;
   done: string;
@@ -478,83 +448,54 @@ function desktopToolActivityUnit(
   // A background tool call's report card (`task`, `args.tool`) reads as the tool it ran, when the transcript knows it.
   const reported = reportedToolName(rawName, rawArgs);
   if (reported) {
-    const unit = desktopToolActivityUnit(reported, {}, described);
+    const unit = desktopToolActivityUnit(reported, {});
     if (unit.category !== 'Other') return unit;
   }
   const { name, args } = desktopToolDisplayIdentity(rawName, rawArgs);
   const modeledName = desktopToolActivityModeledName(name, args);
   const surface = formatToolSurface(modeledName, args);
-  const category = desktopToolActivityCategory(modeledName, surface.args);
-  const entry = aggregateToolCategoryEntry(modeledName, mediaGenerateArgs(surface), category) as {
-    done?: string;
-    noun?: string;
-    count?: number;
-  } | null;
-  if (category === 'Load' && described) {
-    return {
-      category,
-      done: 'Described',
-      noun: 'tool',
-      unitKey: 'Load|Described|tool',
-      label: t('Tool description'),
-      count: Math.max(1, Math.round(Number(entry?.count || 1))),
-    };
-  }
-  const done = String(entry?.done || '');
-  const noun = String(entry?.noun || '');
-  const named = namedToolActivityUnit(name, args, category, done, noun);
+  const category = desktopToolActivityCategory(name, args);
+  const task = surface.normalizedName === 'task';
+  const whole = task || surface.args?.type === 'result' || RETIRED_TOOLS.test(surface.normalizedName);
+  const words = aggregateToolCategoryEntry(modeledName, whole ? surface.args : {}, category);
+  const done = String(words.done);
+  const stops = task && done === 'Stopped' && (startedKind === 'command' || startedKind === 'agent');
+  const noun = stops ? startedKind : String(words.noun);
+  const named = namedToolActivityUnit(name, args, category, done, noun, result);
   return {
     category,
     done,
     noun,
     unitKey: named.unitKey,
     label: named.label,
-    count: Math.max(1, Math.round(Number(entry?.count || 1))),
+    count: aggregateToolCategoryEntry(modeledName, surface.args, category).count,
   };
 }
 
-/** A row's verb names the work its arguments ask for and what it acts on, in
- *  its group line's words, one phrase from start to end; how the call ended is
- *  its outcome beside it. A tool-named row ("Agent", "Task", "Browser") keeps
- *  its action in the subject. */
-function toolActivityRowVerb(category: string, done: string, noun: string, applying: boolean): string {
-  switch (toolActivityUnitKey(category, done, noun)) {
+/** A row's verb names the tool's work and what it acts on, in its group line's
+ *  words, one phrase from start to end; how the call ended is its outcome
+ *  beside it, and what its arguments ask for its subject. */
+function toolActivityRowVerb(unitKey: string): string {
+  switch (unitKey) {
     // A viewed image and a read resource are files read, as their group says.
     case 'Read|Read|file':
     case 'Read|Read|image':
     case 'Read|Read|resource':
       return t('Read file');
-    case 'Read|Read|code map':
-      return t('Code structure');
     case 'Search|Searched|pattern':
       return t('Search code');
     case 'Search|Found|glob':
       return t('Find files');
     case 'Search|Found|query':
       return t('Find path');
-    case 'Search|Mapped|symbol':
-      return t('Find symbol');
     case 'Search|Listed|directory':
       return t('List directory');
-    case 'Terminal|Listed|terminal tab':
-      return t('List tabs');
-    case 'Terminal|Read|terminal output':
-      return t('Read output');
-    case 'Terminal|Ran|terminal command':
-      return t('Run terminal command');
     case 'Setup|Updated|plan':
       return t('Update plan');
     case 'Setup|Reacted|message':
       return t('React to message');
-    case 'Patch|Created|file':
-      return t('Create file');
     case 'Patch|Edited|file':
-    case 'Patch|Changed|file':
-      return applying ? t('Editing') : t('Edit file');
-    case 'Patch|Deleted|file':
-      return t('Delete file');
-    case 'Patch|Checked|file':
-      return t('Check patch');
+      return t('Edit file');
     case 'Web Research|Researched|query':
       return t('Search web');
     case 'Web Research|Fetched|URL':
@@ -569,32 +510,21 @@ function toolActivityRowVerb(category: string, done: string, noun: string, apply
       return t('Run Git command');
     case 'Git|Staged|change':
       return t('Stage changes');
-    case 'Tidy|Tidied|cleanup pass':
-      return t('Tidy code');
-    case 'Browser|Browsed|action':
+    case 'Browser':
       return t('Browser');
-    case 'Agent|Called|agent':
-    case 'Agent|Checked|agent':
-    case 'Agent|Completed|agent':
-    case 'Agent|Failed|agent':
-    case 'Agent|Cancelled|agent':
-    case 'Agent|Ended|agent':
-    // A session's report shares the verb only: it counts as its own unit, never as an agent call.
-    case 'Setup|Sent|report':
-      return t('Agent');
-    case 'Task|Checked|task':
-    case 'Task|Waited for|task':
-    case 'Task|Listed|task':
-    case 'Task|Cancelled|task':
-      return t('Task');
     default:
       return '';
   }
 }
 
-export function desktopToolActivityRowVerb(name: unknown, args: unknown, described = false, applying = false): string {
-  const unit = desktopToolActivityUnit(name, args, described);
-  return toolActivityRowVerb(unit.category, unit.done, unit.noun, applying) || unit.label;
+export function desktopToolActivityRowVerb(
+  name: unknown,
+  args: unknown,
+  startedKind?: StartedTaskKind,
+  result?: unknown
+): string {
+  const unit = desktopToolActivityUnit(name, args, startedKind, result);
+  return toolActivityRowVerb(unit.unitKey) || unit.label;
 }
 
 export interface ToolActivityBrowserPage {
@@ -661,14 +591,11 @@ function replyTabTerminalId(reply: string, sessionId: string): string {
   return tab === '1' ? `session-terminal:${sessionId}` : `session-terminal:${sessionId}:${tab}`;
 }
 
-/** The commands a group's `terminal` calls ran, for the "터미널 · … · 보기" cards.
- *  Only a run whose reply names its terminal leaves a card: a call still
- *  running, a failed run, a read or a list has no tab to reveal. */
-export function desktopToolActivityTerminalRuns(
-  items: readonly TranscriptItem[],
-  sessionId = ''
-): ToolActivityTerminalRun[] {
-  const runs: ToolActivityTerminalRun[] = [];
+/** The `terminal` runs of `items` whose reply names their terminal, each with that reply: a call still running, a failed
+ *  run, a read or a list has no tab to reveal. */
+function* terminalRunReplies(
+  items: readonly TranscriptItem[]
+): Generator<{ id: string; command: string; reply: string }> {
   for (const item of flattenedToolActivityItems(items)) {
     if (item.isError) continue;
     const surface = desktopToolActivitySurface(item.name, item.args);
@@ -677,8 +604,26 @@ export function desktopToolActivityTerminalRuns(
     if (!command) continue;
     const value = item.result ?? item.rawResult;
     const reply = typeof value === 'string' ? value : JSON.stringify(value ?? '');
+    if (!TERMINAL_RUN_REPLY.test(reply) && !TERMINAL_RUN_TAB_REPLY.test(reply)) continue;
+    yield { id: String(item.id), command, reply };
+  }
+}
+
+/** Whether a group ran a command in a side terminal, whichever session's it is. */
+export function desktopToolActivityRanInTerminal(items: readonly TranscriptItem[]): boolean {
+  return !terminalRunReplies(items).next().done;
+}
+
+/** The commands a group's `terminal` calls ran, for the "터미널 · … · 보기" cards. `sessionId` is the conversation the
+ *  calls are in: a reply names its tab only within it. */
+export function desktopToolActivityTerminalRuns(
+  items: readonly TranscriptItem[],
+  sessionId: string
+): ToolActivityTerminalRun[] {
+  const runs: ToolActivityTerminalRun[] = [];
+  for (const { id, command, reply } of terminalRunReplies(items)) {
     const terminalId = TERMINAL_RUN_REPLY.exec(reply)?.[1] ?? replyTabTerminalId(reply, sessionId);
-    if (terminalId) runs.push({ id: String(item.id), command, terminalId });
+    if (terminalId) runs.push({ id, command, terminalId });
   }
   return runs;
 }
@@ -775,8 +720,9 @@ function toolActivitySummaryPhrase(unit: SummaryUnit, count: number): string {
   switch (unit.unitKey) {
     case 'Read|Read|file':
       return singular ? t('Read file') : t('Read {{count}} files', { count });
+    // The figure joins the title: "2 patterns" in place of "code" would be another one.
     case 'Search|Searched|pattern':
-      return singular ? t('Search code') : t('Search {{count}} patterns', { count });
+      return singular ? t('Search code') : t('Search code {{count}} times', { count });
     // A glob call counts its patterns: how many files they matched is the row's outcome.
     case 'Search|Found|glob':
       return singular ? t('Find files') : t('Find files for {{count}} patterns', { count });
@@ -784,17 +730,9 @@ function toolActivitySummaryPhrase(unit: SummaryUnit, count: number): string {
       return singular ? t('Find path') : t('Find {{count}} paths', { count });
     case 'Search|Listed|directory':
       return singular ? t('List directory') : t('List {{count}} directories', { count });
-    case 'Search|Mapped|symbol':
-      return singular ? t('Find symbol') : t('Find {{count}} symbols', { count });
     // File changes always carry their count ("파일 1개 수정"), as commands do.
-    case 'Patch|Created|file':
-      return t('Create {{count}} files', { count });
     case 'Patch|Edited|file':
       return t('Edit {{count}} files', { count });
-    case 'Patch|Changed|file':
-      return t('Change {{count}} files', { count });
-    case 'Patch|Deleted|file':
-      return t('Delete {{count}} files', { count });
     case 'Web Research|Researched|query':
       return singular ? t('Search web') : t('Search web {{count}} times', { count });
     case 'Web Research|Fetched|URL':
@@ -802,7 +740,7 @@ function toolActivitySummaryPhrase(unit: SummaryUnit, count: number): string {
     case 'Web Research|Fetched|message':
       return singular ? t('Fetch message') : t('Fetch {{count}} messages', { count });
     case 'Explore|Explored|query':
-      return singular ? t('Explore code') : t('Explore {{count}} questions', { count });
+      return singular ? t('Explore code') : t('Explore code {{count}} times', { count });
     case 'Shell|Ran|command':
       return t('Run {{count}} commands', { count });
     case 'Git|Ran|Git command':
@@ -817,23 +755,12 @@ function toolActivitySummaryPhrase(unit: SummaryUnit, count: number): string {
       return singular ? t('Computer action') : t('Computer {{count}} actions', { count });
     case 'Office|Edited|document action':
       return count === 1 ? t('Office action') : t('Office {{count}} actions', { count });
-    case 'Media|Generated|image':
-    case 'Media|Generated|video':
-      return count === 1 ? t('Generate media') : t('Generate {{count}} media', { count });
-    case 'Tidy|Tidied|cleanup pass':
-      return count === 1 ? t('Tidy code') : t('Tidy code {{count}} times', { count });
-    case 'Agent|Called|agent':
-      return count === 1 ? t('Call agent') : t('Call {{count}} agents', { count });
-    case 'Agent|Completed|agent':
-      return count === 1 ? t('Agent response') : countedUnitLabel(unit.label, count);
-    case 'Task|Checked|task':
-      return count === 1 ? t('Check task') : t('Check {{count}} tasks', { count });
-    case 'Task|Waited for|task':
-      return count === 1 ? t('Wait for task') : t('Wait for {{count}} tasks', { count });
-    case 'Task|Listed|task':
-      return t('List tasks');
-    case 'Task|Cancelled|task':
-      return count === 1 ? t('Cancel task') : t('Cancel {{count}} tasks', { count });
+    case AGENT_CALL_UNIT:
+      return count === 1 ? unit.label : t('{{count}} agent calls', { count });
+    case AGENT_REPLY_UNIT:
+      return count === 1 ? unit.label : t('{{count}} agent replies', { count });
+    case COMMAND_REPORT_UNIT:
+      return t('{{count}} commands finished', { count });
     default:
       return countedUnitLabel(unit.label, count);
   }
@@ -901,11 +828,11 @@ function workCount(unit: SummaryUnit, tally: WorkTally): number {
 
 interface SummaryEntry {
   unit: SummaryUnit;
-  countPending: boolean;
   /** What the calls set out to do. */
   asked: WorkTally;
 }
 
+/** The arguments of a call still being written do not say yet how many it covers: it joins a known count once they do. */
 function pendingLookupCount(item: TranscriptItem, unitKey: string): boolean {
   if (item.provisional !== true) return false;
   const { args } = desktopToolActivitySurface(item.name, item.args);
@@ -916,8 +843,6 @@ function pendingLookupCount(item: TranscriptItem, unitKey: string): boolean {
       return !args.pattern && !args.query;
     case 'Read|Read|file':
       return !args.file_path && !args.path;
-    case 'Search|Mapped|symbol':
-      return !args.symbols && !args.files;
     case 'Explore|Explored|query':
     case 'Web Research|Researched|query':
       return !args.query;
@@ -926,34 +851,26 @@ function pendingLookupCount(item: TranscriptItem, unitKey: string): boolean {
   }
 }
 
-function summaryEntryPhrase(entry: SummaryEntry): string {
-  const { unit } = entry;
-  if (entry.countPending && !entry.asked.count) return toolActivityRowVerb(unit.category, unit.done, unit.noun, false);
-  return toolActivitySummaryPhrase(unit, workCount(unit, entry.asked));
-}
-
 /** The group summary in first-call order. It names what the calls set out to
  *  do and reads the same while they run and after they end, whatever their
  *  outcome: failures and stops show on the calls' own rows. */
-export function toolActivitySummaryParts(items: readonly TranscriptItem[]) {
+export function toolActivitySummaryParts(
+  items: readonly TranscriptItem[],
+  startedKindOf?: (item: TranscriptItem) => StartedTaskKind | undefined
+) {
   const groups = new Map<string, SummaryEntry>();
   for (const row of flattenedToolActivityItems(items)) {
     const item = reportedGeneration(row);
-    const unit = desktopToolActivityUnit(item.name, item.args, Boolean(toolOutputBasics(item).described));
+    const task = desktopToolActivityCategory(item.name, item.args) === 'Task';
+    const kind = task ? namedTask({ kind: startedKindOf?.(item) }, item.result).kind : undefined;
+    const unit = summaryUnit(item, kind);
     const unitKey = summaryUnitKey(unit.unitKey);
     let entry = groups.get(unitKey);
     if (!entry) {
-      entry = {
-        unit: { ...unit, unitKey },
-        countPending: false,
-        asked: { count: 0, files: new Set(), unnamed: 0 },
-      };
+      entry = { unit: { ...unit, unitKey }, asked: { count: 0, files: new Set(), unnamed: 0 } };
       groups.set(unitKey, entry);
     }
-    if (pendingLookupCount(item, unitKey)) {
-      entry.countPending = true;
-      continue;
-    }
+    if (pendingLookupCount(item, unitKey)) continue;
     const files = unit.category === 'Patch' ? changedFiles(item.name, item.args).filter(Boolean) : [];
     entry.asked.count += Math.max(1, Math.round(Number(item.count || 1))) * unit.count;
     for (const file of files) entry.asked.files.add(file);
@@ -963,10 +880,63 @@ export function toolActivitySummaryParts(items: readonly TranscriptItem[]) {
   const phrases: { key: string; text: string }[] = [];
   const separator = summaryListSeparator();
   for (const entry of groups.values()) {
-    const text = summaryEntryPhrase(entry);
+    // Every call covers one at least: the line opens on it, and a later figure takes its place.
+    const text = toolActivitySummaryPhrase(entry.unit, workCount(entry.unit, entry.asked) || 1);
     if (text) phrases.push({ key: entry.unit.unitKey, text: phrases.length ? separator + text : text });
   }
   return { phrases, label: phrases.map((phrase) => phrase.text).join('') };
+}
+
+/** What runs of each unit, for one call and for several at the same time. */
+const RUNNING_UNITS: Readonly<Record<string, 'read' | 'edit' | 'command' | 'search' | 'fetch'>> = {
+  'Read|Read|file': 'read',
+  'Patch|Edited|file': 'edit',
+  'Shell|Ran|command': 'command',
+  'Git|Ran|Git command': 'command',
+  'Search|Searched|pattern': 'search',
+  'Search|Found|glob': 'search',
+  'Search|Found|query': 'search',
+  'Search|Listed|directory': 'search',
+  'Explore|Explored|query': 'search',
+  'Web Research|Researched|query': 'search',
+  'Web Research|Fetched|URL': 'fetch',
+};
+const TARGET = '\u0000';
+
+function runningOne(kind: string): string {
+  const options = { target: TARGET };
+  if (kind === 'read') return t('Reading {{target}}', options);
+  if (kind === 'edit') return t('Editing {{target}}', options);
+  if (kind === 'command') return t('Running {{target}}', options);
+  if (kind === 'search') return t('Searching for {{target}}', options);
+  return t('Fetching {{target}}', options);
+}
+
+function runningMany(kind: string | undefined, count: number): string {
+  if (kind === 'read') return t('Reading {{count}} files', { count });
+  if (kind === 'edit') return t('Editing {{count}} files', { count });
+  if (kind === 'command') return t('Running {{count}} commands', { count });
+  if (kind === 'search') return t('Running {{count}} searches', { count });
+  if (kind === 'fetch') return t('Fetching {{count}} pages', { count });
+  return t('Running {{count}} tools', { count });
+}
+
+/** What the calls at work at the same time say on one line: one by its name and what it works on (`detail`, between the
+ *  words around it), several of a kind by their number, several kinds by theirs. `kind`: the sentence, whatever its number. */
+export function runningCallWords(
+  calls: readonly TranscriptItem[],
+  present: (call: TranscriptItem) => { verb: string; headerSubject: string }
+): { text: string; detail?: string; after?: string; kind?: string } {
+  const kinds = new Set(
+    calls.map((call) => RUNNING_UNITS[summaryUnitKey(desktopToolActivityUnit(call.name, call.args).unitKey)])
+  );
+  const kind = kinds.size === 1 ? [...kinds][0] : undefined;
+  if (calls.length > 1) return { text: runningMany(kind, calls.length), kind: `many ${kind ?? ''}` };
+  const { verb, headerSubject } = present(calls[0] as TranscriptItem);
+  if (!headerSubject) return { text: verb };
+  if (!kind) return { text: verb, detail: headerSubject };
+  const [text = '', after = ''] = runningOne(kind).split(TARGET);
+  return { text: text.trim(), detail: headerSubject, after: after.trim() };
 }
 
 export function desktopToolActivitySummary(items: readonly TranscriptItem[]): string {
@@ -974,6 +944,11 @@ export function desktopToolActivitySummary(items: readonly TranscriptItem[]): st
 }
 
 /** The work-unit name a call is counted under. */
-export function desktopToolActivityUnitLabel(name: unknown, args: unknown, described = false): string {
-  return desktopToolActivityUnit(name, args, described).label;
+export function desktopToolActivityUnitLabel(
+  name: unknown,
+  args: unknown,
+  startedKind?: StartedTaskKind,
+  result?: unknown
+): string {
+  return desktopToolActivityUnit(name, args, startedKind, result).label;
 }

@@ -16,6 +16,7 @@ import { resetBrowserPageIdentityCache } from './browser-page-identity';
 import { DESKTOP_TOAST_EVENT } from './desktop-toasts';
 import { healStreamingMarkdownTail } from './streaming-markdown';
 import StreamingMarkdownBody from './StreamingMarkdownBody';
+import { setLinkOpenPlace } from './link-open-place-preference';
 
 const CopyControl = () => null;
 function readableText(element) {
@@ -34,6 +35,8 @@ const renderers = {
 
 async function mount(t, render, text, project = 'C:/Project/conversation', configure = () => {}) {
   const { dom, root } = installTestDom(t, { rootId: 'root' });
+  // The first press asks where to open (link-open-question.test.mjs); these links open in Mixdog.
+  setLinkOpenPlace('inside');
   const local = [];
   const external = [];
   const popups = [];
@@ -223,6 +226,7 @@ const LINK_ROUTES = [
   ['bare name resolved by search', 'app.ts', 'src/app.ts', 'editor', {}],
   ['spaces, # and Korean', 'docs/%ED%95%9C%EA%B8%80%20%231.md', 'docs/한글 #1.md', 'editor', {}],
   ['percent sign', 'docs/100%25.txt', 'docs/100%.txt', 'editor', {}],
+  ['Hangul document (no in-app viewer)', 'docs/a.hwp', 'docs/a.hwp', 'os', {}],
   ['archive (no in-app viewer)', 'out/a.zip', 'out/a.zip', 'os', {}],
   ['folder (no pane Explorer view)', 'output/', null, 'os', {}],
 ];
@@ -1361,7 +1365,7 @@ for (const [pipeline, render] of Object.entries(renderers)) {
     f.dom.window.mixdogDesktop.openFilePath = async (...args) => calls.push(['open', ...args]);
     f.dom.window.mixdogDesktop.revealFile = async (...args) => calls.push(['reveal', ...args]);
     const copied = [];
-    const menuItems = () => [...f.dom.window.document.querySelectorAll('[role="menu"] [role="menuitem"]')];
+    const menuItems = () => [...f.dom.window.document.querySelectorAll('[role="menu"] [data-action-id]')];
     const labelsOf = () => menuItems().map((item) => item.textContent);
     const contextMenu = async (index) => {
       const event = new f.dom.window.MouseEvent('contextmenu', {
@@ -1380,14 +1384,20 @@ for (const [pipeline, render] of Object.entries(renderers)) {
     const { f, labelsOf, contextMenu } = await mountContextMenu(t);
     f.dom.window.mixdogRemoteServer = 'https://relay.test';
     assert.equal((await contextMenu(1)).defaultPrevented, true);
-    assert.deepEqual(labelsOf(), ['System Browser', 'Copy link']);
+    assert.deepEqual(labelsOf(), ['Open in default app', 'Copy link']);
   });
 
   test(`${pipeline}: a remote browser's context menu on a local file link has in-app actions plus download`, async (t) => {
     const { f, labelsOf, contextMenu } = await mountContextMenu(t);
     f.dom.window.mixdogRemoteServer = 'https://relay.test';
     assert.equal((await contextMenu(0)).defaultPrevented, true);
-    assert.deepEqual(labelsOf(), ['Open', 'Download / Share', 'Copy path']);
+    assert.deepEqual(labelsOf(), [
+      'Open in Mixdog',
+      'Open in default app',
+      'Download / Share',
+      'Copy path',
+      'Open links and files with',
+    ]);
   });
 
   test(`${pipeline}: right-clicking a local file link on desktop offers open, default app, reveal and copy path`, async (t) => {
@@ -1402,7 +1412,13 @@ for (const [pipeline, render] of Object.entries(renderers)) {
       },
     });
     await contextMenu(0);
-    assert.deepEqual(labelsOf(), ['Open', 'Open in default app', 'Reveal in Explorer', 'Copy path']);
+    assert.deepEqual(labelsOf(), [
+      'Open in Mixdog',
+      'Open in default app',
+      'Reveal in Explorer',
+      'Copy path',
+      'Open links and files with',
+    ]);
     await act(async () => menuItems()[1].click());
     await act(async () => {});
     await contextMenu(0);
@@ -1779,7 +1795,7 @@ for (const [pipeline, render] of Object.entries(streamingRenderers)) {
     assert.equal(f.external.length, 3);
   });
 
-  test(`${pipeline}: Ctrl/Meta/middle click and the menu send web links and local pages to the system browser`, async (t) => {
+  test(`${pipeline}: middle click sends web links and local pages to the system browser, Ctrl/Meta click to the other place`, async (t) => {
     const inSession = (text) =>
       React.createElement(MarkdownSessionContext.Provider, { value: 'sess-ext' }, render(text));
     const f = await mount(t, inSession, '[web](https://example.com/docs)\n\n[page](site/index.html)', PROJECT, (f) => {
@@ -1793,27 +1809,28 @@ for (const [pipeline, render] of Object.entries(streamingRenderers)) {
     assert.equal((await f.click(0, { ctrlKey: true })).defaultPrevented, true);
     assert.equal((await f.click(0, { metaKey: true })).defaultPrevented, true);
     assert.equal((await f.click(0, { button: 1 }, 'auxclick')).defaultPrevented, true);
+    f.dom.window.HTMLDialogElement.prototype.showModal ??= function showModal() {
+      this.open = true;
+    };
     assert.equal((await f.click(1, { ctrlKey: true })).defaultPrevented, true);
+    // A page of the reply's own choosing asks before a press takes it out of Mixdog.
+    assert.equal(f.external.length, 1);
+    await act(async () => f.dom.window.document.querySelector('.file-launch-dialog button.primary').click());
     assert.equal((await f.click(1, { button: 1 }, 'auxclick')).defaultPrevented, true);
-    assert.deepEqual(f.external, [
-      ['https://example.com/docs'],
-      ['https://example.com/docs'],
-      ['https://example.com/docs'],
-      [served],
-      [served],
-    ]);
-    assert.deepEqual(revealed, []);
+    assert.deepEqual(f.external, [['https://example.com/docs'], [served], [served]]);
+    assert.deepEqual(revealed, ['sess-ext', 'sess-ext']);
+    revealed.length = 0;
     // A plain click on the served local page stays in the pane; the remote
     // web link goes to the system browser.
     await f.click(1);
     assert.deepEqual(revealed, ['sess-ext']);
-    assert.equal(f.external.length, 5);
+    assert.equal(f.external.length, 3);
     await f.click(0);
     assert.deepEqual(revealed, ['sess-ext']);
     assert.deepEqual(f.external.at(-1), ['https://example.com/docs']);
-    assert.equal(f.external.length, 6);
+    assert.equal(f.external.length, 4);
     // The HTML link's menu offers the system browser with the served URL.
-    const menuItems = () => [...f.dom.window.document.querySelectorAll('[role="menu"] [role="menuitem"]')];
+    const menuItems = () => [...f.dom.window.document.querySelectorAll('[role="menu"] [data-action-id]')];
     await act(async () =>
       f
         .links()[1]
@@ -1821,7 +1838,7 @@ for (const [pipeline, render] of Object.entries(streamingRenderers)) {
           new f.dom.window.MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: 5, clientY: 6 })
         )
     );
-    const item = menuItems().find((entry) => entry.textContent === 'Open in browser');
+    const item = menuItems().find((entry) => entry.textContent === 'Open in default app');
     assert.ok(item);
     await act(async () => item.click());
     await act(async () => {});

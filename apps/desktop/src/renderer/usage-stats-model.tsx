@@ -56,7 +56,10 @@ export function hitRateNote(): string {
 
 export function statsCount(value: unknown): string {
   const count = usageNumber(value);
-  return count === null ? '—' : count.toLocaleString(uiFormatLocale());
+  if (count === null) return '—';
+  // A request a window's edge cuts counts by its part there: whole ones are shown, and a part alone as one.
+  const whole = count > 0 ? Math.max(1, Math.round(count)) : count;
+  return whole.toLocaleString(uiFormatLocale());
 }
 
 /** Output tokens per second of request wall time, the bare figure (the unit
@@ -65,6 +68,11 @@ export function statsSpeed(value: unknown): string {
   const speed = usageNumber(value);
   if (speed === null) return '—';
   return speed.toLocaleString(uiFormatLocale(), { maximumFractionDigits: speed < 10 ? 1 : 0 });
+}
+
+/** The note under a cache hit rate that leaves part of the row's requests out; none on a rate of all of them. */
+export function partialHitNote(row: Row): string | undefined {
+  return usageNumber(row.cacheHitRate) !== null && statsNumber(row.unmeasuredTurns) > 0 ? hitRateNote() : undefined;
 }
 
 export function statsPercent(value: unknown): string {

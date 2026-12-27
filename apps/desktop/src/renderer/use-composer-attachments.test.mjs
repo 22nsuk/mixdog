@@ -6,7 +6,7 @@ import { createRoot } from 'react-dom/client';
 import { JSDOM } from 'jsdom';
 
 import { useComposerAttachments } from './use-composer-attachments.ts';
-import { useComposerSubmission } from './use-composer-submission.ts';
+import { buildSubmissionContent, useComposerSubmission } from './use-composer-submission.ts';
 import { attachmentContextNotice } from './composer-attachments.ts';
 import { stashComposerAttachments, takeStashedComposerAttachments } from './composer-draft.ts';
 import { localFilesFromPaths, MIXDOG_ABSOLUTE_PATHS_MIME, MIXDOG_PROJECT_PATHS_MIME } from './file-drag.ts';
@@ -17,9 +17,11 @@ import {
   MAX_INLINE_FILE_BYTES,
   MAX_INLINE_IMAGE_BASE64_TOTAL,
   MAX_INLINE_TEXT_TOTAL,
+  MAX_MEDIA_FILE_BYTES,
   MAX_OFFICE_FILE_BYTES,
   MAX_PDF_FILE_BYTES,
 } from './composer-support.tsx';
+import { MAX_PROMPT_FILE_BYTES } from '../shared/prompt-limits.ts';
 
 const dom = new JSDOM('<!doctype html><html><body></body></html>', { url: 'https://mixdog.test/' });
 const previous = new Map(
@@ -112,6 +114,7 @@ function ComposerHarness({ initialDraft = '', hidden = false, submit, showNotice
     clearNotice() {},
     showNotice: showNotice ?? (() => {}),
     setAttachmentError: attachmentsApi.setAttachmentError,
+    refuseAttachment: attachmentsApi.refuseAttachment,
     removeAttachments: attachmentsApi.removeAttachments,
     mergeRestoredAttachments: attachmentsApi.mergeRestoredAttachments,
     restoredAttachments: attachmentsApi.restoredAttachments,
@@ -195,6 +198,8 @@ function localApi(paths, readLocalFile) {
   };
 }
 
+const ATTACHABLE = 'You can attach images (PNG, JPEG, GIF, WebP), PDFs, Office files, audio, video and text files.';
+
 test('unsupported native selections insert their real quoted path at the selection', async (t) => {
   const file = new File(['<svg/>'], 'pelican_bicycle.svg', { type: 'image/svg+xml' });
   const path = 'C:\\Project\\my art\\pelican_bicycle.svg';
@@ -210,7 +215,8 @@ test('unsupported native selections insert their real quoted path at the selecti
   assert.equal(harness.current.attachments.length, 0);
   assert.equal(
     harness.current.attachmentError,
-    "pelican_bicycle.svg: this file type can't be attached. Its path was added, but the AI can't read this type directly."
+    "pelican_bicycle.svg: this file type can't be attached. Its path was added, but the AI can't read this type directly." +
+      `\n${ATTACHABLE}`
   );
 });
 
@@ -284,14 +290,13 @@ test('mixed files retain successful image, PDF and text attachments and every re
     [
       { name: 'photo.png', kind: 'image', data: Buffer.from('png').toString('base64') },
       { name: 'report.pdf', kind: 'pdf', data: Buffer.from('%PDF-1.4').toString('base64') },
+      { name: 'data.bin', kind: 'office', data: Buffer.from([0, 1, 2]).toString('base64') },
       { name: 'notes.txt', kind: 'text', data: 'notes' },
     ]
   );
   assert.equal(harness.current.draft.match(/C:\/files\/vector\.svg/g)?.length, 1);
-  assert.equal(harness.current.draft.match(/C:\/files\/data\.bin/g)?.length, 1);
-  assert.doesNotMatch(harness.current.draft, /C:\/files\/(?:photo\.png|report\.pdf|notes\.txt)/);
+  assert.doesNotMatch(harness.current.draft, /C:\/files\/(?:photo\.png|report\.pdf|data\.bin|notes\.txt)/);
   assert.match(harness.current.attachmentError, /vector\.svg: this file type can't be attached\. Its path was added/);
-  assert.match(harness.current.attachmentError, /data\.bin: this file type can't be attached\. Its path was added/);
 });
 
 test('files without an accessible local path show the limitation without inventing a path', async (t) => {
@@ -299,7 +304,7 @@ test('files without an accessible local path show the limitation without inventi
   await harness.attach([new File(['<svg/>'], 'pelican.svg', { type: 'image/svg+xml' })]);
   assert.equal(harness.current.draft, 'keep this');
   assert.equal(harness.current.attachments.length, 0);
-  assert.equal(harness.current.attachmentError, "pelican.svg: this file type can't be attached.");
+  assert.equal(harness.current.attachmentError, `pelican.svg: this file type can't be attached.\n${ATTACHABLE}`);
 });
 
 const DOCX_MIME = 'application/vnd.openxmlformats-officedocument.wordprocessingml.document';
@@ -341,6 +346,27 @@ test('legacy Office files attach as Office attachments with their legacy MIME ty
   assert.equal(harness.current.attachmentError, '');
 });
 
+test('Hangul documents attach as Office attachments, dropped or pasted, by their own first bytes', async (t) => {
+  const harness = await mountComposer(t);
+  const OLE = Uint8Array.of(0xd0, 0xcf, 0x11, 0xe0, 0xa1, 0xb1, 0x1a, 0xe1);
+  await harness.attach([
+    new File([OLE], '보고서.hwp', { type: '' }),
+    new File(['PK'], 'form.HWPX', { type: 'application/haansofthwpx' }),
+    new File(['HWP Document File V3.00'], 'old.hwp', { type: 'application/octet-stream' }),
+  ]);
+  assert.deepEqual(
+    harness.current.attachments.map(({ name, kind, mimeType, token }) => ({ name, kind, mimeType, token })),
+    [
+      { name: '보고서.hwp', kind: 'office', mimeType: 'application/x-hwp', token: '[File #1: 보고서.hwp]' },
+      { name: 'form.HWPX', kind: 'office', mimeType: 'application/hwp+zip', token: '[File #2: form.HWPX]' },
+      { name: 'old.hwp', kind: 'office', mimeType: 'application/x-hwp', token: '[File #3: old.hwp]' },
+    ]
+  );
+  assert.equal(harness.current.attachmentError, '');
+  await harness.attach([new File(['<html>'], 'page.hwp')]);
+  assert.match(harness.current.attachmentError, /page\.hwp: this file is not a valid Office file\./);
+});
+
 test('an empty or octet-stream File.type is inferred from the extension and the filename is kept', async (t) => {
   const harness = await mountComposer(t);
   await harness.attach([
@@ -376,11 +402,12 @@ test('Office files count toward the attachment limit and the combined file budge
       },
     ])
   );
-  await harness.attach([new File(['PK'], 'more.pptx')]);
+  await harness.attach([new File(['PK'], 'more.pptx'), new File(['ID3'], 'talk.mp3')]);
   assert.equal(harness.current.attachments.length, 1);
   assert.equal(harness.current.attachmentError, '');
   assert.match(harness.current.attachmentInfo, /more\.pptx: too large to attach, so its path was added/);
-  assert.match(harness.current.draft, /C:\/o\/more\.pptx/);
+  assert.ok(harness.current.attachmentInfo.includes(mediaPathLine('talk.mp3')));
+  assert.match(harness.current.draft, /C:\/o\/more\.pptx C:\/o\/talk\.mp3/);
 
   await act(async () =>
     harness.current.replaceAttachments(
@@ -399,13 +426,20 @@ test('Office files count toward the attachment limit and the combined file budge
   assert.match(harness.current.attachmentError, /Attach up to 8 items/);
 });
 
-test('legacy formats, empty files and fake PDFs get clear rejections', async (t) => {
+const PNG_BYTES = Uint8Array.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 13]);
+
+test('empty files and files whose contents are not what their name says are refused with the reason, no path', async (t) => {
   const harness = await mountComposer(t, { api: { folderPathForFile: (file) => `C:/r/${file.name}` } });
   const cases = [
     [new File([], 'empty.xls'), /empty\.xls: the file is empty\./, false],
     [new File([], 'empty.txt', { type: 'text/plain' }), /empty\.txt: the file is empty\./, false],
     [new File([], 'empty.docx'), /empty\.docx: the file is empty\./, false],
-    [new File(['<html>'], 'fake.pdf', { type: 'application/pdf' }), /fake\.pdf: this file is not a valid PDF\./, true],
+    [new File(['<html>'], 'fake.pdf', { type: 'application/pdf' }), /fake\.pdf: this file is not a valid PDF\./, false],
+    // The first bytes decide, not the name; a legacy name may hold what other programs export under it.
+    [new File(['<html>'], 'page.docx'), /page\.docx: this file is not a valid Office file\./, false],
+    [new File([PNG_BYTES], 'photo.xls'), /photo\.xls: this file is not a valid Office file\./, false],
+    [new File([PNG_BYTES], 'data.csv'), /data\.csv: this file's contents are not text, so it can't be/, false],
+    [new File([PNG_BYTES], 'a.log', { type: 'text/plain' }), /a\.log: this file's contents are not text/, false],
   ];
   for (const [file, message, keepsPath] of cases) {
     const before = harness.current.draft;
@@ -416,24 +450,120 @@ test('legacy formats, empty files and fake PDFs get clear rejections', async (t)
   }
 });
 
+test('text in UTF-16 is decoded, not taken for binary', async (t) => {
+  const harness = await mountComposer(t);
+  await harness.attach([new File([new Uint8Array([0xff, 0xfe]), Buffer.from('dir 목록', 'utf16le')], 'out.txt')]);
+  assert.equal(harness.current.attachmentError, '');
+  assert.equal(harness.current.attachments[0].data, 'dir 목록');
+});
+
+test('audio and video attach as file chips under their canonical types', async (t) => {
+  const harness = await mountComposer(t);
+  await harness.attach([
+    new File(['ID3'], 'memo.mp3', { type: 'audio/mp3' }),
+    new File(['....ftyp'], 'trip.MOV', { type: '' }),
+    new File(['....'], 'voice', { type: 'audio/webm;codecs=opus' }),
+  ]);
+  assert.deepEqual(
+    harness.current.attachments.map(({ name, kind, mimeType, token, chipOnly }) => [
+      name,
+      kind,
+      mimeType,
+      token,
+      chipOnly,
+    ]),
+    [
+      ['memo.mp3', 'media', 'audio/mpeg', '[File #1: memo.mp3]', true],
+      ['trip.MOV', 'media', 'video/quicktime', '[File #2: trip.MOV]', true],
+      ['voice', 'media', 'audio/webm', '[File #3: voice]', true],
+    ]
+  );
+  assert.equal(harness.current.attachmentError, '');
+});
+
+const sizedFile = (name, type, size) => Object.defineProperty(new File(['x'], name, { type }), 'size', { value: size });
 const OVERSIZED_FILES = [
-  { name: 'large.png', type: 'image/png', size: 12_000_001 },
-  { name: 'large.pdf', type: 'application/pdf', size: MAX_PDF_FILE_BYTES + 1 },
-  { name: 'large.docx', type: '', size: MAX_OFFICE_FILE_BYTES + 1 },
-  { name: 'large.txt', type: 'text/plain', size: MAX_INLINE_FILE_BYTES + 1 },
+  sizedFile('large.png', 'image/png', 12_000_001),
+  sizedFile('large.pdf', 'application/pdf', MAX_PDF_FILE_BYTES + 1),
+  sizedFile('large.docx', '', MAX_OFFICE_FILE_BYTES + 1),
+  sizedFile('large.txt', 'text/plain', MAX_PROMPT_FILE_BYTES + 1),
+  sizedFile('large.mp4', 'video/mp4', MAX_MEDIA_FILE_BYTES + 1),
+  sizedFile('recording', 'audio/mpeg', MAX_MEDIA_FILE_BYTES + 1),
 ];
+const mediaPathLine = (name) =>
+  `${name}: too large to attach, so only its path was added. The AI can't hear or watch it directly.`;
 
 test('oversized files on this computer go by their path, told as information and not as a failure', async (t) => {
   const harness = await mountComposer(t, {
     api: { folderPathForFile: (file) => `C:/large/${file.name}` },
   });
   await harness.attach(OVERSIZED_FILES);
-  assert.equal(harness.current.draft, 'C:/large/large.png C:/large/large.pdf C:/large/large.docx C:/large/large.txt ');
+  assert.equal(harness.current.draft, `${OVERSIZED_FILES.map(({ name }) => `C:/large/${name}`).join(' ')} `);
   assert.equal(harness.current.attachments.length, 0);
   assert.equal(harness.current.attachmentError, '');
-  for (const { name } of OVERSIZED_FILES) {
-    assert.ok(harness.current.attachmentInfo.includes(`${name}: too large to attach, so its path was added.`), name);
-  }
+  const readFromPath = (name) =>
+    `${name}: too large to attach, so its path was added. The AI reads the file from that path.`;
+  assert.deepEqual(
+    harness.current.attachmentInfo.split('\n').sort(),
+    [
+      ...['large.png', 'large.pdf', 'large.docx', 'large.txt'].map(readFromPath),
+      ...['large.mp4', 'recording'].map(mediaPathLine),
+    ].sort()
+  );
+});
+
+for (const [where, api, sourcePath] of [
+  ['on this computer', { folderPathForFile: (file) => `C:/files/${file.name}` }, (name) => `C:/files/${name}`],
+  ['on a phone', {}, () => undefined],
+]) {
+  test(`a large text file, an archive and a file of unknown type are cards ${where}`, async (t) => {
+    const harness = await mountComposer(t, { api });
+    const log = 'x'.repeat(MAX_INLINE_FILE_BYTES + 1);
+    await harness.attach([
+      new File([log], 'server.log', { type: '' }),
+      new File(['PK\u0003\u0004\0'], 'backup.zip', { type: 'application/zip' }),
+      new File([new Uint8Array([0, 1])], 'data.bin', { type: '' }),
+    ]);
+    assert.deepEqual(
+      harness.current.attachments.map((chip) => [chip.kind, chip.mimeType, chip.token, chip.sourcePath]),
+      [
+        ['office', 'text/plain', '[File #1: server.log]', sourcePath('server.log')],
+        ['office', 'application/zip', '[File #2: backup.zip]', sourcePath('backup.zip')],
+        ['office', 'application/octet-stream', '[File #3: data.bin]', sourcePath('data.bin')],
+      ]
+    );
+    assert.equal(Buffer.from(harness.current.attachments[0].data, 'base64').length, log.length);
+    assert.equal(harness.current.draft, '');
+    assert.equal(harness.current.attachmentError, '');
+    const { content } = buildSubmissionContent('look', harness.current.attachments);
+    assert.deepEqual(
+      content.slice(1).map(({ type, filename }) => [type, filename]),
+      [
+        ['file', 'server.log'],
+        ['file', 'backup.zip'],
+        ['file', 'data.bin'],
+      ]
+    );
+  });
+}
+
+test('a chip of a file on this computer keeps where it was picked, and a send tells it for every kind', async (t) => {
+  const harness = await mountComposer(t, { api: { folderPathForFile: (file) => `C:/files/${file.name}` } });
+  await harness.attach([
+    new File(['png'], 'photo.png', { type: 'image/png' }),
+    new File(['%PDF-1.4'], 'report.pdf', { type: 'application/pdf' }),
+    new File(['notes'], 'notes.txt', { type: 'text/plain' }),
+  ]);
+  const { content, pastedImages, pastedTexts } = buildSubmissionContent('look', harness.current.attachments);
+  assert.deepEqual(
+    content.slice(1).map(({ type, sourcePath }) => [type, sourcePath]),
+    [
+      ['image', 'C:/files/photo.png'],
+      ['file', 'C:/files/report.pdf'],
+    ]
+  );
+  assert.equal(Object.values(pastedImages)[0].sourcePath, 'C:/files/photo.png');
+  assert.equal(Object.values(pastedTexts)[0].sourcePath, 'C:/files/notes.txt');
 });
 
 test('oversized files without a local path keep their size limit as the error', async (t) => {
@@ -445,7 +575,8 @@ test('oversized files without a local path keep their size limit as the error', 
   assert.match(harness.current.attachmentError, /large\.png: use PNG, JPEG, GIF, or WebP under 12 MB/);
   assert.match(harness.current.attachmentError, /large\.pdf: PDFs must be under 20 MB/);
   assert.match(harness.current.attachmentError, /large\.docx: Office files must be under 20 MB/);
-  assert.match(harness.current.attachmentError, /large\.txt: text files must be under 750 KB/);
+  assert.match(harness.current.attachmentError, /large\.txt: files must be under 20 MB/);
+  assert.match(harness.current.attachmentError, /large\.mp4: audio and video files must be under 20 MB/);
 });
 
 test('image processing failures preserve both the source path and the failure', async (t) => {
@@ -475,9 +606,65 @@ test('attachment count overflow preserves every remaining file as a path', async
   for (const file of files.slice(MAX_COMPOSER_ATTACHMENTS)) {
     assert.ok(harness.current.draft.includes(`C:/files/${file.name}`));
   }
+  assert.equal(
+    harness.current.attachmentError,
+    'Attach up to 8 items at a time. Added as paths instead: 8.txt, 9.txt.'
+  );
   await harness.attach([new File(['<svg/>'], 'extra.svg', { type: 'image/svg+xml' })]);
   assert.ok(harness.current.draft.includes('C:/files/extra.svg'));
   assert.equal(harness.current.attachments.length, MAX_COMPOSER_ATTACHMENTS);
+});
+
+/** `count` videos, and the names of those read. */
+function readWatchedVideos(count) {
+  const read = [];
+  const files = Array.from({ length: count }, (_, index) => {
+    const file = new File(['....ftyp'], `${index}.mp4`, { type: 'video/mp4' });
+    const bytes = file.arrayBuffer.bind(file);
+    file.arrayBuffer = () => {
+      read.push(file.name);
+      return bytes();
+    };
+    return file;
+  });
+  return { files, read };
+}
+
+test('files past the count without a local path are named as not attached, and never read', async (t) => {
+  const harness = await mountComposer(t, { draft: 'keep this' });
+  const { files, read } = readWatchedVideos(MAX_COMPOSER_ATTACHMENTS + 2);
+  await harness.attach(files);
+  assert.equal(harness.current.attachments.length, MAX_COMPOSER_ATTACHMENTS);
+  assert.equal(harness.current.draft, 'keep this');
+  assert.equal(harness.current.attachmentError, 'Attach up to 8 items at a time. Not attached: 8.mp4, 9.mp4.');
+  assert.deepEqual(
+    read,
+    files.slice(0, MAX_COMPOSER_ATTACHMENTS).map(({ name }) => name)
+  );
+});
+
+test('paths dropped past the count, or of files too large to read, stay paths and say why', async (t) => {
+  const names = Array.from({ length: MAX_COMPOSER_ATTACHMENTS + 1 }, (_, index) => `${index}.mp3`);
+  const read = [];
+  const harness = await mountComposer(t, {
+    api: {
+      folderPathForFile: () => '',
+      resolveLocalPaths: async () => [
+        { absolutePath: 'C:/m/film.mp4', name: 'film.mp4', dir: false, size: MAX_MEDIA_FILE_BYTES + 1 },
+        ...names.map((name) => ({ absolutePath: `C:/m/${name}`, name, dir: false, size: 3 })),
+      ],
+      readLocalFile: async (path) => {
+        read.push(path);
+        return { name: path.split('/').pop(), mimeType: 'audio/mpeg', data: Buffer.from('ID3').toString('base64') };
+      },
+    },
+  });
+  await harness.drop(pathTransfer(['C:/m']));
+  assert.equal(harness.current.attachments.length, MAX_COMPOSER_ATTACHMENTS);
+  assert.equal(harness.current.draft, 'C:/m/film.mp4 C:/m/8.mp3 ');
+  assert.equal(harness.current.attachmentError, 'Attach up to 8 items at a time. Added as paths instead: 8.mp3.');
+  assert.equal(harness.current.attachmentInfo, mediaPathLine('film.mp4'));
+  assert.ok(!read.includes('C:/m/film.mp4'));
 });
 
 test('aggregate attachment budget rejection also falls back to the path', async (t) => {
@@ -514,6 +701,46 @@ test('project SVG drops retain their existing project mention behavior', async (
   await harness.drop(pathTransfer(['art/pelican.svg'], 'C:/Project/demo'));
   assert.equal(harness.current.draft, '@art/pelican.svg ');
   assert.equal(harness.current.attachmentError, '');
+});
+
+test('audio and video dragged from the project tree attach, as pictures do', async (t) => {
+  const harness = await mountComposer(t, {
+    api: localApi(['C:/Project/demo/clips/a.mp4'], async () => ({
+      name: 'a.mp4',
+      mimeType: 'video/mp4',
+      data: Buffer.from('....ftyp').toString('base64'),
+    })),
+  });
+  await harness.drop(pathTransfer(['clips/a.mp4', 'docs/a.md'], 'C:/Project/demo'));
+  assert.equal(harness.current.draft, '@docs/a.md ');
+  assert.deepEqual(
+    harness.current.attachments.map(({ name, kind }) => [name, kind]),
+    [['a.mp4', 'media']]
+  );
+});
+
+test('a file this device cannot read says so, whatever its type', async (t) => {
+  const unreadable = (name) => {
+    const file = new File(['x'], name);
+    file.arrayBuffer = () => Promise.reject(new Error('NotReadableError'));
+    file.slice = () => ({ arrayBuffer: file.arrayBuffer });
+    return file;
+  };
+  const names = ['a.pdf', 'b.docx', 'c.mp4', 'd.txt', 'e.bin'];
+  const withPaths = await mountComposer(t, { api: { folderPathForFile: (file) => `C:/${file.name}` } });
+  await withPaths.attach(names.map(unreadable));
+  assert.deepEqual(
+    withPaths.current.attachmentError.split('\n').sort(),
+    names.map((name) => `${name}: the file could not be read, so its path was added instead.`)
+  );
+  assert.equal(withPaths.current.draft, 'C:/a.pdf C:/b.docx C:/c.mp4 C:/d.txt C:/e.bin ');
+  const phone = await mountComposer(t, { draft: 'keep this' });
+  await phone.attach(names.map(unreadable));
+  assert.deepEqual(
+    phone.current.attachmentError.split('\n').sort(),
+    names.map((name) => `${name}: could not read file.`)
+  );
+  assert.equal(phone.current.draft, 'keep this');
 });
 
 test('read failures preserve the path without losing the original error', async (t) => {
@@ -1040,6 +1267,51 @@ test('a server window shows the first chip while the second file upload is still
     harness.current.attachments.map(({ name }) => name),
     ['one.txt', 'two.txt']
   );
+});
+
+test('a server window checks a file before uploading it: only what attaches or goes by its path is sent', async (t) => {
+  const uploaded = [];
+  const harness = await mountComposer(t, {
+    draft: 'keep this',
+    api: {
+      connection: { kind: 'ssh' },
+      serverUploadBegin: async (name) => {
+        uploaded.push(name);
+        return { uploadId: name, chunkBytes: 1024, inFlightChunks: 1 };
+      },
+      serverUploadChunk: async (_id, offset, bytes) => ({ received: offset + bytes.length }),
+      serverUploadCommit: async (id) => ({
+        absolutePath: `/srv/${id}`,
+        name: id,
+        dir: false,
+        size: 3,
+        accessToken: 't',
+      }),
+      serverUploadAbort: async () => true,
+    },
+  });
+  await harness.attach([
+    new File(['<svg/>'], 'art.svg', { type: 'image/svg+xml' }),
+    new File(['<html>'], 'fake.pdf'),
+    new File([PNG_BYTES], 'photo.docx'),
+    new File([PNG_BYTES], 'photo.txt'),
+    new File([], 'empty.md'),
+    new File(['x'.repeat(MAX_INLINE_FILE_BYTES + 1)], 'long.log'),
+    ...Array.from({ length: MAX_COMPOSER_ATTACHMENTS + 1 }, (_, index) => new File(['ID3'], `${index}.mp3`)),
+  ]);
+  assert.deepEqual(uploaded, ['long.log', ...Array.from({ length: 7 }, (_, index) => `${index}.mp3`)]);
+  assert.equal(harness.current.attachments.length, MAX_COMPOSER_ATTACHMENTS);
+  assert.equal(harness.current.draft, 'keep this');
+  assert.equal(harness.current.attachments[0].name, 'long.log');
+  assert.deepEqual(harness.current.attachmentError.split('\n'), [
+    "art.svg: this file type can't be attached.",
+    'fake.pdf: this file is not a valid PDF.',
+    'photo.docx: this file is not a valid Office file.',
+    "photo.txt: this file's contents are not text, so it can't be attached.",
+    'empty.md: the file is empty.',
+    ATTACHABLE,
+    'Attach up to 8 items at a time. Not attached: 7.mp3, 8.mp3.',
+  ]);
 });
 
 test('PDF is read once, shows its chip while page count is pending, and raises the page-limit notice before sending', async (t) => {

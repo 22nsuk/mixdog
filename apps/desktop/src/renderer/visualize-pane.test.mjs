@@ -3,6 +3,7 @@ import test from 'node:test';
 import React, { act } from 'react';
 import { createRoot } from 'react-dom/client';
 import { installTestDom } from './test-support/test-dom.mjs';
+import { openTabMenu, pickTabMenu, pressTabMenuKey, tabMenuItems } from './test-support/tab-menu.mjs';
 
 const { restore } = installTestDom(null, {
   html: '<!doctype html><html><body><main id="root"></main></body></html>',
@@ -11,11 +12,6 @@ const { restore } = installTestDom(null, {
   actEnvironment: false,
 });
 globalThis.IS_REACT_ACT_ENVIRONMENT = true;
-globalThis.ResizeObserver = class {
-  observe() {}
-  unobserve() {}
-  disconnect() {}
-};
 window.HTMLElement.prototype.scrollIntoView = () => {};
 window.HTMLElement.prototype.attachEvent = () => {};
 window.HTMLElement.prototype.detachEvent = () => {};
@@ -26,7 +22,9 @@ window.mixdogDesktop = { visualizeCommand: async () => ({}) };
 const { VisualizePane, visualizePaneTitle, visualizeKeptTabs, VISUALIZE_KEPT_TABS, VISUALIZE_REST_MS } = await import(
   './VisualizePane.tsx'
 );
-const { applyVisualizeEvent } = await import('./visualize-store.ts');
+const { applyVisualizeEvent, releaseVisualizeSession, resetVisualizePanelMemory } = await import(
+  './visualize-store.ts'
+);
 const { addVisualizePin, requestVisualizePinOpen, resetVisualizeFeedback } = await import(
   './visualize-feedback-store.ts'
 );
@@ -112,6 +110,45 @@ test('the header keeps only Comment and the external open outside; Versions and 
   }
 });
 
+test('the notice of Comment mode names no key on a touch screen, and goes with the mode and with the panel', async (t) => {
+  let touch = false;
+  window.matchMedia = (query) => ({ matches: touch && query === '(pointer: coarse)', addEventListener() {} });
+  t.after(() => delete window.matchMedia);
+  const notices = new Map();
+  const shown = (event) => notices.set(event.detail.id, event.detail.text);
+  const gone = (event) => notices.delete(event.detail);
+  window.addEventListener('mixdog:desktop-toast', shown);
+  window.addEventListener('mixdog:desktop-toast-dismiss', gone);
+  t.after(() => {
+    window.removeEventListener('mixdog:desktop-toast', shown);
+    window.removeEventListener('mixdog:desktop-toast-dismiss', gone);
+  });
+  putTab({
+    id: 't-notice',
+    label: 'a.html',
+    revision: 0,
+    panes: [{ kind: 'html', label: 'a.html', target: 'a.html', url: 'http://127.0.0.1:1/a.html' }],
+  });
+  const seen = 'mixdog:visualize-comment-hint-seen';
+  const root = await mount();
+  t.after(() => act(async () => root.unmount()));
+  const toggle = () => click(document.querySelector('button[aria-label="Comment"]'));
+  window.localStorage.removeItem(seen);
+  await toggle();
+  assert.deepEqual([...notices.values()], ['Click element · Drag area · Alt↑ Parent element · Esc End comments']);
+  await toggle();
+  assert.deepEqual([...notices.values()], [], 'gone with the mode');
+
+  touch = true;
+  window.localStorage.removeItem(seen);
+  await toggle();
+  assert.deepEqual([...notices.values()], ['Tap element · Drag area']);
+  await act(async () =>
+    root.render(React.createElement(VisualizePane, { sessionId: 's1', active: false, onClose() {} }))
+  );
+  assert.deepEqual([...notices.values()], [], 'gone with the panel');
+});
+
 test('a pasted (inline) visualization has no file outside: its external open is dimmed', async (t) => {
   // The inline renderer reads the page theme.
   globalThis.getComputedStyle = window.getComputedStyle.bind(window);
@@ -129,6 +166,30 @@ test('a pasted (inline) visualization has no file outside: its external open is 
     assert.equal(external.getAttribute('aria-label'), 'Open externally — no file');
   } finally {
     await act(async () => root.unmount());
+  }
+});
+
+test('a panel without a tab says whether its tabs are on their way, could not be read, or there are none', async () => {
+  releaseVisualizeSession('s1');
+  resetVisualizePanelMemory();
+  const reads = [];
+  window.mixdogDesktop.onVisualizeChanged = () => () => {};
+  window.mixdogDesktop.visualizeState = () => new Promise((resolve, reject) => reads.push({ resolve, reject }));
+  const line = () => document.querySelector('.visualize-pane .visualize-empty')?.textContent;
+  const root = await mount();
+  try {
+    assert.equal(line(), 'Loading…');
+    await act(async () => reads[0].reject(new Error('offline')));
+    assert.equal(line(), 'Failed to load pageRetry');
+    await click(document.querySelector('.visualize-pane .visualize-empty button'));
+    assert.equal(line(), 'Loading…');
+    await act(async () => reads[1].resolve([]));
+    assert.equal(line(), 'Results the agent shows will appear here.');
+  } finally {
+    await act(async () => root.unmount());
+    resetVisualizePanelMemory();
+    delete window.mixdogDesktop.onVisualizeChanged;
+    delete window.mixdogDesktop.visualizeState;
   }
 });
 
@@ -1122,10 +1183,6 @@ test('a page rests only after its time to paint passed on screen', async (t) => 
   const pane = await keptPage(t);
   await pane.load();
   await pane.publish('q2');
-  await pane.render(false);
-  await pane.tick();
-  assert.equal(pane.kept(), '', 'the panel was closed');
-  await pane.render(true);
   await pane.hide(true);
   await pane.tick();
   assert.equal(pane.kept(), '', 'the window was hidden');
@@ -1184,16 +1241,9 @@ test('a kept page goes after a short while unseen; a return before that keeps it
   assert.equal(pane.frames('q1').length, 1);
 });
 
-test('the shown page goes once the pane was off screen for a short while, and loads again with it', async (t) => {
+test('the shown page goes as the panel closes, and loads again with it', async (t) => {
   const pane = await keptPage(t);
-  const [page] = pane.frames('q1');
   await pane.render(false);
-  await pane.tick(VISUALIZE_UNSEEN_MS - 1);
-  await pane.render(true);
-  await pane.tick(VISUALIZE_UNSEEN_MS);
-  assert.deepEqual(pane.frames('q1'), [page], 'back in time: the same page');
-  await pane.render(false);
-  await pane.tick(VISUALIZE_UNSEEN_MS);
   assert.deepEqual(pane.frames('q1'), []);
   await pane.render(true);
   assert.equal(pane.frames('q1').length, 1);
@@ -1375,6 +1425,67 @@ test('a file-change update marks a background tab with a dot and does not switch
   } finally {
     await act(async () => root.unmount());
   }
+});
+
+test('the tab menu closes tabs in one go, on the right-clicked tab before the selected one goes', async (t) => {
+  let tabs = ['m1', 'm2', 'm3', 'm4'].map((id) => ({
+    id,
+    label: `${id}.png`,
+    revision: 0,
+    panes: [image(`${id}.png`)],
+  }));
+  let active = 'm4';
+  const publish = () => applyVisualizeEvent({ sessionId: 's1', state: { sessionId: 's1', tabs, active } });
+  const sent = [];
+  // As the host answers: closing the selected tab selects the last one left.
+  t.mock.method(window.mixdogDesktop, 'visualizeCommand', async ({ action, tabId }) => {
+    if (action !== 'activate' && action !== 'close') return;
+    sent.push([action, tabId]);
+    if (action === 'activate') active = tabId;
+    else {
+      tabs = tabs.filter(({ id }) => id !== tabId);
+      if (active === tabId) active = tabs.at(-1)?.id ?? null;
+    }
+    publish();
+  });
+  publish();
+  const root = await mount();
+  t.after(() => act(async () => root.unmount()));
+  const tab = (id) => document.querySelector(`[data-visualize-tab-id="${id}"]`);
+  const selected = () => document.querySelector('.visualize-tabs .is-active').dataset.visualizeTabId;
+
+  await openTabMenu(tab('m2'));
+  assert.deepEqual(tabMenuItems(), [
+    ['Close tab', true],
+    ['Close Others', true],
+    ['Close to the Right', true],
+  ]);
+  assert.deepEqual([selected(), sent], ['m4', []], 'opening the menu selects nothing');
+  await pickTabMenu('Close to the Right');
+  assert.deepEqual(sent.splice(0), [
+    ['activate', 'm2'],
+    ['close', 'm3'],
+    ['close', 'm4'],
+  ]);
+  assert.equal(selected(), 'm2');
+
+  await pressTabMenuKey(tab('m2').querySelector('[role="tab"]'));
+  assert.deepEqual(tabMenuItems().at(-1), ['Close to the Right', false]);
+  await pickTabMenu('Close Others');
+  assert.deepEqual(sent.splice(0), [['close', 'm1']], 'the selected tab stays selected');
+  await click(tab('m2').querySelector('[role="tab"]'));
+  assert.deepEqual(tabMenuItems(), [], 'a plain press opens no menu');
+  await openTabMenu(tab('m2'));
+  assert.deepEqual(tabMenuItems(), [
+    ['Close tab', true],
+    ['Close Others', false],
+    ['Close to the Right', false],
+  ]);
+  // The agent closes the tab under the open menu, which goes with it.
+  tabs = [{ id: 'm5', label: 'm5.png', revision: 0, panes: [image('m5.png')] }];
+  active = 'm5';
+  await act(async () => publish());
+  assert.deepEqual(tabMenuItems(), []);
 });
 
 test('the shared toggle reaches the browser pill and every panel at once', async () => {

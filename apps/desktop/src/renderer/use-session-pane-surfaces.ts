@@ -42,6 +42,10 @@ import {
   type SessionSurfaceSource,
 } from './session-side-surface-policy';
 import { useSessionTerminalSurfaces } from './session-terminal-surfaces';
+import { forgetPanelTabOrders } from './separate/tab-slide';
+import { type OutPart, opensHere, outParts, useOutParts } from './separate/out-parts';
+import { separateSelf } from './separate/self';
+import { useStableEvent } from './use-stable-event';
 import {
   readRoutinesTilePreference,
   routinesTileOpenAfter,
@@ -54,7 +58,7 @@ import { useMobileRemoteSurface } from './mobile-surface';
 import { record } from './record-utils';
 import { useSidebarReferences } from './sidebar-reference-cache';
 import type { PaneSideDockDiff } from './pane-side-dock';
-import { clearBorrowedBrowserTab, releaseBorrowedBrowserTabsOf } from './browser-pane-borrowed-tab';
+import { borrowedBrowserTab, clearBorrowedBrowserTab, releaseBorrowedBrowserTabsOf } from './browser-pane-borrowed-tab';
 import { forgetChildSurfacePages } from './child-surface-peeks';
 
 const ROUTINE_OWNER_KEYS = ['channelSetup'] as const;
@@ -73,6 +77,8 @@ export type PendingBrowserPage = { tabId: string; ownerName: string } | null;
 /** The stored session surfaces; `stored` is false before this build ever
  *  wrote them (an upgrade: the pane-keyed terminals migrate, useAppSideDocks). */
 function readStoredSessionSurfaces() {
+  // What stands beside a conversation in a window of its own comes along with it.
+  if (separateSelf()) return { ...restoredSessionSurfaces(null), stored: true };
   try {
     const raw = window.localStorage.getItem(SESSION_DOCK_SURFACES_KEY);
     return { ...restoredSessionSurfaces(JSON.parse(raw || 'null')), stored: raw !== null };
@@ -95,6 +101,10 @@ function withoutSourceHosts(
   return next;
 }
 
+/** Whose page the browser beside `sessionId` shows. */
+const borrowedOwner = (sessionId: string, surface: SessionSideSurface): string =>
+  (surface === 'browser' && borrowedBrowserTab(sessionId)?.ownerSessionId) || sessionId;
+
 function withoutBorrowedBrowsers(
   surfaces: ReadonlyMap<string, SessionSideSurface>,
   borrowers: Iterable<string>
@@ -102,6 +112,21 @@ function withoutBorrowedBrowsers(
   let next = surfaces;
   for (const host of borrowers) {
     if (next.get(host) === 'browser') next = withSessionSideSurface(next, host, null);
+  }
+  return next;
+}
+
+/** The surfaces with those that stand in windows of their own back where they were, or without them. */
+function withOutSurfaces(
+  surfaces: ReadonlyMap<string, SessionSideSurface>,
+  parts: Iterable<OutPart>,
+  shown: boolean
+): ReadonlyMap<string, SessionSideSurface> {
+  let next = surfaces;
+  for (const { part, beside } of parts) {
+    if (!beside || (part.kind !== 'terminal' && part.kind !== 'browser')) continue;
+    if (shown ? !next.has(beside) : next.get(beside) === part.kind)
+      next = withSessionSideSurface(next, beside, shown ? part.kind : null);
   }
   return next;
 }
@@ -213,8 +238,8 @@ export function useSessionPaneSurfaces(tabSessionIds: readonly string[] = []) {
   // Dock surfaces persist by the session that owns the dock (a pane shows
   // whichever session is in front), so a reload gives each session its own.
   const [restoredSurfaces] = useState(readStoredSessionSurfaces);
-  const [sessionSideSurfaces, setSessionSideSurfaces] = useState<ReadonlyMap<string, SessionSideSurface>>(
-    () => restoredSurfaces.surfaces
+  const [sessionSideSurfaces, setSessionSideSurfaces] = useState<ReadonlyMap<string, SessionSideSurface>>(() =>
+    withOutSurfaces(restoredSurfaces.surfaces, outParts(), false)
   );
   const [sessionSurfaceSources, setSessionSurfaceSources] = useState<ReadonlyMap<string, SessionSurfaceSource>>(
     () => restoredSurfaces.sources
@@ -257,17 +282,20 @@ export function useSessionPaneSurfaces(tabSessionIds: readonly string[] = []) {
     });
     setSurfacesMigrated(true);
   }, []);
+  const out = useOutParts();
   useEffect(() => {
-    if (!surfacesMigrated) return;
+    if (!surfacesMigrated || separateSelf()) return;
     try {
       window.localStorage.setItem(
         SESSION_DOCK_SURFACES_KEY,
-        JSON.stringify(storableSessionSurfaces(sessionSideSurfaces, sessionSurfaceSources))
+        JSON.stringify(
+          storableSessionSurfaces(withOutSurfaces(sessionSideSurfaces, out.values(), true), sessionSurfaceSources)
+        )
       );
     } catch {
       // The surfaces stay for this renderer's lifetime.
     }
-  }, [surfacesMigrated, sessionSideSurfaces, sessionSurfaceSources]);
+  }, [surfacesMigrated, sessionSideSurfaces, sessionSurfaceSources, out]);
 
   const queueDockReveal = useCallback((sessionId: string, view: PendingDockReveal | null) => {
     if (view) pendingDockReveals.current.set(sessionId, view);
@@ -279,6 +307,7 @@ export function useSessionPaneSurfaces(tabSessionIds: readonly string[] = []) {
    *  dock showed gives way. */
   const setSessionSideSurface = useCallback(
     (sessionId: string, surface: SessionSideSurface | null) => {
+      if (surface && !opensHere(surface, borrowedOwner(sessionId, surface))) return;
       if (surface === 'browser') browserAutoRevealSuppressed.current.delete(sessionId);
       setPanelViewFront(sessionId, false);
       setSessionSurfaceSources((current) => withSessionSurfaceSource(current, sessionId, null));
@@ -296,6 +325,7 @@ export function useSessionPaneSurfaces(tabSessionIds: readonly string[] = []) {
         setSessionSideSurface(hostSessionId, surface);
         return;
       }
+      if (!opensHere(surface, sourceSessionId)) return;
       setPanelViewFront(hostSessionId, false);
       setSessionSurfaceSources((current) =>
         withSessionSurfaceSource(current, hostSessionId, { sessionId: sourceSessionId, surface })
@@ -304,6 +334,22 @@ export function useSessionPaneSurfaces(tabSessionIds: readonly string[] = []) {
     },
     [setSessionSideSurface, setPanelViewFront]
   );
+
+  /** The session whose terminal the side panel shows for `hostSessionId`: its own, or a child's of its owner chain. */
+  const setSessionTerminalSource = useCallback((hostSessionId: string, sourceSessionId: string) => {
+    const source =
+      hostSessionId === sourceSessionId ? null : { sessionId: sourceSessionId, surface: 'terminal' as const };
+    setSessionSurfaceSources((current) => withSessionSurfaceSource(current, hostSessionId, source));
+  }, []);
+  /** Terminal moved to the side panel: each session's dock that showed it folds, with the view left under it. */
+  const clearTerminalSurfaces = useStableEvent(() => {
+    for (const [sessionId, surface] of sessionSideSurfaces) {
+      if (surface !== 'terminal') continue;
+      setSessionSideSurfaces((current) => withSessionSideSurface(current, sessionId, null));
+      if (!panelViewFronts.has(sessionId))
+        setSessionPanelViews((current) => withSessionPanelView(current, sessionId, null));
+    }
+  });
 
   const sourcesRef = useRef(sessionSurfaceSources);
   sourcesRef.current = sessionSurfaceSources;
@@ -343,6 +389,7 @@ export function useSessionPaneSurfaces(tabSessionIds: readonly string[] = []) {
       view: SessionSidePanelView | null,
       options?: { agent?: boolean; front?: boolean; fold?: boolean }
     ) => {
+      if (view === 'visualize' && !opensHere('visualize', sessionId)) return;
       const tileOpen = options?.agent ? null : routinesTileOpenAfter(sessionId, view);
       if (tileOpen !== null) {
         writeRoutinesTileOpen(tileOpen);
@@ -419,6 +466,7 @@ export function useSessionPaneSurfaces(tabSessionIds: readonly string[] = []) {
       const borrowers = releaseBorrowedBrowserTabsOf(sessionId);
       clearBorrowedBrowserTab(sessionId);
       forgetChildSurfacePages(sessionId);
+      forgetPanelTabOrders(sessionId);
       setSessionSideSurfaces((current) =>
         withoutBorrowedBrowsers(
           withoutSourceHosts(withSessionSideSurface(current, sessionId, null), sourcesRef.current, sessionId),
@@ -507,6 +555,8 @@ export function useSessionPaneSurfaces(tabSessionIds: readonly string[] = []) {
     setSessionPanelView,
     setSessionSideSurface,
     showSessionSurface,
+    setSessionTerminalSource,
+    clearTerminalSurfaces,
     terminalSurfaces,
   };
 }

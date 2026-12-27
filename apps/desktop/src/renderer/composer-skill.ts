@@ -14,6 +14,7 @@ const TITLES: Record<string, () => string> = {
   pptx: () => t('PPT'),
   docx: () => t('Word'),
   xlsx: () => t('Excel'),
+  hwp: () => t('Hangul'),
   image: () => t('Image'),
   video: () => t('Video'),
   'browser-use': () => t('Browser Use'),
@@ -115,6 +116,9 @@ function writeSelection(scope: string, name: string) {
   }
   for (const notify of listeners) notify();
 }
+/** The skill picked for the next message, for the window the conversation moves to. */
+export const composerSkillOf = readSelection;
+export const adoptComposerSkill = writeSelection;
 /** A deleted session's (or discarded draft's) selected skill. */
 export function releaseComposerSkill(scope: string): void {
   selections.delete(scope);

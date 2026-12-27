@@ -180,7 +180,7 @@
    the settled status (.turn-status) has: a taller one centres its glyphs a
    fraction apart at 125%/175% and on a phone, and the text hopped by it as the
    turn settled. */
-.live-activity-status > [data-component="text-shimmer"],
+.live-activity-words,
 .live-activity-meta {
   line-height: var(--mx-line-ui);
 }
@@ -190,15 +190,102 @@
   margin-right: 7px;
   color: var(--mx-text-faint);
 }
-/* On the one-row band the verb and the quiet cue give way first, ending in
+/* Under a text being written the mark stands with its time alone. */
+.live-activity-icon + .sr-only + :is(.live-activity-meta, .live-activity-quiet)::before,
+.live-activity-meta[data-alone]::before {
+  content: none;
+}
+/* In the header of the group the turn is at work in, the line gives the chevron its room. */
+.tool-activity-header > .live-activity {
+  min-width: 0;
+}
+/* What the turn does now: a thought's title one step brighter than a call's verb, which has its subject beside it. */
+.live-activity-words {
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--mx-text-soft);
+}
+.live-activity-words[data-tool] {
+  color: var(--mx-text-muted);
+}
+.live-activity-words > small {
+  flex: 0 999 auto;
+  min-width: 0;
+  overflow: hidden;
+  color: var(--mx-text-soft);
+  font-size: var(--mx-font-ui);
+  font-weight: var(--mx-weight-regular);
+  line-height: var(--mx-line-ui);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+/* Only the words change on a line that stays, in one short fade. */
+.live-activity-words[data-changed],
+.turn-work-words[data-changed] {
+  animation: transcript-milestone-enter 200ms ease-out;
+}
+/* The one line of a turn's work: the mark while it goes on, the words at the size of the answer under it, how long, the
+   arrow. */
+.live-activity-slot > .turn-work[data-surface="desktop"] {
+  --tool-line-over: 0px;
+  height: 100%;
+  display: flex;
+  align-items: center;
+  padding: 0;
+}
+.turn-work[data-surface="desktop"] > .tool-activity-header,
+.turn-work .live-activity-status {
+  gap: 8px;
+}
+html[data-mixdog-mobile-tabs] .live-activity-slot[data-busy="true"] .turn-work .live-activity-status {
+  margin-top: 0;
+}
+.turn-work :is(.live-activity-words, .live-activity-words > small, .live-activity-meta),
+.turn-work .live-activity [data-component="text-shimmer"],
+.turn-work[data-surface="desktop"] .tool-activity-title b {
+  color: inherit;
+  font-size: var(--mx-font-body);
+  font-weight: var(--mx-weight-regular);
+  line-height: var(--mx-line-body);
+}
+.turn-work .live-activity-meta,
+.turn-work .tool-chevron {
+  color: var(--mx-text-faint);
+}
+.turn-work-mark {
+  flex: none;
+  width: 0;
+  margin-right: -8px;
+  display: flex;
+  overflow: hidden;
+  opacity: 0;
+}
+.turn-work-mark * {
+  animation-play-state: paused;
+}
+@media (prefers-reduced-motion: no-preference) {
+  .turn-work-mark {
+    animation: turn-work-mark-leave 400ms cubic-bezier(0.22, 1, 0.36, 1) 60ms backwards;
+  }
+}
+@keyframes turn-work-mark-leave {
+  from {
+    width: 16px;
+    margin-right: 0;
+    opacity: 1;
+  }
+}
+/* On the one-row band the words and the quiet cue give way first, ending in
    an ellipsis; the clock (the meta's first part) is the last thing to go: the
    meta only shrinks once they are gone, and loses its tail before its start. */
-.live-activity-status > [data-component="text-shimmer"] {
+.live-activity-words {
   flex: 0 1 auto;
 }
-/* Block spans, so the verb ellipsizes (the glint's copy does in its own box). */
-.live-activity-status > [data-component="text-shimmer"],
-.live-activity-status > [data-component="text-shimmer"] [data-slot="text-shimmer-char"] {
+/* Block spans, so the words ellipsize (the glint's copy does in its own box). */
+.live-activity-words > [data-component="text-shimmer"],
+.live-activity-words > [data-component="text-shimmer"] [data-slot="text-shimmer-char"] {
   min-width: 0;
   max-width: 100%;
   display: block;
@@ -232,7 +319,8 @@
 /* The pinned bot overlay stands over the transcript's column (a narrow
    window): the token readout, which reaches the row's right end, gives way
    so the row ends before the bot. The verb and the clock stay. */
-html[data-pet-over-transcript] .live-activity-tokens {
+html[data-pet-over-transcript] .live-activity-tokens,
+.live-activity-status[data-tight] .live-activity-tokens {
   display: none;
 }
 .thinking-disclosure {
@@ -248,7 +336,6 @@ html[data-pet-over-transcript] .live-activity-tokens {
   cursor: pointer;
   line-height: var(--mx-line-ui);
 }
-.thinking-disclosure summary:hover,
 .thinking-disclosure summary:focus-visible {
   color: var(--mx-text);
   background: var(--mx-hover);
@@ -517,6 +604,8 @@ html[data-pet-over-transcript] .live-activity-tokens {
 /* Ongoing activity remains readable without its entrance or looping glyphs. */
 @media (prefers-reduced-motion: reduce) {
   .live-activity-status[data-animate="true"],
+  .live-activity-words[data-changed],
+  .turn-work-words[data-changed],
   .live-activity-arc-strip,
   .live-activity-arcs {
     animation: none;
@@ -622,34 +711,6 @@ html[data-pet-over-transcript] .live-activity-tokens {
   )
   .persistent-glyph-trace {
   animation-play-state: paused;
-}
-/* The approval card's Office preview strip (ApprovalCard.tsx); the card
-   itself is a question card (15-composer.css). */
-.office-approval-preview {
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(120px, 1fr));
-  gap: 8px;
-  margin-top: 10px;
-}
-.office-approval-preview figure {
-  min-width: 0;
-  margin: 0;
-  overflow: hidden;
-  border-radius: var(--mx-radius-sm);
-  background: var(--mx-bg-base);
-  box-shadow: 0 0 0 var(--mx-hairline) var(--mx-border-muted);
-}
-.office-approval-preview img {
-  display: block;
-  width: 100%;
-  max-height: 180px;
-  object-fit: contain;
-  background: white;
-}
-.office-approval-preview figcaption {
-  padding: 4px 7px;
-  color: var(--mx-text-muted);
-  font-size: var(--mx-font-meta);
 }
 /* A transcript diff is the same class of object as a fenced code card, so it
    wears that card's chrome: the muted hairline and the shared card surface.

@@ -1,4 +1,4 @@
-import { CalendarClock, Clock, Pause, Webhook } from 'lucide-react';
+import { CalendarClock, Clock, Pause, SatelliteDish } from 'lucide-react';
 import { useEffect, useState } from 'react';
 import {
   agentHomeSessionId,
@@ -6,7 +6,7 @@ import {
 } from '../shared/core-src/runtime/agent/orchestrator/session/agent-home.mjs';
 import { useComposerRoomMembers } from './composer-room-ask';
 import { OPEN_AGENT_PANEL_EVENT, setAgentPanelTab } from './agent-panel-tab';
-import { FittedReadout, type ReadoutItem, readoutVariants } from './composer-usage-readout';
+import { ComposerReadout, type ReadoutItem, readoutVariants } from './composer-usage-readout';
 import type { RecordValue } from './desktop-types';
 import { t, uiFormatLocale } from './i18n';
 import { timeFormatOptions } from './time-format-preference';
@@ -117,7 +117,7 @@ export function routineReadoutVariants(focus: RoutineFocus, now = Date.now()): R
     }
     case 'webhook':
       full = worded(t('Waiting for {{name}}', { name: focus.name }));
-      icon = { icon: Webhook, text: '', label: full.label, word: '' };
+      icon = { icon: SatelliteDish, text: '', label: full.label, word: '' };
       break;
     case 'paused':
       full = worded(t('All routines paused'));
@@ -138,7 +138,7 @@ function openRoutinesTab(sessionId: string) {
 }
 
 /** A re-render each minute while the window is visible, for the relative time. */
-function useMinuteTick(enabled: boolean) {
+export function useMinuteTick(enabled: boolean) {
   const [, setTick] = useState(0);
   useEffect(() => {
     if (!enabled) return undefined;
@@ -174,7 +174,7 @@ export function ComposerRoutineReadout({ sessionId, hidden }: { sessionId: strin
   if (focus.kind === 'none') {
     if (loading) return null;
     return (
-      <FittedReadout
+      <ComposerReadout
         variants={routineReadoutVariants(focus)}
         title={t('Create a routine')}
         onClick={() => requestNewSchedule(agentId)}
@@ -182,7 +182,7 @@ export function ComposerRoutineReadout({ sessionId, hidden }: { sessionId: strin
     );
   }
   return (
-    <FittedReadout
+    <ComposerReadout
       variants={routineReadoutVariants(focus)}
       title={t('Open routines')}
       onClick={() => openRoutinesTab(agentHomeSessionId(agentId))}

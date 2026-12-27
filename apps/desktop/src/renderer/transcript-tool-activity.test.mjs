@@ -117,7 +117,7 @@ test('desktop activity shows repeated tool counts in natural phrase summary', as
     });
 
     const title = document.querySelector('.tool-activity-title')?.textContent?.trim() || '';
-    assert.equal(title, 'Read file, Search 2 patterns');
+    assert.equal(title, 'Read file, Search code 2 times');
     assert.doesNotMatch(title, /×/);
   } finally {
     await act(async () => dom.root.unmount());
@@ -465,7 +465,7 @@ test('a bridged call presents as the tool it runs, with via call_tool', async ()
   assert.equal(bridged.name, 'call_tool');
 });
 
-test('a bridge load_tool result reads as described / missing / blocked, never tool loading', async () => {
+test('a bridge load_tool result reads as described / missing / blocked under the title of any load_tool call', async () => {
   const { desktopToolActivitySummary } = await import('./transcript-tool-core.ts');
   const describe = {
     kind: 'tool',
@@ -480,17 +480,17 @@ test('a bridge load_tool result reads as described / missing / blocked, never to
     }),
   };
   const view = desktopToolActivityItemPresentation(describe);
-  assert.equal(view.title, 'Tool description');
+  assert.equal(view.title, 'Tools');
   assert.equal(view.subject, 'web_fetch');
   assert.equal(view.resultLabel, 'Missing: nope · Blocked: shell');
-  assert.equal(desktopToolActivitySummary([describe]), 'Tool description ×3');
+  assert.equal(desktopToolActivitySummary([describe]), 'Tools ×3');
   const loader = {
     ...describe,
     id: 'loader',
     result: JSON.stringify({ selected: { tools: { added: ['web_fetch'] } }, loaded: ['web_fetch'] }),
   };
-  assert.equal(desktopToolActivityItemPresentation(loader).title, 'Tool loading');
-  assert.equal(desktopToolActivitySummary([loader]), 'Tool loading ×3');
+  assert.equal(desktopToolActivityItemPresentation(loader).title, 'Tools');
+  assert.equal(desktopToolActivitySummary([loader]), 'Tools ×3');
 });
 
 test('a continued bridge describe and a retired search_tools call from an old transcript still present', async () => {
@@ -510,7 +510,7 @@ test('a continued bridge describe and a retired search_tools call from an old tr
     }),
   };
   const continuedView = desktopToolActivityItemPresentation(continued);
-  assert.equal(continuedView.title, 'Tool description');
+  assert.equal(continuedView.title, 'Tools');
   assert.equal(continuedView.subject, 'mcp__big__configure');
   const searchResult = JSON.stringify({
     tools: [{ name: 'web_fetch', description: 'Fetch a page.' }],
@@ -553,7 +553,10 @@ test('desktop activity lists every call as one row under the summary, without ca
       );
     });
     const group = document.querySelector('.tool-activity');
-    assert.equal(group?.querySelector('.tool-activity-title')?.textContent?.trim(), 'Search 2 patterns, Run 1 command');
+    assert.equal(
+      group?.querySelector('.tool-activity-title')?.textContent?.trim(),
+      'Search code 2 times, Run 1 command'
+    );
     assert.equal(group?.querySelector('.tool-activity-failed'), null);
 
     await act(async () => {
@@ -650,8 +653,8 @@ test('desktop activity counts code_graph files on the row and lists them in the 
     result: 'ok',
     completedAt: 1,
   });
-  assert.equal(graph.title, 'Code structure');
-  assert.equal(graph.subject, '2 files');
+  assert.equal(graph.title, 'Code graph');
+  assert.equal(graph.subject, 'Symbols · 2 files');
   assert.deepEqual(graph.targets, ['a.ts', 'b.ts']);
 });
 
@@ -829,45 +832,38 @@ test('desktop activity prefers display results and hides successful mutation env
   assert.equal(patch.diffPatch.includes('src/a.ts'), true);
 });
 
-test('desktop activity keeps agent action and response subjects specific', () => {
-  const spawn = desktopToolActivityItemPresentation({
-    kind: 'tool',
-    id: 'agent-spawn',
-    name: 'agent',
-    args: { type: 'spawn', agent: 'worker', model: 'gpt-6', tag: 'review' },
-    completedAt: 1,
-  });
-  assert.equal(spawn.title, 'Agent calls');
-  assert.match(spawn.subject, /^Spawn Worker/);
-
-  const response = desktopToolActivityItemPresentation({
-    kind: 'tool',
-    id: 'agent-response',
-    name: 'agent',
-    args: { type: 'result', agent: 'worker' },
-    result: 'Reviewed the change.',
-    completedAt: 1,
-  });
-  assert.equal(response.subject, 'Response Worker');
-
-  // A status/read check is never a response, whatever its result carries.
-  const envelope = 'agent task: t\nstatus: completed\nagent: reviewer\n\n### finding';
-  for (const [type, verb] of [
-    ['status', 'Status'],
-    ['read', 'Read'],
-  ]) {
-    const check = desktopToolActivityItemPresentation({
+test('an agent row says what was done alone, and its details name the agent by its tag', () => {
+  const row = (args, result) =>
+    desktopToolActivityItemPresentation({
       kind: 'tool',
-      id: `agent-${type}`,
+      id: 'agent-row',
       name: 'agent',
-      args: { type, tag: 'review-x' },
-      result: envelope,
-      completedAt: 1,
+      args,
+      ...(result === undefined ? {} : { result, completedAt: 1 }),
     });
-    assert.equal(check.subject, `${verb} Reviewer (review-x)`);
+  const started = 'agent task: task_agent_1\nstatus: running\ntype: spawn\ntarget: review-1 sess_1';
+  const envelope = 'agent task: t\nstatus: completed\nagent: reviewer\n\n### finding';
+  for (const [args, result, verb, tag] of [
+    [{ type: 'spawn', agent: 'worker', model: 'gpt-6', tag: 'review' }, undefined, 'Agent call', 'review'],
+    [{ type: 'spawn', agent: 'worker', prompt: 'Look.' }, started, 'Agent call', 'review-1'],
+    [{ action: 'send', tag: 'review', prompt: 'Go on.' }, 'agent message queued', 'Agent call', 'review'],
+    [{ type: 'result', agent: 'worker', tag: 'review' }, 'Reviewed the change.', 'Agent reply', 'review'],
+    [{ type: 'result', tag: 'review', status: 'failed' }, 'quota', 'Agent reply', 'review'],
+    [{ action: 'cancel', tag: 'review' }, 'ok', 'Stop agent', 'review'],
+    [{ action: 'close', sessionId: 's' }, 'agent close: ok\ntag: review', 'Stop agent', 'review'],
+    // A status/read check is never a reply, whatever its result carries.
+    [{ type: 'status', tag: 'review' }, envelope, 'Check agent status', 'review'],
+    [{ type: 'read', tag: 'review' }, envelope, 'Check agent result', 'review'],
+  ]) {
+    const shown = row(args, result);
+    assert.deepEqual([shown.verb, shown.title, shown.subject, shown.headerSubject], [verb, verb, '', '']);
+    assert.equal(shown.hasDetails, true);
+    assert.equal(shown.fields.find((field) => field.key === 'tag')?.value, tag, JSON.stringify(args));
   }
+  // A call whose arguments were never read does not say what it did.
+  assert.equal(row({}, envelope).verb, 'Agent');
+  assert.equal(row({}).verb, 'Agent call');
 });
-
 test('expanded tool detail stays in the runtime English while chips localize', () => {
   const write = desktopToolActivityItemPresentation({
     kind: 'tool',
@@ -916,18 +912,16 @@ const item = (name, args, result = 'ok', extra = {}) => ({
   ...extra,
 });
 
-test('desktop labels read a failed media job error and name media actions apart', () => {
+test('desktop labels read a failed media job error and name the media action on the row', () => {
   const failedJob = desktopToolActivityItemPresentation(
     item('media', { action: 'status', job: 'j' }, '{"ok":false,"job":"j","status":"failed","error":"quota"}')
   );
   assert.equal(failedJob.tone, 'error');
   assert.equal(failedJob.resultLabel, 'quota');
   assert.match(failedJob.outputText, /quota/);
-  assert.equal(failedJob.title, 'Media status');
-  assert.equal(
-    desktopToolActivityItemPresentation(item('media', { action: 'cancel', job: 'j' })).title,
-    'Media cancellation'
-  );
+  assert.deepEqual([failedJob.title, failedJob.subject], ['Media', 'Status · j']);
+  const cancelled = desktopToolActivityItemPresentation(item('media', { action: 'cancel', job: 'j' }));
+  assert.deepEqual([cancelled.title, cancelled.subject], ['Media', 'Cancel · j']);
 });
 
 test('desktop labels keep a batch read entry its own window', () => {
@@ -937,36 +931,31 @@ test('desktop labels keep a batch read entry its own window', () => {
   assert.equal(batch.subject, 'a.ts:10-11');
 });
 
-test('desktop labels keep the code_graph direction and the overview file', () => {
-  const callers = desktopToolActivityItemPresentation(item('code_graph', { mode: 'callers', symbols: ['run'] }));
-  assert.equal(callers.subject, 'Callers · run');
-  const overview = desktopToolActivityItemPresentation(item('code_graph', { mode: 'overview', files: 'src/a.ts' }));
-  assert.equal(overview.subject, 'src/a.ts');
-  assert.equal(overview.title, 'Code structure');
-  assert.equal(
-    desktopToolActivityItemPresentation(item('code_graph', { mode: 'symbol_search', symbols: 'run' })).category,
-    'Search'
-  );
-  for (const mode of ['name_search', 'definition']) {
-    assert.equal(
-      desktopToolActivityItemPresentation(item('code_graph', { mode, symbols: 'run' })).category,
-      'Search',
-      mode
-    );
+test('desktop labels name the code_graph mode and its targets beside one title', () => {
+  const graph = (mode, args) => desktopToolActivityItemPresentation(item('code_graph', { mode, ...args }));
+  for (const [mode, args, subject] of [
+    ['callers', { symbols: ['run'] }, 'Callers · run'],
+    ['definition', { symbols: 'run' }, 'Definition · run'],
+    ['symbol_search', { symbols: 'run' }, 'Symbol search · run'],
+    ['overview', { files: 'src/a.ts' }, 'Overview · src/a.ts'],
+    ['outline', { files: 'src/a.ts' }, 'Outline · src/a.ts'],
+  ]) {
+    const row = graph(mode, args);
+    assert.deepEqual([row.title, row.category, row.subject], ['Code graph', 'Read', subject], mode);
   }
-  const outline = desktopToolActivityItemPresentation(item('code_graph', { mode: 'outline', files: 'src/a.ts' }));
-  assert.equal(outline.title, 'Code structure');
-  assert.equal(outline.subject, 'src/a.ts');
 });
 
 test('desktop group summaries use the canonical work-unit counts and categories', async () => {
   const { desktopToolActivitySummary } = await import('./transcript-tool-core.ts');
   assert.equal(desktopToolActivitySummary([item('read', { file_path: ['a.ts', 'b.ts', 'c.ts'] })]), 'Read 3 files');
-  assert.equal(desktopToolActivitySummary([item('task', { action: 'cancel', task_id: 't' })]), 'Cancel task');
-  assert.equal(desktopToolActivitySummary([item('code_graph', { mode: 'overview', files: 'a.ts' })]), 'Code structure');
+  assert.equal(
+    desktopToolActivitySummary([item('task', { action: 'cancel', task_id: 'bvonu4i' })]),
+    'Stop background task'
+  );
+  assert.equal(desktopToolActivitySummary([item('code_graph', { mode: 'overview', files: 'a.ts' })]), 'Code graph');
   assert.equal(
     desktopToolActivitySummary([item('agent', { type: 'result', agent: 'worker', status: 'completed' })]),
-    'Agent response'
+    'Agent reply'
   );
 });
 
@@ -1006,13 +995,15 @@ test('desktop group summaries count Visualize and Browser calls of any action as
   );
 });
 
-test('desktop labels give Terminal its own category and action verbs', async () => {
-  const { desktopToolActivityRowVerb } = await import('./transcript-tool-core.ts');
-  const list = item('terminal', { action: 'list' });
-  assert.equal(desktopToolActivityItemPresentation(list).category, 'Terminal');
-  assert.equal(desktopToolActivityItemPresentation(list).title, 'Terminal tabs');
-  assert.equal(desktopToolActivityRowVerb('terminal', { action: 'list' }), 'List tabs');
-  assert.equal(desktopToolActivityRowVerb('terminal', { action: 'read', tab: 1 }), 'Read output');
+test('desktop labels give Terminal its own category and name the action on the row', () => {
+  const row = (args) => desktopToolActivityItemPresentation(item('terminal', args));
+  const list = row({ action: 'list' });
+  assert.deepEqual(
+    [list.category, list.title, list.verb, list.subject],
+    ['Terminal', 'Terminal', 'Terminal', 'List tabs']
+  );
+  assert.equal(row({ action: 'read', tab: 1 }).subject, 'Read output · Tab 1');
+  assert.equal(row({ action: 'run', command: 'npm run dev' }).subject, 'npm run dev');
 });
 
 test('desktop labels name a Visualize row by the tab title, never a raw label field', () => {
@@ -1213,7 +1204,7 @@ test('the live status token readout is its own span, hidden only while the pinne
   }
 });
 
-test('an open thinking block reads just thinking, without an effort level, and a finished one leaves nothing', async (t) => {
+test('the readout beside the line names no thinking, open or finished: the line itself does', async (t) => {
   const { initUiLanguage, setUiLanguagePreference } = await import('./i18n.ts');
   const dom = installToolActivityDom('Mozilla/5.0 Electron/41.0.0');
   const start = freezeClock(t);
@@ -1247,19 +1238,14 @@ test('an open thinking block reads just thinking, without an effort level, and a
   };
   try {
     const open = await byline(start - 500, 0);
-    assert.match(open, /340 토큰 · 생각 중$/);
-    assert.doesNotMatch(open, /\(|tokens|thinking/);
-    // The block closed: nothing about thinking stays, however long it thought.
-    const ended = await byline(null, 5_000);
-    assert.match(ended, /340 토큰$/);
-    assert.doesNotMatch(ended, /생각/);
-    t.mock.timers.tick(10_000);
-    assert.doesNotMatch(await byline(null, 5_000), /생각/);
-    // The older flag reads the same.
-    assert.match(await byline(null, 0, { thinking: true }), /생각 중$/);
-    setUiLanguagePreference('en');
-    await initUiLanguage();
-    assert.match(await byline(start - 500, 0), /· Thinking$/);
+    assert.match(open, /340 토큰$/);
+    assert.doesNotMatch(open, /생각|\(|tokens|thinking/);
+    assert.equal(
+      document.querySelector('.live-activity-words [data-component="text-shimmer"]')?.textContent,
+      '생각 중'
+    );
+    assert.match(await byline(null, 5_000), /340 토큰$/);
+    assert.doesNotMatch(await byline(null, 0, { thinking: true }), /생각/);
   } finally {
     await act(async () => dom.root.unmount());
     dom.close();
@@ -1281,7 +1267,7 @@ test('a change opens the session diff on the file its own diff names', async () 
   assert.equal(diffTargetPath(deletedPatch), 'src/old.ts');
 });
 
-test('a file change row keeps one verb, the change its call names, running, finished, failed and stopped', () => {
+test('a file change row keeps one verb, running, finished, failed and stopped, and says what else its call did beside the file', () => {
   const row = (name, args, extra) =>
     desktopToolActivityItemPresentation({
       kind: 'tool',
@@ -1300,16 +1286,19 @@ test('a file change row keeps one verb, the change its call names, running, fini
   const editArgs = { file_path: 'src/a.ts', old_string: 'a', new_string: 'b' };
   const addArgs = { patch: '*** Begin Patch\n*** Add File: src/new.ts\n+x\n*** End Patch' };
   const deleteArgs = { patch: '*** Begin Patch\n*** Delete File: src/old.ts\n*** End Patch' };
-  for (const [name, args, diff, verb] of [
-    ['edit', editArgs, editedPatch, 'Edit file'],
+  for (const [name, args, diff, subject] of [
+    ['edit', editArgs, editedPatch, 'src/a.ts'],
     // The diff arrives with the result: a new file it reveals does not retitle the row.
-    ['edit', { ...editArgs, file_path: 'src/new.ts' }, createdPatch, 'Edit file'],
-    ['write', { file_path: 'src/new.ts', content: 'x' }, createdPatch, 'Edit file'],
-    ['apply_patch', addArgs, createdPatch, 'Create file'],
-    ['apply_patch', deleteArgs, deletedPatch, 'Delete file'],
-    ['apply_patch', { ...addArgs, dry_run: true }, '', 'Check patch'],
+    ['edit', { ...editArgs, file_path: 'src/new.ts' }, createdPatch, 'src/new.ts'],
+    ['edit', { file_path: 'src/old.ts', op: 'delete' }, deletedPatch, 'src/old.ts · Delete'],
+    ['write', { file_path: 'src/new.ts', content: 'x' }, createdPatch, 'src/new.ts'],
+    ['apply_patch', addArgs, createdPatch, 'new.ts · Create'],
+    ['apply_patch', deleteArgs, deletedPatch, 'old.ts · Delete'],
+    ['apply_patch', { ...addArgs, dry_run: true }, '', 'new.ts · Check'],
   ]) {
     const rows = states(name, args, diff);
+    const verb = 'Edit file';
+    assert.equal(rows[0].subject, subject);
     assert.deepEqual(
       rows.map((shown) => shown.verb),
       [verb, verb, verb, verb],
@@ -1470,7 +1459,7 @@ test('running, failed, stopped and other rows keep their states; read, search, w
     ['read', { file_path: 'src/a.ts' }, 'Read file'],
     ['grep', { pattern: 'TODO' }, 'Search code'],
     ['web_search', { query: 'mixdog' }, 'Search web'],
-    ['agent', { prompt: 'Review', description: 'Reviewer' }, 'Agent'],
+    ['agent', { prompt: 'Review', description: 'Reviewer' }, 'Agent call'],
   ]) {
     const done = row(name, args, { result: 'ok', completedAt: 1 });
     assert.equal(done.verb, verb, name);
@@ -1679,11 +1668,11 @@ test('a restored turn that took three queued completions summarizes three of the
   const shell = envelope('t2', 'completed', 'Shell task completed (exit 0): npm test');
   assert.equal(
     desktopToolActivitySummary(mergeToolRows(rowsOf(item([ok, bad, shell])))),
-    'Agent response, Agent failures, Run 1 command'
+    '2 agent replies, 1 command finished'
   );
   // Two responses of one kind are counted as two, as the live card's aggregate counts them.
   const second = envelope('t1', 'completed', 'Agent "doc" completed', 'also done');
-  assert.equal(desktopToolActivitySummary(mergeToolRows(rowsOf(item([ok, second])))), 'Agent responses ×2');
+  assert.equal(desktopToolActivitySummary(mergeToolRows(rowsOf(item([ok, second])))), '2 agent replies');
 });
 
 test("a restored turn whose core row carries its completions is cut by them even when a result quotes the next task's envelope", async () => {
@@ -1727,7 +1716,7 @@ test("a restored turn whose core row carries its completions is cut by them even
   });
   const rows = rowsOf(item({ consumedExecutionIds: ['t0', 't1', 't2'], completions }));
   assert.equal(rows.length, 3, 'one card per completion');
-  assert.equal(desktopToolActivitySummary(mergeToolRows(rows)), 'Agent response, Agent failures, Run 1 command');
+  assert.equal(desktopToolActivitySummary(mergeToolRows(rows)), '2 agent replies, 1 command finished');
   // The same row without the data is cut at the quoted envelope: the first card ends early and the quoted one stands as t1's.
   const old = rowsOf(item({ consumedExecutionIds: ['t0', 't1', 't2'] }));
   assert.notDeepEqual(old, rows);
@@ -1745,10 +1734,10 @@ test('an agent response card the core extended with later responses counts every
     run: { result: '1. agent\none\n\n2. agent\ntwo\n\n3. agent\nthree', count: 3, completedCount: 3 },
   };
   const shell = { ...card, id: 'c2', name: 'shell', input: { command: 'npm test' }, run: { result: 'ok' } };
-  assert.equal(desktopToolActivitySummary(mergeToolRows(rowsOf(card))), 'Agent responses ×3');
+  assert.equal(desktopToolActivitySummary(mergeToolRows(rowsOf(card))), '3 agent replies');
   assert.equal(
     desktopToolActivitySummary(mergeToolRows([...rowsOf(card), ...rowsOf(shell)])),
-    'Agent responses ×3, Run 1 command'
+    '3 agent replies, Run 1 command'
   );
 });
 
@@ -1794,7 +1783,7 @@ test('the card append_to_tail writes after a third response counts three in the 
   const rows = rowsOf(card);
   assert.equal(rows.length, 1);
   assert.equal(rows[0].count, 3);
-  assert.equal(desktopToolActivitySummary(mergeToolRows(rows)), 'Agent responses ×3');
+  assert.equal(desktopToolActivitySummary(mergeToolRows(rows)), '3 agent replies');
 });
 
 test('optimistic user submission mounts Thinking row and pending UserMessage avoids data-turn-end flicker', async () => {
@@ -2142,12 +2131,12 @@ const reportCard = (tool) => ({
   completedAt: 1,
 });
 
-test('a background tool call report card reads as the tool it ran, else as a task status', () => {
+test('a background tool call report card reads as the tool it ran, else as a background task', () => {
   const card = (tool) => desktopToolActivityItemPresentation(reportCard(tool)).title;
   assert.equal(card('explore'), 'Code exploration');
-  assert.equal(card('call_tool'), 'Task status');
-  assert.equal(card('some_unknown_tool'), 'Task status');
-  assert.equal(card(undefined), 'Task status');
+  assert.equal(card('call_tool'), 'Background task');
+  assert.equal(card('some_unknown_tool'), 'Background task');
+  assert.equal(card(undefined), 'Background task');
 });
 
 test("a background generation's report card reads as the generation, done or failed", async () => {

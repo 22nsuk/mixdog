@@ -45,9 +45,11 @@ The model sees one line per skill and loads the body only by calling `Skill`:
 - <name>: <when_to_use> [tools: <linked tool names>]
 ```
 
-The model sees up to 160 UTF-16 units of `when_to_use` or, if empty,
-`description`. Longer text is shortened at a word boundary when possible.
-Keep the deciding conditions early. The tool suffix comes from `dependencies`.
+Write the trigger in the fewest words that say what the skill is for and when
+to use it: aim for 100 characters or less. Text past 250 is cut, and sooner
+when many skills share the list; the model never sees the rest. A skill
+without a trigger lists its `description` instead. The tool suffix comes from
+`dependencies`, never from the trigger.
 
 | Field         | Job                                                     | Write                                                                                                                        | Avoid                                                                          |
 | ------------- | ------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------ |
@@ -98,7 +100,7 @@ length.
 
 | Check        | Failure looks like                                                                                                                   | Fix                                                                         |
 | ------------ | ------------------------------------------------------------------------------------------------------------------------------------ | --------------------------------------------------------------------------- |
-| Fields       | `description` over 100 or `when_to_use` over 160 characters, or instructions only in metadata                                        | Short UI summary, selection in the trigger, execution in the body           |
+| Fields       | `description` or `when_to_use` over 100 characters, or cut at 250; an instruction found only in metadata                             | Short UI summary, selection in the trigger, execution in the body           |
 | Trigger      | Empty while a neighbour competes; says how instead of when                                                                           | The phrases users write plus the `not …` boundary; move the how to the body |
 | Body         | Out of order, a "when to use" section, steps without a result                                                                        | Reorder, delete body triggers, add the observable result                    |
 | Resources    | A missing file, a chain of references, a script without input checks                                                                 | Fix the path, flatten, validate inputs                                      |

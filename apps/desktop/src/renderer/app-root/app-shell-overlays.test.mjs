@@ -117,21 +117,21 @@ test('AppShellOverlays renders the unsaved-changes dialog for a pending tab clos
   await import('../WorkbenchOverlays.tsx');
   await render({
     pendingUnsavedClose: {
-      tab: {
-        key: 'file:/path/test.ts',
-        title: '● test.ts',
-        selection: { kind: 'file', project: '/p', rel: 'test.ts' },
-      },
+      files: [
+        { key: 'file:/path/test.ts', title: '● test.ts' },
+        { key: 'side:notes.md', title: 'notes.md' },
+      ],
     },
   });
   await settleLazy(10);
-  assert.match(document.body.textContent || '', /test\.ts/);
+  assert.match(document.body.textContent || '', /test\.ts, notes\.md/, 'one question names every file');
 });
 
 test('AppShellOverlays renders the update dialog when an update is ready', async (t) => {
   const { document, render } = await mountOverlays(t);
   await render({ updateDialogOpen: true, updaterState: { status: 'ready', version: '2.0.0' } });
   assert.match(document.body.textContent || '', /2\.0\.0/);
+  assert.equal(document.activeElement.textContent, 'Cancel', 'a stray Enter does not close the app');
 });
 
 test('AppShellOverlays unmounts a closed command surface instead of retaining hidden DOM', async (t) => {
@@ -180,8 +180,6 @@ const drawerProps = {
   setCommandSurface: noop,
   workbenchSideLayout: { layout: { left: railViews.map((id) => [id]), right: [] } },
   sideViewDescriptors: new Map(railViews.map((id) => [id, { id, label: id, icon: () => null }])),
-  moveWorkbenchSideGroup: noop,
-  moveWorkbenchSideView: noop,
   sidebarDiff: null,
   closeSidebarDiff: noop,
   openFileTab: noop,

@@ -816,6 +816,8 @@ pub struct Owed {
     pub clock: Arc<dyn Clock>,
     pub paths: Paths,
     pub effort_judge: Arc<EffortJudgeModel>,
+    /// The judges a user can choose instead of `effort_judge`.
+    pub external_judges: super::turn_judge::ExternalJudges,
     pub side: SideRequests,
     pub next: Arc<NextRequestSource>,
     pub files: Arc<dyn FileService>,
@@ -855,9 +857,14 @@ pub fn turn_path_parts(process: &ProcessServices, facts: Arc<dyn RouteFacts>, ea
     let hops = hops(process, &ready.hop, ready.bots.clone(), owed.hop_sessions);
     let env = ready.auto_effort_env;
     let clock = owed.clock.clone();
+    let judge = super::turn_judge::ChosenTurnJudge::new(
+        ready.auto_effort.config().clone(),
+        super::turn_judge::ModelTurnJudge::new(owed.effort_judge.clone(), &env),
+        owed.external_judges,
+    );
     ready.settings.first_auto_effort = Some(Arc::new(super::auto_effort::TurnAutoEffort::new(
         ready.auto_effort,
-        Arc::new(super::turn_judge::ModelTurnJudge::new(owed.effort_judge.clone(), &env)),
+        Arc::new(judge),
         ready.ladder.clone(),
         Arc::new(super::auto_effort::RouteConfiguration::new(
             facts.clone(),
@@ -935,7 +942,7 @@ pub fn provider_registry(
     let registry = match client {
         None => ProviderRegistry::new(builder.clone()),
         Some(client) => {
-            let proxied = mixdog_core_domains::domains::ai_admin::model_proxy_adapter::ProxiedBuilder::new(client.transport, client.attachments);
+            let proxied = mixdog_core_domains::domains::ai_admin::model_proxy_adapter::ProxiedBuilder::new(client.transport, client.attachments, client.epoch);
             ProviderRegistry::new(Arc::new(proxied)).with_remote(client.providers)
         }
     };
@@ -950,6 +957,8 @@ pub struct ModelProxyClient {
     pub attachments: Arc<dyn mixdog_ai::service::model_proxy_inline::AttachmentReader>,
     /// The PC's provider config (`loadModelProxyProviderConfig`).
     pub providers: Arc<dyn mixdog_ai::registry::providers::RemoteProviders>,
+    /// The generation of the PC behind `transport`.
+    pub epoch: Arc<dyn mixdog_core_api::ClientEpoch>,
 }
 /// Builds every row whose inputs exist. `process` is the one `ProcessServices` of the daemon.
 pub fn ready_rows(process: &ProcessServices, input: ReadyIn) -> ReadyRows {

@@ -126,8 +126,8 @@ const FIXTURES = {
       args: { type: 'spawn', agent: 'worker', model: 'gpt-6', tag: 'review' },
       result: 'agent task: t1\nstatus: running',
     },
-    en: { verb: 'Agent', header: 'Spawn Worker (GPT-6, review)' },
-    ko: { verb: '에이전트', header: '시작 Worker (GPT-6, review)' },
+    en: { verb: 'Agent call', header: '', fields: ['Agent', 'Model', 'Tag'] },
+    ko: { verb: '에이전트 호출', header: '', fields: ['에이전트', '모델', '태그'] },
   },
 };
 
@@ -406,11 +406,11 @@ test(
     const row = (name, args) => present({ id: name, name, args, result: '{"ok":true}' });
     assert.deepEqual(
       [row('memory', { op: 'add', summary: 'tabs' }).verb, row('memory', { op: 'add', summary: 'tabs' }).subject],
-      ['메모리 저장', 'tabs']
+      ['메모리', '추가 · tabs']
     );
     const run = row('terminal', { action: 'run', command: 'npm run dev' });
-    assert.deepEqual([run.verb, run.subject], ['터미널 커맨드 실행', 'npm run dev']);
-    assert.equal(row('tidy', { action: 'scan', paths: ['.'] }).subject, '.');
+    assert.deepEqual([run.verb, run.subject], ['터미널', 'npm run dev']);
+    assert.equal(row('tidy', { action: 'scan', paths: ['.'] }).subject, '검사 · .');
     assert.equal(row('office', { action: 'finalize', session: 'office_1' }).subject, '마무리 · office_1');
     assert.equal(row('setup', { action: 'save_automation' }).subject, '자동화 저장');
     const goal = row('goal', { action: 'update_tasks' });
@@ -425,7 +425,7 @@ test(
 test('todo, react and a handoff read as their own rows', () => {
   const row = (name, args) => present({ id: name, name, args, result: 'ok' });
   const todo = row('todo', { op: 'advance', note: 'shot taken' });
-  assert.deepEqual([todo.verb, todo.subject], ['Update plan', 'Advance · shot taken']);
+  assert.deepEqual([todo.verb, todo.subject], ['Plan', 'Advance · shot taken']);
   const react = row('react', { emoji: '👍' });
   assert.deepEqual([react.verb, react.subject], ['React to message', '👍']);
   const handoff = row('handoff_user', {
@@ -436,7 +436,7 @@ test('todo, react and a handoff read as their own rows', () => {
 
 test('a structure pass reads as its group does, and a call walk names its direction', () => {
   const row = (args) => present({ id: 'cg', name: 'code_graph', args, result: '' });
-  assert.equal(row({ mode: 'imports', files: 'src/a.ts' }).verb, 'Code structure');
+  assert.equal(row({ mode: 'imports', files: 'src/a.ts' }).verb, 'Code graph');
   assert.equal(row({ mode: 'callees', symbols: ['run'] }).subject, 'Callees · run');
 });
 
@@ -462,13 +462,13 @@ test(
     assert.equal(row('ask_user', { questions: [{ header: '범위', question: 'Scope?' }] }), '질문 범위');
     assert.equal(row('agent', { type: 'list' }), '에이전트 목록');
     assert.equal(row('session', { action: 'status' }), '세션 상태');
-    assert.equal(row('session', { action: 'list-projects' }), '프로젝트 목록 조회');
-    assert.equal(row('media', { action: 'list', kind: 'image' }), '미디어 목록 이미지');
-    assert.equal(row('media', { action: 'generate', kind: 'image', path: 'a.png' }), '이미지 생성 a.png');
-    assert.equal(row('media', { action: 'cancel', job: 'j1' }), '미디어 취소 j1');
-    assert.equal(row('tidy', { action: 'install', engines: ['biome'] }), '정리 도구 설치 biome');
-    assert.equal(row('tidy', { action: 'scan', paths: ['.'] }), '정리 검사 .');
-    assert.equal(row('tidy', { action: 'check' }), '정리 확인');
+    assert.equal(row('session', { action: 'list-projects' }), '세션 프로젝트 목록 조회');
+    assert.equal(row('media', { action: 'list', kind: 'image' }), '미디어 목록 · 이미지');
+    assert.equal(row('media', { action: 'generate', kind: 'image', path: 'a.png' }), '미디어 이미지 생성 · a.png');
+    assert.equal(row('media', { action: 'cancel', job: 'j1' }), '미디어 취소 · j1');
+    assert.equal(row('tidy', { action: 'install', engines: ['biome'] }), '코드 정리 설치 · biome');
+    assert.equal(row('tidy', { action: 'scan', paths: ['.'] }), '코드 정리 검사 · .');
+    assert.equal(row('tidy', { action: 'check' }), '코드 정리 확인');
     assert.equal(row('todo', { op: 'view' }), '계획 보기');
     assert.equal(row('computer', { action: 'list', input: { kind: 'windows' } }), '컴퓨터 유즈 목록 · 창');
     assert.equal(row('computer', { action: 'list', input: { kind: 'history' } }), '컴퓨터 유즈 목록 · 기록');
@@ -476,8 +476,8 @@ test(
 );
 
 test('a row never says its action twice in English either', () => {
-  assert.equal(spoken('tidy', { action: 'scan', paths: ['.'] }), 'Tidy scan .');
-  assert.equal(spoken('todo', { op: 'view' }), 'Plan view');
+  assert.equal(spoken('tidy', { action: 'scan', paths: ['.'] }), 'Code Tidy Scan · .');
+  assert.equal(spoken('todo', { op: 'view' }), 'Plan View');
 });
 
 test(
@@ -501,16 +501,14 @@ test('a lookup row counts a file whose name opens like an empty-result message',
 });
 
 test(
-  'recall, load_tool, media kinds and long task ids read in Korean',
+  'recall, load_tool, media kinds and task reads read in Korean',
   inLanguage('ko', () => {
     const row = (name, args, result = 'ok') => present({ id: name, name, args, result });
     assert.equal(row('recall', { query: ['a', 'b'], limit: 8 }).subject, '검색어 2개');
     assert.equal(row('load_tool', { names: 'github' }, 'Already active: github').subject, 'github');
-    assert.equal(row('media', { action: 'list', kind: 'video' }).subject, '영상');
-    assert.equal(
-      row('task', { action: 'wait', task_id: 'task-toolu_01GhcuCTMDNAR4Dy3qeW1Sk2' }).subject,
-      '대기 · eW1Sk2'
-    );
+    assert.equal(row('media', { action: 'list', kind: 'video' }).subject, '목록 · 영상');
+    const task = row('task', { action: 'read', task_id: 'task-toolu_01GhcuCTMDNAR4Dy3qeW1Sk2' });
+    assert.deepEqual([task.verb, task.subject], ['결과 확인', '']);
   })
 );
 

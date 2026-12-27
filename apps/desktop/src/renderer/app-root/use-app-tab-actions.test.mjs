@@ -21,6 +21,7 @@ async function mountBasicActions() {
   };
 
   const focusedSelections = [];
+  const panels = [];
   let terminalSelected = false;
 
   const paneWorkspace = {
@@ -57,6 +58,7 @@ async function mountBasicActions() {
         dockRevealTick: 0,
         queueDockReveal() {},
         showSessionSurface() {},
+        showAgentSessionPanel: (...panel) => panels.push(panel),
       },
       openFileTab: () => {},
       openSession: async () => {},
@@ -75,6 +77,7 @@ async function mountBasicActions() {
     actions: hookResult,
     tabs,
     focusedSelections,
+    panels,
     terminalSelected: () => terminalSelected,
     unmount: () =>
       act(async () => {
@@ -97,26 +100,42 @@ test('openTerminalTab for a session leaf opens a new terminal tab even when tabs
     );
     mounted.actions.openTerminalTab('leaf-1');
     assert.equal(mounted.terminalSelected(), true);
-    const second = `${first}:2`;
-    assert.deepEqual(
-      getSessionTerminalTabs('s1').tabs.map((tab) => tab.id),
-      [first, second]
-    );
+    const ids = () => getSessionTerminalTabs('s1').tabs.map((tab) => tab.id);
+    const second = ids().at(-1);
+    assert.deepEqual(ids(), [first, second]);
+    assert.match(second, /^session-terminal:s1:\d+$/);
     assert.equal(activeSessionTerminalId('s1'), second);
     assert.equal(consumeTerminalFocus(second), true, 'new terminal tab requests focus');
 
     // Calling Create New Terminal again opens another tab even when tabs already exist.
     mounted.actions.openTerminalTab('leaf-1');
-    const third = `${first}:3`;
-    assert.deepEqual(
-      getSessionTerminalTabs('s1').tabs.map((tab) => tab.id),
-      [first, second, third]
-    );
+    const third = ids().at(-1);
+    assert.deepEqual(ids(), [first, second, third]);
+    assert.equal(new Set(ids()).size, 3);
     assert.equal(activeSessionTerminalId('s1'), third);
     assert.equal(consumeTerminalFocus(third), true);
   } finally {
     clearTerminalFocusRequest();
     releaseSessionTerminalTabs('s1');
+    await mounted.unmount();
+  }
+});
+
+test('New Terminal over a phone’s stored view opens no terminal', async () => {
+  const { getSessionTerminalTabs } = await import('../session-terminal-tabs.ts');
+  const { clearRemoteConnectionState, markStoredViewShown, setRemoteConnectionState } = await import(
+    '../remote-connection-state.ts'
+  );
+  const mounted = await mountBasicActions();
+  setRemoteConnectionState('connecting');
+  markStoredViewShown();
+  try {
+    const before = getSessionTerminalTabs('s1').tabs.length;
+    mounted.actions.openTerminalTab('leaf-1');
+    assert.equal(getSessionTerminalTabs('s1').tabs.length, before);
+    assert.equal(mounted.terminalSelected(), false);
+  } finally {
+    clearRemoteConnectionState();
     await mounted.unmount();
   }
 });
@@ -136,6 +155,21 @@ test('openTerminalTab works when the focused pane is a file or browser, opening 
     assert.equal(calls.opened[0].cwd, expectedCwd);
     assert.equal(consumeTerminalFocus(calls.opened[0].id), true, 'utility terminal tab requests focus');
   }
+});
+
+test('a sub-agent whose tab is out is brought forward in its window, not shown again beside its parent', async (t) => {
+  const mounted = await mountBasicActions();
+  const { resetOutParts, setOutPart } = await import('../separate/out-parts.ts');
+  const focused = [];
+  window.mixdogDesktop = { separate: { focus: (key) => focused.push(key) } };
+  t.after(async () => {
+    resetOutParts();
+    await mounted.unmount();
+  });
+  setOutPart('conversation:child', { part: { kind: 'conversation', sessionId: 'child' } });
+  mounted.actions.dockPeekAgentSession('child', 'Survey', 's1');
+  assert.deepEqual(focused, ['conversation:child']);
+  assert.deepEqual(mounted.panels, []);
 });
 
 test('openDiffTab adds a diff tab and opens it in the focused pane', async () => {

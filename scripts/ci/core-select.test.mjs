@@ -137,8 +137,14 @@ test('an input with listed readers selects those crates, and the dependents of a
   const manifest = packages(pick(['src/runtime/memory/data/runtime-manifest.json']));
   assert.ok(manifest.includes('mixdog-services') && manifest.includes('above-services'), manifest.join(' '));
   assert.ok(!packages(pick(['src/runtime/shared/config.mjs'])).includes('mixdog-services'));
+  assert.deepEqual(packages(pick(['package-lock.json'])), [
+    'mixdog-cli',
+    'mixdog-entry',
+    'mixdog-office',
+    'mixdog-tui',
+  ]);
   // an input no entry names, beside one that is listed, still selects every crate
-  assert.equal(pick(['packages/protocol/src/index.ts', 'package-lock.json']).core_scope, 'all');
+  assert.equal(pick(['packages/protocol/src/index.ts', 'scripts/rust-crates-notice.mjs']).core_scope, 'all');
 });
 
 test("the build's own inputs and the gate itself reach every crate", () => {
@@ -476,7 +482,7 @@ test('the full gate (a call, a manual full run) selects every crate on the three
   assert.deepEqual(buildRunners(['mixdog-pc2']), ['ubuntu-22.04', 'macos-15', 'windows-2022']);
   assert.deepEqual(buildRunners(['mixdog-pc-linux']), ['mixdog-pc-linux', 'macos-15', 'windows-2022']);
   // macOS gate jobs split across mixdog-m4-build (core-tests), mixdog-m4-build2 (side and lint),
-  // and mixdog-m4-gate (core-real on non-release runs, kept free on release calls for signing/packaging);
+  // and mixdog-m4-gate (core-real on non-release runs, kept free on release calls for signing/packaging: theirs joins the side jobs);
   // lint never takes mixdog-m4-gate while core-real (macos) of the run is there
   const macRunners = (ownMachines, extra = {}) => {
     const run = select([], { all: true, ownMachines, ...extra });
@@ -608,13 +614,25 @@ test('the full gate (a call, a manual full run) selects every crate on the three
   assert.deepEqual(JSON.parse(releaseLinuxOwn.mixdogd_matrix_windows).include, [
     { os: 'windows', runner: 'windows-2022', exe: '.exe' },
   ]);
-  // A release keeps macOS build/lint/side on the M4 build runners and frees mixdog-m4-gate for signing/packaging.
+  // A release keeps macOS build/lint/side and core-real on the M4 build runners and frees mixdog-m4-gate for signing/packaging.
   assert.equal(releaseLinuxOwn.macos_side, 'mixdog-m4-build2');
   assert.equal(releaseLinuxOwn.macos_build, 'mixdog-m4-build');
-  assert.equal(
-    JSON.parse(releaseLinuxOwn.core_real_matrix).include.find((entry) => entry.os === 'macos').runner,
-    'macos-15'
-  );
+  const macReal = (run) => JSON.parse(run.core_real_matrix).include.find((entry) => entry.os === 'macos');
+  assert.deepEqual(macReal(releaseLinuxOwn), {
+    os: 'macos',
+    runner: 'mixdog-m4-build2',
+    unix: true,
+    target: 'aarch64-apple-darwin',
+  });
+  const releaseReal = (ownMachines, options) => macReal(select([], { release: true, ownMachines, ...options })).runner;
+  for (const options of [{ all: true }, { shipped: true }]) {
+    const macs = ['mixdog-m4-build', 'mixdog-m4-build2', 'mixdog-m4-gate'];
+    assert.equal(releaseReal(macs, { ...options, gate: 'release' }), 'mixdog-m4-build2');
+    assert.equal(releaseReal(['mixdog-m4-build', 'mixdog-m4-gate'], { ...options, gate: 'release' }), 'macos-15');
+    assert.equal(releaseReal([], { ...options, gate: 'release' }), 'macos-15');
+    // a call without a name does not say that the arm64 mixdogd build is over
+    assert.equal(releaseReal(macs, options), 'macos-15');
+  }
   assert.equal(
     JSON.parse(releaseLinuxOwn.lint_matrix).include.find((entry) => entry.os === 'linux').runner,
     'ubuntu-22.04'

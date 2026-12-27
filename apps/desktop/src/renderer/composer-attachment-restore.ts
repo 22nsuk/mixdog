@@ -1,6 +1,7 @@
 import type { RecordValue } from './desktop-types';
 import type { ComposerAttachment } from './composer-support';
 import { discardReplacedPayloads } from './composer-draft';
+import { mediaFormat } from '../shared/media-formats';
 import { canonicalPromptFileMimeType, PDF_MIME_TYPE } from '../shared/prompt-limits';
 import { withoutIslandGitRequests } from './island-git-request-text';
 import { asRecord } from './text-format';
@@ -14,6 +15,9 @@ function createRestoredIdAllocator(reservedIds: Set<number>, sequence: { current
     return id;
   };
 }
+
+const sourceOf = ({ sourcePath }: RecordValue): { sourcePath?: string } =>
+  typeof sourcePath === 'string' && sourcePath ? { sourcePath } : {};
 
 function tidyText(text: string): string {
   return text
@@ -59,6 +63,7 @@ function restoreImageAttachments(
       mimeType: String(image.mediaType || 'image/png'),
       data: image.content,
       token: '',
+      ...sourceOf(image),
       ...(typeof image.metadataText === 'string' && image.metadataText ? { metadataText: image.metadataText } : {}),
       ...(typeof image.originalRef === 'string' && /^[a-f0-9]{64}$/.test(image.originalRef)
         ? {
@@ -100,6 +105,7 @@ function restorePastedTextAttachments(
       data: pasted.text,
       token,
       source,
+      ...sourceOf(pasted),
     });
   }
   return { attachments, text: textValue };
@@ -132,7 +138,7 @@ export function restoreAttachmentsFromRecord(
   return { attachments: restored, text: textValue };
 }
 
-type StoredFile = { id: number; name: string; mimeType: string; data: string };
+type StoredFile = { id: number; name: string; mimeType: string; data: string; sourcePath?: string };
 
 /** File parts a record carries: the `pastedFiles` table (keyed by id) and any
  *  `file` parts of a structured `content` array (matched to a token by name). */
@@ -146,13 +152,20 @@ function storedFiles(value: RecordValue): StoredFile[] {
       name: String(file.filename || file.name || ''),
       mimeType: String(file.mimeType || ''),
       data: file.data,
+      ...sourceOf(file),
     });
   }
   if (Array.isArray(value.content)) {
     for (const raw of value.content) {
       const part = asRecord(raw);
       if (part?.type !== 'file' || typeof part.data !== 'string' || !part.data) continue;
-      files.push({ id: 0, name: String(part.filename || ''), mimeType: String(part.mimeType || ''), data: part.data });
+      files.push({
+        id: 0,
+        name: String(part.filename || ''),
+        mimeType: String(part.mimeType || ''),
+        data: part.data,
+        ...sourceOf(part),
+      });
     }
   }
   return files;
@@ -173,8 +186,9 @@ function restoreFileAttachments(
   let textValue = text;
   const keptTokens = new Set(restored.map((attachment) => attachment.token));
   for (const file of storedFiles(value)) {
-    const mimeType = canonicalPromptFileMimeType(file.mimeType);
-    if (!mimeType || !file.name) continue;
+    // A file of any type travels as a file part, a large text and an archive among them.
+    const mimeType = canonicalPromptFileMimeType(file.mimeType) || file.mimeType || 'application/octet-stream';
+    if (!file.name) continue;
     const idPattern = file.id > 0 ? String(file.id) : String.raw`\d+`;
     const match = new RegExp(`\\[(PDF|File) #(${idPattern}): ${escapeRegExp(file.name)}\\]`).exec(textValue);
     if (!match || keptTokens.has(match[0])) continue;
@@ -187,10 +201,11 @@ function restoreFileAttachments(
     restored.push({
       id,
       name: file.name,
-      kind: isPdf ? 'pdf' : 'office',
+      kind: isPdf ? 'pdf' : mediaFormat(mimeType) ? 'media' : 'office',
       mimeType,
       data: file.data,
       token,
+      ...sourceOf(file),
     });
   }
   let dropped = false;

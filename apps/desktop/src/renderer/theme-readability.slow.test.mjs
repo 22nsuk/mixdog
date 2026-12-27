@@ -435,12 +435,14 @@ test('theme palettes, panel surfaces and italic labels remain readable in dark a
       }
     }
   });
-  await t.test('item containers are hairline frames in both themes; selections stay filled', async () => {
+  await t.test('usage groups stand bare, parted by space, in both themes; selections stay filled', async () => {
     await page.evaluate(() => {
+      const quota = '<span class="sidebar-usage-meter"><small>5H</small><em>2h</em><b>42%</b><i><i></i></i></span>';
+      const group = `<div class="sidebar-usage-row"><span class="sidebar-usage-line"><b>Claude</b></span><span class="sidebar-usage-meters">${quota}${quota}</span></div>`;
       document.body.insertAdjacentHTML(
         'beforeend',
         `
-        <div class="sidebar-usage-row" id="item-usage"></div>
+        <div class="sidebar-usage-list" id="item-usage">${group}${group}</div>
         <div class="session-sidebar"><div class="session-row selected" id="item-selected" style="transition:none"></div></div>
         <div class="message user"><div class="message-body" id="item-bubble"></div></div>
       `
@@ -450,21 +452,42 @@ test('theme palettes, panel surfaces and italic labels remain readable in dark a
       const items = await page.evaluate((theme) => {
         document.documentElement.dataset.mixdogTheme = theme;
         const root = getComputedStyle(document.documentElement);
-        const read = (id, pseudo) => {
-          const style = getComputedStyle(document.getElementById(id), pseudo);
+        const read = (id) => {
+          const style = getComputedStyle(document.getElementById(id));
           return { background: style.backgroundColor, shadow: style.boxShadow };
         };
+        const groups = [...document.querySelectorAll('#item-usage > .sidebar-usage-row')];
+        const windows = [...groups[0].querySelectorAll('.sidebar-usage-meter')].map((node) =>
+          node.getBoundingClientRect()
+        );
         return {
           popup: root.getPropertyValue('--mx-popup-bg').trim(),
           base: root.getPropertyValue('--mx-bg-base').trim(),
           layer1: root.getPropertyValue('--mx-bg-layer-1').trim(),
-          cards: [read('item-usage', '::before'), read('item-selected'), read('item-bubble')],
+          groups: groups.map((node) => {
+            const { backgroundColor, borderWidth, boxShadow } = getComputedStyle(node);
+            const drawn = ['::before', '::after'].map((pseudo) => getComputedStyle(node, pseudo).content);
+            return { backgroundColor, borderWidth, boxShadow, drawn };
+          }),
+          groupGap: groups[1].firstElementChild.getBoundingClientRect().top - windows[1].bottom,
+          windowGap: windows[1].top - windows[0].bottom,
+          cards: [read('item-selected'), read('item-bubble')],
         };
       }, theme);
-      const [usage, selected, bubble] = items.cards;
-      // Usage groups sit on a faint plate with no frame.
-      assert.notEqual(usage.background, 'rgba(0, 0, 0, 0)', theme);
-      assert.equal(usage.shadow, 'none', theme);
+      const [selected, bubble] = items.cards;
+      // No plate, line or frame marks a usage group: only the wider space around it does.
+      const bare = {
+        backgroundColor: 'rgba(0, 0, 0, 0)',
+        borderWidth: '0px',
+        boxShadow: 'none',
+        drawn: ['none', 'none'],
+      };
+      assert.deepEqual(items.groups, [bare, bare], theme);
+      assert.ok(items.windowGap > 0, `${theme}: windows of a group are apart: ${items.windowGap}`);
+      assert.ok(
+        items.groupGap > items.windowGap,
+        `${theme}: groups ${items.groupGap}px apart, their windows ${items.windowGap}px`
+      );
       assert.notEqual(selected.background, 'rgba(0, 0, 0, 0)', theme);
       assert.notEqual(bubble.background, 'rgba(0, 0, 0, 0)', theme);
       assert.deepEqual([selected.shadow, bubble.shadow], ['none', 'none'], theme);
@@ -583,11 +606,9 @@ test('theme palettes, panel surfaces and italic labels remain readable in dark a
       assert.equal(paper['paper-table'].border, `1px ${tones['border-muted']}`, theme);
       // Tables: no banded fills; the sticky header takes the dialog surface.
       assert.equal(paper['paper-th'].bg, tones['bg-base'], theme);
-      for (const id of ['paper-group-row', 'paper-pager']) {
+      for (const id of ['paper-group-row', 'paper-pager', 'paper-md-th']) {
         assert.equal(paper[id].bg, clear, `${theme}: ${id}`);
       }
-      // Markdown table headers share the code block's neutral header band.
-      assert.equal(paper['paper-md-th'].bg, tones['surface-plate'], theme);
       // Settings nav: one band step plus one hairline.
       assert.equal(paper['paper-rail'].bg, tones['window-band'], theme);
       assert.equal(paper['paper-rail'].right, `1px ${tones['border-muted']}`, theme);
@@ -724,4 +745,68 @@ test('diff line numbers keep 4.5:1 on every row background in both themes', asyn
     if (row.id.endsWith('-mk')) continue;
     assert.ok(contrast(row.ink, row.bg) >= 4.5, `${row.theme} ${row.id}: ${row.ink} on ${row.bg}`);
   }
+});
+
+test('on the phone the terminal keys read on the dark terminal in every theme, and a chosen theme paints the composer card', async (t) => {
+  const page = await freshPage(t);
+  await page.setContent(`
+    <div class="terminal-key-bar" id="bar">
+      <button class="terminal-key-bar-key" id="key" style="transition:none">Esc</button>
+      <button class="terminal-key-bar-key" id="armed" aria-pressed="true" style="transition:none">Ctrl</button>
+    </div>
+    <pre class="composer-island-output-log" data-empty="true" id="empty">No output</pre>
+    <form class="composer" id="composer"></form>
+    <div id="surface" style="background:var(--mx-composer-surface)"></div>
+  `);
+  for (const file of [
+    './ui/tokens.css',
+    './desktop/01-tokens.css',
+    './desktop/07-mobile-chrome.css',
+    './desktop/15-composer.css',
+    './desktop/26-editor.css',
+  ])
+    await page.addStyleTag({ content: await readFile(new URL(file, import.meta.url), 'utf8') });
+  const read = (theme, vars = {}) =>
+    page.evaluate(
+      ([theme, vars]) => {
+        const root = document.documentElement;
+        root.dataset.mixdogMobileTabs = '';
+        root.dataset.mixdogTheme = theme;
+        root.removeAttribute('style');
+        for (const [name, value] of Object.entries(vars)) root.style.setProperty(name, value);
+        const context = document.createElement('canvas').getContext('2d', { willReadFrequently: true });
+        const over = (...paints) => {
+          context.clearRect(0, 0, 1, 1);
+          for (const paint of paints) {
+            context.fillStyle = paint;
+            context.fillRect(0, 0, 1, 1);
+          }
+          return `#${[...context.getImageData(0, 0, 1, 1).data]
+            .slice(0, 3)
+            .map((value) => value.toString(16).padStart(2, '0'))
+            .join('')}`;
+        };
+        const style = (id) => getComputedStyle(document.getElementById(id));
+        const terminal = style('bar').backgroundColor;
+        const ink = (id) => [
+          id,
+          over(terminal, style(id).backgroundColor, style(id).color),
+          over(terminal, style(id).backgroundColor),
+        ];
+        return {
+          inks: [ink('key'), ink('armed'), ['empty', over(terminal, style('empty').color), over(terminal)]],
+          composer: over(style('composer').backgroundColor),
+          surface: over(style('surface').backgroundColor),
+        };
+      },
+      [theme, vars]
+    );
+  for (const theme of ['basic', 'light']) {
+    for (const [id, ink, plate] of (await read(theme)).inks) {
+      const ratio = contrast(ink, plate);
+      assert.ok(ratio >= 4.5, `${theme} ${id}: ${ink} on ${plate} = ${ratio.toFixed(2)}`);
+    }
+  }
+  const chosen = await read('dracula', { '--mx-bg-base': '#301050', '--mx-bg-layer-1': '#401860' });
+  assert.equal(chosen.composer, chosen.surface, "the card follows the theme's surface");
 });

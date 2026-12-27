@@ -180,6 +180,14 @@ export type DesktopUndoErrorDetail =
 /** Why the runtime refused a turn's undo or reapply (`turnReviewRefused`); a refusal's error carries it as its `code`. */
 export type DesktopTurnReviewErrorCode = TurnReviewErrorCode;
 export type DesktopUndoPromptOffer = UndoPromptOffer;
+export type DesktopInheritOptions = { compact?: boolean; beforePosition?: string; throughPosition?: string };
+/** A new session a conversation was carried into; `restoredPrompt` is the message it was forked ahead of, as the composer
+ *  restores one. */
+export type DesktopInheritResult = {
+  sessionId: string;
+  snapshot: SessionSnapshot | null;
+  restoredPrompt?: Record<string, unknown>;
+};
 export type DesktopUndoResult = ThreadUndoResponse;
 export type DesktopPendingUndoPhase = PendingUndoPhase;
 export type DesktopPendingUndoState = PendingUndoState;
@@ -294,6 +302,8 @@ export interface DesktopShellJobsState {
 export interface DesktopShellJobRow extends Readonly<Record<string, unknown>> {
   taskId: string;
   command: string;
+  /** What the core names the command by on its row (`row_label`). */
+  label?: string;
   cwd: string;
   startedAt: number | string | null;
   /** The command's result is reported, but its processes are not confirmed
@@ -523,7 +533,7 @@ export interface DesktopTranscriptHistoryPage {
   /** Both ends of a grouped row, independent of the direction that fetched it. */
   positionEdges?: ({ before?: string; after?: string } | null)[];
   /** The core's own continuation past the page's oldest and newest item, when more lies there: a page whose items fold to
-   *  no row (reasoning) still says where the next one begins. */
+   *  no row (thinking with no word) still says where the next one begins. */
   olderCursor?: string;
   newerCursor?: string;
   reset?: boolean;
@@ -632,6 +642,9 @@ export interface DesktopModelOption {
   /** A custom provider's registered name, so the picker needs no setup call. */
   providerName?: string;
   supportsVision?: boolean;
+  /** Whether the model reads audio / video files; absent when no source says. */
+  supportsAudioInput?: boolean;
+  supportsVideoInput?: boolean;
   effortOptions: DesktopModelEffortOption[];
   fastCapable: boolean;
   fastEfforts?: string[];
@@ -719,6 +732,8 @@ export interface DesktopPromptImagePart {
   mimeType: string;
   /** The id of the `pastedImages` entry this image is: what ties the entry's name to this part, whatever order either is in. */
   pasteId?: number;
+  /** Where the file was picked, on the PC the core runs on. */
+  sourcePath?: string;
 }
 
 export interface DesktopPromptFilePart {
@@ -726,6 +741,8 @@ export interface DesktopPromptFilePart {
   data: string;
   mimeType: string;
   filename?: string;
+  /** Where the file was picked, on the PC the core runs on. */
+  sourcePath?: string;
 }
 
 export type DesktopPromptContent =
@@ -757,6 +774,8 @@ export interface DesktopPastedText {
   chars?: number;
   filename?: string;
   mimeType?: string;
+  /** Where the file was picked, on the PC the core runs on. */
+  sourcePath?: string;
   source?: 'file' | 'paste';
 }
 

@@ -27,7 +27,6 @@ const STUBS = {
   './focus-modality.ts': { installFocusModality: noop },
   './motion-visibility.ts': { installMotionVisibility: noop },
   './decorative-motion-sync.ts': { installDecorativeMotionSync: noop },
-  './chat-text-size-preference.ts': { installChatTextSize: noop },
   './scrollbar-metrics.ts': { installScrollbarMetrics: noop },
   './boot-metrics.ts': { markBootStage() {} },
   './font-warmup.ts': { scheduleFontWarmup() {} },
@@ -61,7 +60,7 @@ test('the entry applies the saved fonts and theme before the first render', asyn
   for (const [file, exports] of Object.entries(STUBS)) t.mock.module(file, stub(exports));
   const { window, document } = installTestDom(t, { actEnvironment: false, expose: ['MutationObserver'] });
   document.documentElement.dataset.mixdogTheme = 'dark';
-  window.localStorage.setItem('mixdog.desktop.fonts.v1', JSON.stringify({ ui: 'Inter', uiScale: 0.9 }));
+  window.localStorage.setItem('mixdog.desktop.fonts.v1', JSON.stringify({ ui: 'Inter', uiSize: 12.5 }));
   window.localStorage.setItem(
     'mixdog.desktop.user-themes.v1',
     JSON.stringify([{ id: 'harbor', name: 'Harbor', source: THEME }])
@@ -72,6 +71,6 @@ test('the entry applies the saved fonts and theme before the first render', asyn
 
   assert.ok(atFirstRender, 'the entry asked React to render');
   assert.equal(atFirstRender.ui, '"Inter",');
-  assert.equal(atFirstRender.scale, '0.9');
+  assert.equal(atFirstRender.scale, '0.8929');
   assert.match(atFirstRender.themeSheet, /--mx-bg-deep: #0f1720;/);
 });

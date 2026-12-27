@@ -13,6 +13,7 @@ const ConnectionStatusBanner = lazy(() =>
   import('./ConnectionStatusBanner').then((module) => ({ default: module.ConnectionStatusBanner }))
 );
 import { RemoteClaimPrompt } from './RemoteClaimPrompt';
+import { partsLoaded } from './separate/out-parts';
 import { DesktopErrorBoundary, installGlobalRendererDiagnostics } from './RendererRecovery';
 import './font-faces-styles';
 import './bootstrap-styles';
@@ -32,6 +33,7 @@ import { installDecorativeMotionSync } from './decorative-motion-sync';
 import { installChatTextSize } from './chat-text-size-preference';
 import { applyFontSettings } from './appearance/font-settings';
 import { applyStoredUserTheme } from './appearance/user-theme';
+import { installPreferenceSync } from './preference-sync';
 import { installScrollbarMetrics } from './scrollbar-metrics';
 import { markBootStage } from './boot-metrics';
 import { installRendererPerfProbe } from './renderer-perf-probe';
@@ -78,6 +80,7 @@ window.addEventListener('beforeunload', removeChatTextSize, { once: true });
 // theme repaints itself once the light/dark attribute lands.
 applyFontSettings();
 applyStoredUserTheme();
+window.addEventListener('beforeunload', installPreferenceSync(), { once: true });
 
 // Listen before React mounts. Persisted pane session ids are not registered
 // here: usePaneWorkspace first authorizes them against the durable catalog.
@@ -121,20 +124,26 @@ const reactCommitted = new Promise<void>((resolve) => {
   window.addEventListener('mixdog:react-committed', () => resolve(), { once: true });
 });
 void reactCommitted.then(() => announceShellPainted());
-createRoot(document.getElementById('root')!).render(
-  // An app that throws never commits: its recovery screen is then the shell that paints.
-  <DesktopErrorBoundary onFailureShown={() => announceShellPainted()}>
-    <App />
-    <RemoteClaimPrompt />
-    <AppUpdateBanner />
-    {window.mixdogDesktop?.connection ? (
-      <Suspense fallback={null}>
-        <ConnectionStatusBanner />
-      </Suspense>
-    ) : null}
-  </DesktopErrorBoundary>
-);
-markBootStage('react-render-requested');
+function draw(): void {
+  createRoot(document.getElementById('root')!).render(
+    // An app that throws never commits: its recovery screen is then the shell that paints.
+    <DesktopErrorBoundary onFailureShown={() => announceShellPainted()}>
+      <App />
+      <RemoteClaimPrompt />
+      <AppUpdateBanner />
+      {window.mixdogDesktop?.connection ? (
+        <Suspense fallback={null}>
+          <ConnectionStatusBanner />
+        </Suspense>
+      ) : null}
+    </DesktopErrorBoundary>
+  );
+  markBootStage('react-render-requested');
+}
+// Not awaited here: the parts are made of this module's own chunk.
+const loadingParts = partsLoaded();
+if (loadingParts) void loadingParts.then(draw);
+else draw();
 
 // Hidden windows throttle requestAnimationFrame, so using a double-rAF as the
 // main-process handshake created a circular wait with ready-to-show. App emits

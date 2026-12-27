@@ -184,8 +184,11 @@ async function pushed(api: SidebarReferenceApi, section: string): Promise<unknow
   return store ? awaitEntry(store, { section, key: null }) : undefined;
 }
 
+/** Asked with each read and save of the schedules and webhooks: their files by reference, not their bytes. */
+export const AUTOMATION_FILES_BY_REFERENCE = { attachments: 'reference' } as const;
+
 const LOADERS: { [K in SidebarReferenceKey]: Loader<K> } = {
-  channelSetup: async (api) => record(await capability(api, 'getChannelSetup')),
+  channelSetup: async (api) => record(await capability(api, 'getChannelSetup', [AUTOMATION_FILES_BY_REFERENCE])),
   // The route picker and settings read the same catalog: one shared fetch.
   quickProviderModels: (api, force) => fetchProviderModels(api, { quick: false, force }),
   projects: async (api) => {
@@ -256,6 +259,9 @@ interface CacheFailure {
 
 const entries = new Map<SidebarReferenceKey, CacheEntry>();
 const inflight = new Map<SidebarReferenceKey, Promise<void>>();
+/** The routines' read on its way to the host, kept when an invalidation outdates it: the next one waits for it, so a burst
+ *  of changes costs one read and one more. */
+let channelSetupRead: { api: SidebarReferenceApi; done: Promise<unknown> } | null = null;
 const generations = new Map<SidebarReferenceKey, number>();
 const failures = new Map<SidebarReferenceKey, CacheFailure>();
 const listeners = new Map<SidebarReferenceKey, Set<() => void>>();
@@ -661,9 +667,22 @@ function ensureSidebarReference(api: SidebarReferenceApi, key: SidebarReferenceK
   const token: { promise?: Promise<void> } = {};
   const request = (async () => {
     try {
+      const outdated = () => (generations.get(key) ?? 0) !== generation;
+      if (key === 'channelSetup' && channelSetupRead?.api === api) {
+        await channelSetupRead.done;
+        if (outdated()) return;
+      }
       const loader = LOADERS[key] as Loader<SidebarReferenceKey>;
-      const value = await loader(api, force || forcedKeys.has(key));
-      if ((generations.get(key) ?? 0) !== generation) return;
+      const reading = loader(api, force || forcedKeys.has(key));
+      if (key === 'channelSetup') {
+        const read = { api, done: reading.catch(() => undefined) };
+        channelSetupRead = read;
+        void read.done.then(() => {
+          if (channelSetupRead === read) channelSetupRead = null;
+        });
+      }
+      const value = await reading;
+      if (outdated()) return;
       storeSidebarReference(key, value);
       forcedKeys.delete(key);
       failures.delete(key);
@@ -733,6 +752,7 @@ export function resetSidebarReferenceCache(options: { now?: () => number } = {})
   clearExpiryTimers();
   forcedKeys.clear();
   inflight.clear();
+  channelSetupRead = null;
   failures.clear();
   pendingNotice = null;
   for (const key of SIDEBAR_REFERENCE_KEYS) bumpGeneration(key);

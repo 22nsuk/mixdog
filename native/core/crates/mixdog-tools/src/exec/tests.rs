@@ -702,6 +702,9 @@ impl crate::exec::AgentTasks for FakeAgentTasks {
 mod admission;
 mod check_ins;
 mod holds_and_notifications;
+mod interactive;
+#[cfg(unix)]
+mod interactive_unix;
 mod job_lifecycle;
 mod job_logs;
 mod output_and_policy;
@@ -715,4 +718,5 @@ mod shell_control_output;
 mod spawn_failures;
 mod stops_and_reaps;
 mod task_tool;
+mod temp_folder;
 mod undo_provenance_tests;

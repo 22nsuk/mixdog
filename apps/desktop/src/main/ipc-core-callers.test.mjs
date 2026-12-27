@@ -1,4 +1,7 @@
 import assert from 'node:assert/strict';
+import { mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { basename, join, relative } from 'node:path';
 import test from 'node:test';
 import { DESKTOP_IPC } from '../shared/contract';
 import { registerFileDialogIpc } from './ipc-file-dialogs';
@@ -117,10 +120,10 @@ test('"Save as" without a core fails before anything is written', async () => {
   );
 });
 
-function sourceControlIpc(core, openPath = async () => '') {
+function sourceControlIpc(core, openPath = async () => '', app = {}) {
   const opened = [];
   const invoke = register(registerSourceControlIpc, {
-    app: {},
+    app,
     operations: anything,
     shell: {
       openPath: async (file) => {
@@ -136,14 +139,21 @@ function sourceControlIpc(core, openPath = async () => '') {
   return { invoke, opened };
 }
 
-test('an attachment is written by the core (the data URL as a blob) and opened or staged from the path it answers', async () => {
-  const core = fakeCore({
-    ...blobAnswers,
-    'desktop/attachment/write': { path: '/tmp/mixdog-attachments/report-1.pdf' },
-  });
+/** A file the core answers as the one it wrote. */
+async function writtenFile(t, name) {
+  const directory = await realpath(await mkdtemp(join(tmpdir(), 'mixdog-attachment-')));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const file = join(directory, name);
+  await writeFile(file, 'x');
+  return file;
+}
+
+test('an attachment is written by the core (the data URL as a blob) and opened or staged from the path it answers', async (t) => {
+  const file = await writtenFile(t, 'report-1.pdf');
+  const core = fakeCore({ ...blobAnswers, 'desktop/attachment/write': { path: file } });
   const { invoke, opened } = sourceControlIpc(core);
   await invoke(DESKTOP_IPC.openAttachmentFile, 'data:application/pdf;base64,JVBERg==', 'report.pdf');
-  assert.deepEqual(opened, ['/tmp/mixdog-attachments/report-1.pdf']);
+  assert.deepEqual(opened, [file]);
   const put = core.calls.find(([method]) => method === 'blob/put')[1];
   assert.equal(Buffer.from(put.bytesB64, 'base64').toString(), 'data:application/pdf;base64,JVBERg==');
   assert.deepEqual(core.calls.at(-1), [
@@ -152,11 +162,41 @@ test('an attachment is written by the core (the data URL as a blob) and opened o
   ]);
   assert.deepEqual(
     await invoke(DESKTOP_IPC.stageAttachmentFile, 'data:application/pdf;base64,JVBERg==', 'report.pdf'),
-    {
-      absolutePath: '/tmp/mixdog-attachments/report-1.pdf',
-    }
+    { absolutePath: file }
   );
   assert.equal(opened.length, 1, 'staging opens nothing');
+});
+
+test('a workbook with macros, which the core writes for no other app, is staged for Mixdog in one private folder', async (t) => {
+  const temp = await mkdtemp(join(tmpdir(), 'mixdog-stage-'));
+  t.after(() => rm(temp, { recursive: true, force: true }));
+  const core = fakeCore({ ...blobAnswers, 'desktop/attachment/write': new Error('attachment type cannot be opened.') });
+  const { invoke, opened } = sourceControlIpc(core, undefined, { getPath: () => temp });
+  const url = `data:application/vnd.ms-excel.sheet.macroEnabled.12;base64,${Buffer.from('PK').toString('base64')}`;
+  const { absolutePath } = await invoke(DESKTOP_IPC.stageAttachmentFile, url, 'My book.xlsm');
+  assert.match(basename(absolutePath), /^My-book-[0-9a-f]{16}\.xlsm$/);
+  assert.match(relative(temp, absolutePath), /^mixdog-attachments-[^\\/]+[\\/]My-book/);
+  assert.equal(await readFile(absolutePath, 'utf8'), 'PK');
+  assert.deepEqual(await invoke(DESKTOP_IPC.stageAttachmentFile, url, 'My book.xlsm'), { absolutePath });
+  await assert.rejects(invoke(DESKTOP_IPC.openAttachmentFile, url, 'My book.xlsm'), /cannot be opened/);
+  assert.deepEqual(opened, []);
+});
+
+test('a pressed attachment that can carry a macro asks before it opens; its menu entry and a plain document do not', async (t) => {
+  const press = async (name, ...rest) => {
+    const file = await writtenFile(t, name);
+    const { invoke, opened } = sourceControlIpc(
+      fakeCore({ ...blobAnswers, 'desktop/attachment/write': { path: file } })
+    );
+    const open = (...args) => invoke(DESKTOP_IPC.openAttachmentFile, 'data:x/y;base64,AA==', name, ...args);
+    return { file, opened, open, answer: await open(...rest) };
+  };
+  const book = await press('old.xls', undefined, 'link');
+  assert.deepEqual([book.answer, book.opened], [{ confirmationPath: book.file }, []]);
+  assert.equal(await book.open(book.file, 'link'), undefined);
+  assert.deepEqual(book.opened, [book.file]);
+  assert.equal((await press('old.xls')).opened.length, 1);
+  assert.equal((await press('report.docx', undefined, 'link')).opened.length, 1);
 });
 
 test('an attachment the core refuses is not opened, and without a core nothing is written', async () => {

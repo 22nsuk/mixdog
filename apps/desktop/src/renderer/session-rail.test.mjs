@@ -180,7 +180,7 @@ async function railCard(t, props) {
 test('the panel has no head row: its resize edge, then the body its sections fill from the top; the panel keeps its name', async (t) => {
   const view = await railCard(t, {});
   const panel = view.document.querySelector('.session-rail');
-  assert.equal(panel.getAttribute('aria-label'), 'Session');
+  assert.equal(panel.getAttribute('aria-label'), 'Side panel');
   assert.equal(view.document.querySelector('.session-rail-head'), null, 'no head');
   assert.deepEqual(
     [...panel.children].map((child) => child.className),
@@ -356,6 +356,7 @@ const shell = (key, finished) => ({
   key,
   kind: 'shell',
   label: `npm run ${key}`,
+  title: `npm run ${key}`,
   startedAt: Date.now() - 5_000,
   finished,
   taskId: key,
@@ -1427,7 +1428,7 @@ test('a model picker request while the panel is shown is answered by its Model r
 
 test('the island is not drawn while the panel is shown, the composer is', async (t) => {
   const { ComposerDock } = await import('./ComposerDock.tsx');
-  const element = (islandHidden) =>
+  const element = (panel) =>
     React.createElement(
       ComposerDock,
       {
@@ -1440,7 +1441,7 @@ test('the island is not drawn while the panel is shown, the composer is', async 
         reviewBusy: false,
         reviewSessionId: 'dock',
         reviewCwd: 'C:/work/app',
-        islandHidden,
+        hiddenInPanel: panel ? [] : null,
       },
       React.createElement('form', { className: 'composer' })
     );
@@ -1493,7 +1494,7 @@ test('a docked card keeps what was typed into it while the session panel takes t
       React.createElement('input', { className: 'probe-code', value: code, readOnly: true })
     );
   }
-  const element = (islandHidden) =>
+  const element = (panel) =>
     React.createElement(
       ComposerDock,
       {
@@ -1506,7 +1507,7 @@ test('a docked card keeps what was typed into it while the session panel takes t
         reviewSessionId: 'dock',
         reviewCwd: 'C:/work/app',
         approval: React.createElement(Card),
-        islandHidden,
+        hiddenInPanel: panel ? [] : null,
       },
       React.createElement('form', { className: 'composer' })
     );
@@ -1769,7 +1770,7 @@ test("Info's usage row opens usage; a bot's home thread or a room reads its rout
     defaultSessionLaneStore.apply({
       sessionId,
       frameSource: 'live',
-      snapshot: { sessionId, stats: { usageReadout: { input: 1200, output: 300 }, costUsd: 1.25 } },
+      snapshot: { sessionId, stats: { usageReadout: { input: 1200, output: 300 }, costUsd: 0 } },
     });
   const element = (sessionId) =>
     React.createElement(InfoSection, {
@@ -1800,7 +1801,11 @@ test("Info's usage row opens usage; a bot's home thread or a room reads its rout
       onFlash: noop,
       onOpenCommandSurface: (surface) => opened.push(surface),
     });
-  const { document, root } = await mount(t, element(LEAD));
+  const ledger = async ({ capability }) => ({
+    value:
+      capability === 'getSessionUsage' ? { turns: 1, costUsd: 1.25, costUnpricedTurns: 0, unmeasuredTurns: 0 } : null,
+  });
+  const { document, root } = await mount(t, element(LEAD), { invokeCapability: ledger });
   assertUsageIconOnly(document);
   await act(async () => {
     usageOf(LEAD);
@@ -1974,7 +1979,7 @@ test("Context is a category of its own: the share, a bar and the two actions; ab
   await act(async () => root.render(element({ sessionId: LEAD, contextTokens: 200000, stats: reading })));
   const section = document.querySelector('[data-category="context"]');
   // Non-zero kinds ranked descending by tokens; zero-token kinds and free space are omitted from the list.
-  assert.deepEqual(asked, [{ capability: 'contextStatus', sessionId: LEAD }]);
+  assert.deepEqual(asked, [{ capability: 'contextStatus', sessionId: LEAD, args: [{ inspect: true }] }]);
   assert.deepEqual(
     [...section.querySelectorAll('[role="meter"] b')].map((part) => part.dataset.contextKey),
     ['messages', 'system', 'tools']
@@ -2054,7 +2059,130 @@ test("Context's kinds divide the head's reading in their estimated proportions, 
   assert.ok(Math.abs(filled() - 24) < 0.01, `the bar is filled to the reading: ${filled()}`);
 });
 
-test('After a compaction, until a request measures it, Context shows the figure the compaction left, marked as an estimate', async (t) => {
+test('Context marks the estimated kinds of a reading and prints the counted ones as they are', async (t) => {
+  const { ContextSection } = await import('./session-rail-info.tsx');
+  const row = (key, tokens, countedTokens = 0) => ({ key, tokens, countedTokens });
+  const { document } = await mount(
+    t,
+    React.createElement(ContextSection, {
+      open: true,
+      onToggle() {},
+      snapshot: {
+        sessionId: 'sess_counted',
+        contextTokens: 500000,
+        stats: { currentContextTokens: 120000, currentContextSource: 'last_api_request' },
+      },
+      onViewDetails() {},
+    }),
+    {
+      invokeCapability: async () => ({
+        value: {
+          measurement: { source: 'last_api_request', tokens: 120000 },
+          composition: [
+            row('system', 12000, 12000),
+            row('skills', 3000, 3000),
+            row('messages', 60000),
+            row('reasoning', 20000),
+          ],
+        },
+      }),
+    }
+  );
+  const kinds = [...document.querySelectorAll('[data-category="context"] .session-rail-part')];
+  assert.deepEqual(
+    kinds.map((kind) => [kind.dataset.contextKey, kind.querySelector('.session-rail-num').textContent]),
+    [
+      ['messages', '79k'],
+      ['reasoning', '26k'],
+      ['system', '12k'],
+      ['skills', '3.0k'],
+    ]
+  );
+});
+
+test('Context fills in what the core still counts while it stays open, row for row as the context window lists it', async (t) => {
+  const { ContextSection } = await import('./session-rail-info.tsx');
+  const { ContextBody } = await import('./ContextBody.tsx');
+  const { renderToStaticMarkup } = await import('react-dom/server');
+  const category = (key, label, tokens, tokenSource) => ({ key, label, tokens, tokenSource, count: 1 });
+  const status = (categories, counting) => ({
+    sessionId: 'sess_counting',
+    contextWindow: 100000,
+    measurement: { source: 'last_api_request', tokens: 12000 },
+    composition: [
+      { key: 'system', tokens: 3000, countedTokens: 0 },
+      { key: 'messages', tokens: 4000, countedTokens: 0 },
+    ],
+    inspection: { revision: 'r1', counting, entries: [], categories, estimatedTokens: 9000 },
+  });
+  const counted = Promise.withResolvers();
+  const asked = [];
+  const snapshot = {
+    sessionId: 'sess_counting',
+    contextTokens: 100000,
+    contextWindow: 100000,
+    stats: { currentContextTokens: 12000, currentContextSource: 'last_api_request' },
+  };
+  const { document } = await mount(
+    t,
+    React.createElement(ContextSection, { open: true, onToggle() {}, snapshot, onViewDetails() {} }),
+    {
+      invokeCapability: ({ args }) => {
+        asked.push(args);
+        return args?.[0]?.whenCounted
+          ? counted.promise
+          : Promise.resolve({
+              value: status(
+                [category('system', 'System messages', 3000), category('user', 'User messages', 3400)],
+                true
+              ),
+            });
+      },
+    }
+  );
+  const rows = () =>
+    [...document.querySelectorAll('[data-category="context"] .session-rail-part')].map((row) => [
+      row.dataset.contextKey,
+      row.querySelector('.session-rail-cut').textContent,
+      row.querySelector('.session-rail-num').textContent,
+    ]);
+  assert.deepEqual(rows(), [
+    ['user', 'User messages', '3.4k'],
+    ['system', 'System messages', '3.0k'],
+    ['used', 'Unattributed', '5.6k'],
+  ]);
+  const finished = status([
+    category('system', 'System messages', 4278, 'tokenizer'),
+    category('user', 'User messages', 1980, 'tokenizer'),
+    category('toolResults', 'Tool results', 900),
+  ]);
+  await act(async () => counted.resolve({ value: finished }));
+  assert.deepEqual(asked, [[{ inspect: true }], [{ inspect: true, whenCounted: true }]]);
+  assert.deepEqual(rows(), [
+    ['user', 'User messages', '2.0k'],
+    ['system', 'System messages', '4.3k'],
+    ['toolResults', 'Tool results', '900'],
+    ['used', 'Unattributed', '4.8k'],
+  ]);
+  const details = document.createElement('div');
+  details.innerHTML = renderToStaticMarkup(React.createElement(ContextBody, { status: finished, snapshot }));
+  const listed = [...details.querySelectorAll('.context-mix-row')].map((row) => [
+    row.dataset.contextKey,
+    row.querySelector('strong').textContent,
+  ]);
+  assert.deepEqual(
+    listed.sort(),
+    [
+      ['system', '4,278'],
+      ['toolResults', '900'],
+      ['used', '4,842'],
+      ['user', '1,980'],
+    ],
+    'the same parts, in full figures'
+  );
+});
+
+test('After a compaction, until a request measures it, Context shows the figure the compaction left', async (t) => {
   const { ContextSection } = await import('./session-rail-info.tsx');
   // No reading yet; the kinds are estimated at 240k together, the compaction left 120k in the provider's tokens.
   const { document } = await mount(
@@ -2077,7 +2205,7 @@ test('After a compaction, until a request measures it, Context shows the figure 
     }
   );
   const section = document.querySelector('[data-category="context"]');
-  assert.equal(section.querySelector('.session-rail-sm').textContent, '~120k / 500k · 24.0%');
+  assert.equal(section.querySelector('.session-rail-sm').textContent, '120k / 500k · 24.0%');
   assert.deepEqual(
     [...section.querySelectorAll('.session-rail-part')].map((row) => [
       row.dataset.contextKey,
@@ -2270,8 +2398,8 @@ test('Context reads its rows again with each reading of a running turn, and keep
   await act(async () => root.render(element({ currentContextTokens: null, currentContextSource: 'pending' })));
   assert.ok(section(), 'the category stays while the compacted window awaits its measurement');
   assert.equal(reads, 3, 'the compaction reads the rows again');
-  // With no reading the head shows what the rows are estimated to hold, marked as an estimate.
-  assert.equal(section().querySelector('.session-rail-sm').textContent, '~14k / 200k · 7.0%');
+  // With no reading the head shows what the rows are estimated to hold.
+  assert.equal(section().querySelector('.session-rail-sm').textContent, '14k / 200k · 7.0%');
   assert.equal(messages().textContent, '4.0k');
 });
 
@@ -2364,8 +2492,8 @@ test('Context mounted on an unmeasured window shows its rows and their estimated
   );
   const section = document.querySelector('[data-category="context"]');
   assert.ok(section, 'a fresh card on a compacted session still shows');
-  assert.equal(section.querySelector('.session-rail-sm').textContent, '~9.6k / 500k · 1.9%');
-  assert.deepEqual(asked, [{ capability: 'contextStatus', sessionId: 'compacted-rail' }]);
+  assert.equal(section.querySelector('.session-rail-sm').textContent, '9.6k / 500k · 1.9%');
+  assert.deepEqual(asked, [{ capability: 'contextStatus', sessionId: 'compacted-rail', args: [{ inspect: true }] }]);
   assert.equal(
     section.querySelector('.session-rail-part[data-context-key="messages"] .session-rail-num').textContent,
     '9.6k'
@@ -4285,7 +4413,7 @@ test('Context isolates prefetched replies per generation, keeps compaction fence
   assert.deepEqual(partKeys(), ['system'], 'zero-token measured status draws its rows over a pending lane');
   assert.match(
     document.querySelector('[data-category="context"]')?.textContent ?? '',
-    /~10k \/ 200k/,
+    /10k \/ 200k/,
     'zero-token measured status draws estimated head instead of blanking to —'
   );
   await act(async () => root.render(null));
@@ -6404,6 +6532,10 @@ const worktreeWorkspace = (extra = {}) => ({
   ...extra,
 });
 
+const noRepository = () =>
+  worktreeWorkspace({ branch: null, repoCommonDir: null, baseCommit: null, mergeTarget: null });
+const noRepositoryMenu = () => ({ branches: [], occupancy: [], retainedWorktree: null });
+
 test('a session moved out of its repository shows no branch from the old one', async (t) => {
   const { BranchIslandSegment, clearBranchSegmentCache } = await import('./WorktreeIslandSegment.tsx');
   clearBranchSegmentCache();
@@ -6428,6 +6560,50 @@ test('a session moved out of its repository shows no branch from the old one', a
   await act(async () => new Promise((resolve) => setTimeout(resolve, 20)));
   assert.equal(document.querySelector('.composer-island-seg-branch'), null);
 });
+
+for (const [label, live, answer] of [
+  ['its menu read', null, async () => ({ value: { ...noRepositoryMenu(), workspace: noRepository() } })],
+  [
+    'its workspace, the menu read failing',
+    () => noRepository(),
+    async () => {
+      throw new Error('offline');
+    },
+  ],
+]) {
+  test(`a folder told to be no repository any more by ${label} loses its last known branch, for later mounts too; an unknown one keeps it`, async (t) => {
+    const { BranchIslandSegment, clearBranchSegmentCache } = await import('./WorktreeIslandSegment.tsx');
+    clearBranchSegmentCache();
+    let reply = async () => {
+      throw new Error('offline');
+    };
+    const element = (workspace) =>
+      React.createElement(BranchIslandSegment, { sessionId: LEAD, workspace, projectPath: worktreeProject });
+    const { document, root } = await mount(t, element(worktreeWorkspace()), {
+      invokeCapability: async ({ capability }) => (capability === 'getBranchMenu' ? reply() : { value: null }),
+    });
+    const settle = () => act(async () => new Promise((resolve) => setTimeout(resolve, 20)));
+    const branch = () => document.querySelector('.composer-island-seg-branch')?.textContent ?? null;
+    const render = async (workspace) => {
+      await act(async () => root.render(element(workspace)));
+      await settle();
+    };
+    await render(null);
+    assert.equal(branch(), 'main', 'no workspace and a failed read tell nothing');
+    await act(async () => root.render(null));
+    reply = answer;
+    await render(live?.() ?? null);
+    assert.equal(branch(), null, 'the confirmed none');
+    await act(async () => root.render(null));
+    reply = async () => {
+      throw new Error('offline');
+    };
+    await render(null);
+    assert.equal(branch(), null, 'a later mount');
+    await render(worktreeWorkspace({ branch: 'again' }));
+    assert.equal(branch(), 'again');
+  });
+}
 
 test("a branch row's menu, portalled out of the panel's branch tab, works: a press in it does not close the tab", async (t) => {
   const { BranchIslandSegment, clearBranchSegmentCache } = await import('./WorktreeIslandSegment.tsx');
@@ -7162,6 +7338,250 @@ test("a draft beside a session: each pane's panel draws its own conversation, ne
   await act(async () => view.root.render(null));
 });
 
+const HIDDEN_SECTIONS_KEY = 'mixdog.desktop.session-rail-hidden.v1';
+const SECTION_NAMES = ['Info', 'Context', 'Goal', 'To-do', 'Agents', 'Shell', 'Outputs', 'Changes', 'Git'];
+/** The panel's section list: what the panel shows, the open menu's rows, and a pick in it. */
+async function railSections(t, view, leafId) {
+  const store = await import('./session-rail-folds.ts');
+  t.after(() => {
+    for (const id of store.SESSION_RAIL_CATEGORIES)
+      if (!store.isSessionRailSectionShown(id)) store.toggleSessionRailSection(id);
+    const last = store.SESSION_RAIL_CATEGORIES.at(-1);
+    for (const id of store.SESSION_RAIL_CATEGORIES) store.moveSessionRailCategory(id, last, false);
+  });
+  const menu = () => view.document.querySelector('.dock-scm-context-menu[role="menu"]');
+  const rightClick = async (target, init) => {
+    const event = new window.MouseEvent('contextmenu', {
+      button: 2,
+      clientX: 30,
+      clientY: 40,
+      bubbles: true,
+      cancelable: true,
+      ...init,
+    });
+    await act(async () => target.dispatchEvent(event));
+    return event;
+  };
+  return {
+    store,
+    menu,
+    rightClick,
+    shown: () => [...view.body(leafId).querySelectorAll('[data-category]')].map((section) => section.dataset.category),
+    rows: () =>
+      [...menu().querySelectorAll('[role="menuitemcheckbox"]')].map((row) => [
+        row.textContent,
+        row.getAttribute('aria-checked') === 'true',
+      ]),
+    choose: async (name) => {
+      await act(async () => menuItemNamed(view.document, name).click());
+      await view.settle();
+    },
+  };
+}
+
+/** The session's lane holds a context reading, which its Context section shows. */
+async function giveContextReading(t, sessionId) {
+  const { defaultSessionLaneStore: store } = await import('./session-lane-store.ts');
+  store.setShownSessionIds([sessionId]);
+  t.after(() => store.setShownSessionIds([]));
+  store.apply({
+    sessionId,
+    snapshot: {
+      sessionId,
+      contextTokens: 200000,
+      stats: { currentContextTokens: 80000, currentContextSource: 'last_api_request' },
+    },
+    frameSource: 'live',
+  });
+}
+
+test('a right-click on a section title or the empty panel lists every section; unchecking hides one at once, checking puts it back in its place', async (t) => {
+  const view = await railPanes(t);
+  await giveContextReading(t, 'pick-session');
+  await view.render({ leafId: 'pick', selection: { kind: 'session', id: 'pick-session' } });
+  const sections = await railSections(t, view, 'pick');
+  await act(async () => sections.store.moveSessionRailCategory('context', 'info', false));
+  const before = sections.shown();
+  assert.deepEqual(before.slice(0, 2), ['context', 'info']);
+  assert.ok(!before.includes('goal'), 'the session has no goal');
+
+  const title = view.body('pick').querySelector('[data-category="context"] .session-rail-tg');
+  const click = await sections.rightClick(title);
+  assert.equal(click.defaultPrevented, true);
+  assert.deepEqual(
+    sections.rows(),
+    ['Context', 'Info', ...SECTION_NAMES.slice(2)].map((name) => [name, true]),
+    'every section in the user’s order, the ones with nothing to show too'
+  );
+  await sections.choose('Context');
+  assert.equal(sections.menu(), null, 'a choice closes the menu');
+  assert.deepEqual(
+    sections.shown(),
+    before.filter((id) => id !== 'context')
+  );
+  assert.equal(window.localStorage.getItem(HIDDEN_SECTIONS_KEY), '["context"]');
+
+  await sections.rightClick(view.body('pick'));
+  assert.deepEqual(sections.rows().slice(0, 2), [
+    ['Context', false],
+    ['Info', true],
+  ]);
+  await sections.choose('Context');
+  assert.deepEqual(sections.shown(), before, 'back in its place');
+  await act(async () => view.root.render(null));
+});
+
+test('the context-menu key opens the section list from a section title and gives focus back', async (t) => {
+  const view = await railPanes(t);
+  await view.render({ leafId: 'keys', selection: { kind: 'session', id: 'keys-session' } });
+  const sections = await railSections(t, view, 'keys');
+  const title = view.body('keys').querySelector('[data-category="info"] .session-rail-tg');
+  const key = async (target, init) => {
+    const event = new window.KeyboardEvent('keydown', { bubbles: true, cancelable: true, ...init });
+    await act(async () => target.dispatchEvent(event));
+    return event;
+  };
+  for (const init of [{ key: 'ContextMenu' }, { key: 'F10', shiftKey: true }]) {
+    title.focus();
+    const event = await key(title, init);
+    assert.equal(event.defaultPrevented, true);
+    assert.equal(view.document.activeElement.dataset.actionId, 'info', 'focus lands on the first section');
+    await key(view.document.activeElement, { key: 'ArrowDown' });
+    assert.equal(view.document.activeElement.dataset.actionId, 'context');
+    await key(view.document.activeElement, { key: 'Escape' });
+    assert.equal(sections.menu(), null);
+    assert.equal(view.document.activeElement, title);
+  }
+  await act(async () => view.root.render(null));
+});
+
+test('a menu of the section’s own, a link, a field and selected text keep their right-click', async (t) => {
+  const view = await railPanes(t);
+  await view.render({ leafId: 'own', selection: { kind: 'session', id: 'own-session' } });
+  const sections = await railSections(t, view, 'own');
+  const body = view.body('own');
+  const add = (html) => {
+    const host = document.createElement('div');
+    host.innerHTML = html;
+    body.append(host);
+    t.after(() => host.remove());
+    return host.firstElementChild;
+  };
+  const file = add('<span>report.md</span>');
+  file.addEventListener('contextmenu', (event) => event.preventDefault());
+  await sections.rightClick(file);
+  assert.equal(sections.menu(), null, 'a row that opened its own menu');
+  for (const html of ['<a href="https://mixdog.test/x">link</a>', '<input value="goal">', '<textarea></textarea>']) {
+    const event = await sections.rightClick(add(html));
+    assert.equal(sections.menu(), null, html);
+    assert.equal(event.defaultPrevented, false, `${html}: the window’s own menu`);
+  }
+  const text = add('<p>selected words</p>');
+  const range = { getClientRects: () => [{ left: 20, top: 30, right: 60, bottom: 50 }] };
+  t.mock.method(window, 'getSelection', () => ({ isCollapsed: false, rangeCount: 1, getRangeAt: () => range }));
+  const onText = await sections.rightClick(text);
+  assert.equal(sections.menu(), null, 'on the selected text: Copy stays reachable');
+  assert.equal(onText.defaultPrevented, false);
+  await sections.rightClick(text, { clientX: 200 });
+  assert.ok(sections.menu(), 'beside the selection');
+  await act(async () => view.root.render(null));
+});
+
+test('while Info is hidden the composer takes the model and project pickers back; shown again, the panel does', async (t) => {
+  const view = await railPanes(t);
+  const sections = await railSections(t, view, 'pickers');
+  const composer = () => view.cell('pickers').querySelector('[data-conversation="shown"]');
+  const pickers = () => ({
+    model: Boolean(composer().querySelector('.model-trigger')),
+    project: Boolean(composer().querySelector('.composer-project-context')),
+  });
+  const toggleInfo = async () => {
+    await sections.rightClick(view.body('pickers'));
+    await sections.choose('Info');
+  };
+  await view.render({ leafId: 'pickers', selection: { kind: 'new', draftId: 'd-pickers' } });
+  assert.deepEqual(pickers(), { model: false, project: false });
+  await act(async () => sections.store.toggleSessionRailSection('context'));
+  assert.equal(composer().querySelector('.composer-model-line'), null, 'a draft has no context to give back');
+  await act(async () => sections.store.toggleSessionRailSection('context'));
+  await toggleInfo();
+  assert.deepEqual(sections.shown(), [], 'a draft’s panel holds nothing else');
+  assert.deepEqual(pickers(), { model: true, project: true });
+  await toggleInfo();
+  assert.deepEqual(sections.shown(), ['info']);
+  assert.deepEqual(pickers(), { model: false, project: false });
+
+  await view.render({ leafId: 'pickers', selection: { kind: 'session', id: 'pickers-session' } });
+  assert.equal(pickers().model, false);
+  await toggleInfo();
+  assert.ok(!sections.shown().includes('info'));
+  assert.equal(pickers().model, true, 'the session’s model pill');
+  let answered;
+  await act(async () => {
+    answered = requestOpenModelPicker();
+  });
+  assert.equal(answered, true, 'the pill answers a picker request');
+  assert.ok(!sections.shown().includes('info'), 'and Info stays hidden');
+  await act(async () => view.root.render(null));
+});
+
+test('beside its panel a new task’s island still shows what the user put there', async (t) => {
+  const { applyPreset, getComposerLayout, moveItem, setComposerLayout } = await import('./composer-layout.ts');
+  const view = await railPanes(t);
+  const plain = applyPreset(getComposerLayout('new-task'), 'basic', 'new-task');
+  setComposerLayout(moveItem(plain, 'model', { place: 'island-mid', beside: 0 }), 'new-task');
+  const draft = { leafId: 'island', selection: { kind: 'new', draftId: 'd-island' } };
+  const composer = () => view.cell('island').querySelector('[data-conversation="shown"]');
+  for (const rail of [false, true]) {
+    await view.render({ ...draft, rail });
+    assert.ok(composer().querySelector('.composer-island .model-trigger'), `panel ${rail}`);
+  }
+  assert.ok(view.body('island').querySelector('[data-category="info"]'), 'the panel is open');
+  assert.equal(composer().querySelector('.composer-model-line'), null, 'and has what the line would');
+  await act(async () => view.root.render(null));
+});
+test('with every section hidden the panel stays open and empty, and a right-click there brings them back', async (t) => {
+  const view = await railPanes(t);
+  const sections = await railSections(t, view, 'empty');
+  window.localStorage.setItem(HIDDEN_SECTIONS_KEY, JSON.stringify(sections.store.SESSION_RAIL_CATEGORIES.slice(1)));
+  await view.render({ leafId: 'empty', selection: { kind: 'session', id: 'empty-session' } });
+  await sections.rightClick(view.body('empty'));
+  await sections.choose('Info');
+  assert.deepEqual(sections.shown(), []);
+  const aside = view.cell('empty').querySelector('.session-rail');
+  assert.equal(aside.hidden, false, 'the panel stays open');
+  assert.equal(aside.style.width, '400px');
+  await sections.rightClick(view.body('empty'));
+  assert.deepEqual(
+    sections.rows(),
+    SECTION_NAMES.map((name) => [name, false])
+  );
+  await sections.choose('Info');
+  assert.deepEqual(sections.shown(), ['info']);
+  await act(async () => view.root.render(null));
+});
+
+test('a hidden section reads nothing: the context breakdown is asked for only while Context is shown', async (t) => {
+  const view = await railPanes(t);
+  const sections = await railSections(t, view, 'idle');
+  const { invokeCapability } = window.mixdogDesktop;
+  const asked = [];
+  window.mixdogDesktop.invokeCapability = (request) => {
+    asked.push(request.capability);
+    return invokeCapability(request);
+  };
+  sections.store.toggleSessionRailSection('context');
+  await giveContextReading(t, 'idle-session');
+  await view.render({ leafId: 'idle', selection: { kind: 'session', id: 'idle-session' } });
+  assert.ok(sections.shown().includes('info'));
+  assert.ok(!asked.includes('contextStatus'), 'hidden: no read');
+  await sections.rightClick(view.body('idle'));
+  await sections.choose('Context');
+  assert.ok(sections.shown().includes('context'));
+  assert.ok(asked.includes('contextStatus'), 'shown: its breakdown is read');
+  await act(async () => view.root.render(null));
+});
+
 test('a panel a dock covers runs nothing: no observer or read while covered; shown again it reads what it missed, its rows where its reader left them', async (t) => {
   const view = await railPanes(t);
   const { defaultSessionLaneStore: store } = await import('./session-lane-store.ts');
@@ -7880,6 +8300,13 @@ test('warmSessionContextStatus respects rail visibility and deduplicates with ta
   warmSessionContextStatus('hidden-rail-session', { leafId });
   assert.equal(asked.length, 0, 'hidden session rail skips context warmup');
 
+  setSessionPanelShown(true);
+  const { toggleSessionRailSection } = await import('./session-rail-folds.ts');
+  toggleSessionRailSection('context');
+  warmSessionContextStatus('hidden-context-section', { leafId });
+  assert.equal(asked.length, 0, 'a hidden Context section skips context warmup');
+  toggleSessionRailSection('context');
+
   // 1. Known lane measurement at click warmup -> targeted prefetch shares the exact single IPC.
   setSessionPanelShown(true);
   const routeKey = contextRouteKey('openai', 'gpt-5');
@@ -8238,134 +8665,135 @@ async function mountStreamingContext(t) {
   return { document, root, pending, reading, element, render, settle, body, partCount, SESSION_RAIL_CONTEXT_PARTS_KEY };
 }
 
-test('Context holds its active-turn row floor across transient drops, empty/failed refreshes, and settles when idle', async (t) => {
-  const { document, root, pending, reading, render, settle, body, partCount } = await mountStreamingContext(t);
-  const sid = 'stream-floor-main';
+test('Context lists the same kinds from one reading of a running turn to the next, with no room under them, as the window does', async (t) => {
+  const { ContextBody } = await import('./ContextBody.tsx');
+  const { renderToStaticMarkup } = await import('react-dom/server');
+  const { document, reading, render, settle, body } = await mountStreamingContext(t);
+  const sid = 'stream-claude';
+  const status = (tokens, updatedAt, conversation) => ({
+    sessionId: sid,
+    contextWindow: 200000,
+    measurement: { tokens, source: 'last_api_request', updatedAt },
+    inspection: {
+      revision: `r${updatedAt}`,
+      entries: [],
+      categories: [
+        ...conversation,
+        ['system', 30000, 'mixed'],
+        ['tools', 8000, 'provider'],
+        ['skills', 4200, 'provider'],
+        ['reasoning', 0],
+        ['mcp', 0],
+      ].map(([key, held, tokenSource]) => ({ key, label: key, tokens: held, tokenSource, count: 1 })),
+      calibration: { source: 'provider', measuredTokens: tokens },
+      estimatedTokens: tokens,
+    },
+  });
+  const keys = () =>
+    [...document.querySelectorAll('[data-category="context"] .session-rail-part')].map((row) => row.dataset.contextKey);
+  const kinds = ['toolResults', 'system', 'assistant', 'tools', 'skills', 'user'];
+  const first = status(100000, 1, [
+    ['toolResults', 36994],
+    ['assistant', 20000],
+    ['user', 806],
+  ]);
+  await render({ sessionId: sid, busy: true, stats: reading(100000, 1) });
+  await settle((item) => item.resolve({ value: first }));
+  assert.deepEqual(keys(), kinds);
 
+  const snapshot = { sessionId: sid, contextTokens: 200000, busy: true, stats: reading(109000, 2) };
+  await render(snapshot);
+  assert.equal(body().getAttribute('data-refreshing'), 'true');
+  assert.deepEqual(keys(), kinds, 'the new total brings no row before its breakdown is read');
+  assert.equal(body().style.minHeight, '');
+  const details = document.createElement('div');
+  details.innerHTML = renderToStaticMarkup(React.createElement(ContextBody, { status: first, snapshot }));
+  const listed = [...details.querySelectorAll('.context-mix-list .context-mix-row')];
+  assert.deepEqual(
+    listed.map((row) => row.dataset.contextKey),
+    kinds
+  );
+  assert.equal(
+    listed.reduce((sum, row) => sum + Number(row.querySelector('strong').textContent.replaceAll(',', '')), 0),
+    109000
+  );
+
+  await settle((item) =>
+    item.resolve({
+      value: status(109000, 2, [
+        ['toolResults', 45500],
+        ['assistant', 20490],
+        ['user', 810],
+      ]),
+    })
+  );
+  assert.deepEqual(keys(), kinds);
+  assert.equal(body().style.minHeight, '');
+});
+
+test('Context keeps no room for a row that went while a turn runs, nor for rows a refresh did not bring', async (t) => {
+  const { root, reading, render, settle, body, partCount } = await mountStreamingContext(t);
+  const sid = 'stream-rows-gone';
   await render({ sessionId: sid, busy: true, stats: reading(40000, 1) });
-  assert.equal(partCount(), 0);
   assert.equal(body().style.minHeight, '', 'cold unseen session reserves no height before rows arrive');
   assert.equal(body().getAttribute('aria-busy'), 'true');
-
   await settle((item) => item.resolve(makeStreamingContextStatus(sid, { tokens: 40000, updatedAt: 1, count: 5 })));
-  assert.equal(partCount(), 5);
-  assert.equal(body().style.minHeight, '');
+  assert.deepEqual([partCount(), body().style.minHeight], [5, '']);
 
   await render({ sessionId: sid, busy: true, stats: reading(45000, 2) });
-  assert.equal(partCount(), 5);
-  assert.equal(body().getAttribute('data-refreshing'), 'true');
-  assert.equal(body().style.minHeight, '');
-
+  assert.deepEqual([partCount(), body().getAttribute('data-refreshing'), body().style.minHeight], [5, 'true', '']);
   await settle((item) => item.resolve(makeStreamingContextStatus(sid, { tokens: 45000, updatedAt: 2, count: 4 })));
-  assert.equal(partCount(), 4);
-  assert.equal(
-    document.querySelector('[data-category="context"] .session-rail-part[data-context-key="reasoning"]'),
-    null
-  );
-  assert.equal(body().getAttribute('aria-busy'), null);
-  assert.equal(body().style.minHeight, '144px', 'active turn retains 14 + 5 * 26 px when one category disappears');
+  assert.deepEqual([partCount(), body().getAttribute('aria-busy'), body().style.minHeight], [4, null, '']);
 
   await render({ sessionId: sid, busy: true, stats: reading(50000, 3) });
-  assert.equal(partCount(), 4);
-  assert.equal(body().getAttribute('data-refreshing'), 'true');
-  assert.equal(body().style.minHeight, '144px');
-
   await settle((item) => item.reject(new Error('network')));
-  assert.equal(partCount(), 0, 'failed refresh never displays stale rows while busy');
-  assert.equal(document.querySelector('[data-category="context"] .session-rail-meter-held'), null);
-  assert.equal(body().getAttribute('aria-busy'), null);
-  assert.equal(body().style.minHeight, '144px', 'failed refresh holds the active-turn floor until recovery or idle');
+  assert.deepEqual(
+    [partCount(), body().style.minHeight],
+    [0, ''],
+    'a failed refresh shows neither stale rows nor a gap'
+  );
 
   await render({ sessionId: sid, busy: true, stats: reading(55000, 4) });
-  assert.equal(partCount(), 0);
-  assert.equal(body().getAttribute('aria-busy'), 'true');
-  assert.equal(body().style.minHeight, '144px');
-
   await settle((item) => item.resolve({ value: null }));
-  assert.equal(partCount(), 0);
-  assert.equal(body().getAttribute('aria-busy'), null);
-  assert.equal(body().style.minHeight, '144px');
-
+  assert.deepEqual([partCount(), body().style.minHeight], [0, '']);
   await render({ sessionId: sid, busy: true, stats: reading(58000, 5) });
   await settle((item) => item.resolve(makeStreamingContextStatus(sid, { tokens: 58000, updatedAt: 5, count: 0 })));
-  assert.equal(partCount(), 0);
-  assert.equal(body().style.minHeight, '144px');
-
-  await render({ sessionId: sid, busy: true, stats: reading(60000, 6) });
-  await settle((item) => item.resolve(makeStreamingContextStatus(sid, { tokens: 60000, updatedAt: 6, count: 5 })));
-  assert.equal(partCount(), 5);
-  assert.equal(body().style.minHeight, '');
-
-  await render({ sessionId: sid, busy: true, stats: reading(65000, 7) });
-  await settle((item) => item.resolve(makeStreamingContextStatus(sid, { tokens: 65000, updatedAt: 7, count: 4 })));
-  assert.equal(body().style.minHeight, '144px');
-  await render({ sessionId: sid, busy: false, stats: reading(65000, 7) });
-  assert.equal(pending.length, 0);
-  assert.equal(partCount(), 4);
-  assert.equal(body().style.minHeight, '', 'idle clears the active-turn floor');
-
-  await render({ sessionId: sid, busy: true, stats: reading(70000, 8) });
-  await settle((item) => item.resolve(makeStreamingContextStatus(sid, { tokens: 70000, updatedAt: 8, count: 3 })));
-  assert.equal(partCount(), 3);
-  assert.equal(body().style.minHeight, '118px', 'new turn holds 14 + 4 * 26 px from its settled 4-row start');
-
-  await render({ sessionId: sid, busy: true, stats: reading(75000, 9) });
-  await settle((item) => item.reject(new Error('network')));
-  assert.equal(body().style.minHeight, '118px');
-  await render({ sessionId: sid, busy: false, stats: reading(75000, 9) });
-  assert.equal(body().style.minHeight, '');
-  await render({ sessionId: sid, busy: true, stats: reading(75000, 9) });
-  assert.equal(body().style.minHeight, '', 'restarting busy from 0 rows does not resurrect an earlier gap');
-
-  await render({ sessionId: sid, busy: true, stats: reading(80000, 10) });
-  await settle((item) => item.resolve(makeStreamingContextStatus(sid, { tokens: 80000, updatedAt: 10, count: 6 })));
-  assert.equal(partCount(), 6);
-  assert.equal(body().style.minHeight, '');
-  await render({ sessionId: sid, busy: true, stats: reading(85000, 11) });
-  await settle((item) => item.resolve(makeStreamingContextStatus(sid, { tokens: 85000, updatedAt: 11, count: 5 })));
-  assert.equal(partCount(), 5);
-  assert.equal(body().style.minHeight, '170px');
-
-  await render({ sessionId: sid, busy: false, stats: reading(85000, 11) });
-  assert.equal(body().style.minHeight, '');
-  await render({ sessionId: sid, busy: false, stats: reading(90000, 12) });
-  await settle((item) => item.resolve(makeStreamingContextStatus(sid, { tokens: 90000, updatedAt: 12, count: 4 })));
-  assert.equal(body().style.minHeight, '');
-  await render({ sessionId: sid, busy: false, stats: reading(95000, 13) });
-  await settle((item) => item.reject(new Error('network')));
-  assert.equal(partCount(), 0);
-  assert.equal(body().style.minHeight, '');
+  assert.deepEqual([partCount(), body().style.minHeight], [0, '']);
   await act(async () => root.render(null));
 });
 
-test('Context resets its active-turn row floor across cold, route, compaction, session, fold, and incompatible boundaries', async (t) => {
+test('Context keeps room only for rows it has yet to draw, across cold, route, compaction, session, fold, and incompatible boundaries', async (t) => {
   const { publishSessionGlances } = await import('./session-glance-store.ts');
   t.after(() => publishSessionGlances([]));
   const { root, element, reading, render, settle, body, partCount, SESSION_RAIL_CONTEXT_PARTS_KEY } =
     await mountStreamingContext(t);
 
-  const coldSid = 'stream-floor-cold-unseen';
+  const coldSid = 'stream-room-cold-unseen';
   await render({ sessionId: coldSid, busy: true, stats: reading(40000, 1) });
   await settle((item) => item.reject(new Error('offline')));
   assert.equal(body().style.minHeight, '');
 
-  const reopenSid = 'stream-floor-reopen-fail';
+  const reopenSid = 'stream-room-reopen-fail';
   window.localStorage.setItem(SESSION_RAIL_CONTEXT_PARTS_KEY, JSON.stringify({ [reopenSid]: 5 }));
   await render({ sessionId: reopenSid, busy: true, stats: reading(40000, 1) });
   assert.equal(body().style.minHeight, '144px');
   await settle((item) => item.reject(new Error('offline')));
   assert.equal(partCount(), 0);
-  assert.equal(body().style.minHeight, '', 'persisted count alone is not turned into an active-turn floor on failure');
+  assert.equal(body().style.minHeight, '', 'the room goes with the read that brings no rows');
 
-  const routeSid = 'stream-floor-route';
+  const routeSid = 'stream-room-route';
   await render({ sessionId: routeSid, busy: true, stats: reading(40000, 1) });
   await settle((item) => item.resolve(makeStreamingContextStatus(routeSid, { tokens: 40000, updatedAt: 1, count: 5 })));
   await render({ sessionId: routeSid, busy: true, stats: reading(45000, 2) });
   await settle((item) => item.resolve(makeStreamingContextStatus(routeSid, { tokens: 45000, updatedAt: 2, count: 4 })));
-  assert.equal(body().style.minHeight, '144px');
+  assert.equal(body().style.minHeight, '');
   await render({ sessionId: routeSid, busy: true, provider: 'anthropic', model: 'claude-4', stats: reading(45000, 3) });
   assert.equal(partCount(), 0);
-  assert.equal(body().style.minHeight, '118px', 'route switch drops the old route peak and keeps only loading reserve');
+  assert.equal(
+    body().style.minHeight,
+    '118px',
+    'a route switch keeps the room of the rows it takes away while the new ones load'
+  );
   await settle((item) =>
     item.resolve(
       makeStreamingContextStatus(routeSid, {
@@ -8380,7 +8808,7 @@ test('Context resets its active-turn row floor across cold, route, compaction, s
   assert.equal(partCount(), 2);
   assert.equal(body().style.minHeight, '');
 
-  const incompatSid = 'stream-floor-incompat';
+  const incompatSid = 'stream-room-incompat';
   await render({ sessionId: incompatSid, busy: true, stats: reading(40000, 1) });
   await settle((item) =>
     item.resolve(makeStreamingContextStatus(incompatSid, { tokens: 40000, updatedAt: 1, count: 5 }))
@@ -8399,9 +8827,9 @@ test('Context resets its active-turn row floor across cold, route, compaction, s
   );
   assert.equal(partCount(), 0);
   assert.equal(body().getAttribute('aria-busy'), null);
-  assert.equal(body().style.minHeight, '', 'wrong-route reply clears the active-turn floor');
+  assert.equal(body().style.minHeight, '');
 
-  const compactSid = 'stream-floor-compact';
+  const compactSid = 'stream-room-compact';
   publishSessionGlances([{ id: compactSid, title: 'C', preview: '', working: true, compactCount: 0 }]);
   await render({ sessionId: compactSid, busy: true, stats: reading(40000, 1) });
   await settle((item) =>
@@ -8416,9 +8844,9 @@ test('Context resets its active-turn row floor across cold, route, compaction, s
     item.resolve(makeStreamingContextStatus(compactSid, { tokens: 20000, updatedAt: 2, count: 2, compactCount: 1 }))
   );
   assert.equal(partCount(), 2);
-  assert.equal(body().style.minHeight, '', 'compaction resets the active-turn floor');
+  assert.equal(body().style.minHeight, '');
 
-  const catchupSid = 'stream-floor-catchup';
+  const catchupSid = 'stream-room-catchup';
   await render({ sessionId: catchupSid, busy: true, stats: reading(40000, 1) });
   await settle((item) =>
     item.resolve(makeStreamingContextStatus(catchupSid, { tokens: 40000, updatedAt: 1, count: 5, compactCount: 1 }))
@@ -8427,20 +8855,20 @@ test('Context resets its active-turn row floor across cold, route, compaction, s
   await settle((item) =>
     item.resolve(makeStreamingContextStatus(catchupSid, { tokens: 45000, updatedAt: 2, count: 4, compactCount: 1 }))
   );
-  assert.equal(body().style.minHeight, '144px');
+  assert.equal(body().style.minHeight, '');
   await act(async () => {
     publishSessionGlances([{ id: catchupSid, title: 'C', preview: '', working: true, compactCount: 1 }]);
   });
-  assert.equal(body().style.minHeight, '144px', 'catalog catch-up does not reset the active-turn floor');
+  assert.equal(body().style.minHeight, '');
   await render({ sessionId: catchupSid, busy: true, stats: reading(50000, 3) });
   await settle((item) =>
     item.resolve(makeStreamingContextStatus(catchupSid, { tokens: 50000, updatedAt: 3, count: 5, compactCount: 0 }))
   );
   assert.equal(partCount(), 0);
   assert.equal(body().getAttribute('aria-busy'), null);
-  assert.equal(body().style.minHeight, '', 'stale behind-epoch reply clears the active-turn floor');
+  assert.equal(body().style.minHeight, '');
 
-  const nullSid = 'stream-floor-num-null';
+  const nullSid = 'stream-room-num-null';
   await render({ sessionId: nullSid, busy: true, stats: reading(40000, 1) });
   await settle((item) => item.resolve(makeStreamingContextStatus(nullSid, { tokens: 40000, updatedAt: 1, count: 5 })));
   await render({
@@ -8462,27 +8890,27 @@ test('Context resets its active-turn row floor across cold, route, compaction, s
     })
   );
   assert.equal(partCount(), 2);
-  assert.equal(body().style.minHeight, '', 'numeric-to-null transition resets the active-turn floor');
+  assert.equal(body().style.minHeight, '');
 
-  const s1 = 'stream-floor-s1';
-  const s2 = 'stream-floor-s2';
+  const s1 = 'stream-room-s1';
+  const s2 = 'stream-room-s2';
   await render({ sessionId: s1, busy: true, stats: reading(40000, 1) });
   await settle((item) => item.resolve(makeStreamingContextStatus(s1, { tokens: 40000, updatedAt: 1, count: 5 })));
   await render({ sessionId: s1, busy: true, stats: reading(45000, 2) });
   await settle((item) => item.resolve(makeStreamingContextStatus(s1, { tokens: 45000, updatedAt: 2, count: 4 })));
-  assert.equal(body().style.minHeight, '144px');
+  assert.equal(body().style.minHeight, '');
   await render({ sessionId: s2, busy: true, stats: reading(40000, 1) });
   assert.equal(partCount(), 0);
   assert.equal(body().style.minHeight, '');
   await settle((item) => item.resolve({ value: null }));
   assert.equal(body().style.minHeight, '');
 
-  const foldSid = 'stream-floor-fold';
+  const foldSid = 'stream-room-fold';
   await render({ sessionId: foldSid, busy: true, stats: reading(40000, 1) });
   await settle((item) => item.resolve(makeStreamingContextStatus(foldSid, { tokens: 40000, updatedAt: 1, count: 5 })));
   await render({ sessionId: foldSid, busy: true, stats: reading(45000, 2) });
   await settle((item) => item.reject(new Error('network')));
-  assert.equal(body().style.minHeight, '144px');
+  assert.equal(body().style.minHeight, '');
   await render({ sessionId: foldSid, busy: true, stats: reading(45000, 2) }, false);
   assert.equal(body(), null);
   await render({ sessionId: foldSid, busy: true, stats: reading(45000, 2) }, true);

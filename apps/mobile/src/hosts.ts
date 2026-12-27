@@ -75,7 +75,21 @@ export function forgetHost(book: HostBook, url: string): HostBook {
   return { hosts, last: book.last === url ? '' : book.last };
 }
 
-/** How long a launch waits for the relays to say which PCs are online. */
+/** Prefix of the cookie, one per PC on its relay's origin, that tells the relay page the PC was forgotten here and when.
+ *  That page's own storage holds the PC's pairing and its place in the in-app PC list, out of this app's reach; it clears
+ *  both before it uses them (apps/desktop/src/renderer/remote-forgotten-pcs.ts). */
+export const FORGOTTEN_PC_COOKIE = 'mixdog_forgotten_';
+
+export function forgottenPcCookie(host: PairedHost, now: number) {
+  return {
+    url: new URL(host.url).origin,
+    key: `${FORGOTTEN_PC_COOKIE}${host.deviceId}`,
+    value: String(now),
+    expires: new Date(now + 365 * 86_400_000).toUTCString(),
+  };
+}
+
+/** How long the saved-PC list waits for a relay to say which PCs are online. */
 export const PRESENCE_TIMEOUT_MS = 3_000;
 
 /** Which saved hosts have their PC connected to the relay right now, by host
@@ -112,17 +126,6 @@ export async function fetchHostPresence(
     })
   );
   return online;
-}
-
-/** The PC to open at launch, or '' for the saved-PC list. A single saved PC
- *  opens at once, as always (no network wait). With more than one, the last
- *  PC opens unless its relay says it is offline — then the list is the first
- *  screen, so an offline PC never holds the app on an endless load while
- *  another one is up. A relay that cannot answer keeps the last PC. */
-export async function launchTarget(book: HostBook, presence: () => Promise<Map<string, boolean>>): Promise<string> {
-  if (!book.last) return '';
-  if (book.hosts.length < 2) return book.last;
-  return (await presence()).get(book.last) === false ? '' : book.last;
 }
 
 /** Tolerant load: anything unexpected in storage yields an empty book. */

@@ -200,6 +200,12 @@ const CASES = [
     { path: 'desktop.editor.markdownDefaultView', value: 'preview', announce: 'desktop' },
   ],
   [
+    'writeReplyStyle',
+    ['full'],
+    'config/value/write',
+    { path: 'desktop.replyStyle', value: 'full', announce: 'desktop' },
+  ],
+  [
     'updateActivityRailPins',
     [['a'], true],
     'config/value/write',
@@ -518,7 +524,13 @@ test('termEnsure forwards valid positive cols/rows in options, clamps bounds, an
     method: 'terminal/ensure',
     params: { tabId: 't1', options: { cwd: R, cols: 2, rows: 200 } },
   });
-  for (const invalid of [null, undefined, { cols: 0, rows: 24 }, { cols: 80, rows: 0 }, { cols: Number.NaN, rows: 20 }]) {
+  for (const invalid of [
+    null,
+    undefined,
+    { cols: 0, rows: 24 },
+    { cols: 80, rows: 0 },
+    { cols: Number.NaN, rows: 20 },
+  ]) {
     assert.deepEqual(routeDesktopOperation('termEnsure', ['t1', R, null, invalid]), {
       method: 'terminal/ensure',
       params: { tabId: 't1', options: { cwd: R } },
@@ -556,7 +568,7 @@ test('the routed operations are the spec map targets with params the Rust schema
       row.target.kind === 'method' ? [row.target.target] : row.target.kind === 'methods' ? row.target.target : null,
     ])
   );
-  assert.equal(operations.length, 174);
+  assert.equal(operations.length, 176);
   assert.deepEqual(
     [...wantedMethods]
       .filter(([, methods]) => methods)
@@ -612,7 +624,8 @@ test('an operation with no Rust op is unknownMethod and one the schema cannot ca
   // 37: 38 since the two announcements became the core methods `ui/settings/announce` and `ui/providerModels/announce`, and the
   // notification `browserRemoteOpen` is gone (the browser host's surface changes reach the core as `host/browser/surface` by themselves).
   // 38 with relayPayloadRefused: a notification of the app feed, like terminalRemoteOpen.
-  assert.equal(unknown.length, 38);
+  // 39 with readReplyStyle: read from the config section, like readMarkdownDefaultView.
+  assert.equal(unknown.length, 39);
   for (const name of unknown) {
     assert.throws(() => routeDesktopOperation(name, []), { code: 'unknownMethod' }, name);
   }
@@ -1024,8 +1037,9 @@ test('setNotificationPreferences refuses a device that is not paired before writ
   assert.deepEqual(calls, []);
 });
 
-test('visualizeRemoteViewing reads the hostState remoteViewing section and sends nothing', async () => {
-  const viewing = { section: 'hostState', key: 'remoteViewing', revision: 2, value: { sessionIds: ['s1', 's2'] } };
+test('the remote viewing reads answer from the hostState remoteViewing section and send nothing', async () => {
+  const value = { sessionIds: ['s1', 's2'], conversationIds: ['s2', 's3'] };
+  const viewing = { section: 'hostState', key: 'remoteViewing', revision: 2, value };
   const { lane, calls } = laneWith(
     {},
     [],
@@ -1034,6 +1048,10 @@ test('visualizeRemoteViewing reads the hostState remoteViewing section and sends
   assert.equal(await lane.invoke('visualizeRemoteViewing', ['s2']), true);
   assert.equal(await lane.invoke('visualizeRemoteViewing', ['s3']), false);
   assert.equal(await laneWith({}).lane.invoke('visualizeRemoteViewing', ['s1']), false);
+  assert.equal(await lane.invoke('visualizeRemoteConversation', ['s3']), true);
+  assert.equal(await lane.invoke('visualizeRemoteConversation', ['s1']), false);
+  const olderCore = laneWith({}, [], [{ ...viewing, value: { sessionIds: ['s1'] } }]).lane;
+  assert.equal(await olderCore.invoke('visualizeRemoteConversation', ['s1']), false);
   assert.deepEqual(calls, []);
   assert.ok(SECTION_READ_DESKTOP_OPERATIONS.includes('visualizeRemoteViewing'));
 });

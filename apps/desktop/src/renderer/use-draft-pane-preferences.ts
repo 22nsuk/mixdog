@@ -10,6 +10,7 @@ import {
   type ResolvedDraftPrefs,
   bindLiveDraftEntries,
   emptyDraftPanePrefs,
+  inheritedModelSelection,
   rememberSnapshotModelSeed,
   resolveDraftPrefs,
   stagedLastNewTaskPrefs,
@@ -68,6 +69,7 @@ export function useDraftPanePreferences({
   const { hostMainRoute, refreshHostMainRoute } = useHostMainRoute({
     selectionRef,
     draftPanePrefs,
+    lastNewTaskPrefs,
     setNewTaskModelSelection,
     repaintDrafts,
   });
@@ -81,12 +83,10 @@ export function useDraftPanePreferences({
       projectPath: effectiveDraftProjectPath(
         last?.projectPath ?? (focused.projectPathRef.current || preferredDraftProjectPath)
       ),
-      // Painted only: a draft sends a route when the user picked one in it.
+      // Painted only: what a draft sends is resolvedDraftPrefsFor's.
       modelSelection:
-        hostMainRoute.current ??
-        snapshotDraftModelSelection ??
-        last?.modelSelection ??
-        focused.modelSelectionRef.current,
+        inheritedModelSelection(hostMainRoute.current, last, snapshotDraftModelSelection) ??
+        (hostMainRoute.current === undefined ? focused.modelSelectionRef.current : null),
       workflow: last?.workflow ?? focused.workflowRef.current ?? null,
       orchestrationMode: last?.orchestrationMode ?? null,
     };
@@ -361,6 +361,7 @@ export function useDraftPanePreferences({
     newTaskWorkflow: focused.workflow,
     newTaskOrchestrationMode: activeDraftKey ? resolvedDraftPrefsFor(activeDraftKey).orchestrationMode : null,
     persistDraftPanePrefs,
+    rememberDraftPanePrefs,
     rememberSessionRouteForNextTask,
     renameDraft,
     forgetDraftName,

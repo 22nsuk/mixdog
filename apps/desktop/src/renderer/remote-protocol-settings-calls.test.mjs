@@ -78,6 +78,49 @@ test('the saved rail pins are read from the held desktop config', async () => {
   assert.deepEqual(await call('readActivityRailPins', []), { pins: ['skills'], revision: 2 });
 });
 
+test('the Markdown default view is read from this PC’s config and written there, answered as stored', async () => {
+  const { sent, call } = scripted({
+    sections: { 'config:desktop': { value: { editor: { markdownDefaultView: 'rich' } } } },
+    replies: { 'config/value/write': { values: ['source'] } },
+  });
+  assert.equal(await call('readMarkdownDefaultView', []), 'rich');
+  assert.deepEqual(sent, []);
+  assert.equal(await call('writeMarkdownDefaultView', ['source']), 'source');
+  assert.deepEqual(sent, [
+    {
+      method: 'config/value/write',
+      params: { path: 'desktop.editor.markdownDefaultView', value: 'source', announce: 'desktop' },
+    },
+  ]);
+  const unset = scripted({ sections: { 'config:desktop': { value: {} } } });
+  assert.equal(await unset.call('readMarkdownDefaultView', []), 'preview');
+});
+
+test('the reply style is read from this PC’s config and written there, the short one until chosen', async () => {
+  const { sent, call } = scripted({
+    sections: { 'config:desktop': { value: { replyStyle: 'full' } } },
+    replies: { 'config/value/write': { values: ['answer'] } },
+  });
+  assert.equal(await call('readReplyStyle', []), 'full');
+  assert.equal(await call('writeReplyStyle', ['answer']), 'answer');
+  assert.deepEqual(sent, [
+    { method: 'config/value/write', params: { path: 'desktop.replyStyle', value: 'answer', announce: 'desktop' } },
+  ]);
+  const unset = scripted({ sections: { 'config:desktop': { value: {} } } });
+  assert.equal(await unset.call('readReplyStyle', []), 'concise');
+});
+
+test('what a phone has shown once it notes in this PC’s config; nothing else is written that way', async () => {
+  const { sent, call } = scripted({ replies: { 'config/value/write': { values: [true] } } });
+  assert.equal(await call('noteShownOnce', ['releaseSeen', '1.5.10']), null);
+  await call('noteShownOnce', ['statsAsked', true]);
+  await assert.rejects(call('noteShownOnce', ['keepAwake', true]), { name: 'TypeError' });
+  assert.deepEqual(sent, [
+    { method: 'config/value/write', params: { path: 'desktop.releaseSeen', value: '1.5.10' } },
+    { method: 'config/value/write', params: { path: 'desktop.statsAsked', value: true } },
+  ]);
+});
+
 test('a paired phone reads and saves notification preferences using the limited roster', async () => {
   const notifications = { migratedAt: 10, devices: {} };
   const { sent, call } = scripted({

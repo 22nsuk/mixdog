@@ -19,6 +19,8 @@
   unapproved destructive action, and before ending a turn with work still
   running, what is running. Never files read, per-call narration or plan
   repeats.
+- Earlier messages may fold away. Put the complete answer in the final
+  message so it stands alone.
 - Never stop or suggest another session for context size; if the runtime says
   to reply now, stop exploring and reply with findings, current state and
   unfinished work, leaving that work open.

@@ -18,6 +18,9 @@ type StatusApi = Partial<Pick<DesktopApi, 'invokeCapability'>> | undefined;
 const UNREAD: MixyStatus = { created: null, name: '', avatar: null };
 let status: MixyStatus = UNREAD;
 let reading: Promise<void> | null = null;
+/** Asked to read again while a read runs: one read follows that one, however many asked. */
+let readAgain = false;
+let readingApi: StatusApi;
 /** Open 대표 에이전트 dialogs (one per Agents pane, mixy-first.tsx): while any
  *  is on screen the starter guide's welcome never shows on top of, or under,
  *  it. */
@@ -56,8 +59,8 @@ export function publishMixyStatus(value: unknown): void {
 const READ_RETRY_MS = Object.freeze([2_000, 5_000, 15_000, 30_000]);
 let failedReads = 0;
 let retryTimer: ReturnType<typeof setTimeout> | null = null;
-/** Bumped by every reset: a read begun before it no longer answers, retries
- *  or ends the current one. */
+/** Bumped by every reset and by a read of another host: a read begun before it no longer
+ *  answers, retries or ends the current one. */
 let generation = 0;
 
 /** Tests: back to unread. */
@@ -65,6 +68,7 @@ export function resetMixyStatus(value: Partial<MixyStatus> | null = null): void 
   status = value ? { ...UNREAD, ...value } : UNREAD;
   generation += 1;
   reading = null;
+  readAgain = false;
   failedReads = 0;
   if (retryTimer) clearTimeout(retryTimer);
   retryTimer = null;
@@ -72,32 +76,53 @@ export function resetMixyStatus(value: Partial<MixyStatus> | null = null): void 
 }
 
 export function readMixyStatus(api: StatusApi): void {
-  if (status.created !== null || reading || retryTimer || !api?.invokeCapability) return;
+  if (status.created === null && !reading && !retryTimer) requestMixyStatus(api);
+}
+
+/** Another client may have made, renamed or removed Mixy: reads the status
+ *  again, keeping the last answer on screen. Nothing to do before a first read. */
+export function rereadMixyStatus(api: StatusApi): void {
+  if (status.created === null && !reading && !retryTimer) return;
+  if (retryTimer) clearTimeout(retryTimer);
+  retryTimer = null;
+  if (reading && readingApi === api) readAgain = true;
+  else requestMixyStatus(api);
+}
+
+function requestMixyStatus(api: StatusApi): void {
+  if (!api?.invokeCapability) return;
+  generation += 1;
   const own = generation;
-  reading = Promise.resolve(api.invokeCapability({ capability: 'getLeadStatus', args: [] }))
-    .then(
-      (result) => {
-        if (own !== generation) return;
-        failedReads = 0;
-        publishMixyStatus(result?.value);
-      },
-      () => {
-        if (own !== generation) return;
-        const wait = READ_RETRY_MS[Math.min(failedReads, READ_RETRY_MS.length - 1)];
-        failedReads += 1;
-        const timer = setTimeout(() => {
-          if (retryTimer !== timer) return;
-          retryTimer = null;
-          readMixyStatus(api);
-        }, wait);
-        // Never what keeps a process (a test run) alive.
-        (timer as { unref?: () => void }).unref?.();
-        retryTimer = timer;
-      }
-    )
-    .finally(() => {
-      if (own === generation) reading = null;
-    });
+  readAgain = false;
+  readingApi = api;
+  /** Whether this read's outcome counts: an ask made meanwhile is answered by the read that follows instead. */
+  const settled = () => {
+    if (own !== generation) return false;
+    reading = null;
+    if (!readAgain) return true;
+    requestMixyStatus(api);
+    return false;
+  };
+  reading = Promise.resolve(api.invokeCapability({ capability: 'getLeadStatus', args: [] })).then(
+    (result) => {
+      if (!settled()) return;
+      failedReads = 0;
+      publishMixyStatus(result?.value);
+    },
+    () => {
+      if (!settled()) return;
+      const wait = READ_RETRY_MS[Math.min(failedReads, READ_RETRY_MS.length - 1)];
+      failedReads += 1;
+      const timer = setTimeout(() => {
+        if (retryTimer !== timer) return;
+        retryTimer = null;
+        requestMixyStatus(api);
+      }, wait);
+      // Never what keeps a process (a test run) alive.
+      (timer as { unref?: () => void }).unref?.();
+      retryTimer = timer;
+    }
+  );
 }
 
 /** Marks one dialog open; the returned release marks it closed (once). */

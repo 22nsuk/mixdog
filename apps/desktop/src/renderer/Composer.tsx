@@ -26,7 +26,8 @@ import type { CommandSurface as CommandSurfaceName, SettingsSection } from './sl
 import { touchPrimaryPointer } from './surface-input-focus';
 import { useSuggestionSwipe } from './composer-suggestion-swipe';
 
-import { ATTACHMENT_ACCEPT, COMPOSER_PLACEHOLDERS, attachmentUnread } from './composer-support';
+import { COMPOSER_PLACEHOLDERS, attachmentUnread } from './composer-support';
+import { useComposerMediaRefusal } from './composer-media-model';
 import { ComposerPastedTextDialog } from './ComposerPastedTextDialog';
 import type { PendingPromptItem } from './conversation-prompt-items';
 import type { RouteSessionChoice } from './route-editor-panes';
@@ -55,6 +56,7 @@ import { type PressedMessage, type SubmittedDraft, useComposerSubmission } from 
 import { useComposerKeyboard } from './use-composer-keyboard';
 import { useComposerFocus } from './use-composer-focus';
 import { useRemoteSendBlocked } from './RemoteConnectionBanner';
+import { useComposerHandover } from './composer-handover';
 import { draftToPark, leavePromptHistory, useComposerHistory } from './use-composer-history';
 import { useComposerIme } from './use-composer-ime';
 import { useComposerMessageSelector } from './use-composer-message-selector';
@@ -91,8 +93,21 @@ import {
   ComposerModelControls,
   ComposerModelLine,
 } from './ComposerFooter';
+import {
+  ComposerIslandItems,
+  type ComposerPickers,
+  ComposerUnseenModel,
+  ComposerZone,
+  type ComposerZoneSource,
+} from './ComposerZone';
+import { ComposerContextChips } from './composer-context-chips';
+import { useKeptRoom } from './composer-kept-room';
+import { placeOf, type Zone } from './composer-layout';
+import { useCloseComposerPanel } from './composer-island-state';
+import { ComposerPanelContent } from './composer-panels/host';
+import { type ComposerSurface, zoneDraws, zoneHolds } from './composer-surface-layout';
+import { useComposerLayout, useComposerView } from './composer-zones';
 import { useMobileRemoteSurface } from './mobile-surface';
-import { useOneLineOverflow } from './composer-card-layout';
 import { ComposerTray, EASED_BOX_STYLE, useEasedHeight } from './ComposerTray';
 import { useSurfaceActive } from './surface-activity';
 import { useNativeImagePaste } from './native-image-paste';
@@ -106,6 +121,7 @@ import {
   draftAskingMore,
   roomAskCandidates,
   roomAskTargets,
+  roomRecipients,
   useComposerRoomMembers,
 } from './composer-room-ask';
 import { useComposerRoomTags } from './use-composer-room-tags';
@@ -169,6 +185,8 @@ export type ComposerProps = {
   fastCapable: boolean;
   /** Explicit per-route Auto reasoning choice (`true` = Auto, `false` = manual level). */
   effortAuto?: boolean;
+  /** The provider account the route is pinned to. */
+  account?: string | null;
   modelParameters?: Record<string, string>;
   contextPercent?: number;
   contextTokens?: number;
@@ -184,10 +202,14 @@ export type ComposerProps = {
    *  speed and cache hit, all cumulative (the streaming call's live speed while
    *  one streams). */
   usageReadout?: ReactNode;
-  /** Before the first message: the Project / Workflow / Delegation / Branch
-   *  pickers. On a desktop they take the line under the card; a phone shows
-   *  them in a line of their own above it. */
-  contextBar?: ReactNode;
+  /** Before the first message: the project, route and branch pickers. A PC's stand where the user's layout has those
+   *  elements; a phone shows them in a line of their own above the card. Beside a session panel with its Info section
+   *  hidden: the session's branch. */
+  pickers?: ComposerPickers;
+  /** What decides which of the user's elements the conversation has. */
+  surface?: ComposerSurface;
+  /** The name of the project `projectScope` names. */
+  projectLabel?: string;
   /** Messages sent while the turn runs that the model has not read yet. */
   steerItems?: PendingPromptItem[];
   /** Messages held for the running turn's end, in the order they run: the queue tray rides on the card. */
@@ -273,6 +295,7 @@ export const Composer = memo(function Composer(props: ComposerProps) {
     fast,
     fastCapable,
     effortAuto,
+    account,
     modelParameters,
     contextPercent,
     contextTokens,
@@ -282,7 +305,9 @@ export const Composer = memo(function Composer(props: ComposerProps) {
     sessionChoices,
     modelAside,
     usageReadout,
-    contextBar,
+    pickers,
+    surface,
+    projectLabel = '',
     steerItems,
     heldItems,
     heldTraySnap,
@@ -387,6 +412,7 @@ export const Composer = memo(function Composer(props: ComposerProps) {
   const {
     attachments,
     attachmentsRef,
+    unlanded,
     pendingLoads,
     pendingLoadCount,
     attachmentErrorCount,
@@ -408,6 +434,7 @@ export const Composer = memo(function Composer(props: ComposerProps) {
     updatePastedText,
     replaceAttachments,
     attachFiles,
+    attachLocalPaths,
     restoredAttachments,
     mergeRestoredAttachments,
     resetAttachments,
@@ -540,6 +567,15 @@ export const Composer = memo(function Composer(props: ComposerProps) {
     submit,
   });
   const taggedRef = tags.taggedRef;
+  const mediaBlock = useComposerMediaRefusal({
+    attachments,
+    provider,
+    model,
+    recipients: roomRecipients(tags.members, askTargets, roomMembers),
+    showNotice: showComposerNotice,
+    clearNotice,
+  });
+  const mediaRefusal = mediaBlock.refusal;
   // A composer that goes away inside the app run (pane closed or rebuilt)
   // parks its draft as a tab switch does (in a history walk, the draft the walk
   // started from), and a fresh one opens with what its identity parked.
@@ -817,6 +853,7 @@ export const Composer = memo(function Composer(props: ComposerProps) {
     sessionId,
     plainText: agentMode,
     modelMissing: !(provider && model),
+    mediaBlock,
   });
   useComposerSteerHandoff({
     held,
@@ -832,6 +869,20 @@ export const Composer = memo(function Composer(props: ComposerProps) {
     textarea,
     showNotice: showComposerNotice,
     keepSubmissionId,
+  });
+  useComposerHandover(identityScope, textarea, {
+    read: () => ({
+      ...draftToPark(historyNavigation, liveDraftText(textarea, draftRef), attachmentsRef.current),
+      tags: taggedRef.current,
+      retry: submissionRetryRef.current,
+    }),
+    takeRetry: (retry) => {
+      submissionRetryRef.current = retry;
+    },
+    unlanded,
+    held: transitioning || undoLocked,
+    attachFiles,
+    attachLocalPaths,
   });
   const { isHeld, afterLanding } = useLaneLanding(held, laneUnavailable, identityScope, activeIdentityScope);
   const sendNowRef = useRef(sendNow);
@@ -894,12 +945,14 @@ export const Composer = memo(function Composer(props: ComposerProps) {
   // sendable text/attachment. A boolean, so typing re-renders the disc only
   // when it flips.
   const sendable = feedbackPending || hasSendablePromptContent({ text: draft, attachments });
+  const slashDraft = submitsAsSlashCommand(draft.trim(), agentMode);
+  const sendsNow = sendable && !sendBlocked && (!mediaRefusal || slashDraft);
   // A live take turns the send disc into "finish and send".
   const voiceSend = dictation.dictationState === 'recording';
   const wayOffered = sendWayOffered({
     turnBusy,
     turnRunning: steer?.canSendNow === true,
-    sendable: sendable && !sendBlocked,
+    sendable: sendsNow,
     stopOnly,
     voiceSend,
     room: Boolean(roomMembers),
@@ -908,6 +961,7 @@ export const Composer = memo(function Composer(props: ComposerProps) {
     event.preventDefault();
     void send('', 'form-submit');
   };
+  const closePanel = useCloseComposerPanel();
   const { selectMention, selectSkillMention, onKeyDown } = useComposerKeyboard({
     draft: {
       value: draft,
@@ -946,6 +1000,7 @@ export const Composer = memo(function Composer(props: ComposerProps) {
       stop,
       clearAttachments,
       acceptSuggestion,
+      closePanel,
     },
   });
   voiceSubmitRef.current = (text, take) =>
@@ -1057,12 +1112,23 @@ export const Composer = memo(function Composer(props: ComposerProps) {
     draft,
     attachments,
   ]);
-  const phone = useMobileRemoteSurface() && !roomMembers;
-  const layoutKey = `${surfaceActive ? 1 : 0}:${bare ? 1 : 0}:${usageReadout ? 1 : 0}:${contextBar ? 1 : 0}:${identityScope}`;
-  const oneLineOverflows = useOneLineOverflow(paletteAnchor, !phone && !roomMembers && !bare, layoutKey, surfaceActive);
-  const card = !roomMembers && (phone || oneLineOverflows);
+  const phone = useMobileRemoteSurface();
+  const room = Boolean(roomMembers);
+  const view = useComposerView({ ...surface, phone, chat: agentMode || room, room });
+  const { look } = view;
+  // Two rows: the phone's own look, or a field that holds something of the user's layout.
+  const ownCard = look ? !roomMembers : !bare && zoneHolds(view, 'composer');
+  // The first message moves the field neither way. What its conversation will have more a new task has the room of; what
+  // the new task had more its conversation keeps. Bare, neither has a row the other lacks.
+  const fresh = Boolean(surface?.draft);
+  const talkLayout = useComposerLayout('conversation', phone);
+  const talk = useComposerView({ ...surface, draft: false, phone });
+  const keepsRow = (zone: Zone) => fresh && !bare && zoneDraws(talk, zone);
+  const roomAhead = fresh && !bare && !ownCard && (talk.look !== null || zoneHolds(talk, 'composer'));
+  const keeps = useKeptRoom(textarea, { scope: identityScope, draft: fresh, card: ownCard }, talkLayout, surfaceActive);
+  const card = ownCard || keeps.card;
   const inputTraySnap = attachmentTraySnap + storeTraySnapRef.current;
-  const dockChromeKey = `${attachments.length}:${heldItems?.length ?? 0}:${btw.card ? 1 : 0}:${card ? 1 : 0}:${feedbackPending ? 1 : 0}:${replyQuotes.length}:${inputTraySnap}:${heldTraySnap ?? 0}`;
+  const dockChromeKey = `${attachments.length}:${heldItems?.length ?? 0}:${btw.card ? 1 : 0}:${card ? 1 : 0}:${keeps.kept ? 1 : 0}:${feedbackPending ? 1 : 0}:${replyQuotes.length}:${inputTraySnap}:${heldTraySnap ?? 0}`;
   const lastDockChromeKey = useRef(dockChromeKey);
   // In-flow composer trays (attachments, queued prompts, cards) change dock height inside React's commit;
   // re-measure the transcript dock inset before paint rather than waiting for ResizeObserver on the next frame.
@@ -1095,6 +1161,22 @@ export const Composer = memo(function Composer(props: ComposerProps) {
     onRoutePreferenceApplied,
     sessionChoices,
   };
+  const zoneSource: ComposerZoneSource = {
+    ...modelControlProps,
+    usageReadout,
+    pickers,
+    account,
+    projectPath: projectScope,
+    projectLabel,
+  };
+  let rowControls: ReactNode = null;
+  if (card) {
+    rowControls = look ? (
+      <ComposerModelControls {...modelControlProps} />
+    ) : (
+      <ComposerZone zone="composer" view={view} {...zoneSource} />
+    );
+  }
   return (
     <>
       <ComposerBanners draggingFiles={draggingFiles} transitioning={transitioning} dropTarget={dropTargetRef.current} />
@@ -1104,11 +1186,28 @@ export const Composer = memo(function Composer(props: ComposerProps) {
         held={routeEffort}
       />
       <ComposerTray scope={identityScope}>
-        {btw.card && <BtwCard card={btw.card} onClose={btw.close} onRetry={btw.retry} onFollowUp={btw.followUp} />}
+        {btw.card && (
+          <BtwCard
+            card={btw.card}
+            onClose={btw.close}
+            onRetry={btw.retry}
+            onFollowUp={btw.followUp}
+            reply={btw.reply()}
+            onReply={btw.setReply}
+          />
+        )}
       </ComposerTray>
       {/* The phone's pickers line keeps its height after the first message,
           so the card below it never moves when the chat starts. */}
-      {phone && !agentMode && <div className="composer-context-line">{contextBar}</div>}
+      {phone && !agentMode && (zoneDraws(view, 'island') || keepsRow('island')) && (
+        <div className="composer-context-line">
+          {look && pickers && (
+            <div className="composer-model-line-context">
+              <ComposerContextChips {...pickers} />
+            </div>
+          )}
+        </div>
+      )}
       <ComposerTray scope={held ? '' : identityScope} snapKey={heldTraySnap}>
         {heldItems && heldItems.length > 0 && <ComposerQueueTray items={heldItems} />}
         <MessageUndoBand />
@@ -1266,7 +1365,6 @@ export const Composer = memo(function Composer(props: ComposerProps) {
           </div>
         </div>
         <ComposerFooter
-          attachAccept={ATTACHMENT_ACCEPT}
           fileInput={fileInput}
           onFilesChosen={(files) => {
             if (!undoLocked) void attachFiles(files);
@@ -1293,28 +1391,43 @@ export const Composer = memo(function Composer(props: ComposerProps) {
           dictation={dictation}
           stopOnly={stopOnly}
           voiceSend={voiceSend}
-          sendable={sendable && !sendBlocked}
+          sendable={sendsNow}
           laterOffered={wayOffered}
-          menuOffered={!submitsAsSlashCommand(draft.trim(), agentMode)}
+          menuOffered={!slashDraft}
           onSendLater={() => void send('', 'form-submit', undefined, 'later')}
           onStop={() => void stop()}
           sessionId={sessionId}
           onOpenSettings={onOpenSettings}
-          modelControls={card && !bare ? <ComposerModelControls {...modelControlProps} /> : null}
+          modelControls={rowControls}
         />
+        {!look && !bare && !roomMembers && !placeOf(view.layout, 'model') && (
+          <ComposerUnseenModel {...modelControlProps} />
+        )}
       </form>
-      {!bare && (
-        <ComposerModelLine
-          {...modelControlProps}
-          usageReadout={usageReadout}
-          pickers={phone ? undefined : contextBar}
-          room={Boolean(roomMembers)}
-          card={card}
-        />
+      {look && !surface?.draft && (
+        <ComposerModelLine style={look} usageReadout={usageReadout} sessionChoices={sessionChoices} room={room} />
       )}
-      {!agentMode && (
+      {!look && !bare && zoneDraws(view, 'below') && <ComposerZone zone="below" view={view} {...zoneSource} />}
+      {!zoneDraws(view, 'below') && keepsRow('below') && <div className="composer-model-line" />}
+      {roomAhead && <div className="composer-room-ahead" data-line={zoneDraws(talk, 'below') ? '' : undefined} />}
+      {keeps.kept && <div ref={keeps.room} />}
+      {!look && <ComposerIslandItems view={view} {...zoneSource} />}
+      <ComposerPanelContent
+        sessionId={sessionId ?? ''}
+        projectPath={projectScope}
+        projectLabel={projectLabel}
+        provider={provider}
+        model={model}
+        account={account}
+      />
+      {(!agentMode || mediaRefusal) && (
         <ComposerTray scope={identityScope}>
-          {offSkills.length > 0 && (
+          {mediaRefusal && (
+            <p className="composer-skill-status" role="status">
+              {mediaRefusal}
+            </p>
+          )}
+          {!agentMode && offSkills.length > 0 && (
             <p className="composer-skill-status" role="status">
               {t('{{name}} skill is off, so it is sent as plain text. Turn it on in Settings → Skills.', {
                 name: offSkills.join(', '),

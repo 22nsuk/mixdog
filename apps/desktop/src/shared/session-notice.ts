@@ -27,6 +27,7 @@ export const SESSION_NOTICE_CODES = [
   'provider-model-substituted',
   'provider-model-redirected',
   'provider-images-not-sent',
+  'attachment-not-read',
   'route-switched',
   'route-recovered',
   'mcp-sign-in-started',
@@ -51,6 +52,7 @@ export const SESSION_NOTICE_CODES = [
   'acp-no-working-folder',
   'acp-prompt-rebuild-failed',
   'heartbeat-breaker-tripped',
+  'disk-full-stopped',
 ] as const;
 export type SessionNoticeCode = (typeof SESSION_NOTICE_CODES)[number];
 

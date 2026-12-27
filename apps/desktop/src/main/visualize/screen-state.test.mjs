@@ -8,7 +8,7 @@ import test from 'node:test';
 import { JSDOM } from 'jsdom';
 
 import { clearScreenSessions, reportScreenSessions } from '../screen-sessions.ts';
-import { desktopScreenState } from './host-frames.ts';
+import { desktopScreenState, windowShowing } from './host-frames.ts';
 import { createCoreLocalPages, setCoreLocalPages } from '../core-local-pages.ts';
 import { localPageUrl, pageAssetType } from './test-fixtures/page-server-stand-in.ts';
 import { createDesktopVisualize } from './host.ts';
@@ -189,6 +189,20 @@ test('desktopScreenState tells a panel on screen showing another tab from one th
   assert.equal(await desktopScreenState(window, 's1', { id: 'v2' }), 'hidden', 'a minimized window shows nothing');
 });
 
+test('a tab is looked for in the window that shows it, before the one its panel stands in', async () => {
+  const main = fakeWindow();
+  const apart = fakeWindow();
+  const showing = (tabId) => windowShowing(main.window, [apart.window], 's1', tabId);
+  main.state.bodyAbsent = true;
+  assert.equal(await showing('v1'), apart.window);
+  assert.equal(await showing('v2'), apart.window, 'its panel is there, on another tab');
+  Object.assign(main.state, { bodyAbsent: false });
+  apart.state.bodyAbsent = true;
+  assert.equal(await showing('v1'), main.window);
+  main.state.bodyAbsent = true;
+  assert.equal(await showing('v1'), main.window, 'nowhere: the main window answers for it');
+});
+
 test('a held open asks the window and the sessions its renderer paints whether the user can reach it', async () => {
   const root = mkdtempSync(join(tmpdir(), 'mixdog-visualize-screen-'));
   const cwd = join(root, 'project');
@@ -196,6 +210,7 @@ test('a held open asks the window and the sessions its renderer paints whether t
   writeFileSync(join(cwd, 'site', 'index.html'), '<h1>hi</h1>');
   const { window, state } = fakeWindow();
   let remote = false;
+  let remoteChat = '';
   const service = createDesktopVisualize({
     window: () => window,
     invokeDesktopOperation: async () => {
@@ -203,6 +218,7 @@ test('a held open asks the window and the sessions its renderer paints whether t
     },
     browserAvailable: () => true,
     remoteViewing: async () => remote,
+    remoteConversation: async (sessionId) => remoteChat === sessionId,
   });
   const open = async () =>
     (await service.execute({ sessionId: 's1', cwd, action: 'open', input: { targets: ['site/index.html'] } })).text;
@@ -210,6 +226,15 @@ test('a held open asks the window and the sessions its renderer paints whether t
     await service.setTurnActive('s1', true);
     reportScreenSessions(window, ['other']);
     assert.match(await open(), /but this session is not open in the Mixdog window/);
+    const onPhone = /as tab v1; the user has this conversation open on a paired device \(a phone\), where the tab is/;
+    remoteChat = 's2';
+    assert.match(await open(), /but this session is not open in the Mixdog window/, 'the phone shows another one');
+    remoteChat = 's1';
+    assert.match(await open(), onPhone, 'the window shows another conversation, the phone this one');
+    state.minimized = true;
+    assert.match(await open(), onPhone, 'the window is minimized');
+    state.minimized = false;
+    remoteChat = '';
     reportScreenSessions(window, ['other', 's1']);
     assert.match(await open(), /as tab v1; the side panel shows it when this turn ends \(/);
     state.focused = false;
@@ -223,6 +248,46 @@ test('a held open asks the window and the sessions its renderer paints whether t
     service.dispose();
     rmSync(root, { recursive: true, force: true });
   }
+});
+
+test('a held open is reachable in the window of its conversation, and while another window of the app is in front', async (t) => {
+  const root = mkdtempSync(join(tmpdir(), 'mixdog-visualize-screen-'));
+  const cwd = join(root, 'project');
+  mkdirSync(join(cwd, 'site'), { recursive: true });
+  writeFileSync(join(cwd, 'site', 'index.html'), '<h1>hi</h1>');
+  const main = fakeWindow();
+  const apart = fakeWindow();
+  apart.state.bodyAbsent = true;
+  let browserInFront = false;
+  const service = createDesktopVisualize({
+    window: () => main.window,
+    separateWindows: () => [apart.window],
+    appInFront: () => main.state.focused || apart.state.focused || browserInFront,
+    invokeDesktopOperation: async () => {
+      throw new Error('unused');
+    },
+    browserAvailable: () => true,
+  });
+  t.after(() => {
+    clearScreenSessions(main.window);
+    clearScreenSessions(apart.window);
+    service.dispose();
+    rmSync(root, { recursive: true, force: true });
+  });
+  const open = async () =>
+    (await service.execute({ sessionId: 's1', cwd, action: 'open', input: { targets: ['site/index.html'] } })).text;
+  const shown = /the side panel shows it when this turn ends \(/;
+  await service.setTurnActive('s1', true);
+  reportScreenSessions(apart.window, ['s1']);
+  main.state.minimized = true;
+  assert.match(await open(), shown, 'the conversation in its window, the main one minimized');
+  apart.state.focused = false;
+  main.state.focused = false;
+  assert.match(await open(), /the Mixdog window is in the background/);
+  browserInFront = true;
+  assert.match(await open(), shown, 'beside the browser in front');
+  reportScreenSessions(apart.window, ['other']);
+  assert.match(await open(), /this session is not open in the Mixdog window/);
 });
 
 test('open names what stands between the tab and the user, per screen state', async () => {

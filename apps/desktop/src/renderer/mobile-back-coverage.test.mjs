@@ -52,12 +52,13 @@ dom.window.matchMedia = () => ({
   },
 });
 
-const { DialogFrame } = await import('./ui/primitives.tsx');
+const { Dialog } = await import('./ui/dialog.tsx');
 const { ComposerIsland } = await import('./ComposerIsland.tsx');
 const { useTurnReviewDisclosure } = await import('./use-turn-review-disclosure.ts');
 const { StudioBoardPicker } = await import('./studio-board-components.tsx');
 const { useBtwCard } = await import('./BtwCard.tsx');
 const { BrowserPagePrompts } = await import('./BrowserPagePrompts.tsx');
+const { BrowserPageList } = await import('./BrowserPageList.tsx');
 const { useEscapeRestore } = await import('./browser-pane-surface.ts');
 const { useHistorySuggestions } = await import('./browser-pane-hooks.ts');
 const { VisualizeCommentCard } = await import('./visualize-comment-card.tsx');
@@ -126,15 +127,16 @@ async function withRoot(renderFn) {
   }
 }
 
-test('DialogFrame registers one Back sentinel and closes on Back', async () => {
+test('a dialog registers one Back sentinel and closes on Back', async () => {
   await withRoot(async (root) => {
     let closed = 0;
     function Harness() {
       const [open, setOpen] = useState(true);
       if (!open) return null;
       return React.createElement(
-        DialogFrame,
+        Dialog,
         {
+          size: 'question',
           title: 'Test Dialog',
           onClose: () => {
             closed += 1;
@@ -333,6 +335,29 @@ test('BrowserPagePrompts dismisses active dialog on Back', async () => {
     assert.equal(dom.window.history.state?.mixdogBack, undefined);
   });
 });
+
+for (const kind of ['select', 'suggestions'])
+  test(`Back closes a page's open list of ${kind}`, async () => {
+    await withRoot(async (root, container) => {
+      const box = { left: 0, top: 0, right: 400, bottom: 300, width: 400, height: 300 };
+      container.getBoundingClientRect = () => box;
+      const answers = [];
+      const list = {
+        ...{ id: 'list_1', kind, box: { x: 0, y: 0, width: 80, height: 20 }, viewport: { width: 400, height: 300 } },
+        ...{ options: [{ label: 'one' }], selected: -1 },
+      };
+      const surface = { current: container };
+      const choose = (...answer) => answers.push(answer);
+      await act(async () =>
+        root.render(
+          React.createElement(BrowserPageList, { list, picture: surface, page: surface, phone: true, choose })
+        )
+      );
+      assert.equal(dom.window.history.state?.mixdogBack, 1);
+      await afterPopState(() => dom.window.history.back());
+      assert.deepEqual(answers, [['list_1', null]]);
+    });
+  });
 
 test('BrowserPagePrompts keeps parent protected across pending and rejected answers', async () => {
   await withRoot(async (root) => {

@@ -18,6 +18,7 @@ import {
   studioSlotPut,
   studioWayMissing,
 } from './studio-attachments';
+import { type StudioAnswer, studioAnswerOf, studioStartsOf } from './studio-asked-runs';
 import { type posterFromVideo, soundLength } from './studio-media-decode';
 import type { QueuedMediaRequest, StudioMediaJob, StudioReference } from './studio-media-types';
 import {
@@ -34,7 +35,6 @@ import {
   callCapability,
   MEDIA_KINDS,
   type MediaAsset,
-  type MediaJob,
   type MediaKind,
   type MediaLane,
   type modelControls,
@@ -45,6 +45,7 @@ import {
 } from './studio-support';
 import { rawNotice, type ScreenNotice } from './ErrorNotice';
 import { namedFileType, scheduleVideoPosterFallback, studioReferenceName } from './studio-pane-support';
+import type { StudioPaneWork } from './studio-pane-work';
 import { takingInput } from './unsent-input';
 
 /** A picked file's bytes in base64 and its data URL. */
@@ -77,6 +78,21 @@ export function fileInputKind(file: File): StudioInput | null {
   if (mime.startsWith('image/')) return 'image';
   if (mime.startsWith('video/')) return 'video';
   return mime.startsWith('audio/') ? 'audio' : null;
+}
+
+/** A start's run joins the list; without one, why. */
+export function showStartAnswer(
+  answer: StudioAnswer,
+  setJobs: Dispatch<SetStateAction<StudioMediaJob[]>>,
+  setError: (notice: ScreenNotice) => void
+): void {
+  if ('refused' in answer) {
+    setError(rawNotice(answer.refused));
+    return;
+  }
+  const { job } = answer;
+  if (job) setJobs((current) => [job, ...current]);
+  else setError(t("Couldn't start generation."));
 }
 
 /** Per-pane in-flight `generate()` starts, keyed by the pane's stable `setJobs` setter. */
@@ -138,6 +154,7 @@ export function createStudioGenerationActions({
   setJobs,
   setOptions,
   showNotice,
+  work,
 }: {
   activeModel: string;
   api: StudioApi | undefined;
@@ -163,6 +180,8 @@ export function createStudioGenerationActions({
   setOptions: Dispatch<SetStateAction<StudioOptions>>;
   /** The composer's passing notice; the pane's error banner stays until dismissed. */
   showNotice: (message: string, tone: 'info' | 'error') => void;
+  /** What the pane has on its way; a start and a file being read count as such. */
+  work?: StudioPaneWork;
 }) {
   const readState = () => (getApplyState ? getApplyState() : { attachments, controls, kind, options });
   /** The way joined becomes the way in use. */
@@ -424,37 +443,43 @@ export function createStudioGenerationActions({
     return addItems([{ kind: clipKind, item: clip }], target);
   };
 
-  const startQueuedRequest = async (queued: QueuedMediaRequest): Promise<boolean> => {
+  const startRequest = async (queued: QueuedMediaRequest): Promise<boolean> => {
     setError('');
     // A run joins the board it was queued for; a fresh one, the open board.
     const request = { ...queued, boardId: queued.boardId ?? boardId };
+    const starts = studioStartsOf(api);
+    const ask = work?.ask(request) ?? { id: globalThis.crypto.randomUUID(), request };
+    const input = {
+      ...(request.boardId ? { boardId: request.boardId } : {}),
+      lane: request.lane,
+      kind: request.kind,
+      model: request.model,
+      prompt: request.prompt,
+      options: { ...request.options },
+      references: request.references.map((ref) => ({
+        base64: ref.base64,
+        mime: ref.mime,
+      })),
+      ...(request.clips?.length ? { mediaReferences: mediaReferencesOf(request.clips) } : {}),
+      ...(request.edit ? { edit: request.edit } : {}),
+    };
+    let answer: StudioAnswer;
     try {
-      const started = (await callCapability(api, 'startMediaJob', [
-        {
-          ...(request.boardId ? { boardId: request.boardId } : {}),
-          lane: request.lane,
-          kind: request.kind,
-          model: request.model,
-          prompt: request.prompt,
-          options: { ...request.options },
-          references: request.references.map((ref) => ({
-            base64: ref.base64,
-            mime: ref.mime,
-          })),
-          ...(request.clips?.length ? { mediaReferences: mediaReferencesOf(request.clips) } : {}),
-          ...(request.edit ? { edit: request.edit } : {}),
-        },
-      ])) as MediaJob | undefined;
-      if (started) {
-        setJobs((current) => [{ ...started, request }, ...current]);
-        return true;
-      }
-      setError(t("Couldn't start generation."));
-    } catch (reason) {
-      setError(rawNotice(reason));
+      const told = starts
+        ? await starts.start(ask.id, input)
+        : { run: await callCapability(api, 'startMediaJob', [input]) };
+      answer = studioAnswerOf(told, request);
+    } catch (refused) {
+      answer = { refused };
     }
-    return false;
+    const job = 'job' in answer ? answer.job : null;
+    if (work?.answered(ask, job) ?? true) starts?.heard(ask.id);
+    showStartAnswer(answer, setJobs, setError);
+    return job !== null;
   };
+
+  const following = <T>(asked: Promise<T>): Promise<T> => work?.run(asked) ?? asked;
+  const startQueuedRequest = (queued: QueuedMediaRequest): Promise<boolean> => following(startRequest(queued));
 
   const generate = async (): Promise<boolean> => {
     // Only one start request in flight per press until startMediaJob answers; once the tile
@@ -505,8 +530,9 @@ export function createStudioGenerationActions({
 
   return {
     addAssetClip,
-    addDroppedFiles: (...dropped: Parameters<typeof addDroppedFiles>) => takingInput(addDroppedFiles(...dropped)),
-    addFiles: (...picked: Parameters<typeof addFiles>) => takingInput(addFiles(...picked)),
+    addDroppedFiles: (...dropped: Parameters<typeof addDroppedFiles>) =>
+      following(takingInput(addDroppedFiles(...dropped))),
+    addFiles: (...picked: Parameters<typeof addFiles>) => following(takingInput(addFiles(...picked))),
     addItems,
     cancel,
     dismissJob,

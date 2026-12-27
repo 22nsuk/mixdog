@@ -3,7 +3,8 @@ import test from 'node:test';
 import React, { act } from 'react';
 import { createRoot } from 'react-dom/client';
 import { installTestDom } from './test-support/test-dom.mjs';
-import { dirtySideFilesClosedWith, paneDockHandoverTarget } from './pane-side-dock-model.ts';
+import { openTabMenu, pickTabMenu, pressTabMenuKey, tabMenuItems } from './test-support/tab-menu.mjs';
+import { paneDockHandoverTarget, unsavedWithoutPlace } from './pane-side-dock-model.ts';
 import {
   PaneSideDock,
   normalizePaneSideDocks,
@@ -24,6 +25,7 @@ import {
 import { DockHeaderRow } from './pane-dock-chrome.tsx';
 import { usePublishDockPanelActions } from './dock-panel-actions.ts';
 import { sessionSideDockEntryForSession } from './session-side-surface-policy.ts';
+import { setSessionTabMode } from './session-tab-mode.ts';
 import { sideFileKey } from './side-file-tabs.ts';
 import { navigationKey } from './text-format.ts';
 import { SideFileEditorPortals } from './side-file-editor-portals.tsx';
@@ -306,7 +308,7 @@ test('the side files persist, restore, and stay in front of a session surface', 
   };
   assert.equal(normalizePaneSideDocks(tokened, ['pane-1'], RIGHT, false)['pane-1'].surface, '');
   // The session's browser surface does not hide a freshly opened file.
-  const shown = sessionSideDockEntryForSession(restored['pane-1'], 'sess', 'browser');
+  const shown = sessionSideDockEntryForSession({ ...restored['pane-1'], owner: 'sess' }, 'sess', 'browser');
   assert.equal(shown.surface, 'file');
   // The session the file opened beside survives a restart, and counts as a change.
   const owned = { 'pane-1': { ...stored['pane-1'], owner: 'sess' } };
@@ -362,9 +364,14 @@ test("owned dock state follows its session's tab between panes and is released w
   };
   const joined = reconcilePaneDockOwners(crowded, { L2: ['s2', 's1'] }, () => true);
   assert.deepEqual(joined.L2.held.s1.files, owned.files);
-  // Unowned entries are left alone.
+  // What opened beside a tab with no conversation goes with the last such tab, and to no other pane.
   const free = { L1: file };
-  assert.strictEqual(reconcilePaneDockOwners(free, { L1: [] }), free);
+  assert.strictEqual(reconcilePaneDockOwners(free, { L1: ['', 's1'] }), free);
+  assert.equal(reconcilePaneDockOwners(free, { L1: ['s1'] }).L1.files, undefined);
+  assert.strictEqual(
+    reconcilePaneDockOwners(free, { L1: ['s1'], L2: [''] }, () => true),
+    free
+  );
 });
 
 test('a dock moves only to a pane tabbing its owner that has no dock for it, in both reconcile and the close prompt', () => {
@@ -374,14 +381,8 @@ test('a dock moves only to a pane tabbing its owner that has no dock for it, in 
   assert.equal(paneDockHandoverTarget({ L1: owned, L2: closed() }, sessions, 's1', 'L1'), 'L2');
   assert.equal(paneDockHandoverTarget({ L1: owned, L2: theirs }, sessions, 's1', 'L1'), '');
   const dirty = () => true;
-  const prompted = (docks) =>
-    dirtySideFilesClosedWith(
-      docks.L1,
-      's1',
-      true,
-      (o) => paneDockHandoverTarget(docks, sessions, o, 'L1') !== '',
-      dirty
-    );
+  const prompted = ({ L1, L2 }) =>
+    unsavedWithoutPlace({ L1, L2 }, sessions, ['s1'], dirty).filter((file) => file.rel === fileLink.rel);
   assert.equal(prompted({ L1: owned, L2: closed() }).length, 0);
   assert.equal(prompted({ L1: owned, L2: theirs }).length, 1);
 });
@@ -470,8 +471,6 @@ test("a session terminal's X closes the dock of its session even when that pane 
           onSelect() {},
           onClose: () => closes.push('pane-1'),
           onCloseDiff() {},
-          onMoveGroup() {},
-          onMoveView() {},
           onFocusPane() {},
           openFileTab() {},
           renderTerminalSurface: () => null,
@@ -520,8 +519,6 @@ test("the X of a child's terminal shown in its owner's dock closes that dock", a
           onSelect() {},
           onClose: () => closes.push('pane-1'),
           onCloseDiff() {},
-          onMoveGroup() {},
-          onMoveView() {},
           onFocusPane() {},
           openFileTab() {},
           renderTerminalSurface: () => null,
@@ -565,8 +562,6 @@ test('a stored Profile view outside the session groups never titles the Changes 
     onSelect() {},
     onClose() {},
     onCloseDiff() {},
-    onMoveGroup() {},
-    onMoveView() {},
     onFocusPane() {},
     openFileTab() {},
     renderView: (id) => React.createElement('div', { className: `body-${id}` }),
@@ -616,8 +611,6 @@ async function mountSideFileDock(calls) {
           onClose() {},
           onCloseDiff() {},
           onCloseFile: () => calls.push(['close']),
-          onMoveGroup() {},
-          onMoveView() {},
           onFocusPane() {},
           openFileTab: (...args) => calls.push(['open', ...args]),
           renderFileSurface: (file, _active, side) => React.createElement(SideFileStub, { rel: file.rel, side }),
@@ -691,6 +684,7 @@ test('the side file status-bar Problems button opens a split under the editor, c
 test('the side file header offers Open in main tab and closes the file through the host', async () => {
   const calls = [];
   const view = await mountSideFileDock(calls);
+  await act(async () => setSessionTabMode('multiple'));
   try {
     await act(async () => document.querySelector('.side-file-header .dock-header-more').click());
     const button = [...document.querySelectorAll('.dock-header-menu [role="menuitem"]')].find((item) =>
@@ -742,8 +736,6 @@ test('phone sheet: the pane header row is the top row and its ⋯ menu switches 
             onClose: () => calls.push(['fold']),
             onCloseDiff() {},
             onCloseFile: () => calls.push(['close-file']),
-            onMoveGroup() {},
-            onMoveView() {},
             onFocusPane() {},
             openFileTab() {},
             renderFileSurface: (file, _active, side) => React.createElement(SideFileStub, { rel: file.rel, side }),
@@ -808,10 +800,9 @@ test('file tabs: select, double-click keeps a preview, close and the menu act pe
           onClose() {},
           onCloseDiff() {},
           onCloseFileTab: (key) => calls.push(['close-tab', key]),
+          onCloseFileTabs: (keys, show) => calls.push(['close-tabs', keys, show]),
           onActivateFile: (key) => calls.push(['activate', key]),
           onKeepFile: (key) => calls.push(['keep', key]),
-          onMoveGroup() {},
-          onMoveView() {},
           onFocusPane() {},
           openFileTab() {},
           renderFileSurface: (file) => React.createElement('div', { 'data-testid': `file-${file.rel}` }),
@@ -839,23 +830,31 @@ test('file tabs: select, double-click keeps a preview, close and the menu act pe
       tabs[1].closest('.browser-tab').dispatchEvent(new dom.window.MouseEvent('dblclick', { bubbles: true }))
     );
     await act(async () => document.querySelector('.side-file-header .browser-tab-close').click());
-    await act(async () =>
-      tabs[1]
-        .closest('.browser-tab')
-        .dispatchEvent(new dom.window.MouseEvent('contextmenu', { bubbles: true, cancelable: true }))
-    );
-    const items = [...document.querySelectorAll('.dock-header-menu [role="menuitem"]')];
+    await openTabMenu(tabs[1].closest('.browser-tab'));
+    assert.deepEqual(tabMenuItems(), [
+      ['Keep Open', true],
+      ['Close tab', true],
+      ['Close Others', true],
+      ['Close to the Right', false],
+    ]);
+    await pickTabMenu('Keep Open');
+    assert.deepEqual(tabMenuItems(), []);
+    await pressTabMenuKey(tabs[0]);
     assert.deepEqual(
-      items.map((item) => item.textContent),
-      ['Keep Open', 'Close tab']
+      tabMenuItems().map(([label]) => label),
+      ['Close tab', 'Close Others', 'Close to the Right'],
+      'only a preview tab can be kept open'
     );
-    await act(async () => items[0].click());
-    assert.equal(document.querySelector('.dock-header-menu'), null);
+    await pickTabMenu('Close to the Right');
+    await openTabMenu(tabs[0].closest('.browser-tab'));
+    await pickTabMenu('Close tab');
     assert.deepEqual(calls, [
       ['activate', aKey],
       ['keep', bKey],
       ['close-tab', aKey],
       ['keep', bKey],
+      ['close-tabs', [bKey], aKey],
+      ['close-tab', aKey],
     ]);
   } finally {
     await act(async () => root.unmount());
@@ -895,8 +894,6 @@ test('a cold pane dock opens with its body in the same commit', async () => {
     onSelect: noop,
     onClose: noop,
     onCloseDiff: noop,
-    onMoveGroup: noop,
-    onMoveView: noop,
     onFocusPane: noop,
     openFileTab: noop,
     renderView: () => React.createElement('div', { 'data-testid': 'heavy-dock-body' }, 'ready'),
@@ -971,8 +968,6 @@ test('a warm pane dock reopens with its width and its active body in the click c
     onSelect: noop,
     onClose: noop,
     onCloseDiff: noop,
-    onMoveGroup: noop,
-    onMoveView: noop,
     onFocusPane: noop,
     openFileTab: noop,
     renderView: (_id, active) => {
@@ -1052,10 +1047,23 @@ test('the side file: default app is the header’s external open; ⋯ holds ever
   assert.equal(clean.find((a) => a.id === 'save').disabled, true, 'nothing to save');
 });
 
-test('default widths: every surface 500 on one shared width; every surface clamps to 280..1160', async () => {
+test('default widths: the tree 320, the lists 340, terminal, sub-agent and diff 500, a file 560, browser and Visualize 640; every surface clamps to 280..1160', async () => {
   const dock = await import('./pane-side-dock.tsx');
-  assert.equal(dock.PANE_SIDE_DOCK_DEFAULT_WIDTH, 500);
-  assert.equal(dock.PANE_SIDE_DOCK_DIFF_DEFAULT_WIDTH, 500);
+  const { paneDockDefaultWidth } = await import('./pane-side-dock-width.ts');
+  const defaults = {
+    files: 320,
+    'session-diff': 340,
+    'source-control': 340,
+    search: 340,
+    routines: 340,
+    terminal: 500,
+    'agent-session': 500,
+    diff: 500,
+    file: 560,
+    browser: 640,
+    visualize: 640,
+  };
+  for (const [content, width] of Object.entries(defaults)) assert.equal(paneDockDefaultWidth(content), width, content);
   assert.equal(dock.PANE_SIDE_DOCK_MIN_WIDTH, 280);
   assert.equal(dock.PANE_SIDE_DOCK_MAX_WIDTH, 1160);
   // The user-resized width wins over the default, clamped to the limits.
@@ -1080,29 +1088,34 @@ test('default widths: every surface 500 on one shared width; every surface clamp
   }
 });
 
-test('shared dock width: v2 wins, the legacy browser key only seeds an absent or empty v2, old keys are ignored', async () => {
-  const dock = await import('./pane-side-dock.tsx');
-  const V2 = 'mixdog.desktop.pane-side-dock-width.v2';
+test('a stored width: its own wins, the former shared one starts the wide surfaces alone, corrupt values give the default', async () => {
+  const { paneDockWidth } = await import('./pane-side-dock-width.ts');
+  const SHARED = 'mixdog.desktop.pane-side-dock-width.v2';
   const LEGACY_BROWSER = 'mixdog.desktop.pane-side-dock-browser-width.v1';
-  const OLD_PANEL = 'mixdog.desktop.pane-side-dock-width.v1';
-  const OLD_TERMINAL = 'mixdog.desktop.pane-side-dock-terminal-width.v1';
   const previous = globalThis.window;
-  const read = (entries) => {
+  const read = (content, entries) => {
     const store = new Map(Object.entries(entries));
     globalThis.window = { localStorage: { getItem: (key) => store.get(key) ?? null } };
-    return dock.readSharedDockWidth();
+    return paneDockWidth(content);
   };
   try {
-    assert.equal(read({ [V2]: '640' }), 640, 'v2 valid');
-    assert.equal(read({ [V2]: '640', [LEGACY_BROWSER]: '900' }), 640, 'v2 beats legacy');
-    assert.equal(read({ [V2]: 'corrupt', [LEGACY_BROWSER]: '900' }), 500, 'corrupt v2 falls back to the default');
-    assert.equal(read({ [LEGACY_BROWSER]: '900' }), 900, 'absent v2 seeds from legacy');
-    assert.equal(read({ [V2]: '', [LEGACY_BROWSER]: '900' }), 900, 'empty v2 seeds from legacy');
-    assert.equal(read({ [LEGACY_BROWSER]: '5000' }), 1160, 'legacy seed is clamped');
-    assert.equal(read({}), 500, 'both absent');
-    assert.equal(read({ [OLD_PANEL]: '700', [OLD_TERMINAL]: '333' }), 500, 'old panel/terminal keys are ignored');
-    assert.equal(read({ [V2]: '640', [OLD_PANEL]: '700', [OLD_TERMINAL]: '333' }), 640);
-    assert.equal(read({ [LEGACY_BROWSER]: '900', [OLD_PANEL]: '700', [OLD_TERMINAL]: '333' }), 900);
+    for (const wide of ['terminal', 'agent-session', 'file', 'browser', 'visualize']) {
+      const own = widthKey(wide);
+      assert.equal(read(wide, { [SHARED]: '700' }), 700, `${wide}: starts at the shared width`);
+      assert.equal(read(wide, { [LEGACY_BROWSER]: '900' }), 900, `${wide}: or at the one before that`);
+      assert.equal(read(wide, { [SHARED]: '', [LEGACY_BROWSER]: '5000' }), 1160, `${wide}: clamped`);
+      assert.equal(read(wide, { [own]: '610', [SHARED]: '700' }), 610, `${wide}: its own width`);
+    }
+    assert.equal(read('browser', { [SHARED]: 'corrupt', [LEGACY_BROWSER]: '900' }), 640, 'corrupt shared width');
+    assert.equal(read('terminal', { [widthKey('terminal')]: 'corrupt', [SHARED]: '700' }), 500, 'corrupt own width');
+    assert.equal(read('browser', {}), 640);
+    const former = { [SHARED]: '700', [LEGACY_BROWSER]: '900' };
+    assert.equal(read('files', former), 320);
+    assert.equal(read('session-diff', former), 340);
+    assert.equal(read('diff', former), 500);
+    assert.equal(read('files', { ...former, [widthKey('files')]: '410' }), 410);
+    assert.equal(read('search', { [widthKey('search')]: '-3' }), 340);
+    assert.equal(read('diff', { [widthKey('diff')]: '880' }), 880);
   } finally {
     globalThis.window = previous;
   }
@@ -1573,11 +1586,22 @@ function mountResizableDock({ stored = {}, cellWidth = 0, pointerType = 'mouse' 
       act(async () =>
         dom.window.dispatchEvent(new dom.window.KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))
       ),
+    press: (key) =>
+      act(async () =>
+        handle().dispatchEvent(new dom.window.KeyboardEvent('keydown', { key, bubbles: true, cancelable: true }))
+      ),
+    doubleClick: () =>
+      act(async () => handle().dispatchEvent(new dom.window.MouseEvent('dblclick', { bubbles: true }))),
   };
 }
 
-const PANEL_WIDTH_KEY = 'mixdog.desktop.pane-side-dock-width.v2';
-const DIFF_WIDTH_KEY = 'mixdog.desktop.pane-side-dock-diff-width.v1';
+/** Where the width of what the dock shows is stored. */
+const widthKey = (content) =>
+  content === 'diff'
+    ? 'mixdog.desktop.pane-side-dock-diff-width.v1'
+    : `mixdog.desktop.pane-side-dock-width.${content}.v3`;
+const PANEL_WIDTH_KEY = widthKey('source-control');
+const DIFF_WIDTH_KEY = widthKey('diff');
 
 function resizableDockProps(entry, groups = [['source-control'], ['browser'], ['terminal']]) {
   const Icon = () => React.createElement('span');
@@ -1589,8 +1613,6 @@ function resizableDockProps(entry, groups = [['source-control'], ['browser'], ['
     onSelect() {},
     onClose() {},
     onCloseDiff() {},
-    onMoveGroup() {},
-    onMoveView() {},
     onFocusPane() {},
     openFileTab() {},
     renderBrowserSurface: () => React.createElement('div', { 'data-testid': 'browser' }),
@@ -1600,7 +1622,26 @@ function resizableDockProps(entry, groups = [['source-control'], ['browser'], ['
   };
 }
 
-test('panel resize (rendered): preview applies live, commit persists the one shared width for every surface', async () => {
+/** One dock entry for each thing that has a width of its own, by its name. */
+const DOCK_CONTENTS = {
+  'source-control': { ...closed(), open: true },
+  search: { ...closed('search'), open: true },
+  'agent-session': { ...closed('agent-session'), open: true },
+  visualize: { ...closed('visualize'), open: true },
+  terminal: { ...closed(), open: true, surface: 'terminal' },
+  browser: { ...closed(), open: true, surface: 'browser' },
+  files: { ...closed(), open: true, surface: 'files', folder: { project: 'C:/p', rel: '', nonce: 1 } },
+  file: withPaneDockFileOpened({ ...closed(), open: true }, fileLink, 1, { now: 1 }),
+};
+const dockOf = (entry) =>
+  withEditors(
+    React.createElement(
+      PaneSideDock,
+      resizableDockProps(entry, [['source-control'], ['search'], ['agent-session'], ['visualize']])
+    )
+  );
+
+test('panel resize (rendered): preview applies live, commit persists the width of what is shown', async () => {
   const dock = mountResizableDock({ stored: { [PANEL_WIDTH_KEY]: 500, [DIFF_WIDTH_KEY]: 700 } });
   try {
     const panel = { ...closed(), open: true };
@@ -1614,22 +1655,223 @@ test('panel resize (rendered): preview applies live, commit persists the one sha
     assert.equal(dock.renderedWidth(), '550px');
     assert.equal(dock.stored(PANEL_WIDTH_KEY), '550', 'commit persists the panel preference');
     assert.equal(dock.stored(DIFF_WIDTH_KEY), '700', 'the diff width is independent');
-    // The terminal opens at the width the panel was resized to, and resizing it
-    // changes what the browser opens at next.
-    const terminal = { ...panel, surface: 'terminal' };
-    await act(async () => dock.root.render(React.createElement(PaneSideDock, resizableDockProps(terminal))));
-    assert.equal(dock.renderedWidth(), '550px');
-    await dock.down(1000);
-    await dock.move(960);
-    await dock.up(960);
-    assert.equal(dock.stored(PANEL_WIDTH_KEY), '590');
-    const browser = { ...panel, surface: 'browser' };
-    await act(async () => dock.root.render(React.createElement(PaneSideDock, resizableDockProps(browser))));
-    assert.equal(dock.renderedWidth(), '590px');
-    assert.equal(dock.stored(DIFF_WIDTH_KEY), '700');
+    assert.equal(dock.stored(widthKey('terminal')), null);
   } finally {
     await act(async () => dock.root.unmount());
     dock.restore();
+  }
+});
+
+test('each thing the dock shows has its own width: a drag, the keys, a double click and a cancel change no other', async () => {
+  const { paneDockDefaultWidth } = await import('./pane-side-dock-width.ts');
+  const dock = mountResizableDock({ cellWidth: 2_000 });
+  const names = Object.keys(DOCK_CONTENTS);
+  const show = (name) => act(async () => dock.root.render(dockOf(DOCK_CONTENTS[name])));
+  const stored = () => Object.fromEntries(names.map((name) => [name, dock.stored(widthKey(name))]));
+  try {
+    const expected = Object.fromEntries(names.map((name) => [name, null]));
+    for (const [at, name] of names.entries()) {
+      const initial = paneDockDefaultWidth(name);
+      const least = name === 'agent-session' ? 360 : 280;
+      await show(name);
+      assert.equal(dock.renderedWidth(), `${initial}px`, `${name}: opens at its default`);
+      await dock.down(1000);
+      await dock.move(900);
+      await dock.escape();
+      assert.deepEqual(stored(), expected, `${name}: a cancelled drag stores nothing`);
+      assert.equal(dock.renderedWidth(), `${initial}px`);
+      for (const [key, width] of [
+        ['ArrowLeft', initial + 16],
+        ['Home', least],
+        ['End', 1160],
+      ]) {
+        await dock.press(key);
+        assert.equal(dock.renderedWidth(), `${width}px`, `${name}: ${key}`);
+      }
+      await dock.doubleClick();
+      assert.equal(dock.renderedWidth(), `${initial}px`, `${name}: a double click gives the default back`);
+      const dragged = initial + 10 + at;
+      await dock.down(1000);
+      await dock.move(1000 - 10 - at);
+      await dock.up(1000 - 10 - at);
+      expected[name] = String(dragged);
+      assert.deepEqual(stored(), expected, `${name}: alone resized`);
+    }
+    for (const name of names) {
+      await show(name);
+      assert.equal(dock.renderedWidth(), `${expected[name]}px`, `${name}: comes back at its width`);
+    }
+  } finally {
+    await act(async () => dock.root.unmount());
+    dock.restore();
+  }
+});
+
+test('what comes in front while an edge is dragged ends the drag: neither width changes', async () => {
+  const dock = mountResizableDock({ cellWidth: 2_000 });
+  const show = (name) => act(async () => dock.root.render(dockOf(DOCK_CONTENTS[name])));
+  try {
+    await show('files');
+    await dock.down(1000);
+    await dock.move(900);
+    assert.equal(dock.renderedWidth(), '420px');
+    await show('browser');
+    assert.equal(dock.renderedWidth(), '640px', 'the browser stands at its own width');
+    await dock.move(800);
+    await dock.up(800);
+    assert.equal(dock.renderedWidth(), '640px');
+    await show('files');
+    assert.equal(dock.renderedWidth(), '320px');
+    assert.deepEqual([dock.stored(widthKey('files')), dock.stored(widthKey('browser'))], [null, null]);
+  } finally {
+    await act(async () => dock.root.unmount());
+    dock.restore();
+  }
+});
+
+test('a width set in one pane, or in another window, is that of every pane showing the same thing', async () => {
+  const { setPaneDockWidth } = await import('./pane-side-dock-width.ts');
+  const dock = mountResizableDock();
+  const widths = () =>
+    [...document.querySelectorAll('.workbench-side-panel')].map((panel) =>
+      panel.style.getPropertyValue('--workbench-side-panel-width')
+    );
+  try {
+    await act(async () =>
+      dock.root.render(
+        ['browser', 'files', 'browser'].map((name, key) =>
+          React.createElement('div', { key }, dockOf(DOCK_CONTENTS[name]))
+        )
+      )
+    );
+    assert.deepEqual(widths(), ['640px', '320px', '640px']);
+    await act(async () => setPaneDockWidth('browser', 700, true));
+    assert.deepEqual(widths(), ['700px', '320px', '700px']);
+    dock.dom.window.localStorage.setItem(widthKey('files'), '400');
+    await act(async () =>
+      dock.dom.window.dispatchEvent(new dock.dom.window.StorageEvent('storage', { key: widthKey('files') }))
+    );
+    assert.deepEqual(widths(), ['700px', '400px', '700px']);
+  } finally {
+    await act(async () => dock.root.unmount());
+    dock.restore();
+  }
+});
+
+test('a diff stacked over the list has the width of the diff, and its edge sets that', async () => {
+  // A 600px cell: too narrow for the pair, so the diff is all the dock shows, over the conversation.
+  const dock = mountResizableDock({ cellWidth: 600 });
+  try {
+    const entry = { open: true, view: 'source-control', surface: 'diff', diff: diffA };
+    await act(async () => dock.root.render(React.createElement(PaneSideDock, resizableDockProps(entry))));
+    assert.equal(dock.renderedWidth(), '500px');
+    await dock.down(1000);
+    await dock.move(1050);
+    assert.equal(dock.renderedWidth(), '450px');
+    await dock.up(1050);
+    assert.deepEqual([dock.stored(DIFF_WIDTH_KEY), dock.stored(PANEL_WIDTH_KEY)], ['450', null]);
+  } finally {
+    await act(async () => dock.root.unmount());
+    dock.restore();
+  }
+});
+
+test('a default wider than 500 gives way beside a diff before the pair covers the conversation; a width the user set does not', async () => {
+  const entry = { open: true, view: 'visualize', surface: 'diff', diff: diffA };
+  const layoutAt = async (cellWidth, stored = {}) => {
+    const dock = mountResizableDock({ cellWidth, stored });
+    try {
+      await act(async () => dock.root.render(dockOf(entry)));
+      const diff = document.querySelector('.pane-dock-diff-column').style.getPropertyValue('--pane-dock-diff-width');
+      return [document.querySelector('.pane-side-dock').dataset.overlay, dock.renderedWidth(), diff];
+    } finally {
+      await act(async () => dock.root.unmount());
+      dock.restore();
+    }
+  };
+  // The conversation's floor and the sheet's frame take 364px of the cell.
+  assert.deepEqual(await layoutAt(364 + 1140), ['false', '640px', '500px']);
+  assert.deepEqual(await layoutAt(364 + 1050), ['false', '550px', '500px']);
+  assert.deepEqual(await layoutAt(364 + 1000), ['false', '500px', '500px']);
+  assert.equal((await layoutAt(364 + 999))[0], 'true');
+  assert.equal((await layoutAt(364 + 1050, { [widthKey('visualize')]: 600 }))[0], 'true');
+});
+
+/** Visualize beside a 500px diff in a cell where its 640 default gives way to 576. */
+async function mountPairBelowDefault(stored = {}) {
+  const dock = mountResizableDock({ cellWidth: 364 + 1076, stored });
+  const entry = { open: true, view: 'visualize', surface: 'diff', diff: diffA };
+  await act(async () => dock.root.render(dockOf(entry)));
+  const shown = () => [document.querySelector('.pane-side-dock').dataset.overlay, dock.renderedWidth()];
+  return { ...dock, shown };
+}
+
+test('the keys take the panel beside a diff past its default width, one step at a time', async () => {
+  const dock = await mountPairBelowDefault();
+  try {
+    assert.deepEqual(dock.shown(), ['false', '576px']);
+    for (const width of [592, 608, 624, 640, 656]) {
+      await dock.press('ArrowLeft');
+      assert.deepEqual(dock.shown(), ['true', `${width}px`]);
+      assert.equal(dock.stored(widthKey('visualize')), String(width));
+    }
+    for (const width of [640, 624, 608, 592]) {
+      await dock.press('ArrowRight');
+      assert.deepEqual(dock.shown(), ['true', `${width}px`]);
+    }
+    await dock.press('ArrowRight');
+    assert.deepEqual(dock.shown(), ['false', '576px']);
+  } finally {
+    await act(async () => dock.root.unmount());
+    dock.restore();
+  }
+});
+
+test('a drag of the panel beside a diff runs across its default width and may end on it', async () => {
+  const key = widthKey('visualize');
+  for (const [stored, start] of [
+    [{}, 576],
+    [{ [key]: 640 }, 640],
+  ]) {
+    const dock = await mountPairBelowDefault(stored);
+    try {
+      assert.deepEqual(dock.shown(), [String(start === 640), `${start}px`]);
+      await dock.down(1000);
+      for (const width of [639, 640, 641, 640, 630]) {
+        await dock.move(1000 + start - width);
+        await act(() => new Promise((resolve) => requestAnimationFrame(resolve)));
+        assert.deepEqual(dock.shown(), ['true', `${width}px`]);
+      }
+      await dock.up(1000 + start - 630);
+      await dock.down(1000);
+      await dock.move(990);
+      await dock.up(990);
+      assert.deepEqual(dock.shown(), ['true', '640px'], 'released at the default');
+      assert.equal(dock.stored(key), '640');
+    } finally {
+      await act(async () => dock.root.unmount());
+      dock.restore();
+    }
+  }
+});
+
+test('a double click on the edge makes the width the default again, also over the former shared one and after a restart', async () => {
+  const SHARED = 'mixdog.desktop.pane-side-dock-width.v2';
+  const key = widthKey('visualize');
+  const kept = { [SHARED]: 640 };
+  for (const restarted of [false, true]) {
+    const dock = await mountPairBelowDefault(kept);
+    try {
+      if (!restarted) {
+        assert.deepEqual(dock.shown(), ['true', '640px'], 'the shared width was set by the user');
+        await dock.doubleClick();
+        kept[key] = dock.stored(key);
+      }
+      assert.deepEqual(dock.shown(), ['false', '576px']);
+    } finally {
+      await act(async () => dock.root.unmount());
+      dock.restore();
+    }
   }
 });
 
@@ -1734,8 +1976,6 @@ async function mountFileSurface() {
     onSelect() {},
     onClose() {},
     onCloseDiff() {},
-    onMoveGroup() {},
-    onMoveView() {},
     onFocusPane() {},
     openFileTab() {},
     renderFileSurface: (file, active, side) => React.createElement(DirtyFileStub, { rel: file.rel, active, side }),
@@ -1845,8 +2085,6 @@ function phoneDockProps(leafId, extra) {
     onSelect() {},
     onClose() {},
     onCloseDiff() {},
-    onMoveGroup() {},
-    onMoveView() {},
     onFocusPane() {},
     openFileTab() {},
     renderView: () => null,
@@ -2140,10 +2378,58 @@ test("a New Task's pane draws the session panel as a session's does, and its fir
   }
 });
 
+test('attached files open in the panel of a New Task without a project, on the folder they were asked for', async () => {
+  const { restore } = installTestDom(null, {
+    html: '<!doctype html><html><body><main id="root"></main></body></html>',
+    expose: ['navigator', 'Element', 'HTMLElement', 'Node'],
+  });
+  const { renderPaneSideDockView } = await import('./app-shell-side-dock.tsx');
+  const Icon = () => React.createElement('span');
+  let folder = null;
+  const context = {
+    paneWorkspace: { focusLeaf() {} },
+    paneSideDocks: { entryFor: () => closed() },
+    sessionSurfaces: {
+      sessionSideSurfaces: new Map(),
+      sessionDiffs: new Map(),
+      sessionPanelViews: new Map(),
+      sessionSurfaceSources: new Map(),
+      panelViewFronts: new Set(),
+      terminalSurfaces: { prewarm() {} },
+    },
+    sideViewPlaces: { revealedFolder: () => folder },
+    workbenchSideLayout: { layout: { left: [], right: [['source-control']], panel: ['files'] } },
+    sideViewDescriptors: new Map([['source-control', { id: 'source-control', label: 'Source Control', icon: Icon }]]),
+    paneProjectPathFor: () => '',
+    renderRightView: () => null,
+  };
+  const parts = () => {
+    const selection = { kind: 'new', draftId: 'd1' };
+    const leaf = { id: 'pane-draft', activeKey: navigationKey(selection), tabs: [selection] };
+    const dock = renderPaneSideDockView(leaf, true, context).props.children(context.sideViewDescriptors);
+    return dock.props.panelParts.map(({ id }) => id);
+  };
+  try {
+    assert.deepEqual(parts(), [], 'nothing to show yet');
+    folder = { project: 'C:/p', rel: '', nonce: 1 };
+    assert.deepEqual(parts(), ['files']);
+  } finally {
+    restore();
+  }
+});
+
 /** A pane as the app draws it: its tab strip's trailing buttons and its dock with the session panel; with
  *  `composer`, its conversation's composer, whose island goes where the composer dock sends it
  *  (sessionRailPlace: the panel takes it while it draws in this conversation's pane). */
-async function stripAndPanel(selection, { entry = closed(), closePaneRightRegion = () => {}, composer = false } = {}) {
+async function stripAndPanel(
+  selection,
+  {
+    entry = closed(),
+    closePaneRightRegion = () => {},
+    composer = false,
+    layout = { left: [], right: [['source-control']] },
+  } = {}
+) {
   const { renderPaneSideDockView, renderPaneDockStripTrailing } = await import('./app-shell-side-dock.tsx');
   const { ComposerDock } = await import('./ComposerDock.tsx');
   const { sessionRailPlace, useSessionRailSlot } = await import('./session-rail-layout.ts');
@@ -2168,7 +2454,7 @@ async function stripAndPanel(selection, { entry = closed(), closePaneRightRegion
         reviewBusy: false,
         reviewSessionId: selection.id ?? '',
         reviewCwd: 'C:/work/app',
-        islandHidden: place.taken,
+        hiddenInPanel: place.taken ? [] : null,
       },
       React.createElement('form', { className: 'composer' })
     );
@@ -2186,13 +2472,14 @@ async function stripAndPanel(selection, { entry = closed(), closePaneRightRegion
       terminalSurfaces: { prewarm() {}, registerSlot() {}, unregisterSlot() {}, refresh() {} },
       browserSurfaces: { registerSlot() {}, unregisterSlot() {}, refresh() {} },
     },
-    workbenchSideLayout: { layout: { left: [], right: [['source-control']] } },
+    workbenchSideLayout: { layout },
     sideViewDescriptors: new Map([['source-control', { id: 'source-control', label: 'Source Control', icon: Icon }]]),
     paneProjectPathFor: () => '',
     renderRightView: () => null,
     selectWorkbenchSideView() {},
     closePaneRightRegion,
     focusLeaf() {},
+    focusedLeafId: leaf.id,
   };
   return React.createElement(
     React.Fragment,
@@ -2216,8 +2503,8 @@ test('a dock at the side covering the session panel: the toggle reads Show, and 
     panel: panel(),
     island: island(),
   });
-  const SHOWN = { label: 'Hide session panel', pressed: 'true', panel: true, island: false };
-  const COVERED = { label: 'Show session panel', pressed: 'false', panel: false, island: true };
+  const SHOWN = { label: 'Close side panel', pressed: 'true', panel: true, island: false };
+  const COVERED = { label: 'Open side panel', pressed: 'false', panel: false, island: true };
   for (const stored of [true, false]) {
     const dock = mountResizableDock({ cellWidth: 1400 });
     // The composer island's layout reads the window's media queries.
@@ -2261,6 +2548,36 @@ test('a dock at the side covering the session panel: the toggle reads Show, and 
   }
 });
 
+test("on a file tab the toggle answers for the panel shown, whatever the pane's session has open in its dock", async () => {
+  const { setSessionPanelShown, getSessionPanelShown } = await import('./side-panel-preferences.ts');
+  const { resetSessionRailWidth } = await import('./session-rail-layout.ts');
+  const toggle = () => document.querySelector('.workspace-tabs-trailing [data-view="session-panel"]');
+  const layout = { left: [], right: [['session-diff'], ['browser']], panel: ['search'] };
+  for (const open of [{ view: 'session-diff' }, { view: null, surface: 'browser' }]) {
+    const dock = mountResizableDock({ cellWidth: 1400 });
+    resetSessionRailWidth();
+    setSessionPanelShown(true);
+    let folds = 0;
+    const options = { layout, entry: { ...closed(), open: true, ...open }, closePaneRightRegion: () => folds++ };
+    const render = () =>
+      act(async () => dock.root.render(await stripAndPanel({ kind: 'file', project: 'C:/p', rel: 'a.ts' }, options)));
+    try {
+      await render();
+      assert.ok(document.querySelector('.session-rail:not([hidden])'), 'the panel is on screen');
+      assert.equal(toggle().getAttribute('aria-pressed'), 'true');
+      await act(async () => toggle().click());
+      await render();
+      assert.equal(getSessionPanelShown(), false);
+      assert.equal(folds, 0);
+      assert.equal(toggle().getAttribute('aria-pressed'), 'false');
+    } finally {
+      setSessionPanelShown(true);
+      await act(async () => dock.root.unmount());
+      dock.restore();
+    }
+  }
+});
+
 test("the strip's last toggle hides the session panel and shows it again, on a session and a draft", async () => {
   const { restore } = installTestDom(null, {
     html: '<!doctype html><html><body><main id="root"></main></body></html>',
@@ -2290,8 +2607,8 @@ test("the strip's last toggle hides the session panel and shows it again, on a s
       assert.ok(button.classList.contains('pane-dock-toggle'), 'a button of the strip toggles’ own kind');
       assert.equal(button.parentElement.lastElementChild, button, 'at their end');
       assert.deepEqual(state(), {
-        label: 'Hide session panel',
-        tooltip: 'Hide session panel',
+        label: 'Close side panel',
+        tooltip: 'Close side panel',
         pressed: 'true',
         icon: 'lucide-panel-right-close',
       });
@@ -2299,15 +2616,15 @@ test("the strip's last toggle hides the session panel and shows it again, on a s
       assert.equal(getSessionPanelShown(), false);
       assert.equal(document.querySelector('.session-rail'), null, 'the panel leaves');
       assert.deepEqual(state(), {
-        label: 'Show session panel',
-        tooltip: 'Show session panel',
+        label: 'Open side panel',
+        tooltip: 'Open side panel',
         pressed: 'false',
         icon: 'lucide-panel-right-open',
       });
       await act(async () => toggle().click());
       assert.equal(getSessionPanelShown(), true);
       assert.ok(document.querySelector('.session-rail'), 'the panel is back');
-      assert.equal(state().label, 'Hide session panel');
+      assert.equal(state().label, 'Close side panel');
     }
   } finally {
     setSessionPanelShown(true);
@@ -2343,7 +2660,7 @@ test("a pane too narrow for the session panel beside the conversation hides it: 
       assert.equal(island(), true, `${cellWidth}px: the composer keeps its island`);
       assert.equal(toggle().getAttribute('aria-pressed'), 'false');
       assert.equal(toggle().getAttribute('aria-disabled'), 'true', `${cellWidth}px: the toggle cannot show it`);
-      assert.equal(toggle().dataset.tooltip, 'Show session panel');
+      assert.equal(toggle().dataset.tooltip, 'Open side panel');
       await act(async () => toggle().click());
       await render();
       assert.equal(getSessionPanelShown(), true, `${cellWidth}px: the preference stays`);
@@ -2655,7 +2972,7 @@ test('agent-session side panel enforces the main workspace minimum horizontal wi
   const { PANE_SIDE_DOCK_AGENT_SESSION_MIN_WIDTH } = await import('./pane-side-dock-model.ts');
   const { DESKTOP_WORKSPACE_MIN_WIDTH } = await import('../shared/window-layout.ts');
   assert.equal(PANE_SIDE_DOCK_AGENT_SESSION_MIN_WIDTH, DESKTOP_WORKSPACE_MIN_WIDTH);
-  const dock = mountResizableDock({ cellWidth: 1400, stored: { [PANEL_WIDTH_KEY]: 300 } });
+  const dock = mountResizableDock({ cellWidth: 1400, stored: { [widthKey('agent-session')]: 300 } });
   try {
     const entry = { open: true, view: 'agent-session', surface: '', diff: null };
     await act(async () =>

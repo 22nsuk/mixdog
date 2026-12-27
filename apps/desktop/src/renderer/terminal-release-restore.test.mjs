@@ -64,6 +64,8 @@ const xtermStubUrl = dataModule(`
     paste(text) { this.writes.push(String(text)); }
     onData() { return { dispose() {} }; }
     onRender() { return { dispose() {} }; }
+    onResize() { return { dispose() {} }; }
+    get parser() { return { registerCsiHandler() {}, registerEscHandler() {} }; }
     onScroll(listener) {
       this.scrollListener = listener;
       return { dispose: () => { this.scrollListener = null; } };
@@ -2721,7 +2723,9 @@ test('Ctrl+click opens a URL in the dock browser and a path:line:col in the edit
 });
 
 test('the terminal tab menu renames (also by double-click), restarts, clears and closes tabs', async () => {
-  const { releaseSessionTerminalTabs, sessionTerminalId } = await import('./session-terminal-tabs.ts');
+  const { releaseSessionTerminalTabs, sessionTerminalId, subscribeSessionTerminalTabs } = await import(
+    './session-terminal-tabs.ts'
+  );
   xtermState.terminals.length = 0;
   const desktop = installFakeDesktop();
   const sid = 'tab-menu';
@@ -2744,11 +2748,11 @@ test('the terminal tab menu renames (also by double-click), restarts, clears and
       root.render(React.createElement(SessionTerminalTabs, { sessionId: sid, cwd: 'C:/proj', active: true }));
     });
     await flush();
+    let second = '';
     await act(async () => {
-      openSessionTerminalTab(sid, '', 'C:/proj');
+      second = openSessionTerminalTab(sid, '', 'C:/proj').id;
     });
     await flush();
-    const second = `${first}:2`;
 
     await openMenu(second);
     assert.deepEqual(
@@ -2759,6 +2763,7 @@ test('the terminal tab menu renames (also by double-click), restarts, clears and
         ['Clear', false],
         ['Close tab', false],
         ['Close Others', false],
+        ['Close to the Right', true],
       ]
     );
 
@@ -2802,6 +2807,23 @@ test('the terminal tab menu renames (also by double-click), restarts, clears and
     assert.deepEqual(
       getSessionTerminalTabs(sid).tabs.map((entry) => entry.id),
       [second]
+    );
+
+    // The selected tab among those closed: the right-clicked one takes its place at once.
+    for (let count = 0; count < 3; count += 1) await act(async () => openSessionTerminalTab(sid, '', 'C:/proj'));
+    await flush();
+    const [, third, , last] = getSessionTerminalTabs(sid).tabs.map((entry) => entry.id);
+    assert.equal(getSessionTerminalTabs(sid).activeId, last);
+    const shown = new Set();
+    const stop = subscribeSessionTerminalTabs(() => shown.add(getSessionTerminalTabs(sid).activeId));
+    await openMenu(third);
+    assert.deepEqual([...shown], [], 'opening the menu selects nothing');
+    await pick('Close to the Right');
+    stop();
+    assert.deepEqual([...shown], [third]);
+    assert.deepEqual(
+      getSessionTerminalTabs(sid).tabs.map((entry) => entry.id),
+      [second, third]
     );
   } finally {
     await act(async () => root.unmount());
@@ -3213,5 +3235,41 @@ test('the ensure carries the grid the pane had before the keypad its focus raise
     assert.deepEqual(asked, [{ id, size: { cols: 44, rows: 16 } }]);
   } finally {
     clearTerminalFocusRequest();
+  }
+});
+
+test('a terminal shown over a phone’s stored view joins a running shell once the PC answers, and starts none', async () => {
+  const { clearRemoteConnectionState, markStoredViewShown, setRemoteConnectionState } = await import(
+    './remote-connection-state.ts'
+  );
+  for (const [id, running] of [
+    ['term_stored_running', true],
+    ['term_stored_none', false],
+  ]) {
+    const desktop = installFakeDesktop();
+    if (running) desktop.replays.set(id, 'PS> ');
+    const attach = window.mixdogDesktop.termAttach;
+    const connected = Promise.withResolvers();
+    window.mixdogDesktop.termAttach = async (tabId) => {
+      await connected.promise;
+      return attach(tabId);
+    };
+    setRemoteConnectionState('connecting');
+    markStoredViewShown();
+    let pane = await mountPane({ terminalId: id });
+    try {
+      setRemoteConnectionState('connected');
+      connected.resolve();
+      await flush();
+      assert.deepEqual(pane.term.writes, running ? ['PS> '] : ['Check the connection, then try again.\r\n']);
+      assert.deepEqual(desktop.ensured, []);
+      if (running) continue;
+      await pane.unmount();
+      pane = await mountPane({ terminalId: id });
+      assert.deepEqual(desktop.ensured, [id], 'opened again, it starts one');
+    } finally {
+      clearRemoteConnectionState();
+      await pane.unmount();
+    }
   }
 });

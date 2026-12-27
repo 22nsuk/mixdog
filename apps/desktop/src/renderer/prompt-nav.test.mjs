@@ -113,7 +113,7 @@ async function mount(rows, { sessionId = '', before } = {}) {
     /** The dots lit as `state` (`active`, `hover`), by their place on the rail. */
     lit: (state) =>
       [...shell.querySelectorAll('.prompt-nav-mark')].flatMap((node, dot) => (node.dataset[state] ? [dot] : [])),
-    railHeight: () => shell.querySelector('.prompt-nav-rail')?.style.height,
+    railHeight: () => shell.querySelector('.prompt-nav-rail')?.style.getPropertyValue('--prompt-nav-rail-height'),
     /** Points at prompt `index` of `count` on a laid-out rail. */
     async pointAt(index, count) {
       const height = Number.parseFloat(this.railHeight());
@@ -1187,7 +1187,12 @@ test('Settings › General › Message list: on by default, it takes the rail of
   const settings = await mountSettings();
   const nav = await mount(turns(5));
   try {
-    assert.deepEqual(settings.titles(), ['Confirm question answers', 'Suggest the next message', 'Message list']);
+    assert.deepEqual(settings.titles(), [
+      'Reply style',
+      'Confirm question answers',
+      'Suggest the next message',
+      'Message list',
+    ]);
     assert.equal(
       settings.row().querySelector('.mixdog-settings__row-desc')?.textContent,
       'Shows where your messages are as dots beside the chat.'
@@ -1264,7 +1269,7 @@ test('a touch layout, which never draws the rail, is not offered the setting', a
   installPointer(t, { touch: true });
   const settings = await mountSettings();
   try {
-    assert.deepEqual(settings.titles(), ['Confirm question answers', 'Suggest the next message']);
+    assert.deepEqual(settings.titles(), ['Reply style', 'Confirm question answers', 'Suggest the next message']);
   } finally {
     await settings.unmount();
   }

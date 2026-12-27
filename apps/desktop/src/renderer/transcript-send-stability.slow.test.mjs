@@ -3,6 +3,7 @@ import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { build } from './test-support/cached-build.mjs';
 import { freshContext } from './test-support/shared-chrome.mjs';
+import { pageHearsReplyStyle } from './test-support/reply-style.mjs';
 
 const resolveDir = fileURLToPath(new URL('.', import.meta.url));
 const loader = { '.woff': 'dataurl', '.woff2': 'dataurl', '.ttf': 'dataurl', '.svg': 'dataurl' };
@@ -142,7 +143,7 @@ const HARNESS = `
       </div>
       <ComposerDock sessionId={dock.draft ? '' : SESSION} goalSubmissionId="" showProjectSelector={dock.draft}
         goalIsland={dock.goal ? <button type="button" className="composer-island-seg">1 file</button> : null}
-        approval={dock.approval ? <div className="approval-prompt"><div className="approval-actions"><button>Allow</button></div></div> : null}
+        approval={dock.approval ? <div className="approval-prompt"><footer className="composer-island-panel-foot"><button>Allow</button></footer></div> : null}
         quotaCard={dock.quota ? QUOTA_CARD : null}
         reviewItems={empty} reviewActive reviewBusy={false}
         reviewSessionId={dock.draft ? '' : SESSION} reviewCwd="C:/fixture">
@@ -254,6 +255,7 @@ const HARNESS = `
 
 async function openPage(browser, bundle, styles, { phone }) {
   const page = await browser.newPage();
+  await pageHearsReplyStyle(page);
   const errors = [];
   page.on('pageerror', (error) => errors.push(error.stack.split('\n').slice(0, 4).join(' <- ')));
   if (phone) {

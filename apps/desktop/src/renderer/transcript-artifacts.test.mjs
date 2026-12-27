@@ -6,6 +6,7 @@ import { installTestDom } from './test-support/test-dom.mjs';
 import { rowsOf } from '../../../../packages/protocol-client/src/rows.ts';
 import { transcriptArtifacts } from './transcript-artifacts.ts';
 import { ToolActivityGroup } from './transcript-tool-ui.tsx';
+import { setLinkOpenPlace } from './link-open-place-preference.ts';
 import { MarkdownOpenFileContext, MarkdownProjectContext } from './MarkdownLink.tsx';
 
 const media = (result, args = { action: 'generate', kind: 'image' }) => ({ kind: 'tool', name: 'media', args, result });
@@ -30,6 +31,8 @@ test('completed media and Office outputs become deduplicated artifacts, includin
       ],
     },
     media({ ok: true, assetId: 'speech-c', output: 'C:/work/speech.mp3' }, { action: 'generate', kind: 'audio' }),
+    office('C:/work/form.hwp'),
+    office('C:/work/form.hwpx'),
   ];
   assert.deepEqual(
     transcriptArtifacts(items).map(({ kind, name }) => ({ kind, name })),
@@ -38,6 +41,8 @@ test('completed media and Office outputs become deduplicated artifacts, includin
       { kind: 'video', name: 'video-b' },
       { kind: 'document', name: 'report.docx' },
       { kind: 'audio', name: 'speech.mp3' },
+      { kind: 'document', name: 'form.hwp' },
+      { kind: 'document', name: 'form.hwpx' },
     ]
   );
   assert.deepEqual(transcriptArtifacts(JSON.parse(JSON.stringify(items))), transcriptArtifacts(items));
@@ -273,6 +278,7 @@ test('collapsed activity plays a video only in the dialog the user opens', async
 
 test('a document card opens in its conversation Project preview tab, never the OS app', async (t) => {
   const { dom, opened, launched } = await renderCollapsedActivity(t);
+  setLinkOpenPlace('inside');
   const link = dom.window.document.querySelector('a.transcript-artifact-file');
   await act(async () => link.dispatchEvent(new dom.window.MouseEvent('click', { bubbles: true, cancelable: true })));
   assert.deepEqual(opened, [['C:/work', 'report #1.docx', undefined]]);

@@ -28,6 +28,7 @@ const fakeShell = ({ fullscreen = false, visible = true } = {}) => {
     if (!on) shell.emit('leave-full-screen');
   };
   shell.webContents = new EventEmitter();
+  shell.webContents.backgroundThrottling = true;
   shell.webContents.off = shell.webContents.removeListener;
   return shell;
 };
@@ -39,10 +40,11 @@ const setup = (shellOptions) => {
   const current = { s1: guest };
   const changes = [];
   const fullscreen = createPageFullscreen({
-    shell,
-    sessionIdForGuest: (g) => (g === guest || g === other ? 's1' : undefined),
-    currentGuest: (sessionId) => current[sessionId] ?? null,
-    changed: (sessionId, active) => changes.push([sessionId, active]),
+    shellOf: () => shell,
+    viewerOf: (g) => (g === guest || g === other ? 's1' : undefined),
+    currentGuest: (viewer) => current[viewer] ?? null,
+    isShown: () => shellOptions?.shown ?? true,
+    changed: (viewer, active) => changes.push([viewer, active]),
   });
   fullscreen.watch(guest);
   fullscreen.watch(other);
@@ -64,6 +66,7 @@ test('the shown page entering fullscreen makes the window fullscreen and tells t
   guest.emit('enter-html-full-screen');
   assert.equal(shell.fullscreen, true);
   assert.deepEqual(changes, [['s1', true]]);
+  assert.equal(shell.webContents.backgroundThrottling, false, 'the window goes on drawing under the page');
 });
 
 test('the page leaving fullscreen restores the window and the pane', () => {
@@ -75,6 +78,7 @@ test('the page leaving fullscreen restores the window and the pane', () => {
     ['s1', true],
     ['s1', false],
   ]);
+  assert.equal(shell.webContents.backgroundThrottling, true);
   assert.equal(shell.webContents.listenerCount('before-input-event'), 0);
   assert.equal(shell.listenerCount('leave-full-screen'), 0);
 });
@@ -137,14 +141,43 @@ test('showing another tab or closing the page leaves fullscreen', () => {
   ]);
 });
 
+test('the window comes back at once from a page that hangs, whatever takes the page out of it', () => {
+  const reload = { isMainFrame: true, isSameDocument: false };
+  for (const [what, take] of Object.entries({
+    Escape: ({ shell }) => pressEscape(shell),
+    'a dialog or an approval': ({ fullscreen }) => fullscreen.leave('s1'),
+    'another tab': ({ fullscreen, current, other }) => {
+      current.s1 = other;
+      fullscreen.reconcile('s1');
+    },
+    'a move to another window': ({ fullscreen, guest }) => fullscreen.moved([guest]),
+    'a reload of the app': ({ shell }) => shell.webContents.emit('did-start-navigation', reload),
+    'a crash of the app': ({ shell }) => shell.webContents.emit('render-process-gone'),
+  })) {
+    const scene = setup();
+    const { shell, guest, changes, fullscreen } = scene;
+    guest.executeJavaScript = () => new Promise(() => {});
+    guest.emit('enter-html-full-screen');
+    shell.webContents.emit('did-start-navigation', { isMainFrame: true, isSameDocument: true });
+    fullscreen.leave('another');
+    assert.equal(shell.fullscreen, true);
+    take(scene);
+    assert.equal(shell.fullscreen, false, what);
+    assert.deepEqual(changes.at(-1), ['s1', false], what);
+    assert.equal(shell.webContents.listenerCount('did-start-navigation'), 0);
+  }
+});
+
 test('a page nobody is looking at does not take the window', () => {
   const background = setup();
   background.other.emit('enter-html-full-screen');
   assert.equal(background.shell.fullscreen, false);
   assert.deepEqual(background.changes, []);
 
-  const hidden = setup({ visible: false });
-  hidden.guest.emit('enter-html-full-screen');
-  assert.equal(hidden.shell.fullscreen, false);
-  assert.deepEqual(hidden.changes, []);
+  for (const options of [{ visible: false }, { shown: false }]) {
+    const hidden = setup(options);
+    hidden.guest.emit('enter-html-full-screen');
+    assert.equal(hidden.shell.fullscreen, false);
+    assert.deepEqual(hidden.changes, []);
+  }
 });

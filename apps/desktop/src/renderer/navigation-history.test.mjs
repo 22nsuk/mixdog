@@ -12,8 +12,10 @@ import {
 } from './navigation-history.ts';
 import { useEditorNavigation } from './use-editor-navigation.ts';
 import { useAppSessionOpen } from './app-shell-session-open.ts';
-import { seedCreatedSessionLane, useAppTaskLifecycle } from './app-root/use-app-task-lifecycle.ts';
+import { useAppTaskLifecycle } from './app-root/use-app-task-lifecycle.ts';
+import { seedCreatedSessionLane } from './session-lane-store.ts';
 import { useAppTabActions } from './app-root/use-app-tab-actions.ts';
+import { setSessionTabMode } from './session-tab-mode.ts';
 
 const session = (id) => ({ kind: 'session', id });
 const editor = (rel, line = 1) => ({ kind: 'editor', location: { project: '/p', rel, line } });
@@ -132,6 +134,7 @@ async function mountNavigation(t, sessions) {
     jsdom: { url: 'https://mixdog.test/' },
     expose: ['navigator', 'HTMLElement', 'Event', 'CustomEvent', 'localStorage'],
   });
+  setSessionTabMode('multiple');
   for (const row of sessions) seedCreatedSessionLane(row.id, { sessionId: row.id });
   const leaf = { id: 'leaf-1', tabs: [], activeKey: '' };
   const paneWorkspace = {
