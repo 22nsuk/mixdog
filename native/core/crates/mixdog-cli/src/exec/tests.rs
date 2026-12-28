@@ -548,24 +548,28 @@ fn turn_end(answer: Option<&str>) -> RpcNotification {
 /// A progress note written after the answer is a message of the run, not its result.
 #[tokio::test]
 async fn the_result_is_the_message_the_turns_end_names_not_a_note_after_it() {
-    for (named, result) in [(Some("a"), "the answer"), (Some("unseen"), "One more look.")] {
+    for (named, early, stdout) in
+        [(Some("a"), false, "the answer\n"), (Some("a"), true, "the answer\n"), (Some("unseen"), false, ""), (Some("first"), false, ""), (None, true, "")]
+    {
         for json in [true, false] {
             let dir = tempfile::tempdir().unwrap();
             let first = [open_loop(), said("first", "started"), turn_end(Some("first")), completed(), turn_started(), turn_loop(None)];
-            let last = [said("a", "the answer"), said("b", "One more look."), turn_end(named), completed()];
+            let mut last = vec![said("a", "the answer"), said("a", "the answer"), said("b", "One more look.")];
+            last.insert(if early { 0 } else { last.len() }, turn_end(named));
+            last.push(completed());
             let launcher = FakeLauncher::new("sess_note", vec![Turn::Events(first.into_iter().chain(last).collect())]);
             let mut opts = options(dir.path());
             opts.json = json;
             let (code, sink) = run_with(opts, &launcher, dir.path(), never()).await;
             assert_eq!((code, sink.stderr()), (0, Vec::<String>::new()));
             if !json {
-                assert_eq!(sink.stdout(), [format!("{result}\n")], "{named:?}");
+                assert_eq!(sink.stdout().concat(), stdout, "{named:?}");
                 continue;
             }
             let events = json_lines(&sink);
             let messages: Vec<&str> = events.iter().filter_map(|event| event["item"]["text"].as_str()).collect();
             assert_eq!(messages, ["started", "the answer", "One more look."], "{named:?}");
-            assert_eq!(events.last().unwrap()["result"], result, "{named:?}");
+            assert_eq!(events.last().unwrap()["result"], stdout.trim_end(), "{named:?}");
         }
     }
 }
