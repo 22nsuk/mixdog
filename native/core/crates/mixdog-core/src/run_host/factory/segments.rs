@@ -66,21 +66,6 @@ impl Segments {
         self.open.as_ref().is_some_and(|open| self.answer.as_ref() == Some(&open.id))
     }
 
-    /// When other text was shown, report just the row that `take` names for the transcript.
-    /// A hosted tool can split the text even when the provider returns no server tool block.
-    pub(super) fn split_answer(&self) -> Option<&str> {
-        let answer = self.answer.as_ref()?;
-        let mut rest = self.shown.as_str();
-        for segment in self.closed.iter().chain(&self.open) {
-            let (text, tail) = rest.split_at(segment.len);
-            if &segment.id == answer {
-                return (text.len() < self.shown.len()).then(|| mixdog_js::js_trim(text));
-            }
-            rest = tail;
-        }
-        None
-    }
-
     /// The response's message holds `content`. One read whole streamed none of it: after updates it is a segment of its own,
     /// ahead of the calls as a whole text's row is.
     pub(super) fn answered(&mut self, content: &str) {

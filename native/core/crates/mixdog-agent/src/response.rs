@@ -2,6 +2,8 @@
 //! assistant messages committed from it, and the termination classification.
 
 use mixdog_core_api::domain::provider::AccountRouting;
+use mixdog_core_api::domain::provider::ItemKind;
+use mixdog_core_api::domain::provider::ProgressKind;
 use mixdog_core_api::domain::provider::ProviderReplay;
 use mixdog_core_api::domain::provider::ProviderState;
 use mixdog_core_api::domain::provider::ServedBy;
@@ -36,7 +38,7 @@ pub struct ModelResponse {
     pub recovery_notice: Option<AgentMessage>,
     /// What history stores when `content` is an aggregate of earlier segments.
     pub history_content: Option<String>,
-    /// The whole report when the ask carried earlier answers.
+    /// The worker report when it excludes progress or carries earlier answers.
     pub report_content: Option<String>,
     pub max_output_recovery_attempts: Option<u32>,
     /// The session's provider state as the provider left it (Node writes
@@ -76,11 +78,15 @@ pub struct ResponseBuilder {
     response: ModelResponse,
     ids: ToolCallIds,
     completed: bool,
+    /// Byte offsets in the folded content. A note or hosted tool can separate a preamble from an answer.
+    /// A thought only separates display rows, even across a provider's internal continuations.
+    after_progress: Option<usize>,
+    last_answer: usize,
 }
 
 impl ResponseBuilder {
     pub fn new(model: &str, ids: ToolCallIds) -> Self {
-        Self { response: ModelResponse { model: model.to_owned(), ..ModelResponse::default() }, ids, completed: false }
+        Self { response: ModelResponse { model: model.to_owned(), ..ModelResponse::default() }, ids, completed: false, after_progress: None, last_answer: 0 }
     }
 
     /// The answer is `provider`'s to a request for `model`: the turn it becomes says who can read its reasoning.
@@ -95,7 +101,14 @@ impl ResponseBuilder {
             StreamEvent::TextDelta(text) => response.content.push_str(&text),
             StreamEvent::ReasoningDelta(text) => response.reasoning.push_str(&text),
             StreamEvent::ReasoningReplay(replay) => response.replay.push(replay),
-            StreamEvent::FinalContent(text) => response.content = text,
+            StreamEvent::FinalContent(text) => {
+                // A collector can extend the text or replace it outright. Only an unchanged prefix keeps its offsets.
+                if self.after_progress.is_some() && !text.starts_with(&response.content) {
+                    self.after_progress = None;
+                    self.last_answer = 0;
+                }
+                response.content = text;
+            }
             StreamEvent::ReturnedCalls(mut calls) => {
                 // A call that also ran live keeps the id it was resolved to then.
                 self.ids.resolve_all(&mut calls);
@@ -118,8 +131,14 @@ impl ResponseBuilder {
                 response.request_ms = request_ms;
                 self.completed = true;
             }
+            StreamEvent::ProgressDelta(_)
+            | StreamEvent::ItemStart { kind: ItemKind::Tool, .. }
+            | StreamEvent::Progress(ProgressKind::Tool)
+            | StreamEvent::ChunkProgress(Some(ProgressKind::Tool)) => {
+                self.last_answer = self.answer_start();
+                self.after_progress = Some(self.response.content.len());
+            }
             StreamEvent::ItemStart { .. }
-            | StreamEvent::ProgressDelta(_)
             | StreamEvent::ToolCallStart { .. }
             | StreamEvent::ToolCallIdRenamed { .. }
             | StreamEvent::ToolCallArgsDelta { .. }
@@ -147,7 +166,22 @@ impl ResponseBuilder {
         &self.response
     }
 
-    pub fn finish(self) -> ModelResponse {
+    /// Trailing progress (even followed by whitespace) does not supersede the last answer.
+    fn answer_start(&self) -> usize {
+        self.after_progress.filter(|&at| !mixdog_js::js_trim(&self.response.content[at..]).is_empty()).unwrap_or(self.last_answer)
+    }
+
+    pub fn finish(mut self) -> ModelResponse {
+        // Only a normal end selects an answer. A deadline, for example, keeps both the partial work and the notice.
+        if self.after_progress.is_some()
+            && self.response.tool_calls.is_empty()
+            && (ends_turn(self.response.stop.as_ref()) || self.response.stop == Some(StopReason::StopSequence))
+        {
+            let answer = mixdog_js::js_trim(&self.response.content[self.answer_start()..]);
+            if !answer.is_empty() && answer != self.response.content {
+                self.response.report_content = Some(answer.to_owned());
+            }
+        }
         self.response
     }
 }
@@ -356,6 +390,20 @@ mod tests {
             ToolCall { id: "toolu_leaked_0123456789abcdef".into(), name: "read".into(), arguments: serde_json::json!({ "path": "a" }), native_type: None };
         let message = tool_call_message(&ModelResponse { tool_calls: vec![call], ..response });
         assert_eq!(message.message.thinking_blocks.as_ref(), Some(&blocks));
+    }
+
+    #[test]
+    fn final_content_can_extend_or_replace_text_around_a_hosted_tool() {
+        for (content, report) in [("찾는 중.Answer.", "Answer."), ("답.", "답.")] {
+            let mut builder = ResponseBuilder::new("m", ToolCallIds::new(&[]));
+            builder.push(StreamEvent::TextDelta("찾는 중.".into()));
+            builder.push(StreamEvent::Progress(ProgressKind::Tool));
+            builder.push(StreamEvent::FinalContent(content.into()));
+            builder.push(StreamEvent::Completed { stop: Some(StopReason::EndTurn), pricing_model: None, request_ms: None });
+            let response = builder.finish();
+            assert_eq!(response.history_text(), content);
+            assert_eq!(response.report_content.as_deref().unwrap_or(&response.content), report);
+        }
     }
 
     /// The turn the loop commits from an answer Anthropic's server-side fallback served keeps the fallback record.

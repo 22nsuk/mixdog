@@ -377,6 +377,30 @@ async fn a_note_of_a_response_with_no_tool_call_stays_shown_and_is_not_the_answe
     }
 }
 
+/// A thought can split a single answer across display rows (including a Gemini continuation). A deadline statement
+/// can also occupy its own row after a search. Neither replaces what the worker already answered.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_worker_reports_the_whole_answer_across_thoughts_and_at_a_deadline() {
+    use mixdog_ai::providers::openai::persistent::{DEADLINE_REACHED, DEADLINE_REASON};
+    use mixdog_core_api::domain::provider::ProgressKind;
+    let text = |text: &str| StreamEvent::TextDelta(text.into());
+    let thought = || StreamEvent::ReasoningDelta("Checking the suffix.".into());
+    let searched = || StreamEvent::Progress(ProgressKind::Tool);
+    let deadline = StreamEvent::Completed { stop: Some(StopReason::Other(DEADLINE_REASON.into())), pricing_model: None, request_ms: None };
+    let notice = format!("\n\n{DEADLINE_REACHED}");
+    let partial = format!("Confirmed: 7 checks passed.{notice}");
+    let cases = [
+        (vec![text("Confirmed: 7 checks passed."), searched(), text(&notice), deadline], DEADLINE_REACHED, partial.as_str()),
+        (vec![text("QP-"), thought(), text("4729."), done()], "4729.", "QP-4729."),
+        (vec![text("Searching."), searched(), text("QP-"), thought(), text("4729."), done()], "4729.", "QP-4729."),
+    ];
+    for (events, row, report) in cases {
+        let turn = start_cut_turn(vec![(events, None)], Vec::new()).await;
+        assert_eq!(named_answer(&turn.handle).await.as_deref(), Some(row));
+        assert_eq!(turn.handle.header_snapshot()["lastHandoff"], report);
+    }
+}
+
 /// A progress update shown with a signed thinking block, then a cut inside a tool call's input: the progress settles
 /// for display only (shown once), never enters model history or `lastHandoff`, and the replay request carries no
 /// thinking-only assistant turn.
