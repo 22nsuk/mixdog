@@ -1369,7 +1369,7 @@ async fn drive_loop(ctx: &DriveContext, state: LoopState) -> PhaseOutcome {
     asked.store(true, Ordering::SeqCst);
     // Node's `_api_call_with_interrupt` spans `agentLoop`: an abort inside reads "during call".
     progress_pub.model_loop(true);
-    let result = run_agent_boxed(
+    let mut result = run_agent_boxed(
         Run::new(env, cancel.clone(), provider, tools, tool_env, config, messages, carry)
             .with_compaction_guard(compaction_guard.clone())
             .with_stop_continuations(stop_continuations)
@@ -1391,6 +1391,17 @@ async fn drive_loop(ctx: &DriveContext, state: LoopState) -> PhaseOutcome {
     hints.finish().await;
     quiet_watch.finish().await;
     let end_port = port.closing();
+    // The live worker result and lastHandoff share the answer row. Keep the full response in model history
+    // and leave reports assembled across continuations or recovered cuts to the agent loop.
+    if let Ok(output) = &mut result
+        && output.termination.is_none()
+        && output.response.report_content.is_none()
+        && output.response.history_content.is_none()
+        && let Some(answer) = lock(&sink.streaming).split_answer()
+        && answer != output.response.content
+    {
+        output.response.report_content = Some(answer.to_owned());
+    }
     let saved = record_run_end(ctx, &result, guard_state.as_ref(), &end_port).await;
     let end = RunEnd { sink, rows, observed, closing, switch_bus, progress: progress_pub, end_port, asked_at };
     match result {

@@ -345,6 +345,7 @@ async fn a_note_of_a_response_with_no_tool_call_stays_shown_and_is_not_the_answe
     let note = |text: &str| StreamEvent::ProgressDelta(text.into());
     let text = |text: &str| StreamEvent::TextDelta(text.into());
     let searched = || StreamEvent::Progress(ProgressKind::Tool);
+    let search = StreamEvent::ServerToolBlock(json!({ "type": "server_tool_use", "id": "srvtoolu_1", "name": "web_search", "input": { "query": "docs" } }));
     let cut_after = |text: &str| (vec![note(text), StreamEvent::Completed { stop: Some(StopReason::MaxTokens), pricing_model: None, request_ms: None }], None);
     let cases = [
         (
@@ -354,7 +355,10 @@ async fn a_note_of_a_response_with_no_tool_call_stays_shown_and_is_not_the_answe
         ),
         (vec![(vec![text("the answer"), searched(), note("One more look."), done()], None)], vec!["the answer", "One more look."], Some("the answer")),
         (vec![(vec![text("the answer"), note("\n\nOne more look."), done()], None)], vec!["the answer", "One more look."], Some("the answer")),
+        (vec![(vec![text("the answer"), note("One more look."), text("\u{feff}"), done()], None)], vec!["the answer", "One more look."], Some("the answer")),
         (vec![(vec![text("Let me look."), searched(), text("the answer"), done()], None)], vec!["Let me look.", "the answer"], Some("the answer")),
+        (vec![(vec![text("찾는 중."), searched(), search, text("the answer"), done()], None)], vec!["찾는 중.", "the answer"], Some("the answer")),
+        (vec![(vec![text("First."), note("Looking."), text("Last."), done()], None)], vec!["First.", "Looking.", "Last."], Some("Last.")),
         (vec![cut_after("Reading both files."), (vec![text("the answer"), done()], None)], vec!["Reading both files.", "the answer"], Some("the answer")),
         (
             vec![cut_after("Reading both files."), (vec![StreamEvent::FinalContent("the answer".into()), done()], None)],
@@ -366,6 +370,7 @@ async fn a_note_of_a_response_with_no_tool_call_stays_shown_and_is_not_the_answe
     for (script, expected, answer) in cases {
         let turn = start_cut_turn(script, Vec::new()).await;
         assert_eq!(named_answer(&turn.handle).await.as_deref(), answer, "the row the end names: {expected:?}");
+        assert_eq!(turn.handle.header_snapshot()["lastHandoff"], answer.unwrap_or_default(), "the worker report: {expected:?}");
         assert_eq!(shown_rows(&turn.handle.view_items()), expected);
         assert_eq!(room_answer(&turn).await, answer.unwrap_or_default(), "what a room reads: {expected:?}");
         assert_eq!(reopened_rows(turn).await, expected, "the reopened rows are the rows shown");
