@@ -443,8 +443,8 @@ pub enum RunEvent {
     /// A [`StreamEvent::ItemStart`]: the provider opened a content block of this kind (Anthropic's `content_block_start`),
     /// Node's `onStreamItemStart`. A tool block's start ends the text segment shown before it (`settleSegmentBeforeToolCall`).
     ItemStart(mixdog_core_api::domain::provider::ItemKind),
-    /// Byte offset of a separate message or tool boundary in restated output.
-    RestatedBoundary(usize),
+    /// Final message positions, computed by the response fold once per attempt.
+    ResponseLayout(crate::response::TextLayout),
     /// A [`StreamEvent::ChunkProgress`]: the chunk reports this one kind (`None`: transport only) and the stream's
     /// deltas report none of their own from here on.
     Chunk(Option<ProgressKind>),

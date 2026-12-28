@@ -14,13 +14,45 @@ pub(super) enum Boundary {
     Message(Option<Phase>),
 }
 
+/// Display rows and the named answer within the same text used by the worker.
+/// Offsets are exclusive byte ends, in increasing order.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TextLayout {
+    pub ends: Vec<usize>,
+    pub answer: Option<usize>,
+}
+
 impl ReportTrace {
     pub(crate) fn is_empty(&self) -> bool {
         self.0.is_empty()
     }
 
-    pub(crate) fn separates_at(&self, at: usize) -> bool {
-        matches!(self.0.last(), Some((pos, Boundary::Tool | Boundary::Message(_))) if *pos == at)
+    pub(super) fn layout(&self, text: &str, restated: bool) -> Option<TextLayout> {
+        // Signed progress has its own displayed bytes. Its live rows already
+        // account for them. Unchanged untyped streams keep their native rows.
+        if text.is_empty()
+            || self.0.iter().any(|(_, b)| *b == Boundary::Update)
+            || !(restated || self.0.iter().any(|(_, b)| matches!(b, Boundary::Message(Some(_)))))
+        {
+            return None;
+        }
+        let mut layout = TextLayout { ends: Vec::new(), answer: None };
+        let mut start = 0;
+        let mut phase = None;
+        for (end, boundary) in self.0.iter().copied().chain([(text.len(), Boundary::Tool)]) {
+            if end > start {
+                if phase != Some(Phase::Commentary) && !mixdog_js::js_trim(&text[start..end]).is_empty() {
+                    layout.answer = Some(layout.ends.len());
+                }
+                layout.ends.push(end);
+            }
+            start = end;
+            phase = match boundary {
+                Boundary::Message(p) => p,
+                _ => None,
+            };
+        }
+        Some(layout)
     }
 
     pub(super) fn push(&mut self, at: usize, kind: Boundary) {

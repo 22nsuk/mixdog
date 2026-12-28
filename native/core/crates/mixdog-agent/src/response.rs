@@ -18,7 +18,7 @@ use crate::repair::ToolCallIds;
 
 mod report;
 use report::Boundary;
-pub use report::ReportTrace;
+pub use report::{ReportTrace, TextLayout};
 
 /// A completed (or recovered) provider turn.
 #[derive(Clone, Debug, Default)]
@@ -84,11 +84,12 @@ pub struct ResponseBuilder {
     response: ModelResponse,
     ids: ToolCallIds,
     completed: bool,
+    restated: bool,
 }
 
 impl ResponseBuilder {
     pub fn new(model: &str, ids: ToolCallIds) -> Self {
-        Self { response: ModelResponse { model: model.to_owned(), ..ModelResponse::default() }, ids, completed: false }
+        Self { response: ModelResponse { model: model.to_owned(), ..ModelResponse::default() }, ids, completed: false, restated: false }
     }
 
     /// The answer is `provider`'s to a request for `model`: the turn it becomes says who can read its reasoning.
@@ -104,6 +105,7 @@ impl ResponseBuilder {
             StreamEvent::ReasoningDelta(text) => response.reasoning.push_str(&text),
             StreamEvent::ReasoningReplay(replay) => response.replay.push(replay),
             StreamEvent::FinalContent(text) => {
+                self.restated = true;
                 // A collector can extend the text or replace it outright. Only an unchanged prefix keeps its offsets.
                 if !response.report_trace.is_empty() && !text.starts_with(&response.content) {
                     response.report_trace = ReportTrace::default();
@@ -156,6 +158,10 @@ impl ResponseBuilder {
             | StreamEvent::ReasoningRedacted
             | StreamEvent::ChunkProgress(_) => {}
         }
+    }
+
+    pub(crate) fn text_layout(&self) -> Option<TextLayout> {
+        self.response.report_trace.layout(&self.response.content, self.restated)
     }
 
     pub fn completed(&self) -> bool {

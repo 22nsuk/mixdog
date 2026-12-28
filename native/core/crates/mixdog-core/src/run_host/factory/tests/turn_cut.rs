@@ -429,6 +429,36 @@ async fn a_late_prefix_in_the_same_message_belongs_to_the_answer_row() {
     assert_eq!(reopened_rows(turn).await, [answer]);
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn corrected_messages_keep_their_full_lengths_and_named_answer() {
+    use mixdog_core_api::domain::provider::{ItemKind, Phase, ProgressKind};
+    let note = "Checking the records.";
+    let answer = r#"{"count":7}"#;
+    let begin = |phase| StreamEvent::ItemStart { kind: ItemKind::Text, phase: Some(phase) };
+    for (first, last) in [("Check", answer), ("", &answer[..4]), ("Check", &answer[..3])] {
+        let mut events = Vec::new();
+        if !first.is_empty() {
+            events.extend([begin(Phase::Commentary), StreamEvent::TextDelta(first.into()), StreamEvent::Progress(ProgressKind::Tool)]);
+        }
+        events.extend([
+            begin(Phase::FinalAnswer),
+            StreamEvent::TextDelta(last.into()),
+            StreamEvent::FinalContent(String::new()),
+            begin(Phase::Commentary),
+            StreamEvent::FinalContent(note.into()),
+            StreamEvent::Progress(ProgressKind::Tool),
+            begin(Phase::FinalAnswer),
+            StreamEvent::FinalContent(format!("{note}{answer}")),
+            done(),
+        ]);
+        let turn = start_cut_turn(vec![(events, None)], Vec::new()).await;
+        assert_eq!(named_answer(&turn.handle).await.as_deref(), Some(answer));
+        assert_eq!(room_answer(&turn).await, answer);
+        assert_eq!(turn.handle.header_snapshot()["lastHandoff"], answer);
+        assert_eq!(reopened_rows(turn).await, [note, answer]);
+    }
+}
+
 /// A thought can split a single answer across display rows (including a Gemini continuation). A deadline statement
 /// can also occupy its own row after a search. Neither replaces what the worker already answered.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

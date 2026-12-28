@@ -19,7 +19,7 @@ pub(crate) struct Segments {
     pub(super) updates: bool,
     /// The segment that last took text of the response's own: the answer's row, when the response is the turn's last.
     answer: Option<ItemId>,
-    pub(super) restated_boundary: Option<usize>,
+    pub(super) layout: Option<mixdog_agent::response::TextLayout>,
 }
 
 struct Segment {
@@ -70,15 +70,13 @@ impl Segments {
     /// The response's message holds `content`. One read whole streamed none of it: after updates it is a segment of its own,
     /// ahead of the calls as a whole text's row is.
     pub(super) fn answered(&mut self, content: &str) {
-        // A terminal snapshot can add a missing earlier message before the
-        // answer already shown. Keep the live answer's id and byte range.
-        if !self.updates
-            && self.answer.is_some()
-            && let Some(prefix) = content.strip_suffix(&self.shown)
-            && self.restated_boundary == Some(prefix.len())
+        if let Some(layout) = self.layout.take()
+            && !self.updates
+            && self.calls == 0
+            && layout.ends.last() == Some(&content.len())
+            && layout.ends.iter().all(|&end| content.is_char_boundary(end))
         {
-            self.closed.insert(0, Segment::text(new_item_id(), prefix.len(), 0));
-            self.shown.insert_str(0, prefix);
+            self.reconcile(layout);
         }
         if self.updates && self.answer.is_none() && !mixdog_js::js_trim(content).is_empty() {
             self.close();
@@ -86,6 +84,36 @@ impl Segments {
             self.shown.push_str(content);
             self.closed.push(Segment::text(id.clone(), content.len(), 0));
             self.answer = Some(id);
+        }
+    }
+
+    /// Reuse live row IDs from the answer backwards. A missing earlier
+    /// message gets its own row, but multiple parts of a message share one.
+    /// Reasoning keeps its own place among the existing rows.
+    fn reconcile(&mut self, layout: mixdog_agent::response::TextLayout) {
+        self.close();
+        let count = self.closed.iter().filter(|s| s.thought.is_none()).count();
+        if count > layout.ends.len() {
+            // A thought can split a message into more live rows than messages.
+            // Keep all those rows when they already cover the committed bytes.
+            if self.shown.len() == *layout.ends.last().unwrap() {
+                return;
+            }
+            self.closed.retain(|s| s.thought.is_some() || Some(&s.id) == self.answer.as_ref());
+        }
+        let existing = self.closed.iter().filter(|s| s.thought.is_none()).count();
+        let missing = layout.ends.len() - existing;
+        let first = self.closed.iter().position(|s| s.thought.is_none()).unwrap_or(self.closed.len());
+        self.closed.splice(first..first, (0..missing).map(|_| Segment::text(new_item_id(), 0, 0)));
+        let mut start = 0;
+        self.answer = None;
+        for (i, row) in self.closed.iter_mut().filter(|s| s.thought.is_none()).enumerate() {
+            let end = layout.ends[i];
+            row.len = end - start;
+            if layout.answer == Some(i) {
+                self.answer = Some(row.id.clone());
+            }
+            start = end;
         }
     }
 
@@ -131,7 +159,7 @@ impl Segments {
         let shown = std::mem::take(&mut self.shown);
         self.updates = false;
         self.answer = None;
-        self.restated_boundary = None;
+        self.layout = None;
         let mut offset: usize = 0;
         all.into_iter()
             .map(|segment| {
@@ -156,7 +184,7 @@ impl Segments {
         let mut all = std::mem::take(&mut self.closed);
         all.extend(self.open.take());
         self.calls = 0;
-        self.restated_boundary = None;
+        self.layout = None;
         let (shown, updates, answer) = (std::mem::take(&mut self.shown), std::mem::take(&mut self.updates), self.answer.take());
         let first = all.iter().find(|segment| segment.thought.is_none()).map(|segment| segment.id.clone());
         let mut named = serde_json::Map::new();
