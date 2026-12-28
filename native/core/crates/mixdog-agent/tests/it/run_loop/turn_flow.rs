@@ -217,72 +217,58 @@ async fn output_limit_ladder_escalates_once_then_resumes_then_ends() {
     assert_eq!(output.response.history_text(), "cc");
 }
 
+fn hosted_search() -> Step {
+    Step::Event(StreamEvent::Progress(mixdog_core_api::domain::provider::ProgressKind::Tool))
+}
+
+fn output_cut(body: &str) -> Attempt {
+    turn(vec![text(body), done(StopReason::MaxTokens)])
+}
+
 #[tokio::test]
 async fn output_recovery_joins_answer_text_but_keeps_the_full_history() {
-    use mixdog_core_api::domain::provider::ProgressKind;
-    let search = || Step::Event(StreamEvent::Progress(ProgressKind::Tool));
-    let cut = |body: &str| turn(vec![text(body), done(StopReason::MaxTokens)]);
     let cases = [
         (
-            vec![turn(vec![text("Checking."), search(), text("QP-"), done(StopReason::MaxTokens)]), turn(vec![text("4729."), done(StopReason::EndTurn)])],
+            vec![
+                turn(vec![text("Checking."), hosted_search(), text("QP-"), done(StopReason::MaxTokens)]),
+                turn(vec![text("4729."), done(StopReason::EndTurn)]),
+            ],
             "Checking.QP-",
             "4729.",
             "QP-4729.",
         ),
         (
-            vec![cut("Earlier fact. "), turn(vec![text("Checking."), search(), text("Answer."), done(StopReason::EndTurn)])],
+            vec![output_cut("Earlier fact. "), turn(vec![text("Checking."), hosted_search(), text("Answer."), done(StopReason::EndTurn)])],
             "Earlier fact. ",
             "Checking.Answer.",
             "Earlier fact. Answer.",
         ),
         (
-            vec![turn(vec![text("Checking."), search(), done(StopReason::MaxTokens)]), turn(vec![text("QP-4729."), done(StopReason::EndTurn)])],
+            vec![turn(vec![text("Checking."), hosted_search(), done(StopReason::MaxTokens)]), turn(vec![text("QP-4729."), done(StopReason::EndTurn)])],
             "Checking.",
             "QP-4729.",
             "QP-4729.",
         ),
         (
-            vec![cut("Earlier fact. Check"), turn(vec![text("ing."), search(), text("Answer."), done(StopReason::EndTurn)])],
-            "Earlier fact. Check",
-            "ing.Answer.",
-            "Earlier fact. Answer.",
-        ),
-        (
             vec![
-                turn(vec![text("Checking."), search(), text("It is out-of-"), done(StopReason::MaxTokens)]),
-                turn(vec![text("date."), search(), text("Answer."), done(StopReason::EndTurn)]),
+                turn(vec![text("Checking."), hosted_search(), text("It is out-of-"), done(StopReason::MaxTokens)]),
+                turn(vec![text("date."), hosted_search(), text("Answer."), done(StopReason::EndTurn)]),
             ],
             "Checking.It is out-of-",
             "date.Answer.",
             "Answer.",
         ),
         (
-            vec![cut("Checking the archive "), turn(vec![text("now."), search(), text("Answer."), done(StopReason::EndTurn)])],
-            "Checking the archive ",
-            "now.Answer.",
-            "Answer.",
-        ),
-        (vec![cut("확인하"), turn(vec![text("겠습니다."), search(), text("답변"), done(StopReason::EndTurn)])], "확인하", "겠습니다.답변", "답변"),
-        (
-            vec![turn(vec![text("Checking."), search(), text("    "), done(StopReason::MaxTokens)]), turn(vec![text("return 1\n"), done(StopReason::EndTurn)])],
+            vec![
+                turn(vec![text("Checking."), hosted_search(), text("    "), done(StopReason::MaxTokens)]),
+                turn(vec![text("return 1\n"), done(StopReason::EndTurn)]),
+            ],
             "Checking.    ",
             "return 1\n",
             "    return 1\n",
         ),
         (
-            vec![cut("先行検査は7件。次を"), turn(vec![text("確認します。"), search(), text("後続は8件。"), done(StopReason::EndTurn)])],
-            "先行検査は7件。次を",
-            "確認します。後続は8件。",
-            "先行検査は7件。後続は8件。",
-        ),
-        (
-            vec![cut("A: QP-4729"), turn(vec![text("\nChecking B."), search(), text("B: WX-8431"), done(StopReason::EndTurn)])],
-            "A: QP-4729",
-            "\nChecking B.B: WX-8431",
-            "A: QP-4729\nB: WX-8431",
-        ),
-        (
-            vec![turn(vec![search(), text("    "), done(StopReason::MaxTokens)]), turn(vec![text("return 1\n"), done(StopReason::EndTurn)])],
+            vec![turn(vec![hosted_search(), text("    "), done(StopReason::MaxTokens)]), turn(vec![text("return 1\n"), done(StopReason::EndTurn)])],
             "    ",
             "return 1\n",
             "    return 1\n",
@@ -294,21 +280,78 @@ async fn output_recovery_joins_answer_text_but_keeps_the_full_history() {
         assert_eq!(wire_dump(&h.provider.requests()[1])[1], format!("Assistant:{first}"));
         assert_eq!(output.response.content, format!("{first}{last}"));
         assert_eq!(output.response.history_text(), last);
-        assert_eq!(output.response.report_content.as_deref(), Some(report));
+        assert_eq!(output.response.report_content.as_deref().unwrap_or(&output.response.content), report);
+        if output.response.content == report {
+            assert!(output.response.report_content.is_none(), "an identical answer needs no override");
+        }
     }
+}
 
-    // At exhaustion a tool with no following text leaves the last answer and one runtime notice.
+#[tokio::test]
+async fn cutting_a_preamble_at_any_character_keeps_the_same_report() {
+    // A provider cut is not a sentence boundary. Compare every character split, including
+    // cuts before a final digit, whitespace, a capital in a proper name and CJK punctuation.
+    for (before_search, kept) in [
+        ("Earlier fact. Checking.", "Earlier fact. "),
+        ("Checking GitHub Docs.", ""),
+        ("Checking the archive now.", ""),
+        ("확인하겠습니다.", ""),
+        ("先行検査は7件。次を確認します。", "先行検査は7件。"),
+        ("A: QP-4729\nChecking B.", "A: QP-4729\n"),
+    ] {
+        for (at, _) in before_search.char_indices() {
+            let (left, right) = before_search.split_at(at);
+            let mut script = Vec::new();
+            if !left.is_empty() {
+                script.push(output_cut(left));
+            }
+            script.push(turn(vec![text(right), hosted_search(), text("Answer."), done(StopReason::EndTurn)]));
+            let output = finish(Harness::new(script).run(config(), vec![], vec![AgentMessage::user("go")])).await;
+            assert_eq!(output.response.content, format!("{before_search}Answer."));
+            assert_eq!(output.response.history_text(), format!("{right}Answer."));
+            assert_eq!(output.response.report_content, Some(format!("{kept}Answer.")), "{left:?} | {right:?}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn recovery_preserves_server_results_and_continuation_bytes_without_visible_text() {
+    let blocks = [
+        json!({"type":"server_tool_use","id":"srvtoolu_1","name":"web_search","input":{"query":"docs"}}),
+        json!({"type":"web_search_tool_result","tool_use_id":"srvtoolu_1","content":[]}),
+    ];
+    let events = blocks.iter().cloned().map(|block| Step::Event(StreamEvent::ServerToolBlock(block)));
+    let h = Harness::new(vec![turn(events.chain([done(StopReason::MaxTokens)]).collect()), turn(vec![text("ok"), done(StopReason::EndTurn)])]);
+    let output = finish(h.run(config(), vec![], vec![AgentMessage::user("go")])).await;
+    assert_eq!(h.provider.requests()[1].messages[1].assistant_blocks, Some(json!(blocks)));
+    assert_eq!(output.response.content, "ok");
+
+    let h = Harness::new(vec![
+        turn(vec![hosted_search(), text("def f():\n    if True:\n    "), done(StopReason::MaxTokens)]),
+        output_cut("    "),
+        turn(vec![text("return 1\n"), done(StopReason::EndTurn)]),
+    ]);
+    let output = finish(h.run(config(), vec![], vec![AgentMessage::user("go")])).await;
+    assert_eq!(wire_dump(&h.provider.requests()[2])[3], "Assistant:    ");
+    assert_eq!(output.response.content, "def f():\n    if True:\n        return 1\n");
+}
+
+#[tokio::test]
+async fn exhaustion_keeps_the_last_answer_and_one_runtime_notice() {
     for (earlier, last, history, report) in [
-        (["a", "b", "c"], vec![text("Checking."), search(), text("d")], "Checking.d", "abcd"),
-        (["First. ", "Second. ", "Check"], vec![text("ing."), search(), text("QP-")], "ing.QP-", "First. Second. QP-"),
-        (["a", "b", "c"], vec![text("Checking."), search(), text("7 passed."), search()], "Checking.7 passed.", "abc7 passed."),
+        (["a", "b", "c"], vec![text("d")], "d", "abcd"),
+        // No separator distinguishes "abc" from the rest of "abcChecking.".
+        (["a", "b", "c"], vec![text("Checking."), hosted_search(), text("d")], "Checking.d", "d"),
+        (["a", "b", "c\n"], vec![text("Checking."), hosted_search(), text("d")], "Checking.d", "abc\nd"),
+        (["First. ", "Second. ", "Check"], vec![text("ing."), hosted_search(), text("QP-")], "ing.QP-", "First. Second. QP-"),
+        (["a", "b", "c. "], vec![text("Checking."), hosted_search(), text("7 passed."), hosted_search()], "Checking.7 passed.", "abc. 7 passed."),
     ] {
         let last = turn(last.into_iter().chain([done(StopReason::MaxTokens)]).collect());
-        let h = Harness::new(earlier.into_iter().map(cut).chain([last]).collect());
+        let h = Harness::new(earlier.into_iter().map(output_cut).chain([last]).collect());
         let output = finish(h.run(config(), vec![], vec![AgentMessage::user("go")])).await;
         let notice = output.response.history_text().strip_prefix(&format!("{history}\n\n")).unwrap();
         assert!(notice.starts_with("[mixdog-runtime]"));
-        assert_eq!(output.response.report_content, Some(format!("{report}\n\n{notice}")));
+        assert_eq!(output.response.report_content.as_ref().unwrap_or(&output.response.content), &format!("{report}\n\n{notice}"));
     }
 }
 

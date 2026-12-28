@@ -103,6 +103,19 @@ impl TurnPart {
     }
 }
 
+/// The last sentence or line before progress is the preamble. Keep earlier results and
+/// their separators. The provider does not mark the sentence, so a cut is never a boundary.
+fn preamble_start(text: &str) -> usize {
+    let cjk = ['。', '？', '！'];
+    let sentence = mixdog_js::js_trim_end(text).trim_end_matches(['.', '?', '!', '。', '？', '！']);
+    let end = sentence
+        .char_indices()
+        .rev()
+        .find_map(|(i, c)| (c == '\n' || cjk.contains(&c) || (c.is_whitespace() && sentence[..i].ends_with(['.', '?', '!']))).then_some(i + c.len_utf8()))
+        .unwrap_or(0);
+    if end == 0 || sentence[..end].trim().is_empty() { 0 } else { end + (sentence[end..].len() - sentence[end..].trim_start().len()) }
+}
+
 /// How a run of carried text stands in the caller's report.
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Carried {
@@ -218,43 +231,27 @@ impl NoToolState {
             .collect()
     }
 
-    /// A resumed prefix before a hosted tool may complete a preamble begun in an earlier cut.
-    /// Keep complete sentences and lines, regardless of which word or language the cut landed in.
-    fn resume_report(&mut self, response: &ModelResponse) {
-        let Some(report) = response.report_content.as_deref() else { return };
-        let Some(prefix) = response.content.strip_suffix(report).filter(|s| !s.is_empty()) else { return };
-        let mut prior = self.parts[self.parts_before_input..].iter_mut().rev().peekable();
-        // A line break can arrive on either side of the cut. Keep the separator with the earlier line.
-        if let Some(last) = prior.peek_mut() {
-            let gap = &prefix[..prefix.len() - prefix.trim_start().len()];
-            if let Some(end) = gap.rfind('\n') {
-                last.report = Some(format!("{}{}", last.answer(), &gap[..=end]));
-                return;
-            }
-            // An apparent transition to a new capitalized label may be a separate answer.
-            if last.answer().ends_with(char::is_lowercase) && prefix.starts_with(char::is_uppercase) {
-                return;
-            }
-        }
-        let cjk_end = ['。', '？', '！'];
-        let sentence_end = |s: &str| s.ends_with(['.', '?', '!']) || s.ends_with(cjk_end);
+    /// Evaluate the preamble across the whole unsealed run. The last digit of an answer or
+    /// its sentence terminator may have arrived in the resumed request. Only report bytes
+    /// change here, never the text committed for the next request.
+    fn resume_report(&mut self, response: &ModelResponse) -> Option<String> {
+        let answer = response.report_content.as_deref()?;
+        let prefix = response.content.strip_suffix(answer).filter(|s| !s.is_empty())?;
+        let parts = &mut self.parts[self.parts_before_input..];
+        let from = parts.iter().rposition(|part| part.report.is_some() || part.text.ends_with('\n')).unwrap_or(0);
+        let prior = &mut parts[from..];
+        let joined: String = prior.iter().map(TurnPart::answer).chain([prefix]).collect();
+        let mut keep = preamble_start(&joined);
         for part in prior {
             let text = part.answer();
-            let trimmed = mixdog_js::js_trim_end(text);
-            if trimmed.is_empty() || text[trimmed.len()..].contains('\n') || sentence_end(trimmed) {
-                break;
-            }
-            let start = text
-                .char_indices()
-                .rev()
-                .find_map(|(i, c)| (c == '\n' || cjk_end.contains(&c) || (c.is_whitespace() && sentence_end(&text[..i]))).then_some(i + c.len_utf8()))
-                .unwrap_or(0);
-            let whole = start == 0 && part.report.is_none();
-            part.report = Some(text[..start].to_owned());
-            if !whole {
-                break;
+            if keep < text.len() {
+                part.report = Some(text[..keep].to_owned());
+                keep = 0;
+            } else {
+                keep -= text.len();
             }
         }
+        (keep > 0).then(|| format!("{}{answer}", &prefix[..keep]))
     }
 
     /// Join each response exactly where it was cut. Only the report drops preambles and answers superseded
@@ -309,8 +306,9 @@ impl Run {
 
     pub(crate) fn record_segment(&mut self, response: &ModelResponse, committed: bool) {
         let segment = |text: &str| if committed { format!("{}\n\n", mixdog_js::js_trim_end(text)) } else { text.to_owned() };
-        self.no_tool.resume_report(response);
-        self.no_tool.parts.push(TurnPart { text: segment(&response.content), report: response.report_content.as_deref().map(segment) });
+        let resumed = self.no_tool.resume_report(response);
+        let report = resumed.as_deref().or(response.report_content.as_deref()).map(segment);
+        self.no_tool.parts.push(TurnPart { text: segment(&response.content), report });
         self.emit(RunEvent::AssistantText { text: response.content.clone(), committed });
     }
 
@@ -326,16 +324,18 @@ impl Run {
 
     /// `notice`: the terminal text is the runtime's notice, no answer of the model's: an earlier report a completion reminder
     /// cut short stands, and the notice follows it.
-    fn finish_turn(&mut self, response: ModelResponse, notice: bool) -> ModelResponse {
+    fn finish_turn(&mut self, mut response: ModelResponse, notice: bool) -> ModelResponse {
         let answered = !notice && response.has_content();
         if answered {
             self.compaction_guard.record_progress();
         }
         let finalize = |state: &NoToolState, response| if notice { state.finalize_as(response, false) } else { state.finalize(response) };
+        if let Some(report) = self.no_tool.resume_report(&response) {
+            response.report_content = Some(report);
+        }
         if self.no_tool.parts.is_empty() {
             return finalize(&self.no_tool, response);
         }
-        self.no_tool.resume_report(&response);
         let terminal = response.content.clone();
         let attempts = self.no_tool.max_output_recovery_count;
         let (content, report_content) = self.no_tool.join_parts(answered, &terminal, response.report_content.as_deref());
@@ -476,14 +476,14 @@ impl Run {
                 return Ok(Outcome::Continue);
             }
         }
-        // A hosted tool can be followed by just the indentation of the answer. Keep that prefix
-        // in the resume request too, without treating whitespace alone as compaction progress.
-        let keep = has_content || response.report_content.as_ref().is_some_and(|part| !part.is_empty());
-        if keep {
+        // Continuation bytes and provider replay are independent. Whitespace can be code,
+        // and a completed server tool can have a replayable result without any text.
+        if !response.content.is_empty() {
             self.record_segment(&response, false);
         }
         if self.no_tool.can_resume_output() {
-            if keep && self.commit_intermediate(&response).await? && has_content {
+            let replay = !response.content.is_empty() || !response.server_blocks.is_empty() || !response.replay.is_empty();
+            if replay && self.commit_intermediate(&response).await? && has_content {
                 self.compaction_guard.record_progress();
             }
             self.no_tool.max_output_recovery_count += 1;
@@ -505,7 +505,8 @@ impl Run {
         // The last cut is already in parts. Append the notice once, including when the final cut produced no text.
         let gap = if parts.is_empty() { "" } else { "\n\n" };
         let (content, report_content) = self.no_tool.join_parts(answered, &format!("{gap}{MAX_OUTPUT_EXHAUSTED_NOTICE}"), None);
-        let terminal = if has_content { format!("{}\n\n{MAX_OUTPUT_EXHAUSTED_NOTICE}", response.content) } else { MAX_OUTPUT_EXHAUSTED_NOTICE.to_owned() };
+        let terminal =
+            if response.content.is_empty() { MAX_OUTPUT_EXHAUSTED_NOTICE.to_owned() } else { format!("{}\n\n{MAX_OUTPUT_EXHAUSTED_NOTICE}", response.content) };
         let attempts = self.no_tool.max_output_recovery_count;
         let ended = ModelResponse { content, report_content, history_content: Some(terminal), max_output_recovery_attempts: Some(attempts), ..response };
         Ok(Outcome::Break(Box::new(self.no_tool.finalize_as(ended, answered))))

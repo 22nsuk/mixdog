@@ -197,7 +197,7 @@ impl ResponseBuilder {
             // At exhaustion use the last actual answer, as on a normal end.
             let continuing = cut && can_resume && self.after_tool;
             let answer = if continuing { &self.response.content[start..] } else { &self.response.content[self.answer_range()] };
-            if answer.len() != self.response.content.len() || (continuing && !answer.is_empty() && !self.response.has_content()) {
+            if answer.len() != self.response.content.len() {
                 self.response.report_content = Some(answer.to_owned());
             }
         }
