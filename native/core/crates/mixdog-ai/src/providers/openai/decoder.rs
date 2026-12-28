@@ -1365,12 +1365,18 @@ impl ResponsesDecoder {
         }
         let mut full = String::new();
         let mut boundaries = Vec::new();
+        // A byte prefix only counts when it came from the same ordered parts.
+        // A restored earlier part may start with exactly the bytes of a later one.
+        let mut gap = false;
+        let mut shifted = false;
         for item in text.items {
             if item.tool {
                 boundaries.push((full.len(), ItemKind::Tool, None));
             } else if !item.parts.is_empty() {
                 boundaries.push((full.len(), ItemKind::Text, item.phase));
                 for part in item.parts.into_values() {
+                    shifted |= gap && !part.delta.is_empty();
+                    gap |= part.resolved().len() > part.delta.len();
                     full.push_str(part.resolved());
                 }
             }
@@ -1384,7 +1390,7 @@ impl ResponsesDecoder {
         if full.is_empty() {
             return;
         }
-        let replace = text.phase_changed || !full.starts_with(&self.content) || full == self.content;
+        let replace = shifted || text.phase_changed || !full.starts_with(&self.content) || full == self.content;
         let delivered = if replace { 0 } else { self.content.len() };
         if replace && !self.content.is_empty() {
             self.content.clear();
@@ -1692,11 +1698,12 @@ impl ResponsesDecoder {
         if self.model.is_none() {
             self.model = Some(str_of(response, "model")).filter(|m| !m.is_empty()).map(str::to_owned);
         }
-        if collector == Collector::Compat
-            && self.nothing_streamed()
-            && (reason.eq_ignore_ascii_case(super::persistent::DEADLINE_REASON) || is_max_output_reason(&reason))
-        {
-            self.settle_text(response, out);
+        if reason.eq_ignore_ascii_case(super::persistent::DEADLINE_REASON) || is_max_output_reason(&reason) {
+            // On a cut, only completed parts are confirmed. Keep the compatible
+            // collector's existing fallback when nothing streamed.
+            self.flush_text(out);
+            let snapshot = if collector == Collector::Compat && self.nothing_streamed() { response } else { &Value::Null };
+            self.settle_text(snapshot, out);
         }
         if reason.eq_ignore_ascii_case(super::persistent::DEADLINE_REASON) {
             // Persistent reasoning ran out of time before its next step: the turn ends with what it produced and says so. A
@@ -1806,15 +1813,22 @@ impl WireDecoder for ResponsesDecoder {
         if self.terminal {
             return Ok(out);
         }
+        // Deliver confirmed snapshots ahead of the deferred truncation error,
+        // using the same ordering as for events flushed from a final SSE line.
+        if self.texts.revised || self.texts.phase_changed {
+            self.flush_text(&mut out);
+            self.settle_text(&Value::Null, &mut out);
+        }
         let mut err = ProviderError::transport(TransportFault::TruncatedStream, DeliveryState::Accepted);
         if self.collector() == Collector::Compat {
             // `consumeCompatResponsesStream`: a source that ends without `response.completed` throws
             // `truncatedCompatStreamError(label, 'no response.completed')`, carrying the model the stream named.
             err.message = self.labelled("SSE stream truncated: no response.completed".into());
-            return Err(self.billed(self.fail(err), &Value::Null, true));
+            err = self.billed(self.fail(err), &Value::Null, true);
+        } else {
+            err.message = "stream ended before the response completed".into();
+            err = self.fail(err);
         }
-        err.message = "stream ended before the response completed".into();
-        let err = self.fail(err);
         if out.is_empty() {
             Err(err)
         } else {

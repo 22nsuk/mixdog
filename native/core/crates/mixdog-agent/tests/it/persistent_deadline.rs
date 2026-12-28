@@ -309,6 +309,46 @@ async fn completed_parts_keep_their_wire_order_even_when_an_earlier_delta_was_mi
     }
 }
 
+#[test]
+fn confirmed_snapshots_survive_a_cut_and_never_share_bytes_across_messages() {
+    use mixdog_agent::repair::ToolCallIds;
+    use mixdog_agent::response::ResponseBuilder;
+    use mixdog_ai::providers::openai::decoder::{Framing, ResponsesDecoder};
+    use mixdog_core_api::domain::provider::WireDecoder;
+    let answer = r#"{"n":3}"#;
+    let final_item = json!({"type":"message","id":"a","phase":"final_answer","content":[{"type":"output_text","text":answer}]});
+    for stop in ["completed", "max_output_tokens", "reasoning_deadline_exceeded", "eof"] {
+        let mut decoder = ResponsesDecoder::new(Framing::Sse, Arc::new(SessionContext::default()), ProviderId::from("openai"));
+        let mut builder = ResponseBuilder::new("m", ToolCallIds::new(&[]));
+        let mut frames = vec![created(), json!({"type":"response.output_item.added","item":{"type":"message","id":"a","phase":"final_answer"}}).to_string()];
+        let delta = if stop == "completed" { answer } else { r#"{"n":"# };
+        frames.push(json!({"type":"response.output_text.delta","item_id":"a","delta":delta}).to_string());
+        frames.push(item(final_item.clone()));
+        match stop {
+            "completed" => frames.push(
+                json!({"type":"response.completed","response":{"status":"completed","output":[
+                    {"type":"message","id":"n","phase":"commentary","content":[{"type":"output_text","text":format!("{answer} (preliminary)")}]},final_item
+                ]}})
+                .to_string(),
+            ),
+            "eof" => {}
+            _ => frames.push(json!({"type":"response.incomplete","response":{"status":"incomplete","incomplete_details":{"reason":stop}}}).to_string()),
+        }
+        for event in decoder.feed(sse(&frames).1.as_bytes()).unwrap() {
+            builder.push(event);
+        }
+        if stop == "eof" {
+            for event in decoder.finish().unwrap() {
+                builder.push(event);
+            }
+            assert!(decoder.feed(&[]).is_err(), "keep the transport error");
+        }
+        let response = builder.finish();
+        let expected = if stop == "reasoning_deadline_exceeded" { format!("{answer}\n\n{DEADLINE_REACHED}") } else { answer.to_owned() };
+        assert_eq!(response.report_content.as_deref().unwrap_or(&response.content), expected, "{stop}");
+    }
+}
+
 #[tokio::test]
 async fn completion_bundle_keeps_message_phases_without_text_deltas() {
     for announce in [false, true] {
