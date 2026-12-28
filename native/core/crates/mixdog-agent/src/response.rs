@@ -81,12 +81,12 @@ pub struct ResponseBuilder {
     /// Byte offsets in the folded content. A note or hosted tool can separate a preamble from an answer.
     /// A thought only separates display rows, even across a provider's internal continuations.
     after_progress: Option<usize>,
-    last_answer: usize,
+    last_answer: std::ops::Range<usize>,
 }
 
 impl ResponseBuilder {
     pub fn new(model: &str, ids: ToolCallIds) -> Self {
-        Self { response: ModelResponse { model: model.to_owned(), ..ModelResponse::default() }, ids, completed: false, after_progress: None, last_answer: 0 }
+        Self { response: ModelResponse { model: model.to_owned(), ..ModelResponse::default() }, ids, completed: false, after_progress: None, last_answer: 0..0 }
     }
 
     /// The answer is `provider`'s to a request for `model`: the turn it becomes says who can read its reasoning.
@@ -105,7 +105,7 @@ impl ResponseBuilder {
                 // A collector can extend the text or replace it outright. Only an unchanged prefix keeps its offsets.
                 if self.after_progress.is_some() && !text.starts_with(&response.content) {
                     self.after_progress = None;
-                    self.last_answer = 0;
+                    self.last_answer = 0..0;
                 }
                 response.content = text;
             }
@@ -135,7 +135,7 @@ impl ResponseBuilder {
             | StreamEvent::ItemStart { kind: ItemKind::Tool, .. }
             | StreamEvent::Progress(ProgressKind::Tool)
             | StreamEvent::ChunkProgress(Some(ProgressKind::Tool)) => {
-                self.last_answer = self.answer_start();
+                self.last_answer = self.answer_range();
                 self.after_progress = Some(self.response.content.len());
             }
             StreamEvent::ItemStart { .. }
@@ -167,8 +167,9 @@ impl ResponseBuilder {
     }
 
     /// Trailing progress (even followed by whitespace) does not supersede the last answer.
-    fn answer_start(&self) -> usize {
-        self.after_progress.filter(|&at| !mixdog_js::js_trim(&self.response.content[at..]).is_empty()).unwrap_or(self.last_answer)
+    fn answer_range(&self) -> std::ops::Range<usize> {
+        let start = self.after_progress.unwrap_or(0);
+        if mixdog_js::js_trim(&self.response.content[start..]).is_empty() { self.last_answer.clone() } else { start..self.response.content.len() }
     }
 
     pub fn finish(mut self) -> ModelResponse {
@@ -177,8 +178,8 @@ impl ResponseBuilder {
             && self.response.tool_calls.is_empty()
             && (ends_turn(self.response.stop.as_ref()) || self.response.stop == Some(StopReason::StopSequence))
         {
-            let answer = mixdog_js::js_trim(&self.response.content[self.answer_start()..]);
-            if !answer.is_empty() && answer != self.response.content {
+            let answer = &self.response.content[self.answer_range()];
+            if !answer.is_empty() && answer.len() != self.response.content.len() {
                 self.response.report_content = Some(answer.to_owned());
             }
         }

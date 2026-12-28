@@ -389,8 +389,12 @@ async fn a_worker_reports_the_whole_answer_across_thoughts_and_at_a_deadline() {
     let deadline = StreamEvent::Completed { stop: Some(StopReason::Other(DEADLINE_REASON.into())), pricing_model: None, request_ms: None };
     let notice = format!("\n\n{DEADLINE_REACHED}");
     let partial = format!("Confirmed: 7 checks passed.{notice}");
+    let code = "    x = 1\n    return x\n";
     let cases = [
         (vec![text("Confirmed: 7 checks passed."), searched(), text(&notice), deadline], DEADLINE_REACHED, partial.as_str()),
+        (vec![searched(), text(code), done()], code.trim(), code),
+        (vec![text(code), searched(), done()], code.trim(), code),
+        (vec![text("Checking."), searched(), text(code), done()], code.trim(), code),
         (vec![text("QP-"), thought(), text("4729."), done()], "4729.", "QP-4729."),
         (vec![text("Searching."), searched(), text("QP-"), thought(), text("4729."), done()], "4729.", "QP-4729."),
     ];
