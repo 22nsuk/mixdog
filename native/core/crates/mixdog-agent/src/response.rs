@@ -16,6 +16,10 @@ use mixdog_protocol::JsonValue;
 use crate::message::AgentMessage;
 use crate::repair::ToolCallIds;
 
+mod report;
+use report::Boundary;
+pub use report::ReportTrace;
+
 /// A completed (or recovered) provider turn.
 #[derive(Clone, Debug, Default)]
 pub struct ModelResponse {
@@ -40,9 +44,8 @@ pub struct ModelResponse {
     pub history_content: Option<String>,
     /// The worker report when it excludes progress or carries earlier answers.
     pub report_content: Option<String>,
-    /// Byte positions of progress notes and hosted tools, including tools at byte zero.
-    /// These belong to this request only. They are not part of a message or its replay.
-    pub report_breaks: Vec<usize>,
+    /// Request-local boundaries. Never stored in a message or its replay.
+    pub report_trace: ReportTrace,
     pub max_output_recovery_attempts: Option<u32>,
     /// The session's provider state as the provider left it (Node writes
     /// `opts.providerState` back); `None` when the request did not change it.
@@ -102,8 +105,8 @@ impl ResponseBuilder {
             StreamEvent::ReasoningReplay(replay) => response.replay.push(replay),
             StreamEvent::FinalContent(text) => {
                 // A collector can extend the text or replace it outright. Only an unchanged prefix keeps its offsets.
-                if !response.report_breaks.is_empty() && !text.starts_with(&response.content) {
-                    response.report_breaks.clear();
+                if !response.report_trace.is_empty() && !text.starts_with(&response.content) {
+                    response.report_trace = ReportTrace::default();
                 }
                 response.content = text;
             }
@@ -129,15 +132,11 @@ impl ResponseBuilder {
                 response.request_ms = request_ms;
                 self.completed = true;
             }
-            StreamEvent::ProgressDelta(_)
-            | StreamEvent::ItemStart { kind: ItemKind::Tool, .. }
-            | StreamEvent::Progress(ProgressKind::Tool)
-            | StreamEvent::ChunkProgress(Some(ProgressKind::Tool)) => {
-                let at = response.content.len();
-                if response.report_breaks.last() != Some(&at) {
-                    response.report_breaks.push(at);
-                }
+            StreamEvent::ProgressDelta(_) => response.report_trace.push(response.content.len(), Boundary::Update),
+            StreamEvent::ItemStart { kind: ItemKind::Tool, .. } | StreamEvent::Progress(ProgressKind::Tool) => {
+                response.report_trace.push(response.content.len(), Boundary::Tool)
             }
+            // A chunk's progress kind describes the entire chunk, not a position in its text.
             StreamEvent::ItemStart { .. }
             | StreamEvent::ToolCallStart { .. }
             | StreamEvent::ToolCallIdRenamed { .. }
@@ -177,9 +176,9 @@ impl ResponseBuilder {
         let ended = ends_turn(stop) || matches!(stop, Some(StopReason::StopSequence));
         if !response.tool_calls.is_empty() || !(ended || cut || continuation_signal(stop).is_some()) {
             // In particular, a deadline keeps both the partial results and the statement.
-            response.report_breaks.clear();
+            response.report_trace = ReportTrace::default();
         }
-        response.report_content = crate::no_tool::worker_report(&response.content, &response.report_breaks);
+        response.report_content = response.report_trace.project(&response.content);
         self.response
     }
 }

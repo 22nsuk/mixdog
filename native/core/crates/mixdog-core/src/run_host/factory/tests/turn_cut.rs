@@ -358,7 +358,6 @@ async fn a_note_of_a_response_with_no_tool_call_stays_shown_and_is_not_the_answe
         (vec![(vec![text("the answer"), note("One more look."), text("\u{feff}"), done()], None)], vec!["the answer", "One more look."], Some("the answer")),
         (vec![(vec![text("Let me look."), searched(), text("the answer"), done()], None)], vec!["Let me look.", "the answer"], Some("the answer")),
         (vec![(vec![text("찾는 중."), searched(), search, text("the answer"), done()], None)], vec!["찾는 중.", "the answer"], Some("the answer")),
-        (vec![(vec![text("First."), note("Looking."), text("Last."), done()], None)], vec!["First.", "Looking.", "Last."], Some("Last.")),
         (vec![cut_after("Reading both files."), (vec![text("the answer"), done()], None)], vec!["Reading both files.", "the answer"], Some("the answer")),
         (
             vec![cut_after("Reading both files."), (vec![StreamEvent::FinalContent("the answer".into()), done()], None)],
@@ -374,6 +373,27 @@ async fn a_note_of_a_response_with_no_tool_call_stays_shown_and_is_not_the_answe
         assert_eq!(shown_rows(&turn.handle.view_items()), expected);
         assert_eq!(room_answer(&turn).await, answer.unwrap_or_default(), "what a room reads: {expected:?}");
         assert_eq!(reopened_rows(turn).await, expected, "the reopened rows are the rows shown");
+    }
+}
+
+/// The transcript, room and CLI name the last display row. The worker must keep
+/// every byte of the answer, including results on both sides of a signed update.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_progress_row_does_not_replace_either_side_of_the_workers_answer() {
+    for (first, note, last) in [
+        ("First.", "Looking.", "Last."),
+        ("A: QP-4729\n", "Now checking B.", "B: WX-8431"),
+        ("{\"A\":", "Looking.", "\"QP-4729\"}\n{\"B\":\"WX-8431\"}"),
+        ("{\"A\":\"QP-4729\"}\n{\"B\":", "Looking.", "\"WX-8431\"}"),
+    ] {
+        let events = vec![StreamEvent::TextDelta(first.into()), StreamEvent::ProgressDelta(note.into()), StreamEvent::TextDelta(last.into()), done()];
+        let turn = start_cut_turn(vec![(events, None)], Vec::new()).await;
+        let rows = [first.trim(), note, last];
+        assert_eq!(named_answer(&turn.handle).await.as_deref(), Some(last));
+        assert_eq!(room_answer(&turn).await, last);
+        assert_eq!(turn.handle.header_snapshot()["lastHandoff"], format!("{first}{last}"));
+        assert_eq!(shown_rows(&turn.handle.view_items()), rows);
+        assert_eq!(reopened_rows(turn).await, rows);
     }
 }
 

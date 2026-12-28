@@ -356,6 +356,36 @@ async fn the_worker_keeps_independent_results_and_enclosing_json_across_searches
 }
 
 #[tokio::test]
+async fn an_update_or_search_inside_a_result_preserves_the_original_bytes() {
+    let records = "{\"A\":\"QP-4729. 한글\"}\r\n{\"B\":\"WX-8431\"}\n";
+    for answer in [records, "A: QP-4729\nB: WX-8431", "    print(\"끝.\")\n    return 1\n"] {
+        for (at, _) in answer.char_indices() {
+            let (left, right) = answer.split_at(at);
+            for marker in [hosted_search(), Step::Event(StreamEvent::ProgressDelta("Now checking B.".into()))] {
+                let h = Harness::new(vec![turn(vec![text(left), marker, text(right), done(StopReason::EndTurn)])]);
+                let response = finish(h.run(config(), vec![], vec![AgentMessage::user("go")])).await.response;
+                assert_eq!(response.history_text(), answer);
+                assert_eq!(response.report_content.as_deref().unwrap_or(&response.content), answer, "{left:?} | {right:?}");
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_search_cannot_turn_a_partial_result_into_a_preamble_on_resume() {
+    use mixdog_ai::providers::openai::persistent::{DEADLINE_REACHED, DEADLINE_REASON};
+    for (tail, stop) in
+        [("B: WX-8431".to_owned(), StopReason::EndTurn), (format!("B: WX-8431\n\n{DEADLINE_REACHED}"), StopReason::Other(DEADLINE_REASON.into()))]
+    {
+        let h = Harness::new(vec![turn(vec![text("A: QP-4729\n"), hosted_search(), done(StopReason::MaxTokens)]), turn(vec![text(&tail), done(stop)])]);
+        let response = finish(h.run(config(), vec![], vec![AgentMessage::user("go")])).await.response;
+        assert_eq!(response.history_text(), tail);
+        assert_eq!(response.report_content.as_deref().unwrap_or(&response.content), format!("A: QP-4729\n{tail}"));
+        assert_eq!(h.provider.requests().len(), 2);
+    }
+}
+
+#[tokio::test]
 async fn a_deadline_notice_alone_keeps_the_result_before_the_last_search() {
     use mixdog_ai::providers::openai::persistent::{DEADLINE_REACHED, DEADLINE_REASON};
     let h = Harness::new(vec![
