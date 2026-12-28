@@ -185,6 +185,50 @@ async fn audited(h: &Harness, tools: Vec<Arc<dyn Tool>>, messages: Vec<AgentMess
     Run::new(env, h.cancel.clone(), provider, ToolSet::with_builtins(tools, names), h.tool_env(), persistent(), messages, RunCarry::default())
 }
 
+#[tokio::test]
+async fn an_explicit_message_phase_takes_precedence_over_a_hosted_search() {
+    let added =
+        |id: &str, phase: &str| json!({"type":"response.output_item.added","item":{"type":"message","id":id,"role":"assistant","phase":phase}}).to_string();
+    let delta = |id: &str, text: &str| json!({"type":"response.output_text.delta","item_id":id,"delta":text}).to_string();
+    let untagged = json!({"type":"response.output_item.added","item":{"type":"message","id":"b","role":"assistant"}}).to_string();
+    for last in [added("b", "final_answer"), untagged] {
+        let api = Api::with(vec![sse(&[
+            created(),
+            added("a", "final_answer"),
+            delta("a", "First."),
+            item(json!({"type":"web_search_call","id":"ws_1","status":"completed"})),
+            added("n", "commentary"),
+            delta("n", "Still checking"),
+            last,
+            delta("b", " Second."),
+            done(),
+        ])]);
+        let h = Harness::with_adapter(adapter(deadline_ms(), api.clone(), None));
+        let response = finish(h.run(persistent(), vec![], vec![AgentMessage::user("go")])).await.response;
+        assert_eq!(api.requests().len(), 1);
+        assert_eq!(response.history_text(), "First.Still checking Second.");
+        assert_eq!(response.report_content.as_deref(), Some("First. Second."));
+    }
+}
+
+#[tokio::test]
+async fn commentary_does_not_label_a_resumed_request_that_starts_with_a_delta() {
+    let partial = sse(&[
+        created(),
+        json!({"type":"response.output_item.added","item":{"id":"msg","type":"message","role":"assistant","phase":"commentary"}}).to_string(),
+        said("Checking."),
+        json!({"type":"response.incomplete","response":{"id":"r","status":"incomplete","incomplete_details":{"reason":"max_output_tokens"},"output":[]}})
+            .to_string(),
+    ]);
+    let api = Api::with(vec![partial, answer("Answer.")]);
+    let h = Harness::with_adapter(adapter(deadline_ms(), api.clone(), None));
+    let response = finish(h.run(persistent(), vec![], vec![AgentMessage::user("go")])).await.response;
+    assert_eq!(api.requests().len(), 2);
+    assert_eq!(response.content, "Checking.Answer.");
+    assert_eq!(response.history_text(), "Answer.");
+    assert_eq!(response.report_content.as_deref(), Some("Answer."));
+}
+
 /// The deadline ends a turn the Goal audit would continue: the statement is its answer and no audit is sent.
 #[tokio::test]
 async fn a_turn_at_its_deadline_ends_with_an_active_goal_and_sends_nothing_more() {

@@ -1,5 +1,7 @@
 //! What the worker can omit from an answer, without changing the provider's text or replay.
 
+use mixdog_core_api::domain::provider::Phase;
+
 /// Offsets into the original text, never into a display row or an already filtered report.
 /// Notes and thoughts have their own channels and consume no bytes here.
 #[derive(Clone, Debug, Default)]
@@ -9,6 +11,7 @@ pub struct ReportTrace(Vec<(usize, Boundary)>);
 pub(super) enum Boundary {
     Tool,
     Update,
+    Message(Option<Phase>),
 }
 
 impl ReportTrace {
@@ -23,6 +26,9 @@ impl ReportTrace {
     }
 
     pub(crate) fn extend(&mut self, offset: usize, next: &Self) {
+        // A phase describes one provider message. A resumed request can start
+        // directly with text, without announcing an item or a phase.
+        self.push(offset, Boundary::Message(None));
         self.0.extend(next.0.iter().map(|&(at, kind)| (offset + at, kind)));
     }
 
@@ -39,28 +45,43 @@ impl ReportTrace {
             Some(&(at, Boundary::Update)) if at > 0 && text[at..].chars().all(|c| c == '\u{feff}') => at,
             _ => text.len(),
         };
+        let mut phase = None;
         let mut start = 0;
         let mut kept = 0;
         let mut report = String::new();
         for &(at, boundary) in &self.0 {
-            if boundary == Boundary::Update {
+            if boundary == Boundary::Update || (phase.is_none() && boundary == Boundary::Message(None)) {
                 continue;
             }
-            let span = &text[start..at];
-            let whole_line = start == kept || text[..start].ends_with('\n') || span.contains('\n');
-            if at < end
-                && whole_line
-                && let Some(from) = preamble(span)
+            let omit = match phase {
+                Some(Phase::Commentary) => Some(start),
+                Some(Phase::FinalAnswer) => None,
+                None if boundary == Boundary::Tool && at < end => {
+                    let span = &text[start..at];
+                    let whole_line = start == kept || text[..start].ends_with('\n') || span.contains('\n');
+                    if whole_line { preamble(span).map(|i| start + i) } else { None }
+                }
+                None => None,
+            };
+            if let Some(from) = omit
+                && from < at
             {
-                report.push_str(&text[kept..start + from]);
+                report.push_str(&text[kept..from]);
                 kept = at;
             }
+            phase = match boundary {
+                Boundary::Tool | Boundary::Update => None,
+                Boundary::Message(next) => next,
+            };
             start = at;
         }
-        if kept == 0 && through == text.len() {
+        if phase == Some(Phase::Commentary) {
+            report.push_str(&text[kept..start]);
+        } else if kept != 0 || through != text.len() {
+            report.push_str(&text[kept..through]);
+        } else {
             return None;
         }
-        report.push_str(&text[kept..through]);
         Some(report)
     }
 }

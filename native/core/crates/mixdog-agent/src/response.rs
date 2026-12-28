@@ -133,6 +133,7 @@ impl ResponseBuilder {
                 self.completed = true;
             }
             StreamEvent::ProgressDelta(_) => response.report_trace.push(response.content.len(), Boundary::Update),
+            StreamEvent::ItemStart { kind: ItemKind::Text, phase } => response.report_trace.push(response.content.len(), Boundary::Message(phase)),
             StreamEvent::ItemStart { kind: ItemKind::Tool, .. } | StreamEvent::Progress(ProgressKind::Tool) => {
                 response.report_trace.push(response.content.len(), Boundary::Tool)
             }

@@ -1155,9 +1155,8 @@ impl ResponsesDecoder {
         let item_id = str_of(item, "id").to_owned();
         match str_of(item, "type") {
             "message" => {
-                if let Some(phase) = phase_of(item) {
-                    out.push(StreamEvent::ItemStart { kind: ItemKind::Text, phase: Some(phase) });
-                }
+                // An untagged message also ends the previous message's phase.
+                out.push(StreamEvent::ItemStart { kind: ItemKind::Text, phase: phase_of(item) });
             }
             kind @ ("function_call" | "custom_tool_call" | "tool_search_call") => {
                 let flavor = Self::flavor_of(kind);
