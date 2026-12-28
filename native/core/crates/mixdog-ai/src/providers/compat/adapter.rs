@@ -388,6 +388,7 @@ mod site_tests {
         }
         for snapshot in [
             r#"{"type":"response.output_text.done","item_id":"a","text":"count=7"}"#,
+            r#"{"type":"response.content_part.done","item_id":"a","part":{"type":"output_text","text":"count=7"}}"#,
             r#"{"type":"response.output_item.done","item":{"id":"a","type":"message","content":[{"type":"output_text","text":"count=7"}]}}"#,
         ] {
             let delta = r#"{"type":"response.output_text.delta","item_id":"a","delta":"count="}"#;

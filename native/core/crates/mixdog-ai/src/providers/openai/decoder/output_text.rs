@@ -43,6 +43,77 @@ impl Part {
     }
 }
 
+impl Item {
+    fn body(&self) -> String {
+        self.parts.values().map(Part::resolved).collect()
+    }
+
+    /// Message snapshots describe a whole value. Its part boundaries are not
+    /// stable across frames. Compare complete text before merging partial data.
+    fn observe(&mut self, parts: &[Value]) -> bool {
+        let incoming = parts.iter().enumerate().filter_map(|(i, p)| {
+            let text = str_of(p, "text");
+            (str_of(p, "type") == "output_text" && !text.is_empty()).then_some((i as u64, text))
+        });
+        let mut previous = self.parts.values().flat_map(|p| p.resolved().bytes());
+        let mut bytes = incoming.clone().flat_map(|(_, s)| s.bytes());
+        loop {
+            match (previous.next(), bytes.next()) {
+                // An equal or shorter prefix supplies no new bytes, even
+                // if the sender repartitioned it.
+                (_, None) => return false,
+                (None, Some(_)) if !self.parts.is_empty() => {
+                    self.parts = incoming.map(|(i, s)| (i, Part { delta: String::new(), snapshot: Some(s.to_owned()) })).collect();
+                    return true;
+                }
+                (Some(a), Some(b)) if a == b => continue,
+                _ => break,
+            }
+        }
+        let mut changed = false;
+        for (i, s) in incoming {
+            changed |= self.parts.entry(i).or_default().observe(s);
+        }
+        changed
+    }
+
+    /// Replay owns the provider metadata, but the text and phase must be the
+    /// same ones that were accepted for this message. Retain missing fields.
+    fn align_replay(&self, replay: &mut [Value]) {
+        if self.tool || self.id.is_empty() {
+            return;
+        }
+        let Some(message) = replay.iter_mut().find(|m| str_of(m, "type") == "message" && str_of(m, "id") == self.id) else {
+            return;
+        };
+        if let Some(phase) = self.phase {
+            message["phase"] = json!(match phase {
+                Phase::FinalAnswer => "final_answer",
+                Phase::Commentary => "commentary",
+            });
+        }
+        let Some(content) = message.get_mut("content").and_then(Value::as_array_mut) else {
+            return;
+        };
+        let mut texts = content.iter().filter(|part| str_of(part, "type") == "output_text").flat_map(|part| str_of(part, "text").bytes());
+        if texts.by_ref().eq(self.parts.values().flat_map(|p| p.resolved().bytes())) {
+            return;
+        }
+        let mut resolved = self.parts.values().map(Part::resolved);
+        content.retain_mut(|part| {
+            if str_of(part, "type") != "output_text" {
+                return true;
+            }
+            let Some(text) = resolved.next() else {
+                return false;
+            };
+            part["text"] = json!(text);
+            true
+        });
+        content.extend(resolved.map(|text| json!({"type":"output_text","text":text})));
+    }
+}
+
 impl OutputText {
     fn position(&mut self, id: &str, index: Option<u64>, tool: bool) -> usize {
         let found = self.items.iter().rposition(|item| {
@@ -95,10 +166,13 @@ impl OutputText {
         Some(StreamEvent::ItemStart { kind: ItemKind::Text, phase: message.phase })
     }
 
-    pub(super) fn part_done(&mut self, event: &Value) {
+    pub(super) fn part_done(&mut self, event: &Value, text: &str) {
+        if text.is_empty() {
+            return;
+        }
         let pos = self.part_position(event);
         let part = self.items[pos].parts.entry(u64_at(event, &["content_index"])).or_default();
-        self.changed |= part.observe(str_of(event, "text"));
+        self.changed |= part.observe(text);
     }
 
     pub(super) fn item(&mut self, value: &Value, index: Option<u64>, snapshot: bool) {
@@ -108,7 +182,7 @@ impl OutputText {
             return;
         }
         let pos = self.position(str_of(value, "id"), index, tool);
-        if !snapshot {
+        if tool || !snapshot {
             self.active = (!tool).then_some(pos);
         }
         let item = &mut self.items[pos];
@@ -116,18 +190,14 @@ impl OutputText {
             self.changed |= item.phase != Some(phase) && !item.parts.is_empty();
             item.phase = Some(phase);
         }
-        if snapshot {
-            for (i, part) in value.get("content").and_then(Value::as_array).into_iter().flatten().enumerate() {
-                if str_of(part, "type") == "output_text" && !str_of(part, "text").is_empty() {
-                    self.changed |= item.parts.entry(i as u64).or_default().observe(str_of(part, "text"));
-                }
-            }
+        if snapshot && let Some(parts) = value.get("content").and_then(Value::as_array) {
+            self.changed |= item.observe(parts);
         }
     }
 
     /// Build a correction only if the live stream omitted text, order or a
     /// boundary. The common all-delta path does not copy or re-scan the answer.
-    fn resolve(mut self, response: &Value, compat: bool) -> Option<Vec<Item>> {
+    fn resolve(mut self, response: &Value, compat: bool, replay: &mut [Value]) -> Option<Vec<Item>> {
         for (index, item) in response.get("output").and_then(Value::as_array).into_iter().flatten().enumerate() {
             let before = self.items.len();
             self.item(item, Some(index as u64), true);
@@ -137,9 +207,12 @@ impl OutputText {
             self.items.sort_by_key(|item| item.index);
             self.changed = true;
         }
+        for item in &self.items {
+            item.align_replay(replay);
+        }
         if compat
             && !self.streamed
-            && let Some(top) = response.get("output_text").and_then(Value::as_str)
+            && let Some(top) = response.get("output_text").and_then(Value::as_str).filter(|s| !s.is_empty())
         {
             let same = self.items.iter().flat_map(|i| i.parts.values()).flat_map(|p| p.resolved().bytes()).eq(top.bytes());
             if !same {
@@ -158,7 +231,7 @@ impl ResponsesDecoder {
     pub(super) fn settle_text(&mut self, response: &Value, out: &mut Vec<StreamEvent>) {
         self.flush_text(out);
         let compat = self.collector() == Collector::Compat;
-        let Some(items) = std::mem::take(&mut self.texts).resolve(response, compat) else {
+        let Some(items) = std::mem::take(&mut self.texts).resolve(response, compat, &mut self.outcome.output_items) else {
             return;
         };
         if !items.iter().any(|item| !item.parts.is_empty()) {
@@ -175,7 +248,7 @@ impl ResponsesDecoder {
                 out.push(StreamEvent::Progress(ProgressKind::Tool));
             } else if !item.parts.is_empty() {
                 out.push(StreamEvent::ItemStart { kind: ItemKind::Text, phase: item.phase });
-                let body: String = item.parts.values().map(Part::resolved).collect();
+                let body = item.body();
                 let scanned = self.leak.push(&body, true);
                 self.relay_leak(scanned, live, out);
             }

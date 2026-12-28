@@ -252,13 +252,17 @@ fn compatible_terminal_frames_keep_the_same_message_boundaries() {
     use mixdog_ai::providers::openai::decoder::{Framing, ResponsesDecoder};
     use mixdog_core_api::domain::provider::WireDecoder;
 
-    for kind in ["response.completed", "response.done", "top-level"] {
+    for kind in ["response.completed", "response.done", "top-level", "empty"] {
         let mut frame = json!({"type":kind,"response":{"status":"completed","output":[
             {"type":"message","id":"n","phase":"commentary","content":[{"type":"output_text","text":"Looking."}]},
             {"type":"message","id":"a","phase":"final_answer","content":[{"type":"output_text","text":"Answer."}]}
         ]}});
         let mut decoder = ResponsesDecoder::new(Framing::Sse, Arc::new(SessionContext::default()), ProviderId::from("openai")).compat_events();
         let mut builder = ResponseBuilder::new("m", ToolCallIds::new(&[]));
+        if kind == "empty" {
+            frame["type"] = json!("response.completed");
+            frame["response"]["output_text"] = json!("");
+        }
         if kind == "top-level" {
             frame["type"] = json!("response.done");
             frame["response"]["output_text"] = json!("Answer.");
@@ -367,6 +371,59 @@ async fn the_next_stateless_request_replays_the_confirmed_message() {
     finish(h.run(persistent(), vec![], history)).await;
     let requests = api.requests();
     assert_eq!(requests[1]["input"][1]["content"][0]["text"], "count=7");
+}
+
+#[tokio::test]
+async fn a_partial_or_repartitioned_bundle_preserves_message_text_and_phase_on_replay() {
+    let value = r#"{"count":7}"#;
+    let message = |words: &[&str]| {
+        let parts = words.iter().map(|text| json!({"type":"output_text","text":text})).collect::<Vec<_>>();
+        json!({"type":"message","role":"assistant","id":"a","content":parts})
+    };
+    for at in 1..value.len() {
+        let (left, right) = value.split_at(at);
+        let mut original = message(&[left, right]);
+        original["phase"] = json!("final_answer");
+        for terminal in [message(&[left]), message(&[value]), message(&[left, right])] {
+            let reply = sse(&[
+                created(),
+                json!({"type":"response.output_text.delta","item_id":"a","content_index":0,"delta":left}).to_string(),
+                json!({"type":"response.output_text.delta","item_id":"a","content_index":1,"delta":right}).to_string(),
+                item(original.clone()),
+                json!({"type":"response.completed","response":{"status":"completed","output":[terminal]}}).to_string(),
+            ]);
+            let api = Api::with(vec![reply, answer("ok")]);
+            let h = Harness::with_adapter(adapter(deadline_ms(), api.clone(), None));
+            let output = finish(h.run(persistent(), vec![], vec![AgentMessage::user("go")])).await;
+            assert_eq!(output.response.history_text(), value);
+            let mut history = output.transcript;
+            history.extend(mixdog_agent::response::intermediate_message(&output.response));
+            history.push(AgentMessage::user("continue"));
+            finish(h.run(persistent(), vec![], history)).await;
+            let requests = api.requests();
+            let replay = &requests[1]["input"][1];
+            assert_eq!(replay["phase"], "final_answer");
+            let text: String = replay["content"].as_array().unwrap().iter().map(|part| part["text"].as_str().unwrap()).collect();
+            assert_eq!(text, value, "{at}: {replay}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_hosted_call_does_not_change_the_phase_of_a_continued_message() {
+    let frames = [
+        created(),
+        json!({"type":"response.output_item.added","item":{"type":"message","id":"n","phase":"commentary"}}).to_string(),
+        json!({"type":"response.output_text.delta","item_id":"n","delta":"Checking"}).to_string(),
+        item(json!({"type":"web_search_call","id":"ws","status":"completed"})),
+        json!({"type":"response.output_text.delta","item_id":"n","delta":" the records."}).to_string(),
+        json!({"type":"response.output_text.delta","item_id":"a","delta":"Result"}).to_string(),
+        done(),
+    ];
+    let h = Harness::with_adapter(adapter(deadline_ms(), Api::with(vec![sse(&frames)]), None));
+    let response = finish(h.run(persistent(), vec![], vec![AgentMessage::user("go")])).await.response;
+    assert_eq!(response.history_text(), "Checking the records.Result");
+    assert_eq!(response.report_content.as_deref(), Some("Result"));
 }
 
 /// The same messages and hosted search, independently omitted announcements,

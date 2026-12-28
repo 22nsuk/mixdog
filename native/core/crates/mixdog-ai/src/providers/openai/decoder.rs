@@ -841,7 +841,12 @@ impl ResponsesDecoder {
                     }
                 }
             }
-            "response.output_text.done" => self.texts.part_done(event),
+            "response.output_text.done" => self.texts.part_done(event, str_of(event, "text")),
+            "response.content_part.done" => {
+                if let Some(part) = event.get("part").filter(|part| str_of(part, "type") == "output_text") {
+                    self.texts.part_done(event, str_of(part, "text"));
+                }
+            }
             "response.reasoning_text.delta" => {
                 let delta = str_of(event, "delta");
                 if !delta.is_empty() {
@@ -1256,18 +1261,6 @@ impl ResponsesDecoder {
             dedupe_key = item.to_string();
         }
         if !self.done_items.insert(dedupe_key) {
-            // A completed bundle can correct an earlier message snapshot.
-            // Replace its replay entry in place, never dispatch a call again.
-            if !item_id.is_empty()
-                && str_of(item, "type") == "message"
-                && item
-                    .get("content")
-                    .and_then(Value::as_array)
-                    .is_some_and(|parts| parts.iter().any(|part| str_of(part, "type") == "output_text" && !str_of(part, "text").is_empty()))
-                && let Some(previous) = self.outcome.output_items.iter_mut().find(|p| str_of(p, "type") == "message" && str_of(p, "id") == item_id)
-            {
-                previous.clone_from(item);
-            }
             return;
         }
         self.outcome.output_items.push(item.clone());
@@ -1319,9 +1312,7 @@ impl ResponsesDecoder {
     fn completed(&mut self, event: &Value, out: &mut Vec<StreamEvent>, report: bool) -> Result<(), ProviderError> {
         let response = event.get("response").unwrap_or(&Value::Null);
         self.note_served_model(str_of(response, "model"), out);
-        let before = out.len();
-        self.settle_text(response, out);
-        let mut reported = out.len() > before;
+        let mut reported = false;
         if let Some(output) = response.get("output").and_then(Value::as_array) {
             // Reasoning has its own stream and reconciliation rules.
             if !self.reasoning_emitted {
@@ -1337,8 +1328,10 @@ impl ResponsesDecoder {
                 }
             }
         }
+        let before = out.len();
+        self.settle_text(response, out);
         if report {
-            if !reported {
+            if !reported && out.len() == before {
                 out.push(StreamEvent::Progress(ProgressKind::Semantic));
             }
             self.semantic_seen = true;
