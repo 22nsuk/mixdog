@@ -55,7 +55,7 @@ impl Segments {
         };
         if update {
             self.updates = true;
-        } else if !text.trim().is_empty() {
+        } else if !mixdog_js::js_trim(text).is_empty() {
             self.answer = Some(id.clone());
         }
         (id, opened)
@@ -69,7 +69,7 @@ impl Segments {
     /// The response's message holds `content`. One read whole streamed none of it: after updates it is a segment of its own,
     /// ahead of the calls as a whole text's row is.
     pub(super) fn answered(&mut self, content: &str) {
-        if self.updates && self.answer.is_none() && !content.trim().is_empty() {
+        if self.updates && self.answer.is_none() && !mixdog_js::js_trim(content).is_empty() {
             self.close();
             let id = new_item_id();
             self.shown.push_str(content);

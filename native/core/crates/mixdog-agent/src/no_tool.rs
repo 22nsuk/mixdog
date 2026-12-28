@@ -72,7 +72,7 @@ pub struct NoToolState {
     /// Bounds a text-only continuation runaway.
     continuations_since_tool_batch: u32,
     /// Committed-but-unsealed text segments of this user turn.
-    parts: Vec<String>,
+    parts: Vec<TurnPart>,
     /// Segments before this index are answers the turn went on past.
     ended_parts_end: usize,
     /// Answers the turn went on past, one entry per tool boundary that sealed them, each as its
@@ -89,6 +89,87 @@ pub struct NoToolState {
     /// Successful reactions: the input each was left against and whether it
     /// answered that input.
     reactions: Vec<(String, bool)>,
+}
+
+/// One response kept across a continuation. History needs all the text, the report only the answer.
+struct TurnPart {
+    text: String,
+    report: Option<String>,
+    /// Present only for an unsealed output cut. A later request may continue its text.
+    cut: Option<Vec<usize>>,
+}
+
+impl TurnPart {
+    fn answer(&self) -> &str {
+        self.report.as_deref().unwrap_or(&self.text)
+    }
+}
+
+/// The last sentence or line before progress is the preamble. Keep earlier results and
+/// their separators. The provider does not mark the sentence, so a cut is never a boundary.
+fn preamble_start(text: &str) -> usize {
+    let cjk = ['。', '？', '！'];
+    let sentence = mixdog_js::js_trim_end(text).trim_end_matches(['.', '?', '!', '。', '？', '！']);
+    let end = sentence
+        .char_indices()
+        .rev()
+        .find_map(|(i, c)| (c == '\n' || cjk.contains(&c) || (c.is_whitespace() && sentence[..i].ends_with(['.', '?', '!']))).then_some(i + c.len_utf8()))
+        .unwrap_or(0);
+    if end == 0 || sentence[..end].trim().is_empty() { 0 } else { end + (sentence[end..].len() - sentence[end..].trim_start().len()) }
+}
+
+/// Select from the text between actual progress events. An empty suffix does not
+/// displace the last answer. Reasoning and request boundaries never split an answer.
+pub(crate) fn worker_report(text: &str, breaks: &[usize]) -> Option<String> {
+    if breaks.is_empty() {
+        return None;
+    }
+    let mut spans = Vec::new();
+    let mut start = 0;
+    for end in breaks.iter().copied().chain([text.len()]) {
+        if !mixdog_js::js_trim(&text[start..end]).is_empty() {
+            spans.push(start..end);
+        }
+        start = end;
+    }
+    let last = spans.last()?;
+    if last.len() == text.len() {
+        return None;
+    }
+    let mut report = String::new();
+    if let Some(at) = structured_answer(text, &spans, last.end) {
+        // A prior result may be a JSON Lines record followed by a search note. Prose,
+        // including abbreviations with periods, must never prefix a JSON payload.
+        for span in &spans[..at] {
+            for line in text[span.clone()].split_inclusive('\n') {
+                if line.ends_with('\n') && serde_json::from_str::<serde_json::Value>(line).is_ok() {
+                    report.push_str(line);
+                }
+            }
+        }
+        report.push_str(&text[spans[at].start..last.end]);
+    } else {
+        // A progress event closes one span. Evaluate the earlier results in each span
+        // separately so a second search neither drops the first result nor revives its note.
+        for span in &spans[..spans.len() - 1] {
+            let prior = &text[span.clone()];
+            report.push_str(&prior[..preamble_start(prior)]);
+        }
+        report.push_str(&text[last.clone()]);
+    }
+    (report != text).then_some(report)
+}
+
+/// A tool can interrupt an outer object just before a nested object or array.
+/// Find the outermost complete JSON suffix and copy its original bytes unchanged.
+fn structured_answer(text: &str, spans: &[std::ops::Range<usize>], end: usize) -> Option<usize> {
+    if !text[..end].trim_end().ends_with(['}', ']']) {
+        return None;
+    }
+    spans.iter().position(|span| {
+        let candidate = &text[span.start..end];
+        candidate.trim_start().starts_with(['{', '[']) && serde_json::from_str::<serde_json::Value>(candidate).is_ok()
+    })
 }
 
 /// How a run of carried text stands in the caller's report.
@@ -165,6 +246,10 @@ impl NoToolState {
         }
     }
 
+    pub(crate) fn can_resume_output(&self) -> bool {
+        self.max_output_recovery_count < MAX_OUTPUT_RECOVERY_LIMIT
+    }
+
     fn reset_output_limit(&mut self) {
         self.max_output_recovery_count = 0;
         self.output_escalation_used = false;
@@ -189,7 +274,7 @@ impl NoToolState {
     pub(crate) fn ended_report(&self) -> String {
         // Every ended answer, the reminded ones too: a failed turn has no later answer to replace them.
         let mut all = self.carried(true);
-        all.push(self.parts[..self.ended_parts_end.min(self.parts.len())].join(""));
+        all.push(self.parts.iter().take(self.ended_parts_end).map(TurnPart::answer).collect());
         join_reports(&all)
     }
 
@@ -202,15 +287,48 @@ impl NoToolState {
             .collect()
     }
 
-    /// The turn's own segments before `upto`, without the answers a completion reminder cut short,
-    /// then `tail`; `None` when no answer was cut short.
-    fn report_after_reminded(&self, upto: usize, tail: &str) -> Option<String> {
-        if self.reminded_parts.is_empty() {
-            return None;
+    /// Treat consecutive output cuts as a single response. The raw text and its tool positions
+    /// stay intact until the run is sealed, so even an empty retry can recover the last answer.
+    fn resume_report(&mut self, response: &ModelResponse) -> Option<String> {
+        let parts = &mut self.parts[self.parts_before_input..];
+        let from = parts.iter().rposition(|part| part.cut.is_none()).map_or(0, |index| index + 1);
+        let cuts = &mut parts[from..];
+        if cuts.is_empty() || (response.report_breaks.is_empty() && cuts.iter().all(|part| part.cut.as_ref().is_none_or(Vec::is_empty))) {
+            return response.report_content.clone();
         }
-        let kept: String =
-            self.parts[..upto].iter().enumerate().filter(|(index, _)| !self.reminded_parts.contains(index)).map(|(_, part)| part.as_str()).collect();
-        Some(format!("{kept}{tail}"))
+        let mut text = String::new();
+        let mut breaks = Vec::new();
+        for part in cuts.iter() {
+            if let Some(offsets) = &part.cut {
+                breaks.extend(offsets.iter().map(|at| text.len() + at));
+            }
+            text.push_str(&part.text);
+        }
+        breaks.extend(response.report_breaks.iter().map(|at| text.len() + at));
+        text.push_str(&response.content);
+        let report = worker_report(&text, &breaks);
+        for part in cuts {
+            part.report = report.as_ref().map(|_| String::new());
+        }
+        report
+    }
+
+    /// Join each response exactly where it was cut. Only the report drops preambles and answers superseded
+    /// after a completion reminder. A notice alone does not supersede an earlier answer.
+    fn join_parts(&self, answered: bool, tail: &str, report_tail: Option<&str>) -> (String, Option<String>) {
+        let content = self.parts.iter().map(|part| part.text.as_str()).chain([tail]).collect();
+        let drop_reminded = answered && !self.reminded_parts.is_empty();
+        let separate = drop_reminded || report_tail.is_some() || self.parts.iter().any(|part| part.report.is_some());
+        let report = separate.then(|| {
+            self.parts
+                .iter()
+                .enumerate()
+                .filter(|(index, _)| !drop_reminded || !self.reminded_parts.contains(index))
+                .map(|(_, part)| part.answer())
+                .chain([report_tail.unwrap_or(tail)])
+                .collect()
+        });
+        (content, report)
     }
 
     pub(crate) fn finalize(&self, response: ModelResponse) -> ModelResponse {
@@ -245,16 +363,19 @@ impl Run {
         }
     }
 
-    pub(crate) fn record_segment(&mut self, text: &str, committed: bool) {
-        self.no_tool.parts.push(if committed { format!("{}\n\n", mixdog_js::js_trim_end(text)) } else { text.to_owned() });
-        self.emit(RunEvent::AssistantText { text: text.to_owned(), committed });
+    pub(crate) fn record_segment(&mut self, response: &ModelResponse, committed: bool) {
+        let segment = |text: &str| if committed { format!("{}\n\n", mixdog_js::js_trim_end(text)) } else { text.to_owned() };
+        let report = self.no_tool.resume_report(response).as_deref().map(segment);
+        let cut = (!committed).then(|| response.report_breaks.clone());
+        self.no_tool.parts.push(TurnPart { text: segment(&response.content), report, cut });
+        self.emit(RunEvent::AssistantText { text: response.content.clone(), committed });
     }
 
     async fn keep_ended_answer(&mut self, response: &ModelResponse, has_content: bool) -> Result<bool, AgentError> {
         if !self.commit_intermediate(response).await? || !has_content {
             return Ok(false);
         }
-        self.record_segment(&response.content, true);
+        self.record_segment(response, true);
         self.no_tool.ended_parts_end = self.no_tool.parts.len();
         self.compaction_guard.record_progress();
         Ok(true)
@@ -262,22 +383,32 @@ impl Run {
 
     /// `notice`: the terminal text is the runtime's notice, no answer of the model's: an earlier report a completion reminder
     /// cut short stands, and the notice follows it.
-    fn finish_turn(&mut self, response: ModelResponse, notice: bool) -> ModelResponse {
+    fn finish_turn(&mut self, mut response: ModelResponse, notice: bool) -> ModelResponse {
         let answered = !notice && response.has_content();
         if answered {
             self.compaction_guard.record_progress();
         }
         let finalize = |state: &NoToolState, response| if notice { state.finalize_as(response, false) } else { state.finalize(response) };
+        // A deadline notice alone is not the continuation of an answer or a new answer
+        // after a search. Keep the report already selected at the last cut.
+        if notice {
+            if let Some(previous) = self.no_tool.parts.iter().rev().map(TurnPart::answer).find(|text| !text.is_empty())
+                && !previous.ends_with('\n')
+                && !response.content.starts_with('\n')
+            {
+                response.report_content = Some(format!("\n\n{}", response.content));
+            }
+        } else {
+            response.report_content = self.no_tool.resume_report(&response);
+        }
         if self.no_tool.parts.is_empty() {
             return finalize(&self.no_tool, response);
         }
         let terminal = response.content.clone();
         let attempts = self.no_tool.max_output_recovery_count;
-        // The lead's report has the last answer only: an answer a completion reminder cut short is
-        // left out once this one answers (`content` keeps every segment for the transcript).
-        let report_content = if answered { self.no_tool.report_after_reminded(self.no_tool.parts.len(), &terminal) } else { None };
+        let (content, report_content) = self.no_tool.join_parts(answered, &terminal, response.report_content.as_deref());
         let aggregated = ModelResponse {
-            content: format!("{}{terminal}", self.no_tool.parts.join("")),
+            content,
             report_content,
             history_content: Some(terminal),
             max_output_recovery_attempts: (attempts > 0).then_some(attempts),
@@ -413,14 +544,14 @@ impl Run {
                 return Ok(Outcome::Continue);
             }
         }
-        if has_content {
-            self.record_segment(&response.content, false);
+        // Continuation bytes and provider replay are independent. Whitespace can be code,
+        // and a completed server tool can have a replayable result without any text.
+        if !response.content.is_empty() || !response.report_breaks.is_empty() {
+            self.record_segment(&response, false);
         }
-        if self.no_tool.max_output_recovery_count < MAX_OUTPUT_RECOVERY_LIMIT {
-            // The partial assistant turn must be visible to the model so it
-            // can resume at the exact cutoff; an empty cut has no output to
-            // keep.
-            if has_content && self.commit_intermediate(&response).await? {
+        if self.no_tool.can_resume_output() {
+            let replay = !response.content.is_empty() || !response.server_blocks.is_empty() || !response.replay.is_empty();
+            if replay && self.commit_intermediate(&response).await? && has_content {
                 self.compaction_guard.record_progress();
             }
             self.no_tool.max_output_recovery_count += 1;
@@ -436,24 +567,16 @@ impl Run {
         if has_content {
             self.compaction_guard.record_progress();
         }
-        let terminal = if has_content { format!("{}\n\n{MAX_OUTPUT_EXHAUSTED_NOTICE}", response.content) } else { MAX_OUTPUT_EXHAUSTED_NOTICE.to_owned() };
         let parts = &self.no_tool.parts;
-        let upto = parts.len() - usize::from(has_content);
-        let earlier = parts[..upto].join("");
-        let gap = if !earlier.is_empty() && !has_content { "\n\n" } else { "" };
+        let after_reminded = self.no_tool.reminded_parts.iter().max().map_or(0, |last| last + 1);
+        let answered = parts[after_reminded..].iter().any(|part| !mixdog_js::js_trim(part.answer()).is_empty());
+        // The last cut is already in parts. Append the notice once, including when the final cut produced no text.
+        let gap = if parts.iter().all(|part| part.text.is_empty()) { "" } else { "\n\n" };
+        let (content, report_content) = self.no_tool.join_parts(answered, &format!("{gap}{MAX_OUTPUT_EXHAUSTED_NOTICE}"), None);
+        let terminal =
+            if response.content.is_empty() { MAX_OUTPUT_EXHAUSTED_NOTICE.to_owned() } else { format!("{}\n\n{MAX_OUTPUT_EXHAUSTED_NOTICE}", response.content) };
         let attempts = self.no_tool.max_output_recovery_count;
-        // The notice is the runtime's, not an answer: it replaces a reminded answer only when text
-        // of the agent's own followed that answer, in this cut or an earlier one.
-        let after_reminded = self.no_tool.reminded_parts.iter().max().map_or(0, |last| last + 1).min(upto);
-        let answered = has_content || parts[after_reminded..upto].iter().any(|part| !mixdog_js::js_trim(part).is_empty());
-        let report_content = if answered { self.no_tool.report_after_reminded(upto, &format!("{gap}{terminal}")) } else { None };
-        let ended = ModelResponse {
-            content: format!("{earlier}{gap}{terminal}"),
-            report_content,
-            history_content: Some(terminal),
-            max_output_recovery_attempts: Some(attempts),
-            ..response
-        };
+        let ended = ModelResponse { content, report_content, history_content: Some(terminal), max_output_recovery_attempts: Some(attempts), ..response };
         Ok(Outcome::Break(Box::new(self.no_tool.finalize_as(ended, answered))))
     }
 
@@ -477,7 +600,7 @@ impl Run {
         // Harmless narration before the classifier ended the turn is kept, but
         // never mistaken for a successful completion.
         if has_content && self.commit_intermediate(&response).await? {
-            self.record_segment(&response.content, true);
+            self.record_segment(&response, true);
         }
         self.push(AgentMessage::sourced(Source::RefusalRecovery, REFUSAL_RECOVERY_PROMPT).with_attempt(1)).await?;
         Ok(Outcome::Continue)
@@ -494,7 +617,7 @@ impl Run {
             return Ok(false);
         }
         if has_content {
-            self.record_segment(&response.content, true);
+            self.record_segment(response, true);
             self.compaction_guard.record_progress();
         }
         self.no_tool.provider_continuation_count += 1;
@@ -550,7 +673,7 @@ impl Run {
             let carried = if index < end && !reminded { Carried::Kept } else { Carried::Todo { reminded } };
             let carried = if todo_only && index >= before_input { Some(carried) } else { carried.past_boundary() };
             if let Some(carried) = carried {
-                push_run(&mut runs, part, carried);
+                push_run(&mut runs, part.answer(), carried);
             }
         }
         if todo_only && !mixdog_js::js_trim(said).is_empty() {

@@ -147,10 +147,28 @@ fn record_usage(state: &mut RunState, delta: &UsageDelta) {
     let _ = state.write_usage();
 }
 
-/// Folds one observation into the run. `said` holds answer candidates until a turn-end row selects one or clears them. The
-/// usage snapshot is rewritten after every model response, not only on the way out: a run killed mid-way never reaches the exit
-/// path and would otherwise leave no document for spend that already happened.
-fn apply(state: &mut RunState, said: &mut Vec<(String, String)>, obs: Obs) -> Result<Step, String> {
+#[derive(Default)]
+struct TurnMessages {
+    rows: Vec<(String, String)>,
+    /// No end row on older feeds. An end row can explicitly name no answer.
+    end: Option<Option<String>>,
+}
+
+impl TurnMessages {
+    /// Resolve at turn/completed so the arrival order of the end row and the messages cannot change the answer.
+    fn answer(mut self) -> String {
+        let row = match self.end {
+            None => self.rows.pop(),
+            Some(None) => None,
+            Some(Some(id)) => self.rows.into_iter().find(|(message, _)| *message == id),
+        };
+        row.map(|(_, text)| text).unwrap_or_default()
+    }
+}
+
+/// Folds one observation into the run. Rewrite the usage snapshot after every model response so a run killed
+/// mid-way still leaves a document for spend that already happened.
+fn apply(state: &mut RunState, said: &mut TurnMessages, obs: Obs) -> Result<Step, String> {
     match obs {
         Obs::TurnStarted => state.turn_running = true,
         Obs::Usage(delta) => {
@@ -178,14 +196,9 @@ fn apply(state: &mut RunState, said: &mut Vec<(String, String)>, obs: Obs) -> Re
             if let Some(lifecycle) = &mut state.lifecycle {
                 lifecycle.on_assistant_text(&text);
             }
-            said.push((id, text));
+            said.rows.push((id, text));
         }
-        Obs::Answer(None) => said.clear(),
-        Obs::Answer(Some(id)) => {
-            if let Some(at) = said.iter().position(|(message, _)| *message == id) {
-                said.truncate(at + 1);
-            }
-        }
+        Obs::Answer(id) => said.end = Some(id),
         Obs::ToolObserved(call) => {
             if let Some(lifecycle) = &mut state.lifecycle {
                 lifecycle.on_tool_observed(&call);
@@ -238,7 +251,7 @@ async fn ask(
     prompt: &str,
 ) -> Result<(String, ResultInfo), String> {
     session.call("turn/start", json!({ "threadId": thread_id, "input": { "prompt": prompt } })).await?;
-    let mut said = Vec::new();
+    let mut said = TurnMessages::default();
     let mut answer = None;
     let mut ceiling = mixdog_rt::time::Instant::now();
     loop {
@@ -280,7 +293,7 @@ async fn ask(
         if answer.is_none() {
             ceiling = mixdog_rt::time::Instant::now() + BACKGROUND_CEILING;
         }
-        answer = Some((std::mem::take(&mut said).pop().map(|(_, text)| text).unwrap_or_default(), result));
+        answer = Some((std::mem::take(&mut said).answer(), result));
     }
     Ok(answer.expect("the loop ends once a turn answered"))
 }
