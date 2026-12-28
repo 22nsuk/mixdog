@@ -50,7 +50,16 @@ impl ReportTrace {
         let mut kept = 0;
         let mut report = String::new();
         for &(at, boundary) in &self.0 {
-            if boundary == Boundary::Update || (phase.is_none() && boundary == Boundary::Message(None)) {
+            // An explicit progress message already accounts for the narration before
+            // a search. Never look back across it for another preamble. It consumes
+            // no text and does not change an explicit message phase.
+            if boundary == Boundary::Update {
+                if phase.is_none() {
+                    start = at;
+                }
+                continue;
+            }
+            if phase.is_none() && boundary == Boundary::Message(None) {
                 continue;
             }
             let omit = match phase {
@@ -88,9 +97,10 @@ impl ReportTrace {
 
 /// Older streams also put search narration in ordinary text. They do not label it,
 /// so restrict the fallback to a complete prose sentence immediately before a tool.
-/// Keep line endings, identifiers, structured data and incomplete text verbatim.
+/// Trailing whitespace belongs to the note. Preserve earlier lines and reject
+/// identifiers, structured data and incomplete text.
 fn preamble(text: &str) -> Option<usize> {
-    let body = text.strip_suffix(['.', '!', '?', '。', '！', '？'])?;
+    let body = text.trim_end().strip_suffix(['.', '!', '?', '。', '！', '？'])?;
     let line = body.rsplit('\n').next()?;
     if line.contains('"') || line.starts_with(char::is_whitespace) {
         return None;
@@ -106,7 +116,10 @@ fn preamble(text: &str) -> Option<usize> {
         })
         .unwrap_or(line)
         .trim_start();
-    if sentence.is_empty() || !sentence.chars().all(|c| c.is_alphabetic() || matches!(c, ' ' | '-' | '.')) {
+    // Counts can occur as words in prose. Digits embedded in an identifier
+    // (QP-4729) or a number at the start of a result (7 passed) are different.
+    let word = |s: &str| s.chars().all(char::is_numeric) || s.chars().all(|c| c.is_alphabetic() || matches!(c, '-' | '.' | '\'' | '’'));
+    if !sentence.starts_with(char::is_alphabetic) || !sentence.split(' ').all(word) {
         return None;
     }
     Some(body.len() - sentence.len())

@@ -415,6 +415,19 @@ async fn a_worker_reports_the_whole_answer_across_thoughts_and_at_a_deadline() {
         (vec![searched(), text(code), done()], code.trim(), code),
         (vec![text(code), searched(), done()], code.trim(), code),
         (vec![text("Checking."), searched(), text(code), done()], code.trim(), code),
+        (vec![text("I'll check the 2 records.\n"), searched(), text(r#"{"count":7}"#), done()], r#"{"count":7}"#, r#"{"count":7}"#),
+        (
+            vec![
+                searched(),
+                text("The backup passed."),
+                StreamEvent::ProgressDelta("Checking restore.".into()),
+                searched(),
+                text(" The restore failed."),
+                done(),
+            ],
+            "The restore failed.",
+            "The backup passed. The restore failed.",
+        ),
         (vec![text("QP-"), thought(), text("4729."), done()], "4729.", "QP-4729."),
         (vec![text("Searching."), searched(), text("QP-"), thought(), text("4729."), done()], "4729.", "QP-4729."),
     ];

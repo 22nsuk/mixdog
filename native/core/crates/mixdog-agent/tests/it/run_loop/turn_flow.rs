@@ -294,6 +294,9 @@ async fn cutting_a_preamble_at_any_character_keeps_the_same_report() {
     for (before_search, kept) in [
         ("Earlier fact. Checking.", "Earlier fact. "),
         ("Checking GitHub Docs.", ""),
+        ("Checking the records.\n", ""),
+        ("I'll check the records.", ""),
+        ("Checking the 2 records.\r\n", ""),
         ("Checking the archive now.", ""),
         ("확인하겠습니다.", ""),
         ("先行検査は7件。次を確認します。", "先行検査は7件。"),
@@ -311,6 +314,24 @@ async fn cutting_a_preamble_at_any_character_keeps_the_same_report() {
             assert_eq!(output.response.history_text(), format!("{right}Answer."));
             assert_eq!(output.response.report_content, Some(format!("{kept}Answer.")), "{left:?} | {right:?}");
         }
+    }
+}
+
+#[tokio::test]
+async fn a_progress_update_before_search_preserves_the_previous_result() {
+    let first = "The backup passed.";
+    let last = " The restore failed.";
+    for cut in [false, true] {
+        let mut script = Vec::new();
+        let mut events = vec![hosted_search(), text(first), Step::Event(StreamEvent::ProgressDelta("Now checking the restore.".into()))];
+        if cut {
+            events.push(done(StopReason::MaxTokens));
+            script.push(turn(std::mem::take(&mut events)));
+        }
+        events.extend([hosted_search(), text(last), done(StopReason::EndTurn)]);
+        script.push(turn(events));
+        let response = finish(Harness::new(script).run(config(), vec![], vec![AgentMessage::user("go")])).await.response;
+        assert_eq!(response.report_content.as_deref().unwrap_or(&response.content), &format!("{first}{last}"), "cut={cut}");
     }
 }
 
