@@ -319,6 +319,7 @@ impl ModelStream for CompatStream {
                 },
                 Some(Err(fault)) => {
                     // A phase deadline of the driver ended the body: its one failure, as classified above.
+                    self.queue.extend(self.decoder.take_confirmed_output());
                     let timed = body.expired(self.decoder.exposure());
                     let connection = body.connection();
                     let h2_end = body.h2_end().map(Box::new);
@@ -370,6 +371,34 @@ mod site_tests {
         assert_eq!(redact_key("the test key was refused", "test"), "the test key was refused");
         assert_eq!(redact_key("key é123456 refused", "é123456"), "key [redacted] refused");
         assert_eq!(redact_key("Incorrect API key provided: sk-abcdefgh****", "sk-abcdefghijkl"), "Incorrect API key provided: [redacted]****");
+    }
+
+    #[tokio::test]
+    async fn a_body_fault_yields_confirmed_text_before_the_original_error() {
+        use crate::providers::connect::stream::tests::read_out;
+        use crate::providers::openai::adapter::SessionContext;
+        use crate::providers::openai::decoder::{Framing, ResponsesDecoder};
+        use mixdog_core_api::domain::provider::TransportFault;
+        struct Broken(Option<bytes::Bytes>);
+        #[async_trait::async_trait]
+        impl BodyStream for Broken {
+            async fn next(&mut self) -> Option<Result<bytes::Bytes, TransportFault>> {
+                Some(self.0.take().ok_or(TransportFault::Reset))
+            }
+        }
+        for snapshot in [
+            r#"{"type":"response.output_text.done","item_id":"a","text":"count=7"}"#,
+            r#"{"type":"response.output_item.done","item":{"id":"a","type":"message","content":[{"type":"output_text","text":"count=7"}]}}"#,
+        ] {
+            let delta = r#"{"type":"response.output_text.delta","item_id":"a","delta":"count="}"#;
+            let data = format!("data: {delta}\n\ndata: {snapshot}\n\ndata: {{\"type\":\"response.completed\"");
+            let decoder = ResponsesDecoder::new(Framing::Sse, Arc::new(SessionContext::default()), ProviderId::from("openai")).compat_events();
+            let mut stream = CompatStream::new(Box::new(Broken(Some(data.into()))), Box::new(decoder));
+            let (events, error) = read_out(&mut stream).await;
+            assert_eq!(error.unwrap().transport, Some(TransportFault::Reset));
+            assert!(!events.iter().any(|e| matches!(e, StreamEvent::Completed { .. })));
+            assert_eq!(events.iter().rev().find_map(|e| if let StreamEvent::FinalContent(t) = e { Some(t.as_str()) } else { None }), Some("count=7"));
+        }
     }
 
     /// A turn a content filter stopped, whose body ends without `[DONE]` while the leak guard holds back the tail of its

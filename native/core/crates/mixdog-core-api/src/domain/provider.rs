@@ -2483,6 +2483,11 @@ impl ProviderError {
 pub trait WireDecoder: Send {
     /// Retain usage decoded before the transport (rather than the provider) ended the response.
     fn attach_observed_usage(&self, _error: &mut ProviderError) {}
+    /// Confirmed output still held when the transport fails. Never parse an
+    /// incomplete frame or replace the transport's own error with an EOF.
+    fn take_confirmed_output(&mut self) -> Vec<StreamEvent> {
+        Vec::new()
+    }
     fn feed(&mut self, unit: &[u8]) -> Result<Vec<StreamEvent>, ProviderError>;
     /// End of body or connection close. If the terminal event was not seen,
     /// returns `TransportFault::TruncatedStream` (transient).

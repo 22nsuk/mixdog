@@ -1838,6 +1838,8 @@ impl ResponsesStream {
     }
 
     fn on_fault(&mut self, fault: TransportFault) {
+        let confirmed = self.decoder.take_confirmed_output();
+        self.push(confirmed);
         // A phase deadline of the driver ended an HTTP body: its one failure, as classified above.
         if let Some(Source::Http(body)) = &self.source
             && let Some(timed) = body.expired(self.decoder.exposure())
@@ -2121,6 +2123,19 @@ mod idle_tests {
 
     fn responses_decoder() -> ResponsesDecoder {
         ResponsesDecoder::new(super::super::decoder::Framing::Sse, Arc::new(SessionContext::default()), ProviderId::from("openai"))
+    }
+
+    #[tokio::test]
+    async fn a_socket_error_preserves_a_completed_part_but_not_an_unfinished_frame() {
+        let mut stream = ResponsesStream::new(Source::Http(Box::new(Ending(VecDeque::new()))), responses_decoder());
+        let delta = r#"{"type":"response.output_text.delta","item_id":"a","delta":"count="}"#;
+        let done = r#"{"type":"response.output_text.done","item_id":"a","text":"count=7"}"#;
+        let events = stream.decoder.feed(format!("data: {delta}\n\ndata: {done}\n\ndata: {{").as_bytes()).unwrap();
+        stream.push(events);
+        stream.on_fault(TransportFault::Reset);
+        assert_eq!(stream.failed.as_ref().unwrap().transport, Some(TransportFault::Reset));
+        assert!(stream.queue.contains(&StreamEvent::FinalContent("count=7".into())));
+        assert!(!stream.queue.iter().any(|e| matches!(e, StreamEvent::Completed { .. })));
     }
 
     /// One model submission through the driver, read through the adapter's stream.

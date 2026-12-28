@@ -444,6 +444,14 @@ impl LeakGuard {
         Self { known, harmony, buffer: String::new(), fence: Fence::default(), pending: None }
     }
 
+    /// Re-evaluate a complete restatement from its first byte. Call identity
+    /// and dispatch deduplication remain with the caller.
+    pub(super) fn restart_text(&mut self) {
+        self.buffer.clear();
+        self.fence = Fence::default();
+        self.pending = None;
+    }
+
     /// No tool was offered, so no text is ever scanned.
     pub fn enabled(&self) -> bool {
         !self.known.is_empty()

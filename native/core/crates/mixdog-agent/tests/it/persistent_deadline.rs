@@ -350,6 +350,86 @@ fn confirmed_snapshots_survive_a_cut_and_never_share_bytes_across_messages() {
 }
 
 #[tokio::test]
+async fn the_next_stateless_request_replays_the_confirmed_message() {
+    let message = |value: &str| json!({"type":"message","role":"assistant","id":"a","phase":"final_answer","content":[{"type":"output_text","text":value}]});
+    let reply = sse(&[
+        created(),
+        item(message("count=3")),
+        json!({"type":"response.completed","response":{"status":"completed","output":[message("count=7")]}}).to_string(),
+    ]);
+    let api = Api::with(vec![reply, answer("ok")]);
+    let h = Harness::with_adapter(adapter(deadline_ms(), api.clone(), None));
+    let output = finish(h.run(persistent(), vec![], vec![AgentMessage::user("go")])).await;
+    assert_eq!(output.response.history_text(), "count=7");
+    let mut history = output.transcript;
+    history.extend(mixdog_agent::response::intermediate_message(&output.response));
+    history.push(AgentMessage::user("continue"));
+    finish(h.run(persistent(), vec![], history)).await;
+    let requests = api.requests();
+    assert_eq!(requests[1]["input"][1]["content"][0]["text"], "count=7");
+}
+
+/// The same messages and hosted search, independently omitted announcements,
+/// deltas and snapshots. The terminal bundle always contains all three items.
+#[tokio::test]
+async fn response_delivery_does_not_change_the_worker_answer() {
+    let answer = r#"{"count":7}"#;
+    for phase in [Some("commentary"), None] {
+        let mut note = json!({"type":"message","id":"n","role":"assistant","content":[{"type":"output_text","text":"Checking the records."}]});
+        if let Some(phase) = phase {
+            note["phase"] = json!(phase);
+        }
+        let body = json!({"type":"message","id":"a","role":"assistant","content":[{"type":"output_text","text":answer}]});
+        let tool = json!({"type":"web_search_call","id":"ws","status":"completed"});
+        for search in [false, true] {
+            if !search && phase.is_none() {
+                continue;
+            }
+            for mask in 0..64 {
+                let mut frames = vec![created()];
+                let mut output = Vec::new();
+                for (i, mut msg) in [note.clone(), body.clone()].into_iter().enumerate() {
+                    if i == 1 && search {
+                        if mask & 1 != 0 {
+                            frames.push(item(tool.clone()));
+                        }
+                        output.push(tool.clone());
+                    }
+                    let index = output.len();
+                    if i == 0 || mask & 2 != 0 {
+                        let mut start = msg.clone();
+                        start["content"] = json!([]);
+                        frames.push(json!({"type":"response.output_item.added","item":start,"output_index":index}).to_string());
+                    }
+                    let text = msg["content"][0]["text"].as_str().unwrap().to_owned();
+                    let (part, delta) = match (mask >> (2 + 2 * i)) & 3 {
+                        0 => (0, ""),
+                        1 => (0, &text[..3]),
+                        2 => {
+                            msg["content"] = json!([{"type":"output_text","text":&text[..3]},{"type":"output_text","text":&text[3..]}]);
+                            (1, &text[3..])
+                        }
+                        _ => (0, text.as_str()),
+                    };
+                    if !delta.is_empty() {
+                        frames.push(
+                            json!({"type":"response.output_text.delta","item_id":msg["id"],"output_index":index,"content_index":part,"delta":delta})
+                                .to_string(),
+                        );
+                    }
+                    output.push(msg);
+                }
+                frames.push(json!({"type":"response.completed","response":{"status":"completed","output":output}}).to_string());
+                let h = Harness::with_adapter(adapter(deadline_ms(), Api::with(vec![sse(&frames)]), None));
+                let response = finish(h.run(persistent(), vec![Echo::tool()], vec![AgentMessage::user("go")])).await.response;
+                assert_eq!(response.history_text(), format!("Checking the records.{answer}"), "{phase:?} {search} {mask}");
+                assert_eq!(response.report_content.as_deref().unwrap_or(&response.content), answer, "{phase:?} {search} {mask}");
+            }
+        }
+    }
+}
+
+#[tokio::test]
 async fn completion_bundle_keeps_message_phases_without_text_deltas() {
     for announce in [false, true] {
         check_message_phases("Looking.", r#"{"count":7}"#, false, announce).await;
