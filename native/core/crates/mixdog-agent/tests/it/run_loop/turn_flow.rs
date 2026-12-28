@@ -269,6 +269,24 @@ async fn output_recovery_joins_answer_text_but_keeps_the_full_history() {
             "return 1\n",
             "    return 1\n",
         ),
+        (
+            vec![cut("先行検査は7件。次を"), turn(vec![text("確認します。"), search(), text("後続は8件。"), done(StopReason::EndTurn)])],
+            "先行検査は7件。次を",
+            "確認します。後続は8件。",
+            "先行検査は7件。後続は8件。",
+        ),
+        (
+            vec![cut("A: QP-4729"), turn(vec![text("\nChecking B."), search(), text("B: WX-8431"), done(StopReason::EndTurn)])],
+            "A: QP-4729",
+            "\nChecking B.B: WX-8431",
+            "A: QP-4729\nB: WX-8431",
+        ),
+        (
+            vec![turn(vec![search(), text("    "), done(StopReason::MaxTokens)]), turn(vec![text("return 1\n"), done(StopReason::EndTurn)])],
+            "    ",
+            "return 1\n",
+            "    return 1\n",
+        ),
     ];
     for (script, first, last, report) in cases {
         let h = Harness::new(script);
@@ -279,13 +297,19 @@ async fn output_recovery_joins_answer_text_but_keeps_the_full_history() {
         assert_eq!(output.response.report_content.as_deref(), Some(report));
     }
 
-    // The exhausted ladder still reports the answer and the runtime notice exactly once.
-    let last = turn(vec![text("Checking."), search(), text("d"), done(StopReason::MaxTokens)]);
-    let h = Harness::new(vec![cut("a"), cut("b"), cut("c"), last]);
-    let output = finish(h.run(config(), vec![], vec![AgentMessage::user("go")])).await;
-    let notice = output.response.history_text().strip_prefix("Checking.d\n\n").unwrap();
-    assert!(notice.starts_with("[mixdog-runtime]"));
-    assert_eq!(output.response.report_content, Some(format!("abcd\n\n{notice}")));
+    // At exhaustion a tool with no following text leaves the last answer and one runtime notice.
+    for (earlier, last, history, report) in [
+        (["a", "b", "c"], vec![text("Checking."), search(), text("d")], "Checking.d", "abcd"),
+        (["First. ", "Second. ", "Check"], vec![text("ing."), search(), text("QP-")], "ing.QP-", "First. Second. QP-"),
+        (["a", "b", "c"], vec![text("Checking."), search(), text("7 passed."), search()], "Checking.7 passed.", "abc7 passed."),
+    ] {
+        let last = turn(last.into_iter().chain([done(StopReason::MaxTokens)]).collect());
+        let h = Harness::new(earlier.into_iter().map(cut).chain([last]).collect());
+        let output = finish(h.run(config(), vec![], vec![AgentMessage::user("go")])).await;
+        let notice = output.response.history_text().strip_prefix(&format!("{history}\n\n")).unwrap();
+        assert!(notice.starts_with("[mixdog-runtime]"));
+        assert_eq!(output.response.report_content, Some(format!("{report}\n\n{notice}")));
+    }
 }
 
 #[tokio::test]

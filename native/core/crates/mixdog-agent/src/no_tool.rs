@@ -177,6 +177,10 @@ impl NoToolState {
         }
     }
 
+    pub(crate) fn can_resume_output(&self) -> bool {
+        self.max_output_recovery_count < MAX_OUTPUT_RECOVERY_LIMIT
+    }
+
     fn reset_output_limit(&mut self) {
         self.max_output_recovery_count = 0;
         self.output_escalation_used = false;
@@ -218,20 +222,32 @@ impl NoToolState {
     /// Keep complete sentences and lines, regardless of which word or language the cut landed in.
     fn resume_report(&mut self, response: &ModelResponse) {
         let Some(report) = response.report_content.as_deref() else { return };
-        if !response.content.ends_with(report) || response.content.len() == report.len() {
-            return;
+        let Some(prefix) = response.content.strip_suffix(report).filter(|s| !s.is_empty()) else { return };
+        let mut prior = self.parts[self.parts_before_input..].iter_mut().rev().peekable();
+        // A line break can arrive on either side of the cut. Keep the separator with the earlier line.
+        if let Some(last) = prior.peek_mut() {
+            let gap = &prefix[..prefix.len() - prefix.trim_start().len()];
+            if let Some(end) = gap.rfind('\n') {
+                last.report = Some(format!("{}{}", last.answer(), &gap[..=end]));
+                return;
+            }
+            // An apparent transition to a new capitalized label may be a separate answer.
+            if last.answer().ends_with(char::is_lowercase) && prefix.starts_with(char::is_uppercase) {
+                return;
+            }
         }
-        let ends_sentence = |s: &str| s.ends_with(['.', '?', '!', '。', '？', '！']);
-        for part in self.parts[self.parts_before_input..].iter_mut().rev() {
+        let cjk_end = ['。', '？', '！'];
+        let sentence_end = |s: &str| s.ends_with(['.', '?', '!']) || s.ends_with(cjk_end);
+        for part in prior {
             let text = part.answer();
             let trimmed = mixdog_js::js_trim_end(text);
-            if trimmed.is_empty() || text[trimmed.len()..].contains('\n') || ends_sentence(trimmed) {
+            if trimmed.is_empty() || text[trimmed.len()..].contains('\n') || sentence_end(trimmed) {
                 break;
             }
             let start = text
                 .char_indices()
                 .rev()
-                .find_map(|(i, c)| (c == '\n' || (c.is_whitespace() && ends_sentence(&text[..i]))).then_some(i + c.len_utf8()))
+                .find_map(|(i, c)| (c == '\n' || cjk_end.contains(&c) || (c.is_whitespace() && sentence_end(&text[..i]))).then_some(i + c.len_utf8()))
                 .unwrap_or(0);
             let whole = start == 0 && part.report.is_none();
             part.report = Some(text[..start].to_owned());
@@ -293,10 +309,7 @@ impl Run {
 
     pub(crate) fn record_segment(&mut self, response: &ModelResponse, committed: bool) {
         let segment = |text: &str| if committed { format!("{}\n\n", mixdog_js::js_trim_end(text)) } else { text.to_owned() };
-        // Exhaustion ends with a runtime notice. No further resume will confirm a replacement.
-        if committed || self.no_tool.max_output_recovery_count < MAX_OUTPUT_RECOVERY_LIMIT {
-            self.no_tool.resume_report(response);
-        }
+        self.no_tool.resume_report(response);
         self.no_tool.parts.push(TurnPart { text: segment(&response.content), report: response.report_content.as_deref().map(segment) });
         self.emit(RunEvent::AssistantText { text: response.content.clone(), committed });
     }
@@ -463,14 +476,14 @@ impl Run {
                 return Ok(Outcome::Continue);
             }
         }
-        if has_content {
+        // A hosted tool can be followed by just the indentation of the answer. Keep that prefix
+        // in the resume request too, without treating whitespace alone as compaction progress.
+        let keep = has_content || response.report_content.as_ref().is_some_and(|part| !part.is_empty());
+        if keep {
             self.record_segment(&response, false);
         }
-        if self.no_tool.max_output_recovery_count < MAX_OUTPUT_RECOVERY_LIMIT {
-            // The partial assistant turn must be visible to the model so it
-            // can resume at the exact cutoff; an empty cut has no output to
-            // keep.
-            if has_content && self.commit_intermediate(&response).await? {
+        if self.no_tool.can_resume_output() {
+            if keep && self.commit_intermediate(&response).await? && has_content {
                 self.compaction_guard.record_progress();
             }
             self.no_tool.max_output_recovery_count += 1;

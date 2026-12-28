@@ -182,10 +182,10 @@ impl ResponseBuilder {
     }
 
     pub fn finish(self) -> ModelResponse {
-        self.finish_attempt(false)
+        self.finish_attempt(false, false)
     }
 
-    pub(crate) fn finish_attempt(mut self, stream_cut: bool) -> ModelResponse {
+    pub(crate) fn finish_attempt(mut self, stream_cut: bool, can_resume: bool) -> ModelResponse {
         let stop = self.response.stop.as_ref();
         let cut = is_output_limit(stop) || (stream_cut && !self.completed);
         let ended = ends_turn(stop) || matches!(stop, Some(StopReason::StopSequence));
@@ -193,10 +193,11 @@ impl ResponseBuilder {
             && self.response.tool_calls.is_empty()
             && (ended || cut || continuation_signal(stop).is_some())
         {
-            // At a cut the text after a hosted tool is an exact prefix of the resumed answer,
-            // even when it is only indentation. A normal end can still select an earlier answer.
-            let answer = if cut && self.after_tool { &self.response.content[start..] } else { &self.response.content[self.answer_range()] };
-            if answer.len() != self.response.content.len() {
+            // Only a resumable cut takes the exact prefix after a tool, including indentation.
+            // At exhaustion use the last actual answer, as on a normal end.
+            let continuing = cut && can_resume && self.after_tool;
+            let answer = if continuing { &self.response.content[start..] } else { &self.response.content[self.answer_range()] };
+            if answer.len() != self.response.content.len() || (continuing && !answer.is_empty() && !self.response.has_content()) {
                 self.response.report_content = Some(answer.to_owned());
             }
         }
