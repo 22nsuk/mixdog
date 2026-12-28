@@ -289,7 +289,9 @@ impl Run {
             cut: Some(response.report_trace.clone()),
         });
         if committed {
-            let seal = |text: &str| format!("{}\n\n", mixdog_js::js_trim_end(text));
+            fn seal(text: &str) -> String {
+                format!("{}\n\n", mixdog_js::js_trim_end(text))
+            }
             part.text = seal(&part.text);
             part.report = part.report.as_deref().map(seal);
             part.cut = None;
@@ -318,13 +320,12 @@ impl Run {
         let finalize = |state: &NoToolState, response| if notice { state.finalize_as(response, false) } else { state.finalize(response) };
         // A deadline notice alone is not the continuation of an answer or a new answer
         // after a search. Keep the report already selected at the last cut.
-        if notice {
-            if let Some(previous) = self.no_tool.parts.iter().rev().map(TurnPart::answer).find(|text| !text.is_empty())
-                && !previous.ends_with('\n')
-                && !response.content.starts_with('\n')
-            {
-                response.report_content = Some(format!("\n\n{}", response.content));
-            }
+        if notice
+            && let Some(previous) = self.no_tool.parts.iter().rev().map(TurnPart::answer).find(|text| !text.is_empty())
+            && !previous.ends_with('\n')
+            && !response.content.starts_with('\n')
+        {
+            response.report_content = Some(format!("\n\n{}", response.content));
         }
         if self.no_tool.parts.is_empty() {
             return finalize(&self.no_tool, response);
