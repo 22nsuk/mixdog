@@ -545,6 +545,26 @@ fn turn_end(answer: Option<&str>) -> RpcNotification {
     item("item/completed", end)
 }
 
+#[tokio::test]
+async fn a_committed_correction_updates_the_result_without_printing_another_item() {
+    for json in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let events = vec![said("a", "Count:"), said("n", "Checking."), turn_end(Some("a")), said("a", "Count: 7 (confirmed)."), completed()];
+        let launcher = FakeLauncher::new("sess_corrected", vec![Turn::Events(events)]);
+        let mut opts = options(dir.path());
+        opts.json = json;
+        let (code, sink) = run_with(opts, &launcher, dir.path(), never()).await;
+        assert_eq!(code, 0);
+        if json {
+            let events = json_lines(&sink);
+            assert_eq!(events.iter().filter(|e| e["item"]["text"].is_string()).count(), 2);
+            assert_eq!(events.last().unwrap()["result"], "Count: 7 (confirmed).");
+        } else {
+            assert_eq!(sink.stdout().concat(), "Count: 7 (confirmed).\n");
+        }
+    }
+}
+
 /// A progress note written after the answer is a message of the run, not its result.
 #[tokio::test]
 async fn the_result_is_the_message_the_turns_end_names_not_a_note_after_it() {
