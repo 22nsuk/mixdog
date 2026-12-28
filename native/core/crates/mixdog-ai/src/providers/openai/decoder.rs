@@ -387,21 +387,13 @@ fn incomplete_reason(event: &Value) -> String {
         .to_owned()
 }
 
-/// `responseOutputText`: `output_text` when the response has it, else the message items' output text parts joined.
-fn response_output_text(response: &Value) -> String {
-    if let Some(text) = response.get("output_text").and_then(Value::as_str) {
-        return text.to_owned();
-    }
-    response
-        .get("output")
+fn message_text(item: &Value) -> String {
+    item.get("content")
         .and_then(Value::as_array)
         .into_iter()
         .flatten()
-        .filter(|item| str_of(item, "type") == "message")
-        .filter_map(|item| item.get("content").and_then(Value::as_array))
-        .flatten()
         .filter(|part| str_of(part, "type") == "output_text")
-        .filter_map(|part| part.get("text").and_then(Value::as_str))
+        .map(|part| str_of(part, "text"))
         .collect()
 }
 
@@ -579,6 +571,11 @@ impl ResponsesDecoder {
             out.push(StreamEvent::FinalContent(self.content.clone()));
             out.push(StreamEvent::Progress(ProgressKind::Text));
         }
+    }
+
+    fn flush_text(&mut self, out: &mut Vec<StreamEvent>) {
+        let tail = self.leak.flush();
+        self.relay_leak(tail, true, out);
     }
 
     /// What the guard let through and recovered: visible text first, then the calls.
@@ -814,6 +811,9 @@ impl ResponsesDecoder {
                     self.output_started = true;
                     out.push(StreamEvent::OutputStarted);
                 }
+                // A pending prefix (e.g. '<') belongs to the previous message.
+                // Some transports omit output_item.done before the next item.
+                self.flush_text(out);
                 self.hold_reasoning(event, item, out);
                 self.item_added(item, out);
                 self.flight.item_added(self.collector(), item);
@@ -923,6 +923,9 @@ impl ResponsesDecoder {
                         self.held_item = None;
                         out.push(StreamEvent::ReasoningHeld(false));
                     }
+                }
+                if str_of(item, "type") == "message" {
+                    self.flush_text(out);
                 }
                 self.item_done(item, out);
                 self.settle_flight(item);
@@ -1071,16 +1074,18 @@ impl ResponsesDecoder {
     /// The progress of the terminal output bundle (`noteCompleted`, `absorbCompletedOutput`, `onCompleted` of the
     /// compatible events): every item is collected as `output_item.done` does, and what it amounted to is reported once.
     fn salvage_bundle(&mut self, output: &[Value], out: &mut Vec<StreamEvent>) -> bool {
+        // Decide once for the entire bundle. Relaying its first message does
+        // not mean the stream already supplied the remaining messages.
+        let relay = self.nothing_streamed();
         if self.collector() != Collector::Compat {
             let mut reported = false;
             for item in output {
-                reported |= self.salvage(item, out);
+                reported |= self.salvage(item, relay, out);
             }
             return reported;
         }
         // The compatible fold adopts the bundle's text first, then sweeps the other items; none is skipped as seen.
         let start = out.len();
-        let relay = self.nothing_streamed();
         if relay {
             for item in output.iter().filter(|item| str_of(item, "type") == "message") {
                 self.bundle_text(item, out);
@@ -1107,13 +1112,12 @@ impl ResponsesDecoder {
 
     /// One item of the terminal output bundle (`salvageCompletedItem`, `absorbCompletedOutput`) of the WebSocket and
     /// HTTP/SSE collectors. Returns whether it reported.
-    fn salvage(&mut self, item: &Value, out: &mut Vec<StreamEvent>) -> bool {
+    fn salvage(&mut self, item: &Value, relay: bool, out: &mut Vec<StreamEvent>) -> bool {
         let kind = str_of(item, "type");
         // The WebSocket collector skips a reasoning item whose copy was already collected; HTTP/SSE reports every one.
         let collected = self.collector() == Collector::WebSocket && self.reasoning_ids.contains(str_of(item, "id"));
         let start = out.len();
-        // The bundle relays a message's text only while nothing has streamed (`relayText = !content`).
-        if kind == "message" && self.nothing_streamed() {
+        if relay && kind == "message" {
             self.bundle_text(item, out);
         }
         self.item_done(item, out);
@@ -1254,18 +1258,48 @@ impl ResponsesDecoder {
         self.content.is_empty()
     }
 
+    /// A compatible response.done returns final content without live progress.
+    /// Prefer a provider's own output_text if it differs from the message items.
+    fn restate_output(response: &Value, out: &mut Vec<StreamEvent>) {
+        let mut content = String::new();
+        let mut phases = Vec::new();
+        for item in response.get("output").and_then(Value::as_array).into_iter().flatten().filter(|item| str_of(item, "type") == "message") {
+            let text = message_text(item);
+            if !text.is_empty() {
+                let phase = phase_of(item);
+                if phases.last().is_none_or(|&(_, last)| last != phase) {
+                    phases.push((content.len(), phase));
+                }
+                content.push_str(&text);
+            }
+        }
+        if let Some(text) = response.get("output_text").and_then(Value::as_str)
+            && text != content
+        {
+            if !text.is_empty() {
+                out.push(StreamEvent::FinalContent(text.to_owned()));
+            }
+            return;
+        }
+        for (at, phase) in phases {
+            if at > 0 {
+                out.push(StreamEvent::FinalContent(content[..at].to_owned()));
+            }
+            out.push(StreamEvent::ItemStart { kind: ItemKind::Text, phase });
+        }
+        if !content.is_empty() {
+            out.push(StreamEvent::FinalContent(content));
+        }
+    }
+
     /// The text of a message of the terminal bundle, relayed whole (`relayFinalText`, `absorbCompletedText`). The caller
     /// decides whether the bundle may relay at all: only a stream whose deltas carried no text does.
     fn bundle_text(&mut self, item: &Value, out: &mut Vec<StreamEvent>) {
-        let text: String = item
-            .get("content")
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-            .filter(|part| str_of(part, "type") == "output_text")
-            .map(|part| str_of(part, "text"))
-            .collect();
+        let text = message_text(item);
         if !text.is_empty() {
+            // Item announcements can all precede the first byte in a fallback.
+            // Restate each message's phase at the point we actually append it.
+            self.item_added(item, out);
             self.texts.entry(str_of(item, "id").to_owned()).or_default().push_str(&text);
             // Only the compatible fold relays the bundle's text live.
             let live = self.collector() == Collector::Compat;
@@ -1341,6 +1375,7 @@ impl ResponsesDecoder {
     fn completed(&mut self, event: &Value, out: &mut Vec<StreamEvent>, report: bool) -> Result<(), ProviderError> {
         let response = event.get("response").unwrap_or(&Value::Null);
         self.note_served_model(str_of(response, "model"), out);
+        self.flush_text(out);
         // The bundle's progress is reported once; a bundle that reported nothing is a `semantic` boundary.
         let mut reported = false;
         if let Some(output) = response.get("output").and_then(Value::as_array) {
@@ -1379,8 +1414,7 @@ impl ResponsesDecoder {
     /// `stop` is what the terminal frame named: `EndTurn` for a plain completion, `MaxTokens` for `incomplete`; a refusal
     /// overrides either.
     fn finish_turn(&mut self, response: &Value, stop: Option<StopReason>, out: &mut Vec<StreamEvent>) {
-        let tail = self.leak.flush();
-        self.relay_leak(tail, true, out);
+        self.flush_text(out);
         if self.listed.iter().any(|entry| entry.leaked) {
             let mut listed = std::mem::take(&mut self.listed);
             if self.collector() == Collector::Compat {
@@ -1389,10 +1423,7 @@ impl ResponsesDecoder {
             out.push(StreamEvent::ReturnedCalls(leak::dedupe_list(listed.into_iter().map(|e| e.call).collect())));
         }
         if self.collector() == Collector::Compat && self.nothing_streamed() {
-            let output_text = response_output_text(response);
-            if !output_text.is_empty() {
-                out.push(StreamEvent::FinalContent(output_text));
-            }
+            Self::restate_output(response, out);
         }
         self.note_served_model(str_of(response, "model"), out);
         self.search_sources(response, out);

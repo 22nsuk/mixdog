@@ -211,6 +211,76 @@ async fn an_explicit_message_phase_takes_precedence_over_a_hosted_search() {
     }
 }
 
+/// The message phase belongs to its text, even when it arrives late or a tool guard holds back the last byte.
+async fn check_message_phases(note: &str, answer: &str, deltas: bool, announce: bool) {
+    let message =
+        |id: &str, phase: &str, text: &str| json!({"type":"message","id":id,"role":"assistant","phase":phase,"content":[{"type":"output_text","text":text}]});
+    let mut messages = [message("n", "commentary", note), message("a", "final_answer", answer)];
+    for _ in 0..2 {
+        let mut frames = vec![created()];
+        let mut history = String::new();
+        for msg in &messages {
+            let text = msg["content"][0]["text"].as_str().unwrap();
+            history.push_str(text);
+            if announce {
+                let mut start = msg.clone();
+                start["content"] = json!([]);
+                frames.push(json!({"type":"response.output_item.added","item":start}).to_string());
+                if deltas {
+                    frames.push(json!({"type":"response.output_text.delta","item_id":msg["id"],"delta":text}).to_string());
+                }
+                frames.push(item(msg.clone()));
+            }
+        }
+        frames.push(json!({"type":"response.completed","response":{"id":"r","status":"completed","output":messages}}).to_string());
+        let socket = Dialed::Socket { frames: frames.clone(), close: (1000, String::new()) };
+        for dial in [None, Some(ScriptedDial::with(vec![socket]))] {
+            let api = if dial.is_some() { Api::with(vec![]) } else { Api::with(vec![sse(&frames)]) };
+            let h = Harness::with_adapter(adapter(deadline_ms(), api, dial));
+            let response = finish(h.run(persistent(), vec![Echo::tool()], vec![AgentMessage::user("go")])).await.response;
+            assert_eq!(response.history_text(), history);
+            assert_eq!(response.report_content.as_deref(), Some(answer), "{history:?}");
+        }
+        messages.reverse();
+    }
+}
+
+#[test]
+fn compatible_terminal_frames_keep_the_same_message_boundaries() {
+    use mixdog_agent::repair::ToolCallIds;
+    use mixdog_agent::response::ResponseBuilder;
+    use mixdog_ai::providers::openai::decoder::{Framing, ResponsesDecoder};
+    use mixdog_core_api::domain::provider::WireDecoder;
+
+    for kind in ["response.completed", "response.done"] {
+        let frame = json!({"type":kind,"response":{"status":"completed","output":[
+            {"type":"message","id":"n","phase":"commentary","content":[{"type":"output_text","text":"Looking."}]},
+            {"type":"message","id":"a","phase":"final_answer","content":[{"type":"output_text","text":"Answer."}]}
+        ]}});
+        let mut decoder = ResponsesDecoder::new(Framing::Sse, Arc::new(SessionContext::default()), ProviderId::from("openai")).compat_events();
+        let mut builder = ResponseBuilder::new("m", ToolCallIds::new(&[]));
+        for event in decoder.feed(format!("data: {frame}\n\n").as_bytes()).unwrap() {
+            builder.push(event);
+        }
+        let response = builder.finish();
+        assert_eq!(response.history_text(), "Looking.Answer.");
+        assert_eq!(response.report_content.as_deref(), Some("Answer."), "{kind}");
+    }
+}
+
+#[tokio::test]
+async fn completion_bundle_keeps_message_phases_without_text_deltas() {
+    for announce in [false, true] {
+        check_message_phases("Looking.", r#"{"count":7}"#, false, announce).await;
+    }
+}
+
+#[tokio::test]
+async fn guarded_text_finishes_in_its_own_message() {
+    check_message_phases("Looking <", r#"{"count":7}"#, true, true).await;
+    check_message_phases("Looking.", "Outcome <", true, true).await;
+}
+
 #[tokio::test]
 async fn commentary_does_not_label_a_resumed_request_that_starts_with_a_delta() {
     let partial = sse(&[
