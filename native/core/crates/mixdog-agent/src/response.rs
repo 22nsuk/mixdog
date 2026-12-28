@@ -81,12 +81,20 @@ pub struct ResponseBuilder {
     /// Byte offsets in the folded content. A note or hosted tool can separate a preamble from an answer.
     /// A thought only separates display rows, even across a provider's internal continuations.
     after_progress: Option<usize>,
+    after_tool: bool,
     last_answer: std::ops::Range<usize>,
 }
 
 impl ResponseBuilder {
     pub fn new(model: &str, ids: ToolCallIds) -> Self {
-        Self { response: ModelResponse { model: model.to_owned(), ..ModelResponse::default() }, ids, completed: false, after_progress: None, last_answer: 0..0 }
+        Self {
+            response: ModelResponse { model: model.to_owned(), ..ModelResponse::default() },
+            ids,
+            completed: false,
+            after_progress: None,
+            after_tool: false,
+            last_answer: 0..0,
+        }
     }
 
     /// The answer is `provider`'s to a request for `model`: the turn it becomes says who can read its reasoning.
@@ -136,6 +144,7 @@ impl ResponseBuilder {
             | StreamEvent::Progress(ProgressKind::Tool)
             | StreamEvent::ChunkProgress(Some(ProgressKind::Tool)) => {
                 self.last_answer = self.answer_range();
+                self.after_tool = !matches!(event, StreamEvent::ProgressDelta(_));
                 self.after_progress = Some(self.response.content.len());
             }
             StreamEvent::ItemStart { .. }
@@ -172,15 +181,26 @@ impl ResponseBuilder {
         if mixdog_js::js_trim(&self.response.content[start..]).is_empty() { self.last_answer.clone() } else { start..self.response.content.len() }
     }
 
-    pub fn finish(mut self) -> ModelResponse {
-        // A cut contributes its answer to the resumed report. A deadline keeps the partial work and its notice together.
+    pub fn finish(self) -> ModelResponse {
+        self.finish_attempt(false)
+    }
+
+    pub(crate) fn finish_attempt(mut self, stream_cut: bool) -> ModelResponse {
         let stop = self.response.stop.as_ref();
-        if self.after_progress.is_some()
+        let cut = is_output_limit(stop) || (stream_cut && !self.completed);
+        let ended = ends_turn(stop) || matches!(stop, Some(StopReason::StopSequence));
+        if let Some(start) = self.after_progress
             && self.response.tool_calls.is_empty()
-            && (ends_turn(stop) || matches!(stop, Some(StopReason::StopSequence)) || is_output_limit(stop) || continuation_signal(stop).is_some())
+            && (ended || cut || continuation_signal(stop).is_some())
         {
-            let answer = &self.response.content[self.answer_range()];
-            if !answer.is_empty() && answer.len() != self.response.content.len() {
+            // A cut right after a hosted tool leaves the answer to the resumed request. On a normal end,
+            // trailing progress still leaves the last answer standing. A deadline keeps its full text.
+            let answer = if cut && self.after_tool && mixdog_js::js_trim(&self.response.content[start..]).is_empty() {
+                ""
+            } else {
+                &self.response.content[self.answer_range()]
+            };
+            if answer.len() != self.response.content.len() {
                 self.response.report_content = Some(answer.to_owned());
             }
         }

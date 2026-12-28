@@ -235,6 +235,27 @@ async fn output_recovery_joins_answer_text_but_keeps_the_full_history() {
             "Checking.Answer.",
             "Earlier fact. Answer.",
         ),
+        (
+            vec![turn(vec![text("Checking."), search(), done(StopReason::MaxTokens)]), turn(vec![text("QP-4729."), done(StopReason::EndTurn)])],
+            "Checking.",
+            "QP-4729.",
+            "QP-4729.",
+        ),
+        (
+            vec![cut("Earlier fact. Check"), turn(vec![text("ing."), search(), text("Answer."), done(StopReason::EndTurn)])],
+            "Earlier fact. Check",
+            "ing.Answer.",
+            "Earlier fact. Answer.",
+        ),
+        (
+            vec![
+                turn(vec![text("Checking."), search(), text("It is out-of-"), done(StopReason::MaxTokens)]),
+                turn(vec![text("date."), search(), text("Answer."), done(StopReason::EndTurn)]),
+            ],
+            "Checking.It is out-of-",
+            "date.Answer.",
+            "Answer.",
+        ),
     ];
     for (script, first, last, report) in cases {
         let h = Harness::new(script);

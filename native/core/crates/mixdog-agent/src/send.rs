@@ -135,7 +135,8 @@ struct StreamCards {
 }
 
 fn fail(error: ProviderError, builder: ResponseBuilder, midstream: bool, shown: Shown) -> Result<ModelResponse, Box<Failure>> {
-    let mut partial = builder.finish();
+    let text_cut = midstream && is_stream_cut(&error) && !error.exposure.tool_input_cut && !error.exposure.tool_dispatched;
+    let mut partial = builder.finish_attempt(text_cut);
     if partial.replay.is_empty()
         && let Some(replay) = &error.partial_replay
     {

@@ -214,6 +214,34 @@ impl NoToolState {
             .collect()
     }
 
+    /// A cut can split a word in a preamble ("Check" / "ing." followed by a search). Only follow
+    /// a word across unsealed cuts. Keep independent sentences, earlier inputs and history intact.
+    fn resume_report(&mut self, response: &ModelResponse) {
+        let Some(report) = response.report_content.as_deref() else { return };
+        let Some(prefix) = response.content.strip_suffix(report) else { return };
+        // There is no provider signal for a word boundary. Require a lowercase continuation
+        // to avoid discarding an independent answer when the next request uses a tool.
+        let mut next = prefix.chars().next();
+        for part in self.parts[self.parts_before_input..].iter_mut().rev() {
+            let text = part.answer();
+            let joins_word = next.is_some_and(char::is_lowercase) && (text.ends_with(char::is_alphabetic) || text.ends_with('-'));
+            if !joins_word {
+                break;
+            }
+            let start = text
+                .char_indices()
+                .rev()
+                .find_map(|(i, c)| (c == '\n' || (c.is_whitespace() && text[..i].ends_with(['.', '?', '!', '。', '？', '！']))).then_some(i + c.len_utf8()))
+                .unwrap_or(0);
+            next = text.chars().next();
+            let whole = start == 0 && part.report.is_none();
+            part.report = Some(text[..start].to_owned());
+            if !whole {
+                break;
+            }
+        }
+    }
+
     /// Join each response exactly where it was cut. Only the report drops preambles and answers superseded
     /// after a completion reminder. A notice alone does not supersede an earlier answer.
     fn join_parts(&self, answered: bool, tail: &str, report_tail: Option<&str>) -> (String, Option<String>) {
@@ -266,6 +294,7 @@ impl Run {
 
     pub(crate) fn record_segment(&mut self, response: &ModelResponse, committed: bool) {
         let segment = |text: &str| if committed { format!("{}\n\n", mixdog_js::js_trim_end(text)) } else { text.to_owned() };
+        self.no_tool.resume_report(response);
         self.no_tool.parts.push(TurnPart { text: segment(&response.content), report: response.report_content.as_deref().map(segment) });
         self.emit(RunEvent::AssistantText { text: response.content.clone(), committed });
     }
@@ -291,6 +320,7 @@ impl Run {
         if self.no_tool.parts.is_empty() {
             return finalize(&self.no_tool, response);
         }
+        self.no_tool.resume_report(&response);
         let terminal = response.content.clone();
         let attempts = self.no_tool.max_output_recovery_count;
         let (content, report_content) = self.no_tool.join_parts(answered, &terminal, response.report_content.as_deref());
