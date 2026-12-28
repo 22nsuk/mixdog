@@ -1157,6 +1157,13 @@ impl Run {
                 identity.observe(mixdog_core_api::domain::provider::Boundary::FirstSemanticOutput);
             }
             identity.deliver_pending(|stage, payload| self.deliver_raised(stage, payload));
+            if let StreamEvent::FinalContent(content) = &event {
+                let prior = builder.so_far();
+                let at = prior.content.len();
+                if at > 0 && content.len() > at && prior.report_trace.separates_at(at) && content.starts_with(&prior.content) {
+                    self.emit(RunEvent::RestatedBoundary(at));
+                }
+            }
             self.show_stream_event(&event, &mut shown, &mut cards);
             let raw_done_id = match &event {
                 StreamEvent::ToolCallDone(call) => Some(call.id.clone()),

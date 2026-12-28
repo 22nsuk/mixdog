@@ -19,6 +19,10 @@ impl ReportTrace {
         self.0.is_empty()
     }
 
+    pub(crate) fn separates_at(&self, at: usize) -> bool {
+        matches!(self.0.last(), Some((pos, Boundary::Tool | Boundary::Message(_))) if *pos == at)
+    }
+
     pub(super) fn push(&mut self, at: usize, kind: Boundary) {
         if self.0.last() != Some(&(at, kind)) {
             self.0.push((at, kind));

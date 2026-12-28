@@ -418,6 +418,17 @@ async fn a_late_prefix_keeps_the_already_displayed_answer_named() {
     assert_eq!(reopened_rows(turn).await, [note, answer]);
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_late_prefix_in_the_same_message_belongs_to_the_answer_row() {
+    let answer = r#"{"count":7}"#;
+    let events = vec![StreamEvent::TextDelta("7}".into()), StreamEvent::FinalContent(String::new()), StreamEvent::FinalContent(answer.into()), done()];
+    let turn = start_cut_turn(vec![(events, None)], Vec::new()).await;
+    assert_eq!(named_answer(&turn.handle).await.as_deref(), Some(answer));
+    assert_eq!(room_answer(&turn).await, answer);
+    assert_eq!(turn.handle.header_snapshot()["lastHandoff"], answer);
+    assert_eq!(reopened_rows(turn).await, [answer]);
+}
+
 /// A thought can split a single answer across display rows (including a Gemini continuation). A deadline statement
 /// can also occupy its own row after a search. Neither replaces what the worker already answered.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

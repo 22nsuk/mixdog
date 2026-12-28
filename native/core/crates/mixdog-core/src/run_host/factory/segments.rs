@@ -19,6 +19,7 @@ pub(crate) struct Segments {
     pub(super) updates: bool,
     /// The segment that last took text of the response's own: the answer's row, when the response is the turn's last.
     answer: Option<ItemId>,
+    pub(super) restated_boundary: Option<usize>,
 }
 
 struct Segment {
@@ -74,7 +75,7 @@ impl Segments {
         if !self.updates
             && self.answer.is_some()
             && let Some(prefix) = content.strip_suffix(&self.shown)
-            && !prefix.is_empty()
+            && self.restated_boundary == Some(prefix.len())
         {
             self.closed.insert(0, Segment::text(new_item_id(), prefix.len(), 0));
             self.shown.insert_str(0, prefix);
@@ -130,6 +131,7 @@ impl Segments {
         let shown = std::mem::take(&mut self.shown);
         self.updates = false;
         self.answer = None;
+        self.restated_boundary = None;
         let mut offset: usize = 0;
         all.into_iter()
             .map(|segment| {
@@ -154,6 +156,7 @@ impl Segments {
         let mut all = std::mem::take(&mut self.closed);
         all.extend(self.open.take());
         self.calls = 0;
+        self.restated_boundary = None;
         let (shown, updates, answer) = (std::mem::take(&mut self.shown), std::mem::take(&mut self.updates), self.answer.take());
         let first = all.iter().find(|segment| segment.thought.is_none()).map(|segment| segment.id.clone());
         let mut named = serde_json::Map::new();
