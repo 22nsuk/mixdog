@@ -145,26 +145,114 @@ pub(super) fn reasoning_context_trace(provider: &str, request: &ModelRequest) ->
     )
 }
 
-/// Raw text, before the leak guard. A delta is incremental, while part,
-/// message and terminal snapshots can each repeat or extend the same bytes.
+/// Message snapshots can precede the authoritative terminal output. Keep them
+/// separate from live deltas and reconcile by output position and part index.
 #[derive(Default)]
-struct MessageText {
-    phase: Option<Phase>,
-    parts: HashMap<u64, String>,
+struct OutputText {
+    items: Vec<TextItem>,
+    streamed: bool,
+    revised: bool,
+    phase_changed: bool,
 }
 
-impl MessageText {
-    fn missing<'a>(&mut self, index: u64, text: &'a str) -> &'a str {
-        let seen = self.parts.entry(index).or_default();
-        // An incompatible snapshot cannot safely replace already streamed text.
-        let suffix = text.strip_prefix(seen.as_str()).unwrap_or_default();
-        seen.push_str(suffix);
-        suffix
+#[derive(Default)]
+struct TextItem {
+    id: String,
+    index: Option<u64>,
+    phase: Option<Phase>,
+    tool: bool,
+    parts: std::collections::BTreeMap<u64, TextPart>,
+}
+
+#[derive(Default)]
+struct TextPart {
+    delta: String,
+    snapshot: Option<String>,
+}
+
+impl TextPart {
+    // A shorter snapshot cannot retract live bytes. A later complete snapshot
+    // can correct an earlier snapshot even when their values disagree.
+    fn observe(&mut self, text: &str) -> bool {
+        if !text.starts_with(&self.delta) || self.snapshot.as_deref().unwrap_or(&self.delta) == text {
+            return false;
+        }
+        self.snapshot = Some(text.to_owned());
+        true
+    }
+
+    fn resolved(&self) -> &str {
+        self.snapshot.as_deref().filter(|s| s.starts_with(&self.delta)).unwrap_or(&self.delta)
     }
 }
 
-fn message_key(id: &str, index: u64) -> String {
-    if id.is_empty() { format!("index:{index}") } else { id.to_owned() }
+impl OutputText {
+    fn entry(&mut self, id: &str, index: Option<u64>, tool: bool) -> &mut TextItem {
+        let pos = self
+            .items
+            .iter()
+            .rposition(|item| {
+                if tool != item.tool {
+                    return false;
+                }
+                if !id.is_empty() && !item.id.is_empty() {
+                    return item.id == id;
+                }
+                if let Some(index) = index {
+                    return item.index == Some(index);
+                }
+                !tool && id.is_empty()
+            })
+            .unwrap_or_else(|| {
+                self.items.push(TextItem { id: id.to_owned(), index, ..Default::default() });
+                self.items.len() - 1
+            });
+        let item = &mut self.items[pos];
+        item.index = index.or(item.index);
+        if item.id.is_empty() {
+            item.id = id.to_owned();
+        }
+        item
+    }
+
+    fn part(&mut self, event: &Value, delta: bool) {
+        let raw = str_of(event, if delta { "delta" } else { "text" });
+        if raw.is_empty() {
+            return;
+        }
+        self.streamed |= delta;
+        let item = self.entry(str_of(event, "item_id"), event.get("output_index").and_then(Value::as_u64), false);
+        let part = item.parts.entry(u64_at(event, &["content_index"])).or_default();
+        if delta {
+            part.delta.push_str(raw);
+        } else if part.observe(raw) {
+            self.revised = true;
+        }
+    }
+
+    fn item(&mut self, value: &Value, index: Option<u64>, snapshot: bool) {
+        let kind = str_of(value, "type");
+        let tool = is_tool_item(value) || ResponsesDecoder::hosted_call(kind);
+        if !tool && kind != "message" {
+            return;
+        }
+        let item = self.entry(str_of(value, "id"), index, tool);
+        item.tool = tool;
+        let phase = phase_of(value).or(item.phase);
+        let phase_changed = phase != item.phase && !item.parts.is_empty();
+        let mut changed = false;
+        item.phase = phase;
+        if snapshot {
+            for (i, part) in value.get("content").and_then(Value::as_array).into_iter().flatten().enumerate() {
+                let text = str_of(part, "text");
+                if str_of(part, "type") == "output_text" && !text.is_empty() {
+                    changed |= item.parts.entry(i as u64).or_default().observe(text);
+                }
+            }
+        }
+        self.revised |= changed;
+        self.phase_changed |= phase_changed;
+    }
 }
 
 pub struct ResponsesDecoder {
@@ -190,7 +278,7 @@ pub struct ResponsesDecoder {
     began: bool,
     exposure: Exposure,
     tools: HashMap<String, ToolItem>,
-    texts: HashMap<String, MessageText>,
+    texts: OutputText,
     done_items: HashSet<String>,
     calls_emitted: HashSet<String>,
     refusals: Refusals,
@@ -409,16 +497,6 @@ fn incomplete_reason(event: &Value) -> String {
         .to_owned()
 }
 
-fn message_text(item: &Value) -> String {
-    item.get("content")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .filter(|part| str_of(part, "type") == "output_text")
-        .map(|part| str_of(part, "text"))
-        .collect()
-}
-
 /// The first of `keys` (a path each, dot-separated) that holds a non-empty string, as JavaScript's `a || b || ''` reads
 /// them.
 fn js_text(value: &Value, keys: &[&str]) -> String {
@@ -544,7 +622,7 @@ impl ResponsesDecoder {
             began: false,
             exposure: Exposure::default(),
             tools: HashMap::new(),
-            texts: HashMap::new(),
+            texts: OutputText::default(),
             done_items: HashSet::new(),
             calls_emitted: HashSet::new(),
             refusals: Refusals::default(),
@@ -836,10 +914,7 @@ impl ResponsesDecoder {
                 // A pending prefix (e.g. '<') belongs to the previous message.
                 // Some transports omit output_item.done before the next item.
                 self.flush_text(out);
-                if str_of(item, "type") == "message" {
-                    let key = message_key(str_of(item, "id"), u64_at(event, &["output_index"]));
-                    self.texts.entry(key).or_default().phase = phase_of(item);
-                }
+                self.texts.item(item, event.get("output_index").and_then(Value::as_u64), false);
                 self.hold_reasoning(event, item, out);
                 self.item_added(item, out);
                 self.flight.item_added(self.collector(), item);
@@ -861,8 +936,7 @@ impl ResponsesDecoder {
                 let delta = str_of(event, "delta");
                 if !delta.is_empty() {
                     self.semantic_seen = true;
-                    let key = message_key(str_of(event, "item_id"), u64_at(event, &["output_index"]));
-                    self.texts.entry(key).or_default().parts.entry(u64_at(event, &["content_index"])).or_default().push_str(delta);
+                    self.texts.part(event, true);
                     if self.leak.enabled() {
                         let scanned = self.leak.push(delta, false);
                         self.relay_leak(scanned, true, out);
@@ -871,13 +945,7 @@ impl ResponsesDecoder {
                     }
                 }
             }
-            "response.output_text.done" => {
-                let key = message_key(str_of(event, "item_id"), u64_at(event, &["output_index"]));
-                let message = self.texts.entry(key).or_default();
-                let suffix = message.missing(u64_at(event, &["content_index"]), str_of(event, "text"));
-                let phase = message.phase;
-                self.complete_text(phase, suffix, out);
-            }
+            "response.output_text.done" => self.texts.part(event, false),
             "response.reasoning_text.delta" => {
                 let delta = str_of(event, "delta");
                 if !delta.is_empty() {
@@ -958,9 +1026,7 @@ impl ResponsesDecoder {
                         out.push(StreamEvent::ReasoningHeld(false));
                     }
                 }
-                if str_of(item, "type") == "message" {
-                    self.bundle_text(item, u64_at(event, &["output_index"]), out);
-                }
+                self.texts.item(item, event.get("output_index").and_then(Value::as_u64), true);
                 // A hosted tool may finish without either the preceding message's
                 // done event or the tool's added event. Drain before its boundary.
                 self.flush_text(out);
@@ -1113,17 +1179,12 @@ impl ResponsesDecoder {
     fn salvage_bundle(&mut self, output: &[Value], out: &mut Vec<StreamEvent>) -> bool {
         if self.collector() != Collector::Compat {
             let mut reported = false;
-            for (index, item) in output.iter().enumerate() {
-                reported |= self.salvage(item, index as u64, out);
+            for item in output {
+                reported |= self.salvage(item, out);
             }
             return reported;
         }
-        // The compatible fold adopts the bundle's text first, then sweeps the other items; none is skipped as seen.
-        let start = out.len();
-        for (index, item) in output.iter().enumerate().filter(|(_, item)| str_of(item, "type") == "message") {
-            self.bundle_text(item, index as u64, out);
-        }
-        let mut reported = out[start..].iter().any(|event| matches!(event, StreamEvent::TextDelta(_) | StreamEvent::Progress(ProgressKind::Tool)));
+        let mut reported = false;
         // The items are collected in the bundle's order: the replay the turn returns keeps it.
         for item in output {
             self.item_done(item, out);
@@ -1144,14 +1205,11 @@ impl ResponsesDecoder {
 
     /// One item of the terminal output bundle (`salvageCompletedItem`, `absorbCompletedOutput`) of the WebSocket and
     /// HTTP/SSE collectors. Returns whether it reported.
-    fn salvage(&mut self, item: &Value, index: u64, out: &mut Vec<StreamEvent>) -> bool {
+    fn salvage(&mut self, item: &Value, out: &mut Vec<StreamEvent>) -> bool {
         let kind = str_of(item, "type");
         // The WebSocket collector skips a reasoning item whose copy was already collected; HTTP/SSE reports every one.
         let collected = self.collector() == Collector::WebSocket && self.reasoning_ids.contains(str_of(item, "id"));
         let start = out.len();
-        if kind == "message" {
-            self.bundle_text(item, index, out);
-        }
         self.item_done(item, out);
         if is_incomplete_tool_item(item) {
             self.flight.started(item);
@@ -1290,66 +1348,61 @@ impl ResponsesDecoder {
         self.content.is_empty()
     }
 
-    /// A compatible response.done returns final content without live progress.
-    /// Prefer a provider's own output_text if it differs from the message items.
-    fn restate_output(response: &Value, out: &mut Vec<StreamEvent>) {
-        let mut content = String::new();
-        let mut phases = Vec::new();
-        for item in response.get("output").and_then(Value::as_array).into_iter().flatten().filter(|item| str_of(item, "type") == "message") {
-            let text = message_text(item);
-            if !text.is_empty() {
-                let phase = phase_of(item);
-                if phases.last().is_none_or(|&(_, last)| last != phase) {
-                    phases.push((content.len(), phase));
+    /// Reconcile once, after collecting the actual deltas and all snapshots.
+    /// Never append a missing earlier part to a later one. A non-prefix
+    /// correction replaces the folded content, without streaming it twice.
+    fn settle_text(&mut self, response: &Value, out: &mut Vec<StreamEvent>) {
+        let mut text = std::mem::take(&mut self.texts);
+        for (i, item) in response.get("output").and_then(Value::as_array).into_iter().flatten().enumerate() {
+            text.item(item, Some(i as u64), true);
+        }
+        let top = response.get("output_text").and_then(Value::as_str).filter(|_| !text.streamed && self.collector() == Collector::Compat);
+        if !text.revised && !text.phase_changed && top.is_none() {
+            return;
+        }
+        if text.items.iter().all(|item| item.index.is_some()) {
+            text.items.sort_by_key(|item| item.index);
+        }
+        let mut full = String::new();
+        let mut boundaries = Vec::new();
+        for item in text.items {
+            if item.tool {
+                boundaries.push((full.len(), ItemKind::Tool, None));
+            } else if !item.parts.is_empty() {
+                boundaries.push((full.len(), ItemKind::Text, item.phase));
+                for part in item.parts.into_values() {
+                    full.push_str(part.resolved());
                 }
-                content.push_str(&text);
             }
         }
-        if let Some(text) = response.get("output_text").and_then(Value::as_str)
-            && text != content
+        if let Some(body) = top
+            && body != full
         {
-            if !text.is_empty() {
-                // A top-level replacement has no item offset. It must not inherit
-                // the last announced message's phase.
-                out.push(StreamEvent::ItemStart { kind: ItemKind::Text, phase: None });
-                out.push(StreamEvent::FinalContent(text.to_owned()));
-            }
+            body.clone_into(&mut full);
+            boundaries = vec![(0, ItemKind::Text, None)];
+        }
+        if full.is_empty() {
             return;
         }
-        for (at, phase) in phases {
-            if at > 0 {
-                out.push(StreamEvent::FinalContent(content[..at].to_owned()));
+        let replace = text.phase_changed || !full.starts_with(&self.content) || full == self.content;
+        let delivered = if replace { 0 } else { self.content.len() };
+        if replace && !self.content.is_empty() {
+            self.content.clear();
+            out.push(StreamEvent::FinalContent(String::new()));
+        }
+        let live = !replace && (self.exposure.text_emitted || self.collector() == Collector::Compat);
+        for (i, &(start, kind, phase)) in boundaries.iter().enumerate() {
+            let end = boundaries.get(i + 1).map_or(full.len(), |b| b.0);
+            if kind == ItemKind::Tool {
+                if start >= delivered {
+                    out.push(StreamEvent::Progress(ProgressKind::Tool));
+                }
+            } else if end > delivered {
+                out.push(StreamEvent::ItemStart { kind, phase });
+                let scanned = self.leak.push(&full[start.max(delivered)..end], true);
+                self.relay_leak(scanned, live, out);
             }
-            out.push(StreamEvent::ItemStart { kind: ItemKind::Text, phase });
         }
-        if !content.is_empty() {
-            out.push(StreamEvent::FinalContent(content));
-        }
-    }
-
-    fn bundle_text(&mut self, item: &Value, index: u64, out: &mut Vec<StreamEvent>) {
-        let key = message_key(str_of(item, "id"), index);
-        let message = self.texts.entry(key).or_default();
-        let mut missing = String::new();
-        for (i, part) in item.get("content").and_then(Value::as_array).into_iter().flatten().enumerate() {
-            if str_of(part, "type") == "output_text" {
-                missing.push_str(message.missing(i as u64, str_of(part, "text")));
-            }
-        }
-        let phase = phase_of(item).or(message.phase);
-        self.complete_text(phase, &missing, out);
-    }
-
-    fn complete_text(&mut self, phase: Option<Phase>, text: &str, out: &mut Vec<StreamEvent>) {
-        if text.is_empty() {
-            return;
-        }
-        self.flush_text(out);
-        out.push(StreamEvent::ItemStart { kind: ItemKind::Text, phase });
-        // Continue a live message live so a partial display gets the suffix too.
-        let live = self.exposure.text_emitted || self.collector() == Collector::Compat;
-        let scanned = self.leak.push(text, true);
-        self.relay_leak(scanned, live, out);
     }
 
     fn item_done(&mut self, item: &Value, out: &mut Vec<StreamEvent>) {
@@ -1416,8 +1469,9 @@ impl ResponsesDecoder {
         let response = event.get("response").unwrap_or(&Value::Null);
         self.note_served_model(str_of(response, "model"), out);
         self.flush_text(out);
-        // The bundle's progress is reported once; a bundle that reported nothing is a `semantic` boundary.
-        let mut reported = false;
+        let before = out.len();
+        self.settle_text(response, out);
+        let mut reported = out.len() > before;
         if let Some(output) = response.get("output").and_then(Value::as_array) {
             // Reasoning has its own stream and reconciliation rules.
             if !self.reasoning_emitted {
@@ -1426,13 +1480,9 @@ impl ResponsesDecoder {
                 }
             }
             if report {
-                reported = self.salvage_bundle(output, out);
+                reported |= self.salvage_bundle(output, out);
             } else {
-                let mixed = !self.nothing_streamed();
-                for (index, item) in output.iter().enumerate() {
-                    if mixed && str_of(item, "type") == "message" {
-                        self.bundle_text(item, index as u64, out);
-                    }
+                for item in output {
                     self.item_done(item, out);
                 }
             }
@@ -1465,9 +1515,6 @@ impl ResponsesDecoder {
                 listed.sort_by_key(|entry| entry.leaked);
             }
             out.push(StreamEvent::ReturnedCalls(leak::dedupe_list(listed.into_iter().map(|e| e.call).collect())));
-        }
-        if self.collector() == Collector::Compat && self.nothing_streamed() {
-            Self::restate_output(response, out);
         }
         self.note_served_model(str_of(response, "model"), out);
         self.search_sources(response, out);
@@ -1644,6 +1691,12 @@ impl ResponsesDecoder {
         let collector = self.collector();
         if self.model.is_none() {
             self.model = Some(str_of(response, "model")).filter(|m| !m.is_empty()).map(str::to_owned);
+        }
+        if collector == Collector::Compat
+            && self.nothing_streamed()
+            && (reason.eq_ignore_ascii_case(super::persistent::DEADLINE_REASON) || is_max_output_reason(&reason))
+        {
+            self.settle_text(response, out);
         }
         if reason.eq_ignore_ascii_case(super::persistent::DEADLINE_REASON) {
             // Persistent reasoning ran out of time before its next step: the turn ends with what it produced and says so. A

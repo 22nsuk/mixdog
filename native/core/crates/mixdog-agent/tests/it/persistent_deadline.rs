@@ -265,7 +265,12 @@ fn compatible_terminal_frames_keep_the_same_message_boundaries() {
             frame["response"]["output"].as_array_mut().unwrap().reverse();
             for msg in frame["response"]["output"].as_array().unwrap() {
                 let start = json!({"type":"response.output_item.added","item":msg});
-                for event in decoder.feed(format!("data: {start}\n\n").as_bytes()).unwrap() {
+                let mut snapshot = msg.clone();
+                if snapshot["phase"] == "final_answer" {
+                    snapshot["content"][0]["text"] = json!("Stale.");
+                }
+                let done = item(snapshot);
+                for event in decoder.feed(format!("data: {start}\n\ndata: {done}\n\n").as_bytes()).unwrap() {
                     builder.push(event);
                 }
             }
@@ -276,6 +281,31 @@ fn compatible_terminal_frames_keep_the_same_message_boundaries() {
         let response = builder.finish();
         assert_eq!(response.history_text(), if kind == "top-level" { "Answer." } else { "Looking.Answer." });
         assert_eq!(response.report_content.as_deref().unwrap_or(&response.content), "Answer.", "{kind}");
+    }
+}
+
+#[tokio::test]
+async fn completed_parts_keep_their_wire_order_even_when_an_earlier_delta_was_missing() {
+    let answer = r#"{"a":1, "b":2}"#;
+    let part = |v: &str| json!({"type":"output_text","text":v});
+    let msg = |id: &str, content: Vec<JsonValue>| json!({"type":"message","id":id,"content":content});
+    let delta =
+        |i: usize, j: usize, v: &str| json!({"type":"response.output_text.delta","output_index":i,"content_index":j,"item_id":"a","delta":v}).to_string();
+    let note = "Checking the records.";
+    for (mut frames, output, history) in [
+        (
+            vec![delta(2, 0, answer)],
+            json!([msg("n",vec![part(note)]),{"type":"web_search_call","id":"w"},msg("a",vec![part(answer)])]),
+            format!("{note}{answer}"),
+        ),
+        (vec![delta(0, 0, r#"{"a":1"#), delta(0, 1, "}")], json!([msg("a", vec![part(r#"{"a":1, "b":2"#), part("}")])]), answer.to_owned()),
+    ] {
+        frames.insert(0, created());
+        frames.push(json!({"type":"response.completed","response":{"status":"completed","output":output}}).to_string());
+        let h = Harness::with_adapter(adapter(deadline_ms(), Api::with(vec![sse(&frames)]), None));
+        let response = finish(h.run(persistent(), vec![Echo::tool()], vec![AgentMessage::user("go")])).await.response;
+        assert_eq!(response.history_text(), history);
+        assert_eq!(response.report_content.as_deref().unwrap_or(&response.content), answer);
     }
 }
 

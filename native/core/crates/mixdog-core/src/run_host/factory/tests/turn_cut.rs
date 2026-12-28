@@ -397,6 +397,27 @@ async fn a_progress_row_does_not_replace_either_side_of_the_workers_answer() {
     }
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_late_prefix_keeps_the_already_displayed_answer_named() {
+    use mixdog_core_api::domain::provider::ProgressKind;
+    let answer = r#"{"count":7}"#;
+    let note = "Checking the records.";
+    let events = vec![
+        StreamEvent::TextDelta(answer.into()),
+        StreamEvent::FinalContent(String::new()),
+        StreamEvent::FinalContent(note.into()),
+        StreamEvent::Progress(ProgressKind::Tool),
+        StreamEvent::FinalContent(format!("{note}{answer}")),
+        done(),
+    ];
+    let turn = start_cut_turn(vec![(events, None)], Vec::new()).await;
+    assert_eq!(named_answer(&turn.handle).await.as_deref(), Some(answer));
+    assert_eq!(room_answer(&turn).await, answer);
+    assert_eq!(turn.handle.header_snapshot()["lastHandoff"], answer);
+    assert_eq!(shown_rows(&turn.handle.view_items()), [note, answer]);
+    assert_eq!(reopened_rows(turn).await, [note, answer]);
+}
+
 /// A thought can split a single answer across display rows (including a Gemini continuation). A deadline statement
 /// can also occupy its own row after a search. Neither replaces what the worker already answered.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
