@@ -252,16 +252,16 @@ fn compatible_terminal_frames_keep_the_same_message_boundaries() {
     use mixdog_ai::providers::openai::decoder::{Framing, ResponsesDecoder};
     use mixdog_core_api::domain::provider::WireDecoder;
 
-    for kind in ["response.completed", "response.done", "top-level", "empty"] {
+    for kind in ["response.completed", "response.done", "top-level", "", " ", "\n"] {
         let mut frame = json!({"type":kind,"response":{"status":"completed","output":[
             {"type":"message","id":"n","phase":"commentary","content":[{"type":"output_text","text":"Looking."}]},
             {"type":"message","id":"a","phase":"final_answer","content":[{"type":"output_text","text":"Answer."}]}
         ]}});
         let mut decoder = ResponsesDecoder::new(Framing::Sse, Arc::new(SessionContext::default()), ProviderId::from("openai")).compat_events();
         let mut builder = ResponseBuilder::new("m", ToolCallIds::new(&[]));
-        if kind == "empty" {
+        if kind.trim().is_empty() {
             frame["type"] = json!("response.completed");
-            frame["response"]["output_text"] = json!("");
+            frame["response"]["output_text"] = json!(kind);
         }
         if kind == "top-level" {
             frame["type"] = json!("response.done");
@@ -424,6 +424,44 @@ async fn a_hosted_call_does_not_change_the_phase_of_a_continued_message() {
     let response = finish(h.run(persistent(), vec![], vec![AgentMessage::user("go")])).await.response;
     assert_eq!(response.history_text(), "Checking the records.Result");
     assert_eq!(response.report_content.as_deref(), Some("Result"));
+}
+
+/// A delta is a hint. Only a complete message owns the partition and annotations.
+/// The next request must see the same value even if the live fragments had gaps.
+#[tokio::test]
+async fn completed_messages_replace_incomplete_deltas_and_stale_metadata_together() {
+    let message = |parts: Vec<JsonValue>| json!({"id":"a","role":"assistant","type":"message","phase":"final_answer","content":parts});
+    let part = |s: &str| json!({"type":"output_text","text":s});
+    let old = message(vec![part(r#"{"count":"#), part("7}")]);
+    let final_text = r#"{"count":8}"#;
+    let mut previous = part("Earlier, unconfirmed estimate.");
+    previous["annotations"] = json!([{"type":"url_citation","start_index":10,"end_index":19,"url":"https://old.example/"}]);
+    let mut corrected = part("Japan: 7.");
+    corrected["annotations"] = json!([{"type":"url_citation","start_index":0,"end_index":5,"url":"https://new.example/"}]);
+    for (deltas, first, confirmed) in [
+        (vec!["8}"], message(vec![part(final_text)]), part(final_text)),
+        (vec![r#"{"cou"#, "8}"], message(vec![part(final_text)]), part(final_text)),
+        (vec![], old, part(final_text)),
+        (vec![], message(vec![previous]), corrected),
+    ] {
+        let mut frames = vec![created()];
+        for delta in deltas {
+            frames.push(json!({"type":"response.output_text.delta","item_id":"a","delta":delta}).to_string());
+        }
+        frames.push(item(first));
+        frames.push(json!({"type":"response.completed","response":{"status":"completed","output":[message(vec![confirmed.clone()])]}}).to_string());
+        let api = Api::with(vec![sse(&frames), answer("ok")]);
+        let h = Harness::with_adapter(adapter(deadline_ms(), api.clone(), None));
+        let output = finish(h.run(persistent(), vec![], vec![AgentMessage::user("go")])).await;
+        let expected = confirmed["text"].as_str().unwrap();
+        assert_eq!(output.response.history_text(), expected);
+        assert_eq!(output.response.report_content.as_deref().unwrap_or(&output.response.content), expected);
+        let mut history = output.transcript;
+        history.extend(mixdog_agent::response::intermediate_message(&output.response));
+        history.push(AgentMessage::user("continue"));
+        finish(h.run(persistent(), vec![], history)).await;
+        assert_eq!(api.requests()[1]["input"][1]["content"], json!([confirmed]));
+    }
 }
 
 /// The same messages and hosted search, independently omitted announcements,

@@ -21,64 +21,69 @@ struct Item {
     phase: Option<Phase>,
     tool: bool,
     parts: BTreeMap<u64, Part>,
+    /// A completed message owns its parts, including citation ranges. It is
+    /// never spliced into the previous message's part map: two producers can
+    /// use different partitions of the same output. A strict prefix of the
+    /// known body is an incomplete copy, not a correction.
+    snapshot: Option<Vec<Value>>,
 }
 
 #[derive(Default)]
 struct Part {
     delta: String,
-    snapshot: Option<String>,
+    snapshot: Option<Value>,
 }
 
 impl Part {
-    fn observe(&mut self, text: &str) -> bool {
-        if !text.starts_with(&self.delta) || self.resolved() == text {
+    fn observe(&mut self, text: &str, part: Option<&Value>) -> bool {
+        let current = self.resolved();
+        if current.len() > text.len() && current.starts_with(text) {
             return false;
         }
-        self.snapshot = Some(text.to_owned());
-        true
-    }
-
-    fn resolved(&self) -> &str {
-        self.snapshot.as_deref().filter(|s| s.starts_with(&self.delta)).unwrap_or(&self.delta)
-    }
-}
-
-impl Item {
-    fn body(&self) -> String {
-        self.parts.values().map(Part::resolved).collect()
-    }
-
-    /// Message snapshots describe a whole value. Its part boundaries are not
-    /// stable across frames. Compare complete text before merging partial data.
-    fn observe(&mut self, parts: &[Value]) -> bool {
-        let incoming = parts.iter().enumerate().filter_map(|(i, p)| {
-            let text = str_of(p, "text");
-            (str_of(p, "type") == "output_text" && !text.is_empty()).then_some((i as u64, text))
-        });
-        let mut previous = self.parts.values().flat_map(|p| p.resolved().bytes());
-        let mut bytes = incoming.clone().flat_map(|(_, s)| s.bytes());
-        loop {
-            match (previous.next(), bytes.next()) {
-                // An equal or shorter prefix supplies no new bytes, even
-                // if the sender repartitioned it.
-                (_, None) => return false,
-                (None, Some(_)) if !self.parts.is_empty() => {
-                    self.parts = incoming.map(|(i, s)| (i, Part { delta: String::new(), snapshot: Some(s.to_owned()) })).collect();
-                    return true;
-                }
-                (Some(a), Some(b)) if a == b => continue,
-                _ => break,
-            }
-        }
-        let mut changed = false;
-        for (i, s) in incoming {
-            changed |= self.parts.entry(i).or_default().observe(s);
+        let changed = current != text;
+        if changed || part.is_some() {
+            self.snapshot = Some(part.cloned().unwrap_or_else(|| json!({"type":"output_text","text":text})));
         }
         changed
     }
 
-    /// Replay owns the provider metadata, but the text and phase must be the
-    /// same ones that were accepted for this message. Retain missing fields.
+    fn resolved(&self) -> &str {
+        self.snapshot.as_ref().map_or(&self.delta, |p| str_of(p, "text"))
+    }
+}
+
+fn output_parts(parts: &[Value]) -> impl Iterator<Item = &str> {
+    parts.iter().filter(|p| str_of(p, "type") == "output_text").map(|p| str_of(p, "text"))
+}
+
+impl Item {
+    fn body(&self) -> String {
+        match &self.snapshot {
+            Some(parts) => output_parts(parts).collect(),
+            None => self.parts.values().map(Part::resolved).collect(),
+        }
+    }
+
+    fn has_text(&self) -> bool {
+        self.snapshot.is_some() || !self.parts.is_empty()
+    }
+
+    fn observe(&mut self, parts: &[Value]) -> bool {
+        let next: String = output_parts(parts).collect();
+        if next.is_empty() {
+            return false;
+        }
+        let current = self.body();
+        if current.len() > next.len() && current.starts_with(&next) {
+            return false;
+        }
+        let changed = current != next;
+        if changed || self.snapshot.is_none() || parts.iter().any(|p| p.get("annotations").is_some()) {
+            self.snapshot = Some(parts.to_vec());
+        }
+        changed
+    }
+
     fn align_replay(&self, replay: &mut [Value]) {
         if self.tool || self.id.is_empty() {
             return;
@@ -92,25 +97,15 @@ impl Item {
                 Phase::Commentary => "commentary",
             });
         }
-        let Some(content) = message.get_mut("content").and_then(Value::as_array_mut) else {
-            return;
-        };
-        let mut texts = content.iter().filter(|part| str_of(part, "type") == "output_text").flat_map(|part| str_of(part, "text").bytes());
-        if texts.by_ref().eq(self.parts.values().flat_map(|p| p.resolved().bytes())) {
-            return;
-        }
-        let mut resolved = self.parts.values().map(Part::resolved);
-        content.retain_mut(|part| {
-            if str_of(part, "type") != "output_text" {
-                return true;
+        if let Some(parts) = &self.snapshot {
+            if message.get("content").and_then(Value::as_array) != Some(parts) {
+                message["content"] = Value::Array(parts.clone());
             }
-            let Some(text) = resolved.next() else {
-                return false;
-            };
-            part["text"] = json!(text);
-            true
-        });
-        content.extend(resolved.map(|text| json!({"type":"output_text","text":text})));
+        } else if !self.parts.is_empty() {
+            let content = message["content"].as_array().into_iter().flatten().filter(|p| str_of(p, "type") != "output_text").cloned();
+            let text = self.parts.values().map(|p| p.snapshot.clone().unwrap_or_else(|| json!({"type":"output_text","text":p.resolved()})));
+            message["content"] = Value::Array(content.chain(text).collect());
+        }
     }
 }
 
@@ -172,7 +167,7 @@ impl OutputText {
         }
         let pos = self.part_position(event);
         let part = self.items[pos].parts.entry(u64_at(event, &["content_index"])).or_default();
-        self.changed |= part.observe(text);
+        self.changed |= part.observe(text, event.get("part"));
     }
 
     pub(super) fn item(&mut self, value: &Value, index: Option<u64>, snapshot: bool) {
@@ -187,7 +182,7 @@ impl OutputText {
         }
         let item = &mut self.items[pos];
         if let Some(phase) = phase_of(value) {
-            self.changed |= item.phase != Some(phase) && !item.parts.is_empty();
+            self.changed |= item.phase != Some(phase) && item.has_text();
             item.phase = Some(phase);
         }
         if snapshot && let Some(parts) = value.get("content").and_then(Value::as_array) {
@@ -196,7 +191,7 @@ impl OutputText {
     }
 
     /// Build a correction only if the live stream omitted text, order or a
-    /// boundary. The common all-delta path does not copy or re-scan the answer.
+    /// boundary. Unchanged live content is never emitted a second time.
     fn resolve(mut self, response: &Value, compat: bool, replay: &mut [Value]) -> Option<Vec<Item>> {
         for (index, item) in response.get("output").and_then(Value::as_array).into_iter().flatten().enumerate() {
             let before = self.items.len();
@@ -212,12 +207,25 @@ impl OutputText {
         }
         if compat
             && !self.streamed
-            && let Some(top) = response.get("output_text").and_then(Value::as_str).filter(|s| !s.is_empty())
+            && let Some(top) = response.get("output_text").and_then(Value::as_str)
         {
-            let same = self.items.iter().flat_map(|i| i.parts.values()).flat_map(|p| p.resolved().bytes()).eq(top.bytes());
-            if !same {
+            let body: String = self.items.iter().map(Item::body).collect();
+            if top != body && (body.is_empty() || !mixdog_js::js_trim(top).is_empty()) {
+                // A standalone aggregate has no part-local annotations. When
+                // it corrects one final message, use that value for replay too.
+                let mut candidates = self.items.into_iter().filter(|i| !i.tool && i.phase != Some(Phase::Commentary));
                 let mut item = Item::default();
-                item.parts.entry(0).or_default().observe(top);
+                if let Some(target) = candidates.next()
+                    && candidates.next().is_none()
+                {
+                    if target.body() == top {
+                        return Some(vec![target]);
+                    }
+                    item.id = target.id;
+                    item.phase = target.phase;
+                }
+                item.snapshot = Some(vec![json!({"type":"output_text","text":top})]);
+                item.align_replay(replay);
                 return Some(vec![item]);
             }
         }
@@ -234,7 +242,7 @@ impl ResponsesDecoder {
         let Some(items) = std::mem::take(&mut self.texts).resolve(response, compat, &mut self.outcome.output_items) else {
             return;
         };
-        if !items.iter().any(|item| !item.parts.is_empty()) {
+        if !items.iter().any(Item::has_text) {
             return;
         }
         let live = self.content.is_empty() && compat;
@@ -246,7 +254,7 @@ impl ResponsesDecoder {
         for item in items {
             if item.tool {
                 out.push(StreamEvent::Progress(ProgressKind::Tool));
-            } else if !item.parts.is_empty() {
+            } else if item.has_text() {
                 out.push(StreamEvent::ItemStart { kind: ItemKind::Text, phase: item.phase });
                 let body = item.body();
                 let scanned = self.leak.push(&body, true);
