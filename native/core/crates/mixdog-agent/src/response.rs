@@ -193,13 +193,9 @@ impl ResponseBuilder {
             && self.response.tool_calls.is_empty()
             && (ended || cut || continuation_signal(stop).is_some())
         {
-            // A cut right after a hosted tool leaves the answer to the resumed request. On a normal end,
-            // trailing progress still leaves the last answer standing. A deadline keeps its full text.
-            let answer = if cut && self.after_tool && mixdog_js::js_trim(&self.response.content[start..]).is_empty() {
-                ""
-            } else {
-                &self.response.content[self.answer_range()]
-            };
+            // At a cut the text after a hosted tool is an exact prefix of the resumed answer,
+            // even when it is only indentation. A normal end can still select an earlier answer.
+            let answer = if cut && self.after_tool { &self.response.content[start..] } else { &self.response.content[self.answer_range()] };
             if answer.len() != self.response.content.len() {
                 self.response.report_content = Some(answer.to_owned());
             }

@@ -256,6 +256,19 @@ async fn output_recovery_joins_answer_text_but_keeps_the_full_history() {
             "date.Answer.",
             "Answer.",
         ),
+        (
+            vec![cut("Checking the archive "), turn(vec![text("now."), search(), text("Answer."), done(StopReason::EndTurn)])],
+            "Checking the archive ",
+            "now.Answer.",
+            "Answer.",
+        ),
+        (vec![cut("확인하"), turn(vec![text("겠습니다."), search(), text("답변"), done(StopReason::EndTurn)])], "확인하", "겠습니다.답변", "답변"),
+        (
+            vec![turn(vec![text("Checking."), search(), text("    "), done(StopReason::MaxTokens)]), turn(vec![text("return 1\n"), done(StopReason::EndTurn)])],
+            "Checking.    ",
+            "return 1\n",
+            "    return 1\n",
+        ),
     ];
     for (script, first, last, report) in cases {
         let h = Harness::new(script);

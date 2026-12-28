@@ -214,26 +214,25 @@ impl NoToolState {
             .collect()
     }
 
-    /// A cut can split a word in a preamble ("Check" / "ing." followed by a search). Only follow
-    /// a word across unsealed cuts. Keep independent sentences, earlier inputs and history intact.
+    /// A resumed prefix before a hosted tool may complete a preamble begun in an earlier cut.
+    /// Keep complete sentences and lines, regardless of which word or language the cut landed in.
     fn resume_report(&mut self, response: &ModelResponse) {
         let Some(report) = response.report_content.as_deref() else { return };
-        let Some(prefix) = response.content.strip_suffix(report) else { return };
-        // There is no provider signal for a word boundary. Require a lowercase continuation
-        // to avoid discarding an independent answer when the next request uses a tool.
-        let mut next = prefix.chars().next();
+        if !response.content.ends_with(report) || response.content.len() == report.len() {
+            return;
+        }
+        let ends_sentence = |s: &str| s.ends_with(['.', '?', '!', '。', '？', '！']);
         for part in self.parts[self.parts_before_input..].iter_mut().rev() {
             let text = part.answer();
-            let joins_word = next.is_some_and(char::is_lowercase) && (text.ends_with(char::is_alphabetic) || text.ends_with('-'));
-            if !joins_word {
+            let trimmed = mixdog_js::js_trim_end(text);
+            if trimmed.is_empty() || text[trimmed.len()..].contains('\n') || ends_sentence(trimmed) {
                 break;
             }
             let start = text
                 .char_indices()
                 .rev()
-                .find_map(|(i, c)| (c == '\n' || (c.is_whitespace() && text[..i].ends_with(['.', '?', '!', '。', '？', '！']))).then_some(i + c.len_utf8()))
+                .find_map(|(i, c)| (c == '\n' || (c.is_whitespace() && ends_sentence(&text[..i]))).then_some(i + c.len_utf8()))
                 .unwrap_or(0);
-            next = text.chars().next();
             let whole = start == 0 && part.report.is_none();
             part.report = Some(text[..start].to_owned());
             if !whole {
@@ -294,7 +293,10 @@ impl Run {
 
     pub(crate) fn record_segment(&mut self, response: &ModelResponse, committed: bool) {
         let segment = |text: &str| if committed { format!("{}\n\n", mixdog_js::js_trim_end(text)) } else { text.to_owned() };
-        self.no_tool.resume_report(response);
+        // Exhaustion ends with a runtime notice. No further resume will confirm a replacement.
+        if committed || self.no_tool.max_output_recovery_count < MAX_OUTPUT_RECOVERY_LIMIT {
+            self.no_tool.resume_report(response);
+        }
         self.no_tool.parts.push(TurnPart { text: segment(&response.content), report: response.report_content.as_deref().map(segment) });
         self.emit(RunEvent::AssistantText { text: response.content.clone(), committed });
     }

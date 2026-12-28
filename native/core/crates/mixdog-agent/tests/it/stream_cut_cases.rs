@@ -62,15 +62,17 @@ fn notices(output: &RunOutput) -> usize {
 
 #[tokio::test]
 async fn a_cut_after_a_hosted_search_resumes_only_the_answer_in_the_worker_report() {
-    let mut eof = truncated();
-    eof.exposure = shown();
-    let search = Step::Event(StreamEvent::Progress(mixdog_core_api::domain::provider::ProgressKind::Tool));
-    let (h, provider) =
-        product(vec![turn(vec![text("Checking."), search, text("QP-"), Step::Fail(eof)]), turn(vec![text("4729."), done(StopReason::EndTurn)])]);
-    let output = finish(h.run(config(), vec![], vec![AgentMessage::user("go")])).await;
-    assert_eq!(wire_dump(&provider.requests()[1])[1], "Assistant:Checking.QP-");
-    assert_eq!(output.response.content, "Checking.QP-4729.");
-    assert_eq!(output.response.report_content.as_deref(), Some("QP-4729."));
+    for (partial, tail) in [("QP-", "4729."), ("    ", "return 1\n")] {
+        let mut eof = truncated();
+        eof.exposure = shown();
+        let search = Step::Event(StreamEvent::Progress(mixdog_core_api::domain::provider::ProgressKind::Tool));
+        let (h, provider) =
+            product(vec![turn(vec![text("Checking."), search, text(partial), Step::Fail(eof)]), turn(vec![text(tail), done(StopReason::EndTurn)])]);
+        let output = finish(h.run(config(), vec![], vec![AgentMessage::user("go")])).await;
+        assert_eq!(wire_dump(&provider.requests()[1])[1], format!("Assistant:Checking.{partial}"));
+        assert_eq!(output.response.content, format!("Checking.{partial}{tail}"));
+        assert_eq!(output.response.report_content, Some(format!("{partial}{tail}")));
+    }
 }
 
 #[tokio::test]
