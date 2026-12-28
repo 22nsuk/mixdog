@@ -252,19 +252,30 @@ fn compatible_terminal_frames_keep_the_same_message_boundaries() {
     use mixdog_ai::providers::openai::decoder::{Framing, ResponsesDecoder};
     use mixdog_core_api::domain::provider::WireDecoder;
 
-    for kind in ["response.completed", "response.done"] {
-        let frame = json!({"type":kind,"response":{"status":"completed","output":[
+    for kind in ["response.completed", "response.done", "top-level"] {
+        let mut frame = json!({"type":kind,"response":{"status":"completed","output":[
             {"type":"message","id":"n","phase":"commentary","content":[{"type":"output_text","text":"Looking."}]},
             {"type":"message","id":"a","phase":"final_answer","content":[{"type":"output_text","text":"Answer."}]}
         ]}});
         let mut decoder = ResponsesDecoder::new(Framing::Sse, Arc::new(SessionContext::default()), ProviderId::from("openai")).compat_events();
         let mut builder = ResponseBuilder::new("m", ToolCallIds::new(&[]));
+        if kind == "top-level" {
+            frame["type"] = json!("response.done");
+            frame["response"]["output_text"] = json!("Answer.");
+            frame["response"]["output"].as_array_mut().unwrap().reverse();
+            for msg in frame["response"]["output"].as_array().unwrap() {
+                let start = json!({"type":"response.output_item.added","item":msg});
+                for event in decoder.feed(format!("data: {start}\n\n").as_bytes()).unwrap() {
+                    builder.push(event);
+                }
+            }
+        }
         for event in decoder.feed(format!("data: {frame}\n\n").as_bytes()).unwrap() {
             builder.push(event);
         }
         let response = builder.finish();
-        assert_eq!(response.history_text(), "Looking.Answer.");
-        assert_eq!(response.report_content.as_deref(), Some("Answer."), "{kind}");
+        assert_eq!(response.history_text(), if kind == "top-level" { "Answer." } else { "Looking.Answer." });
+        assert_eq!(response.report_content.as_deref().unwrap_or(&response.content), "Answer.", "{kind}");
     }
 }
 
@@ -272,6 +283,45 @@ fn compatible_terminal_frames_keep_the_same_message_boundaries() {
 async fn completion_bundle_keeps_message_phases_without_text_deltas() {
     for announce in [false, true] {
         check_message_phases("Looking.", r#"{"count":7}"#, false, announce).await;
+    }
+}
+
+#[tokio::test]
+async fn a_partial_stream_recovers_only_the_missing_message_bytes() {
+    let note = json!({"id":"n","type":"message","phase":"commentary","content":[{"type":"output_text","text":"Checking."}]});
+    let answer = json!({"id":"a","type":"message","phase":"final_answer","content":[
+        {"type":"output_text","text":"{\"count\":"},{"type":"output_text","text":"7}"}]});
+    let added = |id: &str, phase: &str| json!({"type":"response.output_item.added","item":{"id":id,"type":"message","phase":phase}}).to_string();
+    for source in ["bundle", "item", "part", "partial", "search"] {
+        let mut frames = vec![created(), added("n", "commentary"), json!({"type":"response.output_text.delta","item_id":"n","delta":"Checking."}).to_string()];
+        if source == "search" {
+            frames.push(json!({"type":"response.output_text.delta","item_id":"n","delta":" <"}).to_string());
+            frames.push(item(json!({"type":"web_search_call","id":"ws","status":"completed"})));
+        }
+        frames.push(added("a", "final_answer"));
+        if source == "partial" || source == "search" {
+            frames.push(json!({"type":"response.output_text.delta","item_id":"a","content_index":0,"delta":"{\"count\":"}).to_string());
+            frames
+                .push(json!({"type":"response.output_text.delta","item_id":"a","content_index":1,"delta":if source=="partial" {"7"} else {"7}"}}).to_string());
+        }
+        if source == "part" {
+            for (i, part) in answer["content"].as_array().unwrap().iter().enumerate() {
+                frames.push(json!({"type":"response.output_text.done","item_id":"a","content_index":i,"text":part["text"]}).to_string());
+            }
+        }
+        if source == "item" {
+            frames.push(item(answer.clone()));
+        }
+        if source == "item" || source == "part" {
+            frames.push(done());
+        } else {
+            frames.push(json!({"type":"response.completed","response":{"status":"completed","output":[note,answer]}}).to_string());
+        }
+        let h = Harness::with_adapter(adapter(deadline_ms(), Api::with(vec![sse(&frames)]), None));
+        let response = finish(h.run(persistent(), vec![Echo::tool()], vec![AgentMessage::user("go")])).await.response;
+        let prefix = if source == "search" { "Checking. <" } else { "Checking." };
+        assert_eq!(response.history_text(), format!("{prefix}{{\"count\":7}}"), "{source}");
+        assert_eq!(response.report_content.as_deref(), Some(r#"{"count":7}"#), "{source}");
     }
 }
 

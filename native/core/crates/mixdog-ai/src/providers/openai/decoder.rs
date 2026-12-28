@@ -145,6 +145,28 @@ pub(super) fn reasoning_context_trace(provider: &str, request: &ModelRequest) ->
     )
 }
 
+/// Raw text, before the leak guard. A delta is incremental, while part,
+/// message and terminal snapshots can each repeat or extend the same bytes.
+#[derive(Default)]
+struct MessageText {
+    phase: Option<Phase>,
+    parts: HashMap<u64, String>,
+}
+
+impl MessageText {
+    fn missing<'a>(&mut self, index: u64, text: &'a str) -> &'a str {
+        let seen = self.parts.entry(index).or_default();
+        // An incompatible snapshot cannot safely replace already streamed text.
+        let suffix = text.strip_prefix(seen.as_str()).unwrap_or_default();
+        seen.push_str(suffix);
+        suffix
+    }
+}
+
+fn message_key(id: &str, index: u64) -> String {
+    if id.is_empty() { format!("index:{index}") } else { id.to_owned() }
+}
+
 pub struct ResponsesDecoder {
     state: Option<StateReport>,
     framing: Framing,
@@ -168,7 +190,7 @@ pub struct ResponsesDecoder {
     began: bool,
     exposure: Exposure,
     tools: HashMap<String, ToolItem>,
-    texts: HashMap<String, String>,
+    texts: HashMap<String, MessageText>,
     done_items: HashSet<String>,
     calls_emitted: HashSet<String>,
     refusals: Refusals,
@@ -814,6 +836,10 @@ impl ResponsesDecoder {
                 // A pending prefix (e.g. '<') belongs to the previous message.
                 // Some transports omit output_item.done before the next item.
                 self.flush_text(out);
+                if str_of(item, "type") == "message" {
+                    let key = message_key(str_of(item, "id"), u64_at(event, &["output_index"]));
+                    self.texts.entry(key).or_default().phase = phase_of(item);
+                }
                 self.hold_reasoning(event, item, out);
                 self.item_added(item, out);
                 self.flight.item_added(self.collector(), item);
@@ -835,7 +861,8 @@ impl ResponsesDecoder {
                 let delta = str_of(event, "delta");
                 if !delta.is_empty() {
                     self.semantic_seen = true;
-                    self.texts.entry(str_of(event, "item_id").to_owned()).or_default().push_str(delta);
+                    let key = message_key(str_of(event, "item_id"), u64_at(event, &["output_index"]));
+                    self.texts.entry(key).or_default().parts.entry(u64_at(event, &["content_index"])).or_default().push_str(delta);
                     if self.leak.enabled() {
                         let scanned = self.leak.push(delta, false);
                         self.relay_leak(scanned, true, out);
@@ -843,6 +870,13 @@ impl ResponsesDecoder {
                         self.add_text(delta.to_owned(), true, out);
                     }
                 }
+            }
+            "response.output_text.done" => {
+                let key = message_key(str_of(event, "item_id"), u64_at(event, &["output_index"]));
+                let message = self.texts.entry(key).or_default();
+                let suffix = message.missing(u64_at(event, &["content_index"]), str_of(event, "text"));
+                let phase = message.phase;
+                self.complete_text(phase, suffix, out);
             }
             "response.reasoning_text.delta" => {
                 let delta = str_of(event, "delta");
@@ -925,8 +959,11 @@ impl ResponsesDecoder {
                     }
                 }
                 if str_of(item, "type") == "message" {
-                    self.flush_text(out);
+                    self.bundle_text(item, u64_at(event, &["output_index"]), out);
                 }
+                // A hosted tool may finish without either the preceding message's
+                // done event or the tool's added event. Drain before its boundary.
+                self.flush_text(out);
                 self.item_done(item, out);
                 self.settle_flight(item);
                 // Any finished item is model output.
@@ -1074,22 +1111,17 @@ impl ResponsesDecoder {
     /// The progress of the terminal output bundle (`noteCompleted`, `absorbCompletedOutput`, `onCompleted` of the
     /// compatible events): every item is collected as `output_item.done` does, and what it amounted to is reported once.
     fn salvage_bundle(&mut self, output: &[Value], out: &mut Vec<StreamEvent>) -> bool {
-        // Decide once for the entire bundle. Relaying its first message does
-        // not mean the stream already supplied the remaining messages.
-        let relay = self.nothing_streamed();
         if self.collector() != Collector::Compat {
             let mut reported = false;
-            for item in output {
-                reported |= self.salvage(item, relay, out);
+            for (index, item) in output.iter().enumerate() {
+                reported |= self.salvage(item, index as u64, out);
             }
             return reported;
         }
         // The compatible fold adopts the bundle's text first, then sweeps the other items; none is skipped as seen.
         let start = out.len();
-        if relay {
-            for item in output.iter().filter(|item| str_of(item, "type") == "message") {
-                self.bundle_text(item, out);
-            }
+        for (index, item) in output.iter().enumerate().filter(|(_, item)| str_of(item, "type") == "message") {
+            self.bundle_text(item, index as u64, out);
         }
         let mut reported = out[start..].iter().any(|event| matches!(event, StreamEvent::TextDelta(_) | StreamEvent::Progress(ProgressKind::Tool)));
         // The items are collected in the bundle's order: the replay the turn returns keeps it.
@@ -1112,13 +1144,13 @@ impl ResponsesDecoder {
 
     /// One item of the terminal output bundle (`salvageCompletedItem`, `absorbCompletedOutput`) of the WebSocket and
     /// HTTP/SSE collectors. Returns whether it reported.
-    fn salvage(&mut self, item: &Value, relay: bool, out: &mut Vec<StreamEvent>) -> bool {
+    fn salvage(&mut self, item: &Value, index: u64, out: &mut Vec<StreamEvent>) -> bool {
         let kind = str_of(item, "type");
         // The WebSocket collector skips a reasoning item whose copy was already collected; HTTP/SSE reports every one.
         let collected = self.collector() == Collector::WebSocket && self.reasoning_ids.contains(str_of(item, "id"));
         let start = out.len();
-        if relay && kind == "message" {
-            self.bundle_text(item, out);
+        if kind == "message" {
+            self.bundle_text(item, index, out);
         }
         self.item_done(item, out);
         if is_incomplete_tool_item(item) {
@@ -1277,6 +1309,9 @@ impl ResponsesDecoder {
             && text != content
         {
             if !text.is_empty() {
+                // A top-level replacement has no item offset. It must not inherit
+                // the last announced message's phase.
+                out.push(StreamEvent::ItemStart { kind: ItemKind::Text, phase: None });
                 out.push(StreamEvent::FinalContent(text.to_owned()));
             }
             return;
@@ -1292,26 +1327,31 @@ impl ResponsesDecoder {
         }
     }
 
-    /// The text of a message of the terminal bundle, relayed whole (`relayFinalText`, `absorbCompletedText`). The caller
-    /// decides whether the bundle may relay at all: only a stream whose deltas carried no text does.
-    fn bundle_text(&mut self, item: &Value, out: &mut Vec<StreamEvent>) {
-        let text = message_text(item);
-        if !text.is_empty() {
-            // Item announcements can all precede the first byte in a fallback.
-            // Restate each message's phase at the point we actually append it.
-            self.item_added(item, out);
-            self.texts.entry(str_of(item, "id").to_owned()).or_default().push_str(&text);
-            // Only the compatible fold relays the bundle's text live.
-            let live = self.collector() == Collector::Compat;
-            if self.leak.enabled() {
-                // The bundle's text goes through the guard whole (`relayFinal`, `absorbCompletedText`).
-                let scanned = self.leak.push(&text, true);
-                self.relay_leak(scanned, live, out);
-            } else {
-                self.add_text(text, live, out);
+    fn bundle_text(&mut self, item: &Value, index: u64, out: &mut Vec<StreamEvent>) {
+        let key = message_key(str_of(item, "id"), index);
+        let message = self.texts.entry(key).or_default();
+        let mut missing = String::new();
+        for (i, part) in item.get("content").and_then(Value::as_array).into_iter().flatten().enumerate() {
+            if str_of(part, "type") == "output_text" {
+                missing.push_str(message.missing(i as u64, str_of(part, "text")));
             }
         }
+        let phase = phase_of(item).or(message.phase);
+        self.complete_text(phase, &missing, out);
     }
+
+    fn complete_text(&mut self, phase: Option<Phase>, text: &str, out: &mut Vec<StreamEvent>) {
+        if text.is_empty() {
+            return;
+        }
+        self.flush_text(out);
+        out.push(StreamEvent::ItemStart { kind: ItemKind::Text, phase });
+        // Continue a live message live so a partial display gets the suffix too.
+        let live = self.exposure.text_emitted || self.collector() == Collector::Compat;
+        let scanned = self.leak.push(text, true);
+        self.relay_leak(scanned, live, out);
+    }
+
     fn item_done(&mut self, item: &Value, out: &mut Vec<StreamEvent>) {
         let item_id = str_of(item, "id").to_owned();
         // A server-truncated call is held in flight and never collected; the compatible fold has no such case
@@ -1379,7 +1419,7 @@ impl ResponsesDecoder {
         // The bundle's progress is reported once; a bundle that reported nothing is a `semantic` boundary.
         let mut reported = false;
         if let Some(output) = response.get("output").and_then(Value::as_array) {
-            // As with the text, the bundle's copy is relayed only where the stream carried none.
+            // Reasoning has its own stream and reconciliation rules.
             if !self.reasoning_emitted {
                 for item in output.iter().filter(|item| str_of(item, "type") == "reasoning") {
                     self.finished_reasoning(item, out);
@@ -1388,7 +1428,11 @@ impl ResponsesDecoder {
             if report {
                 reported = self.salvage_bundle(output, out);
             } else {
-                for item in output {
+                let mixed = !self.nothing_streamed();
+                for (index, item) in output.iter().enumerate() {
+                    if mixed && str_of(item, "type") == "message" {
+                        self.bundle_text(item, index as u64, out);
+                    }
                     self.item_done(item, out);
                 }
             }
