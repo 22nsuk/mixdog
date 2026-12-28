@@ -134,9 +134,9 @@ struct StreamCards {
     done_ids: std::collections::HashSet<String>,
 }
 
-fn fail(error: ProviderError, builder: ResponseBuilder, midstream: bool, shown: Shown, can_resume: bool) -> Result<ModelResponse, Box<Failure>> {
+fn fail(error: ProviderError, builder: ResponseBuilder, midstream: bool, shown: Shown) -> Result<ModelResponse, Box<Failure>> {
     let text_cut = midstream && is_stream_cut(&error) && !error.exposure.tool_input_cut && !error.exposure.tool_dispatched;
-    let mut partial = builder.finish_attempt(text_cut, can_resume);
+    let mut partial = builder.finish_attempt(text_cut);
     if partial.replay.is_empty()
         && let Some(replay) = &error.partial_replay
     {
@@ -891,7 +891,7 @@ impl Run {
         let builder = ResponseBuilder::new(&self.model, ToolCallIds::new(&self.messages).in_session(epoch)).asked_of(self.provider.id().as_str(), &self.model);
         let request = match self.prepare_request(request).await? {
             Ok(request) => request,
-            Err(error) => return Ok(fail(*error, builder, false, Shown::default(), false)),
+            Err(error) => return Ok(fail(*error, builder, false, Shown::default())),
         };
         // The mark of this send, written while the request was built, is stored before the request leaves.
         if std::mem::take(&mut self.mark_unsaved) {
@@ -1075,7 +1075,7 @@ impl Run {
                 identity.observe(mixdog_core_api::domain::provider::Boundary::AttemptFailed);
                 identity.deliver_pending(|stage, payload| self.deliver_raised(stage, payload));
                 self.show_notices(&error);
-                return Ok(fail(error, builder, false, Shown::default(), false));
+                return Ok(fail(error, builder, false, Shown::default()));
             }
             Some(Ok(stream)) => stream,
         };
@@ -1138,7 +1138,7 @@ impl Run {
                     self.show_notices(&error);
                     // The stream is issued anew by the retry: the provider's once-per-ladder `requesting` is raised again.
                     identity.reissue();
-                    return Ok(fail(error, builder, true, shown, self.no_tool.can_resume_output()));
+                    return Ok(fail(error, builder, true, shown));
                 }
                 Some(Ok(event)) => event,
             };
@@ -1177,13 +1177,13 @@ impl Run {
             // A stream may only end with its terminal event.
             let mut error = ProviderError::transport(TransportFault::TruncatedStream, stream.delivery());
             error.exposure.text_emitted = shown.chars > 0;
-            return Ok(fail(error, builder, true, shown, self.no_tool.can_resume_output()));
+            return Ok(fail(error, builder, true, shown));
         }
         self.last_streamed_chars = shown.chars;
         if keeps_its_run(provider.id().as_str()) {
             *self.open_run.get_mut().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(stream);
         }
-        Ok(Ok(builder.finish_attempt(false, self.no_tool.can_resume_output())))
+        Ok(Ok(builder.finish()))
     }
 
     /// What the owner is shown of one stream event, and what it changes of the run's provider state and route.

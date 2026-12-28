@@ -40,6 +40,9 @@ pub struct ModelResponse {
     pub history_content: Option<String>,
     /// The worker report when it excludes progress or carries earlier answers.
     pub report_content: Option<String>,
+    /// Byte positions of progress notes and hosted tools, including tools at byte zero.
+    /// These belong to this request only. They are not part of a message or its replay.
+    pub report_breaks: Vec<usize>,
     pub max_output_recovery_attempts: Option<u32>,
     /// The session's provider state as the provider left it (Node writes
     /// `opts.providerState` back); `None` when the request did not change it.
@@ -78,23 +81,11 @@ pub struct ResponseBuilder {
     response: ModelResponse,
     ids: ToolCallIds,
     completed: bool,
-    /// Byte offsets in the folded content. A note or hosted tool can separate a preamble from an answer.
-    /// A thought only separates display rows, even across a provider's internal continuations.
-    after_progress: Option<usize>,
-    after_tool: bool,
-    last_answer: std::ops::Range<usize>,
 }
 
 impl ResponseBuilder {
     pub fn new(model: &str, ids: ToolCallIds) -> Self {
-        Self {
-            response: ModelResponse { model: model.to_owned(), ..ModelResponse::default() },
-            ids,
-            completed: false,
-            after_progress: None,
-            after_tool: false,
-            last_answer: 0..0,
-        }
+        Self { response: ModelResponse { model: model.to_owned(), ..ModelResponse::default() }, ids, completed: false }
     }
 
     /// The answer is `provider`'s to a request for `model`: the turn it becomes says who can read its reasoning.
@@ -111,9 +102,8 @@ impl ResponseBuilder {
             StreamEvent::ReasoningReplay(replay) => response.replay.push(replay),
             StreamEvent::FinalContent(text) => {
                 // A collector can extend the text or replace it outright. Only an unchanged prefix keeps its offsets.
-                if self.after_progress.is_some() && !text.starts_with(&response.content) {
-                    self.after_progress = None;
-                    self.last_answer = 0..0;
+                if !response.report_breaks.is_empty() && !text.starts_with(&response.content) {
+                    response.report_breaks.clear();
                 }
                 response.content = text;
             }
@@ -143,9 +133,10 @@ impl ResponseBuilder {
             | StreamEvent::ItemStart { kind: ItemKind::Tool, .. }
             | StreamEvent::Progress(ProgressKind::Tool)
             | StreamEvent::ChunkProgress(Some(ProgressKind::Tool)) => {
-                self.last_answer = self.answer_range();
-                self.after_tool = !matches!(event, StreamEvent::ProgressDelta(_));
-                self.after_progress = Some(self.response.content.len());
+                let at = response.content.len();
+                if response.report_breaks.last() != Some(&at) {
+                    response.report_breaks.push(at);
+                }
             }
             StreamEvent::ItemStart { .. }
             | StreamEvent::ToolCallStart { .. }
@@ -175,32 +166,20 @@ impl ResponseBuilder {
         &self.response
     }
 
-    /// Trailing progress (even followed by whitespace) does not supersede the last answer.
-    fn answer_range(&self) -> std::ops::Range<usize> {
-        let start = self.after_progress.unwrap_or(0);
-        if mixdog_js::js_trim(&self.response.content[start..]).is_empty() { self.last_answer.clone() } else { start..self.response.content.len() }
-    }
-
     pub fn finish(self) -> ModelResponse {
-        self.finish_attempt(false, false)
+        self.finish_attempt(false)
     }
 
-    pub(crate) fn finish_attempt(mut self, stream_cut: bool, can_resume: bool) -> ModelResponse {
-        let stop = self.response.stop.as_ref();
+    pub(crate) fn finish_attempt(mut self, stream_cut: bool) -> ModelResponse {
+        let response = &mut self.response;
+        let stop = response.stop.as_ref();
         let cut = is_output_limit(stop) || (stream_cut && !self.completed);
         let ended = ends_turn(stop) || matches!(stop, Some(StopReason::StopSequence));
-        if let Some(start) = self.after_progress
-            && self.response.tool_calls.is_empty()
-            && (ended || cut || continuation_signal(stop).is_some())
-        {
-            // Only a resumable cut takes the exact prefix after a tool, including indentation.
-            // At exhaustion use the last actual answer, as on a normal end.
-            let continuing = cut && can_resume && self.after_tool;
-            let answer = if continuing { &self.response.content[start..] } else { &self.response.content[self.answer_range()] };
-            if answer.len() != self.response.content.len() {
-                self.response.report_content = Some(answer.to_owned());
-            }
+        if !response.tool_calls.is_empty() || !(ended || cut || continuation_signal(stop).is_some()) {
+            // In particular, a deadline keeps both the partial results and the statement.
+            response.report_breaks.clear();
         }
+        response.report_content = crate::no_tool::worker_report(&response.content, &response.report_breaks);
         self.response
     }
 }

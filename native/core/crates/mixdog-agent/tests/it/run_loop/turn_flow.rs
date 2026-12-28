@@ -315,6 +315,24 @@ async fn cutting_a_preamble_at_any_character_keeps_the_same_report() {
 }
 
 #[tokio::test]
+async fn search_boundaries_survive_a_cut_even_at_the_start_or_end_of_a_request() {
+    let answer = r#"{"count":7}"#;
+    let cases = [
+        vec![turn(vec![text("Looking up U.S. census figures."), hosted_search(), text(answer), done(StopReason::EndTurn)])],
+        vec![turn(vec![text("資料を検索します。"), hosted_search(), text("索引も確認します。"), hosted_search(), text(answer), done(StopReason::EndTurn)])],
+        vec![output_cut("Checking GitHub Docs."), turn(vec![hosted_search(), text(answer), done(StopReason::EndTurn)])],
+        vec![
+            turn(vec![text("Checking."), hosted_search(), text(r#"{"count":"#), hosted_search(), done(StopReason::MaxTokens)]),
+            turn(vec![text("7}"), done(StopReason::EndTurn)]),
+        ],
+    ];
+    for script in cases {
+        let output = finish(Harness::new(script).run(config(), vec![], vec![AgentMessage::user("go")])).await;
+        assert_eq!(output.response.report_content.as_deref().unwrap_or(&output.response.content), answer);
+    }
+}
+
+#[tokio::test]
 async fn recovery_preserves_server_results_and_continuation_bytes_without_visible_text() {
     let blocks = [
         json!({"type":"server_tool_use","id":"srvtoolu_1","name":"web_search","input":{"query":"docs"}}),
@@ -353,6 +371,11 @@ async fn exhaustion_keeps_the_last_answer_and_one_runtime_notice() {
         assert!(notice.starts_with("[mixdog-runtime]"));
         assert_eq!(output.response.report_content.as_ref().unwrap_or(&output.response.content), &format!("{report}\n\n{notice}"));
     }
+    // The final retry can have no text of its own. The previous search still produced an answer.
+    let third = turn(vec![text("Checking."), hosted_search(), text("7 passed."), hosted_search(), done(StopReason::MaxTokens)]);
+    let h = Harness::new(vec![output_cut("Phase A. "), output_cut("Phase B. "), third, output_cut("")]);
+    let output = finish(h.run(config(), vec![], vec![AgentMessage::user("go")])).await;
+    assert_eq!(output.response.report_content, Some(format!("Phase A. Phase B. 7 passed.\n\n{}", output.response.history_text())));
 }
 
 #[tokio::test]

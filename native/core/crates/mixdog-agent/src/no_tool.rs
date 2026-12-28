@@ -95,6 +95,8 @@ pub struct NoToolState {
 struct TurnPart {
     text: String,
     report: Option<String>,
+    /// Present only for an unsealed output cut. A later request may continue its text.
+    cut: Option<Vec<usize>>,
 }
 
 impl TurnPart {
@@ -114,6 +116,48 @@ fn preamble_start(text: &str) -> usize {
         .find_map(|(i, c)| (c == '\n' || cjk.contains(&c) || (c.is_whitespace() && sentence[..i].ends_with(['.', '?', '!']))).then_some(i + c.len_utf8()))
         .unwrap_or(0);
     if end == 0 || sentence[..end].trim().is_empty() { 0 } else { end + (sentence[end..].len() - sentence[end..].trim_start().len()) }
+}
+
+/// Select from the text between actual progress events. An empty suffix does not
+/// displace the last answer. Reasoning and request boundaries never split an answer.
+pub(crate) fn worker_report(text: &str, breaks: &[usize]) -> Option<String> {
+    if breaks.is_empty() {
+        return None;
+    }
+    let mut first = None;
+    let mut last = None;
+    let mut start = 0;
+    let mut json_start = None;
+    for end in breaks.iter().copied().chain([text.len()]) {
+        let span = mixdog_js::js_trim(&text[start..end]);
+        if !span.is_empty() {
+            if span.starts_with(['{', '[']) {
+                json_start = Some(start);
+            }
+            first.get_or_insert(end);
+            last = Some(start..end);
+        }
+        start = end;
+    }
+    let range = last?;
+    let answer = &text[range.clone()];
+    if answer.len() == text.len() {
+        return None;
+    }
+    // A hosted tool may interrupt a structured answer. Validate the original slice once,
+    // without reserializing it or prefixing it with prose.
+    if let Some(at) = json_start {
+        let candidate = &text[at..range.end];
+        if candidate.trim_end().ends_with(['}', ']']) && serde_json::from_str::<serde_json::Value>(candidate).is_ok() {
+            return (candidate.len() != text.len()).then(|| candidate.to_owned());
+        }
+    }
+    let mut report = String::new();
+    if let Some(end) = first.filter(|&end| end <= range.start) {
+        report.push_str(&text[..preamble_start(&text[..end])]);
+    }
+    report.push_str(answer);
+    Some(report)
 }
 
 /// How a run of carried text stands in the caller's report.
@@ -231,27 +275,30 @@ impl NoToolState {
             .collect()
     }
 
-    /// Evaluate the preamble across the whole unsealed run. The last digit of an answer or
-    /// its sentence terminator may have arrived in the resumed request. Only report bytes
-    /// change here, never the text committed for the next request.
+    /// Treat consecutive output cuts as a single response. The raw text and its tool positions
+    /// stay intact until the run is sealed, so even an empty retry can recover the last answer.
     fn resume_report(&mut self, response: &ModelResponse) -> Option<String> {
-        let answer = response.report_content.as_deref()?;
-        let prefix = response.content.strip_suffix(answer).filter(|s| !s.is_empty())?;
         let parts = &mut self.parts[self.parts_before_input..];
-        let from = parts.iter().rposition(|part| part.report.is_some() || part.text.ends_with('\n')).unwrap_or(0);
-        let prior = &mut parts[from..];
-        let joined: String = prior.iter().map(TurnPart::answer).chain([prefix]).collect();
-        let mut keep = preamble_start(&joined);
-        for part in prior {
-            let text = part.answer();
-            if keep < text.len() {
-                part.report = Some(text[..keep].to_owned());
-                keep = 0;
-            } else {
-                keep -= text.len();
-            }
+        let from = parts.iter().rposition(|part| part.cut.is_none()).map_or(0, |index| index + 1);
+        let cuts = &mut parts[from..];
+        if cuts.is_empty() || (response.report_breaks.is_empty() && cuts.iter().all(|part| part.cut.as_ref().is_none_or(Vec::is_empty))) {
+            return response.report_content.clone();
         }
-        (keep > 0).then(|| format!("{}{answer}", &prefix[..keep]))
+        let mut text = String::new();
+        let mut breaks = Vec::new();
+        for part in cuts.iter() {
+            if let Some(offsets) = &part.cut {
+                breaks.extend(offsets.iter().map(|at| text.len() + at));
+            }
+            text.push_str(&part.text);
+        }
+        breaks.extend(response.report_breaks.iter().map(|at| text.len() + at));
+        text.push_str(&response.content);
+        let report = worker_report(&text, &breaks);
+        for part in cuts {
+            part.report = report.as_ref().map(|_| String::new());
+        }
+        report
     }
 
     /// Join each response exactly where it was cut. Only the report drops preambles and answers superseded
@@ -306,9 +353,9 @@ impl Run {
 
     pub(crate) fn record_segment(&mut self, response: &ModelResponse, committed: bool) {
         let segment = |text: &str| if committed { format!("{}\n\n", mixdog_js::js_trim_end(text)) } else { text.to_owned() };
-        let resumed = self.no_tool.resume_report(response);
-        let report = resumed.as_deref().or(response.report_content.as_deref()).map(segment);
-        self.no_tool.parts.push(TurnPart { text: segment(&response.content), report });
+        let report = self.no_tool.resume_report(response).as_deref().map(segment);
+        let cut = (!committed).then(|| response.report_breaks.clone());
+        self.no_tool.parts.push(TurnPart { text: segment(&response.content), report, cut });
         self.emit(RunEvent::AssistantText { text: response.content.clone(), committed });
     }
 
@@ -330,9 +377,7 @@ impl Run {
             self.compaction_guard.record_progress();
         }
         let finalize = |state: &NoToolState, response| if notice { state.finalize_as(response, false) } else { state.finalize(response) };
-        if let Some(report) = self.no_tool.resume_report(&response) {
-            response.report_content = Some(report);
-        }
+        response.report_content = self.no_tool.resume_report(&response);
         if self.no_tool.parts.is_empty() {
             return finalize(&self.no_tool, response);
         }
@@ -478,7 +523,7 @@ impl Run {
         }
         // Continuation bytes and provider replay are independent. Whitespace can be code,
         // and a completed server tool can have a replayable result without any text.
-        if !response.content.is_empty() {
+        if !response.content.is_empty() || !response.report_breaks.is_empty() {
             self.record_segment(&response, false);
         }
         if self.no_tool.can_resume_output() {
@@ -503,7 +548,7 @@ impl Run {
         let after_reminded = self.no_tool.reminded_parts.iter().max().map_or(0, |last| last + 1);
         let answered = parts[after_reminded..].iter().any(|part| !mixdog_js::js_trim(part.answer()).is_empty());
         // The last cut is already in parts. Append the notice once, including when the final cut produced no text.
-        let gap = if parts.is_empty() { "" } else { "\n\n" };
+        let gap = if parts.iter().all(|part| part.text.is_empty()) { "" } else { "\n\n" };
         let (content, report_content) = self.no_tool.join_parts(answered, &format!("{gap}{MAX_OUTPUT_EXHAUSTED_NOTICE}"), None);
         let terminal =
             if response.content.is_empty() { MAX_OUTPUT_EXHAUSTED_NOTICE.to_owned() } else { format!("{}\n\n{MAX_OUTPUT_EXHAUSTED_NOTICE}", response.content) };
