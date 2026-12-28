@@ -173,10 +173,11 @@ impl ResponseBuilder {
     }
 
     pub fn finish(mut self) -> ModelResponse {
-        // Only a normal end selects an answer. A deadline, for example, keeps both the partial work and the notice.
+        // A cut contributes its answer to the resumed report. A deadline keeps the partial work and its notice together.
+        let stop = self.response.stop.as_ref();
         if self.after_progress.is_some()
             && self.response.tool_calls.is_empty()
-            && (ends_turn(self.response.stop.as_ref()) || self.response.stop == Some(StopReason::StopSequence))
+            && (ends_turn(stop) || matches!(stop, Some(StopReason::StopSequence)) || is_output_limit(stop) || continuation_signal(stop).is_some())
         {
             let answer = &self.response.content[self.answer_range()];
             if !answer.is_empty() && answer.len() != self.response.content.len() {

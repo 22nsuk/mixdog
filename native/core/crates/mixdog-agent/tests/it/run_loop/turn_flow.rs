@@ -218,6 +218,43 @@ async fn output_limit_ladder_escalates_once_then_resumes_then_ends() {
 }
 
 #[tokio::test]
+async fn output_recovery_joins_answer_text_but_keeps_the_full_history() {
+    use mixdog_core_api::domain::provider::ProgressKind;
+    let search = || Step::Event(StreamEvent::Progress(ProgressKind::Tool));
+    let cut = |body: &str| turn(vec![text(body), done(StopReason::MaxTokens)]);
+    let cases = [
+        (
+            vec![turn(vec![text("Checking."), search(), text("QP-"), done(StopReason::MaxTokens)]), turn(vec![text("4729."), done(StopReason::EndTurn)])],
+            "Checking.QP-",
+            "4729.",
+            "QP-4729.",
+        ),
+        (
+            vec![cut("Earlier fact. "), turn(vec![text("Checking."), search(), text("Answer."), done(StopReason::EndTurn)])],
+            "Earlier fact. ",
+            "Checking.Answer.",
+            "Earlier fact. Answer.",
+        ),
+    ];
+    for (script, first, last, report) in cases {
+        let h = Harness::new(script);
+        let output = finish(h.run(config(), vec![], vec![AgentMessage::user("go")])).await;
+        assert_eq!(wire_dump(&h.provider.requests()[1])[1], format!("Assistant:{first}"));
+        assert_eq!(output.response.content, format!("{first}{last}"));
+        assert_eq!(output.response.history_text(), last);
+        assert_eq!(output.response.report_content.as_deref(), Some(report));
+    }
+
+    // The exhausted ladder still reports the answer and the runtime notice exactly once.
+    let last = turn(vec![text("Checking."), search(), text("d"), done(StopReason::MaxTokens)]);
+    let h = Harness::new(vec![cut("a"), cut("b"), cut("c"), last]);
+    let output = finish(h.run(config(), vec![], vec![AgentMessage::user("go")])).await;
+    let notice = output.response.history_text().strip_prefix("Checking.d\n\n").unwrap();
+    assert!(notice.starts_with("[mixdog-runtime]"));
+    assert_eq!(output.response.report_content, Some(format!("abcd\n\n{notice}")));
+}
+
+#[tokio::test]
 async fn output_limit_ladder_ends_with_the_visible_notice() {
     let cut = |t: &str| turn(vec![text(t), done(StopReason::MaxTokens)]);
     let h = Harness::new(vec![cut("a"), cut("b"), cut("c"), cut("d")]);

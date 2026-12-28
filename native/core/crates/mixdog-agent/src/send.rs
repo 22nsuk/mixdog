@@ -1680,7 +1680,6 @@ impl Run {
     /// dispatched) settle for display unless a started call holds them.
     async fn commit_kept(&mut self, mut partial: ModelResponse, cards_shown: bool) -> Result<(), AgentError> {
         strip_thinking_only_replay(&mut partial);
-        let text = partial.content.clone();
         let cards_shown = cards_shown && self.eager.is_empty();
         if let Some(mut message) = crate::response::intermediate_message(&partial) {
             if cards_shown {
@@ -1688,9 +1687,9 @@ impl Run {
             }
             message.turn_reminder = self.last_reminder.clone();
             self.push(message).await?;
-            self.attempt_kept_units = mixdog_js::token_estimate::token_units(&text);
-            self.record_segment(&text, true);
-            if partial.tool_calls.is_empty() && !mixdog_js::js_trim(&text).is_empty() {
+            self.attempt_kept_units = mixdog_js::token_estimate::token_units(&partial.content);
+            self.record_segment(&partial, true);
+            if partial.tool_calls.is_empty() && partial.has_content() {
                 self.compaction_guard.record_progress();
             }
         }

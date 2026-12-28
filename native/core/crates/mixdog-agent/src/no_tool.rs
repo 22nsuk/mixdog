@@ -72,7 +72,7 @@ pub struct NoToolState {
     /// Bounds a text-only continuation runaway.
     continuations_since_tool_batch: u32,
     /// Committed-but-unsealed text segments of this user turn.
-    parts: Vec<String>,
+    parts: Vec<TurnPart>,
     /// Segments before this index are answers the turn went on past.
     ended_parts_end: usize,
     /// Answers the turn went on past, one entry per tool boundary that sealed them, each as its
@@ -89,6 +89,18 @@ pub struct NoToolState {
     /// Successful reactions: the input each was left against and whether it
     /// answered that input.
     reactions: Vec<(String, bool)>,
+}
+
+/// One response kept across a continuation. History needs all the text, the report only the answer.
+struct TurnPart {
+    text: String,
+    report: Option<String>,
+}
+
+impl TurnPart {
+    fn answer(&self) -> &str {
+        self.report.as_deref().unwrap_or(&self.text)
+    }
 }
 
 /// How a run of carried text stands in the caller's report.
@@ -189,7 +201,7 @@ impl NoToolState {
     pub(crate) fn ended_report(&self) -> String {
         // Every ended answer, the reminded ones too: a failed turn has no later answer to replace them.
         let mut all = self.carried(true);
-        all.push(self.parts[..self.ended_parts_end.min(self.parts.len())].join(""));
+        all.push(self.parts.iter().take(self.ended_parts_end).map(TurnPart::answer).collect());
         join_reports(&all)
     }
 
@@ -202,15 +214,22 @@ impl NoToolState {
             .collect()
     }
 
-    /// The turn's own segments before `upto`, without the answers a completion reminder cut short,
-    /// then `tail`; `None` when no answer was cut short.
-    fn report_after_reminded(&self, upto: usize, tail: &str) -> Option<String> {
-        if self.reminded_parts.is_empty() {
-            return None;
-        }
-        let kept: String =
-            self.parts[..upto].iter().enumerate().filter(|(index, _)| !self.reminded_parts.contains(index)).map(|(_, part)| part.as_str()).collect();
-        Some(format!("{kept}{tail}"))
+    /// Join each response exactly where it was cut. Only the report drops preambles and answers superseded
+    /// after a completion reminder. A notice alone does not supersede an earlier answer.
+    fn join_parts(&self, answered: bool, tail: &str, report_tail: Option<&str>) -> (String, Option<String>) {
+        let content = self.parts.iter().map(|part| part.text.as_str()).chain([tail]).collect();
+        let drop_reminded = answered && !self.reminded_parts.is_empty();
+        let separate = drop_reminded || report_tail.is_some() || self.parts.iter().any(|part| part.report.is_some());
+        let report = separate.then(|| {
+            self.parts
+                .iter()
+                .enumerate()
+                .filter(|(index, _)| !drop_reminded || !self.reminded_parts.contains(index))
+                .map(|(_, part)| part.answer())
+                .chain([report_tail.unwrap_or(tail)])
+                .collect()
+        });
+        (content, report)
     }
 
     pub(crate) fn finalize(&self, response: ModelResponse) -> ModelResponse {
@@ -245,16 +264,17 @@ impl Run {
         }
     }
 
-    pub(crate) fn record_segment(&mut self, text: &str, committed: bool) {
-        self.no_tool.parts.push(if committed { format!("{}\n\n", mixdog_js::js_trim_end(text)) } else { text.to_owned() });
-        self.emit(RunEvent::AssistantText { text: text.to_owned(), committed });
+    pub(crate) fn record_segment(&mut self, response: &ModelResponse, committed: bool) {
+        let segment = |text: &str| if committed { format!("{}\n\n", mixdog_js::js_trim_end(text)) } else { text.to_owned() };
+        self.no_tool.parts.push(TurnPart { text: segment(&response.content), report: response.report_content.as_deref().map(segment) });
+        self.emit(RunEvent::AssistantText { text: response.content.clone(), committed });
     }
 
     async fn keep_ended_answer(&mut self, response: &ModelResponse, has_content: bool) -> Result<bool, AgentError> {
         if !self.commit_intermediate(response).await? || !has_content {
             return Ok(false);
         }
-        self.record_segment(&response.content, true);
+        self.record_segment(response, true);
         self.no_tool.ended_parts_end = self.no_tool.parts.len();
         self.compaction_guard.record_progress();
         Ok(true)
@@ -273,11 +293,9 @@ impl Run {
         }
         let terminal = response.content.clone();
         let attempts = self.no_tool.max_output_recovery_count;
-        // The lead's report has the last answer only: an answer a completion reminder cut short is
-        // left out once this one answers (`content` keeps every segment for the transcript).
-        let report_content = if answered { self.no_tool.report_after_reminded(self.no_tool.parts.len(), &terminal) } else { None };
+        let (content, report_content) = self.no_tool.join_parts(answered, &terminal, response.report_content.as_deref());
         let aggregated = ModelResponse {
-            content: format!("{}{terminal}", self.no_tool.parts.join("")),
+            content,
             report_content,
             history_content: Some(terminal),
             max_output_recovery_attempts: (attempts > 0).then_some(attempts),
@@ -414,7 +432,7 @@ impl Run {
             }
         }
         if has_content {
-            self.record_segment(&response.content, false);
+            self.record_segment(&response, false);
         }
         if self.no_tool.max_output_recovery_count < MAX_OUTPUT_RECOVERY_LIMIT {
             // The partial assistant turn must be visible to the model so it
@@ -436,24 +454,15 @@ impl Run {
         if has_content {
             self.compaction_guard.record_progress();
         }
-        let terminal = if has_content { format!("{}\n\n{MAX_OUTPUT_EXHAUSTED_NOTICE}", response.content) } else { MAX_OUTPUT_EXHAUSTED_NOTICE.to_owned() };
         let parts = &self.no_tool.parts;
-        let upto = parts.len() - usize::from(has_content);
-        let earlier = parts[..upto].join("");
-        let gap = if !earlier.is_empty() && !has_content { "\n\n" } else { "" };
+        let after_reminded = self.no_tool.reminded_parts.iter().max().map_or(0, |last| last + 1);
+        let answered = parts[after_reminded..].iter().any(|part| !mixdog_js::js_trim(part.answer()).is_empty());
+        // The last cut is already in parts. Append the notice once, including when the final cut produced no text.
+        let gap = if parts.is_empty() { "" } else { "\n\n" };
+        let (content, report_content) = self.no_tool.join_parts(answered, &format!("{gap}{MAX_OUTPUT_EXHAUSTED_NOTICE}"), None);
+        let terminal = if has_content { format!("{}\n\n{MAX_OUTPUT_EXHAUSTED_NOTICE}", response.content) } else { MAX_OUTPUT_EXHAUSTED_NOTICE.to_owned() };
         let attempts = self.no_tool.max_output_recovery_count;
-        // The notice is the runtime's, not an answer: it replaces a reminded answer only when text
-        // of the agent's own followed that answer, in this cut or an earlier one.
-        let after_reminded = self.no_tool.reminded_parts.iter().max().map_or(0, |last| last + 1).min(upto);
-        let answered = has_content || parts[after_reminded..upto].iter().any(|part| !mixdog_js::js_trim(part).is_empty());
-        let report_content = if answered { self.no_tool.report_after_reminded(upto, &format!("{gap}{terminal}")) } else { None };
-        let ended = ModelResponse {
-            content: format!("{earlier}{gap}{terminal}"),
-            report_content,
-            history_content: Some(terminal),
-            max_output_recovery_attempts: Some(attempts),
-            ..response
-        };
+        let ended = ModelResponse { content, report_content, history_content: Some(terminal), max_output_recovery_attempts: Some(attempts), ..response };
         Ok(Outcome::Break(Box::new(self.no_tool.finalize_as(ended, answered))))
     }
 
@@ -477,7 +486,7 @@ impl Run {
         // Harmless narration before the classifier ended the turn is kept, but
         // never mistaken for a successful completion.
         if has_content && self.commit_intermediate(&response).await? {
-            self.record_segment(&response.content, true);
+            self.record_segment(&response, true);
         }
         self.push(AgentMessage::sourced(Source::RefusalRecovery, REFUSAL_RECOVERY_PROMPT).with_attempt(1)).await?;
         Ok(Outcome::Continue)
@@ -494,7 +503,7 @@ impl Run {
             return Ok(false);
         }
         if has_content {
-            self.record_segment(&response.content, true);
+            self.record_segment(response, true);
             self.compaction_guard.record_progress();
         }
         self.no_tool.provider_continuation_count += 1;
@@ -550,7 +559,7 @@ impl Run {
             let carried = if index < end && !reminded { Carried::Kept } else { Carried::Todo { reminded } };
             let carried = if todo_only && index >= before_input { Some(carried) } else { carried.past_boundary() };
             if let Some(carried) = carried {
-                push_run(&mut runs, part, carried);
+                push_run(&mut runs, part.answer(), carried);
             }
         }
         if todo_only && !mixdog_js::js_trim(said).is_empty() {
