@@ -51,6 +51,7 @@ impl ReportTrace {
         let mut phase = None;
         let mut start = 0;
         let mut update = None;
+        let mut searched = false;
         let mut kept = 0;
         let mut report = String::new();
         for &(at, boundary) in &self.0 {
@@ -67,8 +68,12 @@ impl ReportTrace {
                 Some(Phase::Commentary) => Some(start),
                 Some(Phase::FinalAnswer) => None,
                 None if boundary == Boundary::Tool && at < end => {
-                    let structured = start < at && structured_answer(&text[at..end]);
-                    let from = if structured { start } else { update.unwrap_or(start) };
+                    let prior = &text[start..at];
+                    let structured = prior.trim_end().ends_with(['.', '!', '?', '。', '！', '？']) && structured_answer(&text[at..end]);
+                    // After a search the preceding sentence can itself be a
+                    // result. Keep it across an explicit update unless there is
+                    // positive evidence of narration before a complete record.
+                    let from = if structured && (!searched || search_narration(prior)) { start } else { update.unwrap_or(start) };
                     let span = &text[from..at];
                     let whole_line = from == kept || text[..from].ends_with('\n') || span.contains('\n');
                     if whole_line { preamble(span, structured).map(|i| from + i) } else { None }
@@ -81,6 +86,7 @@ impl ReportTrace {
                 report.push_str(&text[kept..from]);
                 kept = at;
             }
+            searched |= boundary == Boundary::Tool;
             phase = match boundary {
                 Boundary::Tool | Boundary::Update => None,
                 Boundary::Message(next) => next,
@@ -100,6 +106,13 @@ impl ReportTrace {
         }
         Some(report)
     }
+}
+
+/// A conservative tie-breaker for unlabelled prose between two searches.
+/// Unknown phrasing keeps the earlier result, regardless of language.
+fn search_narration(text: &str) -> bool {
+    let line = text.trim_end().rsplit('\n').next().unwrap_or_default();
+    ["Checking ", "Searching ", "Looking up ", "I'll check ", "I’ll check "].iter().any(|prefix| line.starts_with(prefix))
 }
 
 /// Only a complete sequence of JSON objects or arrays gives stronger evidence

@@ -319,19 +319,21 @@ async fn cutting_a_preamble_at_any_character_keeps_the_same_report() {
 
 #[tokio::test]
 async fn a_progress_update_before_search_preserves_the_previous_result() {
-    let first = "The backup passed.";
-    let last = " The restore failed.";
-    for cut in [false, true] {
-        let mut script = Vec::new();
-        let mut events = vec![hosted_search(), text(first), Step::Event(StreamEvent::ProgressDelta("Now checking the restore.".into()))];
-        if cut {
-            events.push(done(StopReason::MaxTokens));
-            script.push(turn(std::mem::take(&mut events)));
+    for (first, last) in
+        [("The backup passed.", " The restore failed."), ("Backup: passed.", r#"{"restore":"failed"}"#), ("The backup passed.", r#"{"restore":"failed"}"#)]
+    {
+        for cut in [false, true] {
+            let mut script = Vec::new();
+            let mut events = vec![hosted_search(), text(first), Step::Event(StreamEvent::ProgressDelta("Now checking the restore.".into()))];
+            if cut {
+                events.push(done(StopReason::MaxTokens));
+                script.push(turn(std::mem::take(&mut events)));
+            }
+            events.extend([hosted_search(), text(last), done(StopReason::EndTurn)]);
+            script.push(turn(events));
+            let response = finish(Harness::new(script).run(config(), vec![], vec![AgentMessage::user("go")])).await.response;
+            assert_eq!(response.report_content.as_deref().unwrap_or(&response.content), &format!("{first}{last}"), "cut={cut}");
         }
-        events.extend([hosted_search(), text(last), done(StopReason::EndTurn)]);
-        script.push(turn(events));
-        let response = finish(Harness::new(script).run(config(), vec![], vec![AgentMessage::user("go")])).await.response;
-        assert_eq!(response.report_content.as_deref().unwrap_or(&response.content), &format!("{first}{last}"), "cut={cut}");
     }
 }
 
@@ -424,8 +426,12 @@ async fn a_deadline_keeps_the_same_answer_after_a_cut_as_a_normal_stop() {
 #[tokio::test]
 async fn progress_before_a_search_does_not_corrupt_structured_output() {
     for first in ["Checking the records.", "Checking the archive, then the index."] {
-        for note in [false, true] {
-            let mut events = vec![text(first)];
+        for (note, earlier) in [(false, false), (true, false), (true, true)] {
+            let mut events = Vec::new();
+            if earlier {
+                events.push(hosted_search());
+            }
+            events.push(text(first));
             if note {
                 events.push(Step::Event(StreamEvent::ProgressDelta("One more check.".into())));
             }
