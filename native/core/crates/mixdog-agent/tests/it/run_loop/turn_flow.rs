@@ -333,6 +333,41 @@ async fn search_boundaries_survive_a_cut_even_at_the_start_or_end_of_a_request()
 }
 
 #[tokio::test]
+async fn the_worker_keeps_independent_results_and_enclosing_json_across_searches() {
+    let cases = [
+        (r#"{"checks":"#, "[7,8]}", r#"{"checks":[7,8]}"#),
+        ("{\"A\":7}\nChecking B.", r#"{"B":8}"#, "{\"A\":7}\n{\"B\":8}"),
+        ("A: QP-4729\nChecking B.", "B: WX-8431", "A: QP-4729\nB: WX-8431"),
+    ];
+    for (first, second, expected) in cases {
+        for cut in [false, true] {
+            let mut script = Vec::new();
+            let mut events = vec![text("Checking A."), hosted_search(), text(first), hosted_search()];
+            if cut {
+                events.push(done(StopReason::MaxTokens));
+                script.push(turn(std::mem::take(&mut events)));
+            }
+            events.extend([text(second), done(StopReason::EndTurn)]);
+            script.push(turn(events));
+            let output = finish(Harness::new(script).run(config(), vec![], vec![AgentMessage::user("go")])).await;
+            assert_eq!(output.response.report_content.as_deref(), Some(expected), "cut={cut}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_deadline_notice_alone_keeps_the_result_before_the_last_search() {
+    use mixdog_ai::providers::openai::persistent::{DEADLINE_REACHED, DEADLINE_REASON};
+    let h = Harness::new(vec![
+        turn(vec![text("7 checks passed."), hosted_search(), done(StopReason::MaxTokens)]),
+        turn(vec![text(DEADLINE_REACHED), done(StopReason::Other(DEADLINE_REASON.into()))]),
+    ]);
+    let response = finish(h.run(config(), vec![], vec![AgentMessage::user("go")])).await.response;
+    assert_eq!(response.report_content, Some(format!("7 checks passed.\n\n{DEADLINE_REACHED}")));
+    assert_eq!(response.history_text(), DEADLINE_REACHED);
+}
+
+#[tokio::test]
 async fn recovery_preserves_server_results_and_continuation_bytes_without_visible_text() {
     let blocks = [
         json!({"type":"server_tool_use","id":"srvtoolu_1","name":"web_search","input":{"query":"docs"}}),

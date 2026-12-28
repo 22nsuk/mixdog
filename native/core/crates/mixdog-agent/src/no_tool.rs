@@ -124,40 +124,52 @@ pub(crate) fn worker_report(text: &str, breaks: &[usize]) -> Option<String> {
     if breaks.is_empty() {
         return None;
     }
-    let mut first = None;
-    let mut last = None;
+    let mut spans = Vec::new();
     let mut start = 0;
-    let mut json_start = None;
     for end in breaks.iter().copied().chain([text.len()]) {
-        let span = mixdog_js::js_trim(&text[start..end]);
-        if !span.is_empty() {
-            if span.starts_with(['{', '[']) {
-                json_start = Some(start);
-            }
-            first.get_or_insert(end);
-            last = Some(start..end);
+        if !mixdog_js::js_trim(&text[start..end]).is_empty() {
+            spans.push(start..end);
         }
         start = end;
     }
-    let range = last?;
-    let answer = &text[range.clone()];
-    if answer.len() == text.len() {
+    let last = spans.last()?;
+    if last.len() == text.len() {
         return None;
     }
-    // A hosted tool may interrupt a structured answer. Validate the original slice once,
-    // without reserializing it or prefixing it with prose.
-    if let Some(at) = json_start {
-        let candidate = &text[at..range.end];
-        if candidate.trim_end().ends_with(['}', ']']) && serde_json::from_str::<serde_json::Value>(candidate).is_ok() {
-            return (candidate.len() != text.len()).then(|| candidate.to_owned());
-        }
-    }
     let mut report = String::new();
-    if let Some(end) = first.filter(|&end| end <= range.start) {
-        report.push_str(&text[..preamble_start(&text[..end])]);
+    if let Some(at) = structured_answer(text, &spans, last.end) {
+        // A prior result may be a JSON Lines record followed by a search note. Prose,
+        // including abbreviations with periods, must never prefix a JSON payload.
+        for span in &spans[..at] {
+            for line in text[span.clone()].split_inclusive('\n') {
+                if line.ends_with('\n') && serde_json::from_str::<serde_json::Value>(line).is_ok() {
+                    report.push_str(line);
+                }
+            }
+        }
+        report.push_str(&text[spans[at].start..last.end]);
+    } else {
+        // A progress event closes one span. Evaluate the earlier results in each span
+        // separately so a second search neither drops the first result nor revives its note.
+        for span in &spans[..spans.len() - 1] {
+            let prior = &text[span.clone()];
+            report.push_str(&prior[..preamble_start(prior)]);
+        }
+        report.push_str(&text[last.clone()]);
     }
-    report.push_str(answer);
-    Some(report)
+    (report != text).then_some(report)
+}
+
+/// A tool can interrupt an outer object just before a nested object or array.
+/// Find the outermost complete JSON suffix and copy its original bytes unchanged.
+fn structured_answer(text: &str, spans: &[std::ops::Range<usize>], end: usize) -> Option<usize> {
+    if !text[..end].trim_end().ends_with(['}', ']']) {
+        return None;
+    }
+    spans.iter().position(|span| {
+        let candidate = &text[span.start..end];
+        candidate.trim_start().starts_with(['{', '[']) && serde_json::from_str::<serde_json::Value>(candidate).is_ok()
+    })
 }
 
 /// How a run of carried text stands in the caller's report.
@@ -377,7 +389,18 @@ impl Run {
             self.compaction_guard.record_progress();
         }
         let finalize = |state: &NoToolState, response| if notice { state.finalize_as(response, false) } else { state.finalize(response) };
-        response.report_content = self.no_tool.resume_report(&response);
+        // A deadline notice alone is not the continuation of an answer or a new answer
+        // after a search. Keep the report already selected at the last cut.
+        if notice {
+            if let Some(previous) = self.no_tool.parts.iter().rev().map(TurnPart::answer).find(|text| !text.is_empty())
+                && !previous.ends_with('\n')
+                && !response.content.starts_with('\n')
+            {
+                response.report_content = Some(format!("\n\n{}", response.content));
+            }
+        } else {
+            response.report_content = self.no_tool.resume_report(&response);
+        }
         if self.no_tool.parts.is_empty() {
             return finalize(&self.no_tool, response);
         }
