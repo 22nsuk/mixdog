@@ -407,6 +407,38 @@ async fn a_search_cannot_turn_a_partial_result_into_a_preamble_on_resume() {
 }
 
 #[tokio::test]
+async fn a_deadline_keeps_the_same_answer_after_a_cut_as_a_normal_stop() {
+    use mixdog_ai::providers::openai::persistent::{DEADLINE_REACHED, DEADLINE_REASON};
+    for (first, kept) in [("Checking the records.", ""), ("7 checks passed.", "7 checks passed.")] {
+        let tail = format!("{{\"count\":7}}\n\n{DEADLINE_REACHED}");
+        let h = Harness::new(vec![
+            turn(vec![text(first), hosted_search(), done(StopReason::MaxTokens)]),
+            turn(vec![text(&tail), done(StopReason::Other(DEADLINE_REASON.into()))]),
+        ]);
+        let response = finish(h.run(config(), vec![], vec![AgentMessage::user("go")])).await.response;
+        assert_eq!(response.report_content.as_deref().unwrap_or(&response.content), format!("{kept}{tail}"));
+        assert_eq!(response.history_text(), tail);
+    }
+}
+
+#[tokio::test]
+async fn progress_before_a_search_does_not_corrupt_structured_output() {
+    for first in ["Checking the records.", "Checking the archive, then the index."] {
+        for note in [false, true] {
+            let mut events = vec![text(first)];
+            if note {
+                events.push(Step::Event(StreamEvent::ProgressDelta("One more check.".into())));
+            }
+            let answer = "{\"count\":7}\n{\"count\":8}";
+            events.extend([hosted_search(), text(answer), done(StopReason::EndTurn)]);
+            let h = Harness::new(vec![turn(events)]);
+            let response = finish(h.run(config(), vec![], vec![AgentMessage::user("go")])).await.response;
+            assert_eq!(response.report_content.as_deref(), Some(answer), "{first} note={note}");
+        }
+    }
+}
+
+#[tokio::test]
 async fn a_deadline_notice_alone_keeps_the_result_before_the_last_search() {
     use mixdog_ai::providers::openai::persistent::{DEADLINE_REACHED, DEADLINE_REASON};
     let h = Harness::new(vec![

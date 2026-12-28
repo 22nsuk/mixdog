@@ -175,11 +175,11 @@ impl ResponseBuilder {
         let stop = response.stop.as_ref();
         let cut = is_output_limit(stop) || (stream_cut && !self.completed);
         let ended = ends_turn(stop) || matches!(stop, Some(StopReason::StopSequence));
-        if !response.tool_calls.is_empty() || !(ended || cut || continuation_signal(stop).is_some()) {
-            // In particular, a deadline keeps both the partial results and the statement.
+        let deadline = crate::no_tool::deadline_reached(stop);
+        if !response.tool_calls.is_empty() || !(ended || cut || deadline || continuation_signal(stop).is_some()) {
             response.report_trace = ReportTrace::default();
         }
-        response.report_content = response.report_trace.project(&response.content);
+        response.report_content = response.report_trace.project(&response.content, deadline);
         self.response
     }
 }

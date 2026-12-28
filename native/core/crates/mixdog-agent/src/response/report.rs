@@ -34,11 +34,14 @@ impl ReportTrace {
 
     /// Only remove ranges. In particular, a tool cannot end a JSON record, code line or
     /// unfinished word. A cut does not end a message either: project the reassembled text.
-    pub(crate) fn project(&self, text: &str) -> Option<String> {
+    pub(crate) fn project(&self, text: &str, deadline: bool) -> Option<String> {
         if self.is_empty() {
             return None;
         }
-        let end = mixdog_js::js_trim_end(text).len();
+        // A deadline statement is a runtime suffix, never evidence that a search
+        // produced an answer. Keep it even when the last message was commentary.
+        let model = if deadline { text.strip_suffix(mixdog_ai::providers::openai::persistent::DEADLINE_REACHED).unwrap_or(text) } else { text };
+        let end = mixdog_js::js_trim_end(model).len();
         // A note can be followed by a BOM-only display fragment. It must not supersede
         // the last real text. Keep spaces and line breaks from the answer itself.
         let through = match self.0.last() {
@@ -47,16 +50,14 @@ impl ReportTrace {
         };
         let mut phase = None;
         let mut start = 0;
+        let mut update = None;
         let mut kept = 0;
         let mut report = String::new();
         for &(at, boundary) in &self.0 {
-            // An explicit progress message already accounts for the narration before
-            // a search. Never look back across it for another preamble. It consumes
-            // no text and does not change an explicit message phase.
+            // A separate update protects earlier prose from a later search.
+            // Keep the span intact until we know what the search returned.
             if boundary == Boundary::Update {
-                if phase.is_none() {
-                    start = at;
-                }
+                update = Some(at);
                 continue;
             }
             if phase.is_none() && boundary == Boundary::Message(None) {
@@ -66,9 +67,11 @@ impl ReportTrace {
                 Some(Phase::Commentary) => Some(start),
                 Some(Phase::FinalAnswer) => None,
                 None if boundary == Boundary::Tool && at < end => {
-                    let span = &text[start..at];
-                    let whole_line = start == kept || text[..start].ends_with('\n') || span.contains('\n');
-                    if whole_line { preamble(span).map(|i| start + i) } else { None }
+                    let structured = start < at && structured_answer(&text[at..end]);
+                    let from = if structured { start } else { update.unwrap_or(start) };
+                    let span = &text[from..at];
+                    let whole_line = from == kept || text[..from].ends_with('\n') || span.contains('\n');
+                    if whole_line { preamble(span, structured).map(|i| from + i) } else { None }
                 }
                 None => None,
             };
@@ -83,9 +86,13 @@ impl ReportTrace {
                 Boundary::Message(next) => next,
             };
             start = at;
+            update = None;
         }
         if phase == Some(Phase::Commentary) {
             report.push_str(&text[kept..start]);
+            if model.len() < text.len() {
+                report.push_str(&text[end.max(start)..]);
+            }
         } else if kept != 0 || through != text.len() {
             report.push_str(&text[kept..through]);
         } else {
@@ -95,11 +102,22 @@ impl ReportTrace {
     }
 }
 
+/// Only a complete sequence of JSON objects or arrays gives stronger evidence
+/// than a progress boundary. Never rebuild records from parsed values.
+fn structured_answer(tail: &str) -> bool {
+    let tail = tail.trim_start();
+    tail.starts_with(['{', '['])
+        && tail.ends_with(['}', ']'])
+        && serde_json::Deserializer::from_str(tail)
+            .into_iter::<serde_json::Value>()
+            .all(|v| matches!(v, Ok(serde_json::Value::Object(_) | serde_json::Value::Array(_))))
+}
+
 /// Older streams also put search narration in ordinary text. They do not label it,
 /// so restrict the fallback to a complete prose sentence immediately before a tool.
 /// Trailing whitespace belongs to the note. Preserve earlier lines and reject
 /// identifiers, structured data and incomplete text.
-fn preamble(text: &str) -> Option<usize> {
+fn preamble(text: &str, structured: bool) -> Option<usize> {
     let body = text.trim_end().strip_suffix(['.', '!', '?', '。', '！', '？'])?;
     let line = body.rsplit('\n').next()?;
     if line.contains('"') || line.starts_with(char::is_whitespace) {
@@ -119,7 +137,8 @@ fn preamble(text: &str) -> Option<usize> {
     // Counts can occur as words in prose. Digits embedded in an identifier
     // (QP-4729) or a number at the start of a result (7 passed) are different.
     let word = |s: &str| s.chars().all(char::is_numeric) || s.chars().all(|c| c.is_alphabetic() || matches!(c, '-' | '.' | '\'' | '’'));
-    if !sentence.starts_with(char::is_alphabetic) || !sentence.split(' ').all(word) {
+    let prose = if structured { sentence.split([' ', ',', ';', ':']).all(word) } else { sentence.split(' ').all(word) };
+    if !sentence.starts_with(char::is_alphabetic) || !prose {
         return None;
     }
     Some(body.len() - sentence.len())

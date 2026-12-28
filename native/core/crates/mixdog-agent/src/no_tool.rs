@@ -228,7 +228,7 @@ impl NoToolState {
         let trace = last.cut.as_mut()?;
         trace.extend(last.text.len(), &response.report_trace);
         last.text.push_str(&response.content);
-        last.report = trace.project(&last.text);
+        last.report = trace.project(&last.text, deadline_reached(response.stop.as_ref()));
         self.parts.pop()
     }
 
@@ -331,10 +331,7 @@ impl Run {
             return finalize(&self.no_tool, response);
         }
         let terminal = response.content.clone();
-        // The deadline statement is not evidence that a later answer replaced an earlier one.
-        if !deadline_reached(response.stop.as_ref())
-            && let Some(part) = self.no_tool.resume_cut(&response)
-        {
+        if !notice && let Some(part) = self.no_tool.resume_cut(&response) {
             response.content = part.text;
             response.report_content = part.report;
         }
