@@ -197,9 +197,9 @@ async fn a_lost_job_is_told_while_the_pass_goes_on() {
     assert_eq!(*told.1.lock().unwrap(), [true]);
 }
 
-/// A command that waited for its slot when its core ended, killed or closed with the app, is told as never run.
+/// A surviving queue record proves admission, but the core may have exited before recording a later start.
 #[tokio::test]
-async fn a_queued_command_whose_core_ended_is_told_as_never_run() {
+async fn a_queue_record_alone_cannot_rule_out_execution() {
     for closes in [false, true] {
         let told = Arc::new(Later::default());
         let rig = rig_full(Arc::new(OsPromptElevation), Some(told.clone()));
@@ -223,7 +223,8 @@ async fn a_queued_command_whose_core_ended_is_told_as_never_run() {
             let told = told.0.0.lock().unwrap();
             let (owner, what, text) = told.last().expect("told");
             assert_eq!((owner.as_str(), what.as_str()), ("t", "shell/task-waits/failed"), "closes: {closes}");
-            assert!(text.contains("its command never ran"), "closes: {closes}: {text}");
+            assert!(text.contains("may have run") && text.contains("Check its effects before retrying"), "closes: {closes}: {text}");
+            assert!(!text.contains("never ran") && !text.contains("Run it again"), "{text}");
         }
         if !closes {
             exit(&rig, "task-holder");

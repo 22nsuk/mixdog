@@ -17,8 +17,8 @@ const TERMINATION_RECHECK: Duration = Duration::from_millis(5_000);
 /// The error of a background job a runtime that is gone left running (`reconcileRecoveredShellJobCompletions`).
 const OUTCOME_LOST: &str = "daemon restarted while this shell task was running; its outcome was lost. Re-run the command if the result is still needed.";
 
-/// The error of one that still waited for its execution slot then.
-const NEVER_RAN: &str = "daemon restarted while this shell task waited for an execution slot; its command never ran. Run it again if it is still needed.";
+/// A queue record can outlive the writer's last update. The command may have started before its PID was saved.
+const START_UNCONFIRMED: &str = "daemon restarted with only a queue record for this shell task. The command may have run. Check its effects before retrying.";
 
 /// The error of one that ran when the app closed, as an update closes it too.
 const ENDED_WITH_APP: &str = "Mixdog closed or was updated while this shell task was running, which ended it. Run the command again if it is still needed.";
@@ -2120,7 +2120,7 @@ impl ExecRuntime {
         let (queued, app_closed) = (kept.says(QUEUED), kept.says(APP_CLOSED));
         let end = kept.end().filter(|end| !(app_closed && end.status == JobStatus::Cancelled)).unwrap_or_else(|| {
             let why = match (queued, app_closed) {
-                (true, _) => NEVER_RAN,
+                (true, _) => START_UNCONFIRMED,
                 (_, true) => ENDED_WITH_APP,
                 _ => OUTCOME_LOST,
             };
