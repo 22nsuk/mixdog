@@ -1121,10 +1121,10 @@ impl ExecRuntime {
     }
 
     /// Puts a job that waits for its slot on record: a runtime that ends before it starts leaves the next one to tell its owner.
-    pub(in crate::exec) async fn record_queued(&self, job: &Job, logs: &spill::LogWriter) {
+    pub(in crate::exec) async fn record_queued(&self, job: &Job, logs: &spill::LogWriter) -> bool {
         let mut fields = job.background_record(0, job.started_ms, job.provenance().as_ref());
         fields.insert(QUEUED.into(), true.into());
-        logs.create(fields).await;
+        logs.create(fields).await
     }
 
     /// Spawns the process for a queued background shell job, attaches it to the task registry,
@@ -2012,7 +2012,20 @@ impl ExecRuntime {
             }
             let lease = leases.remove(&kept.id);
             let marks = self.start_marks.get();
-            let (runs, has_writer) = (kept.runs(alive, marks), kept.has_writer(alive, self.process_starts.get(), marks));
+            let probe = |job: &KeptJob| (job.runs(alive, marks), job.has_writer(alive, self.process_starts.get(), marks));
+            let mut identity = probe(&kept);
+            if identity == (false, false) {
+                if !self.refresh_lost(&mut kept).await {
+                    self.adopt(&kept);
+                    live.push((lease, kept));
+                    continue;
+                }
+                if !kept.left_running() {
+                    continue;
+                }
+                identity = probe(&kept);
+            }
+            let (runs, has_writer) = identity;
             if runs || has_writer {
                 self.adopt(&kept);
                 if runs
@@ -2032,7 +2045,7 @@ impl ExecRuntime {
                 live.push((lease, kept));
                 continue;
             }
-            whole &= self.end_if_lost(kept).await;
+            whole &= self.end_lost(kept).await;
         }
         self.watch_adopted(live, alive.clone());
         whole
@@ -2135,13 +2148,22 @@ impl ExecRuntime {
         self.write_kept(&kept).await
     }
 
-    /// [`Self::end_lost`] of a job nothing runs any more, unless its record says by now how it ended: its runtime wrote that after
-    /// the pass read it. `false` when its end could not be written.
-    async fn end_if_lost(&self, mut kept: KeptJob) -> bool {
-        if let Some(now) = spill::read_record(self.config.lanes.maintenance, &CancellationToken::new(), &self.config.spill_dir, &kept.id).await {
-            kept.record = now;
+    /// A writer can publish a child between the scan and its own exit. Recheck the latest identity before
+    /// declaring the job lost. An unreadable record leaves the job under observation for the next probe.
+    async fn refresh_lost(&self, kept: &mut KeptJob) -> bool {
+        let file = spill::file_of(&kept.id, &kept.record);
+        let (mut records, whole) =
+            spill::read_records(self.config.lanes.maintenance, &CancellationToken::new(), &self.config.spill_dir, vec![file], None).await;
+        let Some((file, record)) = records.pop() else { return whole };
+        let Some(mut now) = record.filter(|record| spill::id_of(&file, record).as_ref() == Some(&kept.id)) else { return false };
+        // An older record has no start mark. Retain one captured on adoption only for that same PID.
+        if now.get("pid") == kept.record.get("pid")
+            && let Some(mark) = kept.record.get(spill::PID_START)
+        {
+            now.entry(spill::PID_START).or_insert_with(|| mark.clone());
         }
-        !kept.left_running() || self.end_lost(kept).await
+        kept.record = now;
+        true
     }
 
     /// The jobs an earlier runtime left running whose process still lives: no child of this runtime, their exits send no event
@@ -2159,7 +2181,13 @@ impl ExecRuntime {
                 live = running;
                 let Some(runtime) = weak.upgrade() else { return };
                 let at = runtime.now_ms();
-                for (lease, kept) in gone {
+                for (lease, mut kept) in gone {
+                    if lock(&runtime.adopted).contains_key(&kept.id)
+                        && (!runtime.refresh_lost(&mut kept).await || (kept.left_running() && kept.may_run(&alive, starts.as_ref(), marks.as_ref())))
+                    {
+                        live.push((lease, kept));
+                        continue;
+                    }
                     runtime.end_adopted(kept).await;
                     if let Some(lease) = lease {
                         lease.end_at(at);
@@ -2176,7 +2204,7 @@ impl ExecRuntime {
         if !lock(&self.adopted).contains_key(&id) {
             return;
         }
-        let ended = self.end_if_lost(kept).await;
+        let ended = !kept.left_running() || self.end_lost(kept).await;
         // One whose owner still has to store its end is [`Self::end_told`]'s to let go of.
         let over = lock(&self.adopted).get(&id).filter(|job| job.is_running()).cloned();
         if let Some(job) = over {

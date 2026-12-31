@@ -480,25 +480,26 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 
 /// Creates (truncating) both logs of a job and their directory, after their ownership record. Best effort: a log that cannot be
 /// created fails its first append, which stops it.
-fn create_logs(shared: &Shared) {
+fn create_logs(shared: &Shared) -> bool {
     let logs = &shared.logs;
     #[cfg(test)]
     write_gate::pass(&logs[0]);
     if shared.purged.load(Ordering::Acquire) {
-        return;
+        return false;
     }
     if let Some(dir) = logs[0].parent() {
         let _ = std::fs::create_dir_all(dir);
     }
     // The ownership record comes before its logs, so no sweep finds a log without it. A creation held up past the
     // job's end records the job as ended: nothing would mark a record written as running after the end's mark.
-    if let Some(owner) = owner_path(&logs[0]) {
+    let recorded = owner_path(&logs[0]).is_some_and(|owner| {
         let _record = lock(&shared.record);
-        let _ = write_body(shared, &owner);
-    }
+        write_body(shared, &owner).is_ok()
+    });
     for log in logs {
         let _ = std::fs::File::create(log);
     }
+    recorded
 }
 
 /// Removes the logs and the ownership record of a purged job.
@@ -578,8 +579,8 @@ struct WriterState {
     /// Bytes queued or being written.
     bytes: usize,
     draining: bool,
-    /// The logs were created (by the first drain).
-    created: bool,
+    /// Whether the first drain published the ownership record. None until it finishes opening the logs.
+    recorded: Option<bool>,
     stopped: [bool; 2],
     /// Bytes given to each log, and of those the bytes written to it.
     offered: [u64; 2],
@@ -854,10 +855,12 @@ impl LogWriter {
     }
 
     /// Creates the logs now, after their ownership record with `fields` in it, and waits until they are there.
-    pub(super) async fn create(&self, fields: serde_json::Map<String, serde_json::Value>) {
+    pub(super) async fn create(&self, fields: serde_json::Map<String, serde_json::Value>) -> bool {
         lock(&self.shared.fields).extend(fields);
         self.open().await;
         self.close(LOG_STALL).await;
+        let state = lock(&self.shared.state);
+        state.recorded == Some(true) && !state.abandoned && !self.shared.purged.load(Ordering::Acquire)
     }
 
     /// The job's owner is about to be told its end: until [`Self::end_told`] the record says the job runs, whatever end is put in
@@ -949,9 +952,9 @@ impl LogWriter {
 /// Writes the queued chunks in batches, each log's run of a batch in one append, until nothing is
 /// queued. The files of a job purged meanwhile go before the drain ends: its caller may have waited no longer.
 fn drain(shared: &Shared, exit: DrainExit) {
-    if !lock(&shared.state).created {
-        create_logs(shared);
-        lock(&shared.state).created = true;
+    if lock(&shared.state).recorded.is_none() {
+        let recorded = create_logs(shared);
+        lock(&shared.state).recorded = Some(recorded);
     }
     let mut removed = false;
     loop {

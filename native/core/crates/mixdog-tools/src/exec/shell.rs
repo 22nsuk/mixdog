@@ -1341,7 +1341,11 @@ struct QueuedShell {
 }
 
 async fn run_queued_shell(q: QueuedShell) {
-    q.runtime.record_queued(&q.job, &q.logs).await;
+    if !q.runtime.record_queued(&q.job, &q.logs).await {
+        discard(&q.runtime, q.plan.hoist_path).await;
+        q.runtime.finish_queued_unstarted(&q.job, ExitFacts::failed(Some("could not record the queued command".into()))).await;
+        return;
+    }
     let _ = q.recorded.send(());
     let lease = match q.admission.acquire_shell(q.thread_id.as_str(), &q.queued_cancel).await {
         Ok(lease) => lease,
@@ -1476,7 +1480,9 @@ async fn queue_saturated(
         }),
     ));
     // The model learns the id once a restart would tell it what became of the command.
-    let _ = on_record.await;
+    if on_record.await.is_err() {
+        return Err(failed(ToolErrorCode::Io { os_code: None }, tool_failure("the command was not run: could not record the queued command")));
+    }
     let queued_msg = format!(
         "shell admission wait exceeded {sat_ms}ms; queued as background task [task_id: {}] that starts when an execution slot frees. The task start time records queue entry. Command execution is unconfirmed. Session shutdown or cancellation may stop it. Completion arrives automatically as a notification that starts your next turn; do not poll it with task read.",
         job.id

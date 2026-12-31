@@ -401,6 +401,11 @@ async fn a_record_marks_the_starts_of_its_process_and_its_core() {
     let held = tokio::spawn(async move { shell.call(&holder, serde_json::json!({"command": "npm run dev"})).await });
     rig.processes.spawned.notified().await;
     let short_wait = |key: &str| (key == "MIXDOG_SHELL_ADMISSION_WAIT_MS").then(|| "20".to_owned());
+    // Only the recovery record fails. A command the caller was not given must never start.
+    std::fs::create_dir_all(folder(&rig).join("task-blocked.owner.json.tmp")).unwrap();
+    let blocked = rig.shell.run(&ctx(&rig, "blocked"), serde_json::json!({"command": "npm run dev"}), false, &short_wait).await;
+    assert!(blocked.is_err(), "{}", body(blocked));
+    assert!(!rig.runtime.active(&ThreadId::from("t")).iter().any(|(id, ..)| id == "task-blocked"));
     let queued = body(rig.shell.run(&ctx(&rig, "b"), serde_json::json!({"command": "npm run dev"}), false, &short_wait).await);
     assert!(queued.contains("queued as background task"), "{queued}");
     exit(&rig, "task-holder");

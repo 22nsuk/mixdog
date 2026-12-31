@@ -244,6 +244,15 @@ async fn a_command_a_later_run_saw_alive_had_not_ended_before_it() {
 /// alive holds on until a later probe finds its process gone: its owner is told as of a lost one, once, and then it is let go.
 #[tokio::test]
 async fn the_restart_reconcile_holds_a_shell_job_an_earlier_runtime_left_while_its_process_lives() {
+    reconcile_running(false).await;
+}
+
+#[tokio::test]
+async fn the_restart_reconcile_follows_a_queued_job_that_started_after_adoption() {
+    reconcile_running(true).await;
+}
+
+async fn reconcile_running(queued_first: bool) {
     use mixdog_core_api::work_provenance::WorkProvenance;
 
     let told = Arc::new(Told::default());
@@ -263,13 +272,33 @@ async fn the_restart_reconcile_holds_a_shell_job_an_earlier_runtime_left_while_i
     let (gone, live) = (std::process::id().wrapping_add(1), std::process::id().wrapping_add(2));
     let running = |pid: u32| serde_json::json!({"pid": pid, "state": "running", "background": true, "ownerSessionId": "t", "command": "sleep 9", "cwd": "/w", "startedAtMs": golden_ms()});
     kept_job(&rig, "task-lost", running(gone), "");
-    kept_job(&rig, "task-elsewhere", running(live), "");
+    let child = live + 1;
+    let mut queued = running(0);
+    queued["clientHostPid"] = live.into();
+    queued["queued"] = true.into();
+    kept_job(&rig, "task-elsewhere", if queued_first { queued } else { running(child) }, "");
     let elsewhere = Arc::new(std::sync::atomic::AtomicBool::new(true));
     let probe = elsewhere.clone();
     let released = Arc::new(tokio::sync::Notify::new());
     let tell = released.clone();
-    provenance.on_release(Arc::new(move |_: &[String], _: &mixdog_core_api::work_provenance::LaunchProvenance, _: Option<u64>| tell.notify_one()));
-    rig.runtime.reconcile_lost_jobs(Arc::new(move |pid: u32| pid == live && probe.load(std::sync::atomic::Ordering::SeqCst))).await;
+    provenance.on_release(Arc::new(move |_: &[String], work: &mixdog_core_api::work_provenance::LaunchProvenance, _: Option<u64>| {
+        if work.task_id == "task-elsewhere" {
+            tell.notify_one();
+        }
+    }));
+    let seen_child = Arc::new(tokio::sync::Notify::new());
+    let seen = seen_child.clone();
+    let writer = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let old = writer.clone();
+    rig.runtime
+        .reconcile_lost_jobs(Arc::new(move |pid: u32| {
+            if pid == child {
+                seen.notify_one();
+                return probe.load(std::sync::atomic::Ordering::SeqCst);
+            }
+            pid == live && old.load(std::sync::atomic::Ordering::SeqCst)
+        }))
+        .await;
     assert_eq!(told.0.lock().unwrap().len(), 1, "the lost one is told");
     assert_eq!(holding(), ["task-elsewhere"], "the one still alive holds on");
     let owner = ThreadId::from("t");
@@ -290,8 +319,20 @@ async fn the_restart_reconcile_holds_a_shell_job_an_earlier_runtime_left_while_i
         "the lost one still answers a read, the other's completion is still to come"
     );
 
-    elsewhere.store(false, std::sync::atomic::Ordering::SeqCst);
     tokio::time::pause();
+    if queued_first {
+        // The writer launched a child after adoption, then exited. The lease now follows the child.
+        kept_job(&rig, "task-elsewhere", running(child), "");
+        writer.store(false, std::sync::atomic::Ordering::SeqCst);
+        tokio::time::advance(std::time::Duration::from_millis(5_000)).await;
+        tokio::select! {
+            _ = released.notified() => panic!("released while the child still runs"),
+            _ = seen_child.notified() => {}
+        }
+        assert_eq!(holding(), ["task-elsewhere"]);
+        assert_eq!(told.0.lock().unwrap().len(), 1);
+    }
+    elsewhere.store(false, std::sync::atomic::Ordering::SeqCst);
     tokio::time::advance(std::time::Duration::from_millis(5_000)).await;
     while !holding().is_empty() {
         released.notified().await;
