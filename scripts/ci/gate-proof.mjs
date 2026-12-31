@@ -246,7 +246,7 @@ export function provesFull(run, jobs) {
   );
 }
 
-export async function api(path) {
+export async function api(path, { missing } = {}) {
   const response = await fetch(`https://api.github.com/repos/${process.env.GITHUB_REPOSITORY}${path}`, {
     headers: {
       Accept: 'application/vnd.github+json',
@@ -254,6 +254,7 @@ export async function api(path) {
       'X-GitHub-Api-Version': '2022-11-28',
     },
   });
+  if (response.status === 404 && missing !== undefined) return missing;
   if (!response.ok) throw new Error(`${path}: HTTP ${response.status}`);
   return response.json();
 }

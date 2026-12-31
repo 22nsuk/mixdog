@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 
 import { RECONCILE_STEP } from './gate-proof.mjs';
-import { GREEN_STEP, lastGreen } from './last-green.mjs';
+import { GREEN_STEP, lastGreen, greenBase } from './last-green.mjs';
 
 const step = (name, conclusion = 'success') => ({ name, conclusion });
 const full = [
@@ -31,6 +31,25 @@ function base(history, options = {}) {
   const follows = async (_, to) => to === 'head';
   return lastGreen({ head: 'head', runs, jobs: async (id) => jobs.get(id), release: '', follows, ...options });
 }
+
+test('a repository without a release still selects from a proven push, while other API failures are not ignored', async (t) => {
+  let status = 404;
+  t.mock.method(globalThis, 'fetch', async (url) => {
+    if (url.endsWith('/releases/latest')) return new Response(null, { status });
+    if (url.includes('/runs?')) {
+      return Response.json({
+        workflow_runs: [{ id: 7, head_sha: 'prior', status: 'completed', conclusion: 'success', event: 'push' }],
+      });
+    }
+    if (url.includes('/actions/runs/7/jobs?')) return Response.json({ jobs: partial });
+    if (url.includes('/compare/prior...head?')) return Response.json({ status: 'ahead' });
+    throw new Error('unexpected request');
+  });
+  assert.equal(await greenBase('head', false), 'prior');
+  assert.equal(await greenBase('head', true), '');
+  status = 503;
+  await assert.rejects(greenBase('head', false), /HTTP 503/);
+});
 
 test('a red, skipped-behind or cancelled run is never the start: the last green commit before it is', async () => {
   for (const [name, history, wanted] of [

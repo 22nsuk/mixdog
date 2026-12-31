@@ -56,21 +56,25 @@ export async function lastGreen({ head, runs, jobs, release, follows, full = fal
   return base && (base === head || (await follows(base, head))) ? base : '';
 }
 
+export async function greenBase(head, full) {
+  const { workflow_runs: runs } = await api(
+    '/actions/workflows/release-gate.yml/runs?branch=main&status=success&per_page=100'
+  );
+  const { tag_name: tag } = await api('/releases/latest', { missing: {} });
+  return lastGreen({
+    head,
+    runs,
+    jobs: jobsOf,
+    release: /^v\d+\.\d+\.\d+$/.test(tag) ? (await api(`/commits/${tag}`)).sha : '',
+    follows: async (from, to) => (await api(`/compare/${from}...${to}?per_page=1`)).status === 'ahead',
+    full,
+  });
+}
+
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   let base = '';
   try {
-    const { workflow_runs: runs } = await api(
-      '/actions/workflows/release-gate.yml/runs?branch=main&status=success&per_page=100'
-    );
-    const { tag_name: tag } = await api('/releases/latest');
-    base = await lastGreen({
-      head: process.env.GITHUB_SHA,
-      runs,
-      jobs: jobsOf,
-      release: /^v\d+\.\d+\.\d+$/.test(tag) ? (await api(`/commits/${tag}`)).sha : '',
-      follows: async (from, to) => (await api(`/compare/${from}...${to}?per_page=1`)).status === 'ahead',
-      full: process.argv.includes('--full'),
-    });
+    base = await greenBase(process.env.GITHUB_SHA, process.argv.includes('--full'));
     console.log(`[last-green] ${base || 'no green commit that this one descends from'}`);
   } catch (error) {
     console.log(`[last-green] the proof could not be read: ${error.message}`);
