@@ -724,14 +724,11 @@ impl AnthropicDecoder {
     /// what follows a block never goes out ahead of its words.
     fn on_block(&mut self, event: &Value, out: &mut Vec<StreamEvent>) {
         let index = event.get("index").and_then(Value::as_u64).unwrap_or(0);
-        while let Some(unsorted) = self.unsorted.as_ref().filter(|unsorted| unsorted.index != index) {
-            if self.signature_of(unsorted.index).is_empty() {
-                self.waiting.push_back(event.clone());
-                out.push(StreamEvent::Progress(ProgressKind::Reasoning));
-                return;
-            }
-            self.sort_thinking(true, out);
-            self.resume_waiting(out);
+        // A signature delta can be just a prefix. Only a known kind or the end of the block/message releases it.
+        if self.unsorted.as_ref().is_some_and(|unsorted| unsorted.index != index) {
+            self.waiting.push_back(event.clone());
+            out.push(StreamEvent::Progress(ProgressKind::Reasoning));
+            return;
         }
         match event.get("type").and_then(Value::as_str) {
             Some("content_block_start") => self.block_start(index, event.get("content_block"), out),
@@ -774,7 +771,8 @@ impl AnthropicDecoder {
         }
         let Some(Unsorted { index, text }) = self.unsorted.take() else { return };
         if note == Some(true) {
-            if update_shows(&text) {
+            // Once this update is visible, a space can be the entire delta between two words.
+            if update_shows(&text) || (self.progress_index == Some(index) && !text.is_empty() && text.trim().is_empty()) {
                 self.show_update(index, &text, out);
             }
         } else if !text.is_empty() {
@@ -1581,6 +1579,17 @@ mod tests {
         };
         let says = |index: u64, text: &str| [start(index, json!({ "type": "text", "text": "" })), delta(index, json!({ "type": "text_delta", "text": text }))];
         let end = [json!({ "type": "message_delta", "delta": { "stop_reason": "end_turn" } }), json!({ "type": "message_stop" })];
+        let crossed = [start(0, thinking()), thinks(0, "Reading"), signs(0, &note[..40]), says(1, "answer")[0].clone(), signs(0, &note[40..]), stop(0)];
+        assert_eq!(told(&crossed), [StreamEvent::ProgressDelta("Reading".into())]);
+        let spaced = [start(0, thinking()), signs(0, &note), thinks(0, "Review"), thinks(0, " "), thinks(0, "done"), stop(0)];
+        let update: String = told(&spaced)
+            .into_iter()
+            .filter_map(|event| match event {
+                StreamEvent::ProgressDelta(text) => Some(text),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(update, "Review done");
         // A text and a call that begin before the blocks ahead of them are told apart.
         let call = [start(3, json!({ "type": "tool_use", "id": "c1", "name": "read", "input": {} })), stop(3)];
         let open = [&[start(0, thinking()), thinks(0, "Reading")][..], &says(1, "answer"), &[start(2, thinking()), thinks(2, "why")], &call];
