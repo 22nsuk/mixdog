@@ -16,6 +16,10 @@ const never = () => new Promise(() => {});
 /** A live reply whose every delivery comes in a frame of its own, its parses off the render never landing. */
 function liveDocument(sync = syncMarkdownParser) {
   const { budget, frame } = drawnBudget();
+  // Measure characters with a fixed parse rate. A slow first frame otherwise sends the
+  // paragraph to the worker, which this fixture intentionally never completes.
+  const spend = budget.spend.bind(budget);
+  budget.spend = (reply, length) => spend(reply, length, length / 1_000);
   const doc = new LiveMarkdownDocument(() => {}, { block: never, open: never, sync, budget });
   const update = doc.update.bind(doc);
   doc.update = (text) => {
@@ -45,8 +49,6 @@ test('a long open paragraph growing a few characters a frame parses about what w
   });
   let text = 'Intro.\n\n';
   while (text.length < 3_000) text += 'Words of a **long** paragraph that keeps on going. ';
-  // A first parse compiles the parser and alone outlasts the frame's parse budget.
-  parse(text);
   doc.update(text);
   parsed = 0;
   const deliveries = 200;
