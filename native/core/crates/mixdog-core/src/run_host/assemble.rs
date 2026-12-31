@@ -1095,6 +1095,7 @@ impl HostRunParts {
         apply_identity(&mut options, thread, header, source.turn);
         apply_route_options(&mut options, header);
         options.effort = resolve_request_effort(header, effort, &*s.facts);
+        options.effort_auto = effort.is_some();
         options.model_max_output_tokens = settings.model_max_output_tokens;
         options.provider_state = source.provider_state;
         let directory = s.directory.upgrade().ok_or_else(|| refuse("the session directory is gone"))?;
@@ -1559,6 +1560,12 @@ impl RunParts for HostRunParts {
 
     async fn current_agents(&self, thread: &ThreadId, header: &Header) -> Result<Option<Vec<super::turn_reminders::AgentEntry>>, TurnError> {
         self.services.turn_settings.current_agents(thread, header).await.map_err(refuse)
+    }
+
+    async fn size_pictures(&self, thread: &ThreadId, provider: &str, model: &str, content: &mut Value) {
+        if let Some(directory) = self.services.directory.upgrade() {
+            directory.deps().prompt_intake.size_pictures(thread, provider, model, content).await;
+        }
     }
 
     async fn orchestration_instructions(&self, mode: &str) -> Result<String, TurnError> {

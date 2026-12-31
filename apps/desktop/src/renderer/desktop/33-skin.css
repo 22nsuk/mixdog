@@ -94,6 +94,7 @@ html[data-mixdog-skin] {
      again from the plate's ink; otherwise row titles, icons and the rail
      keep the theme's ink (pale text on a light plate). */
   --mx-text-faint: var(--mx-text-muted);
+  --mx-text-time: color-mix(in srgb, var(--mx-text-muted) 70%, var(--mx-accent));
   --mx-text-soft: color-mix(in srgb, var(--mx-text) 85%, transparent);
   --mx-row-title-ink: var(--mx-text-soft);
   --mx-row-title-ink-active: var(--mx-text);
@@ -216,6 +217,13 @@ html[data-mixdog-skin] {
 :root[data-mixdog-skin][data-mixdog-skin-plate][data-mixdog-theme] {
   --mx-danger: var(--mx-skin-danger);
   --mx-danger-bg: var(--mx-skin-danger-bg);
+  --mx-quiet-danger-ink: var(--mx-skin-quiet-danger);
+}
+/* A button that starts a delete keeps the opaque plate it has in a dialog: through a translucent one no red reads at
+   4.5:1 over every picture. */
+:root[data-mixdog-skin] .mx-button.is-quiet-danger {
+  --mx-hover: var(--mx-hover-opaque);
+  --mx-pressed: var(--mx-pressed-opaque);
 }
 html[data-mixdog-skin] body {
   background: var(--mx-sheet-ink);
@@ -453,11 +461,6 @@ html[data-mixdog-skin]
   ) {
   padding-block: 6px;
 }
-/* The band's plate has the roll-up's own inset: the working line changes one for the other in place. */
-html[data-mixdog-skin] .tool-activity[data-surface="desktop"]:not(.message.assistant *, .mx-chat-row *) {
-  --tool-line-over: 0px;
-  --tool-line-more: 0px;
-}
 /* The plates stay inside their row's box: every transcript row clips to its
    box, so a plate grown outward (a negative margin) lost its top and bottom
    wherever no neighbour's spacing sat under it (the live band, a cancelled
@@ -490,7 +493,7 @@ html[data-mixdog-skin] .transcript-day-divider {
   justify-content: center;
 }
 html[data-mixdog-skin] .transcript-day-divider > time {
-  padding-inline: 12px;
+  padding: 3px 12px;
   border-radius: var(--mx-radius-pill);
   background: var(--mx-skin-card);
   backdrop-filter: var(--mx-skin-plate-blur);
@@ -519,6 +522,13 @@ html[data-mixdog-skin] .message.user .message-body {
    the wash goes over the plate's opaque paper instead (its ink holds there). */
 html[data-mixdog-skin] .mx-chat-row[data-side="user"] .message.user > .message-body {
   background: color-mix(in srgb, var(--mx-skin-accent) 20%, var(--mx-bg-base));
+}
+/* A message another session sent keeps its outline, over the replies' plate: on the bare picture its words would be lost. */
+html[data-mixdog-skin]
+  :is(.message.user[data-sent-in], .mx-chat-row[data-side="user"] .message.user[data-sent-in])
+  > .message-body {
+  background-color: var(--mx-skin-card);
+  box-shadow: inset 0 0 0 var(--mx-hairline) var(--mx-border-strong);
 }
 /* The composer island's primary button takes the accent too. */
 html[data-mixdog-skin] :is(.composer-island-button-primary, .composer-island-button-primary:hover) {

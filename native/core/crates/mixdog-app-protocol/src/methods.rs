@@ -101,14 +101,15 @@ crate::client_request_definitions! {
         mutation: op(Feedback),
         origins: [Local, Ssh, Relay],
     },
-    /// Secret answer of a `provide-secret` human gate, from a local or SSH desktop, never a paired relay.
+    /// The secret of a `provide-secret` human gate, from a local or SSH desktop, or the value an open takeover ends in, from a
+    /// paired phone too: for any other request id a relay connection is refused `permissionDenied`.
     ApprovalProvideSecret => "approval/provideSecret" {
         params: v2::approval::ApprovalProvideSecretParams,
         result: v2::feed::EmptyResult,
         scope: none,
         class: C2,
         mutation: op(Approval),
-        origins: [Local, Ssh],
+        origins: [Local, Ssh, Relay],
     },
     /// The answer to a command's question that is no secret (section `shellPrompts`); the first one for a prompt takes it. Like an
     /// approval's answer it is not an op.
@@ -400,6 +401,16 @@ crate::client_request_definitions! {
         scope: thread(thread_id),
         class: C2,
         mutation: op(Thread),
+        origins: [Local, Ssh, Relay],
+    },
+    /// The user's own request to repair a thread whose stored log is damaged (`ThreadState.damage`): everything from the damage
+    /// on is moved aside and the thread goes on from before it. A thread that is not damaged answers the same success.
+    ThreadRepair => "thread/repair" {
+        params: v2::thread::ThreadRepairParams,
+        result: v2::thread::ThreadRepairResponse,
+        scope: thread(thread_id),
+        class: C2,
+        mutation: none,
         origins: [Local, Ssh, Relay],
     },
     /// Clear history.
@@ -3127,7 +3138,16 @@ crate::client_request_definitions! {
         mutation: none,
         origins: [Local, Ssh, Relay],
     },
-    /// The desktop looks for an update: the core asks for the published statistics with it, in the background.
+    /// Session read action `getCreditedPeople`: the sponsors and contributors the home page publishes.
+    StatsGetCreditedPeople => "stats/getCreditedPeople" {
+        params: v2::stats::StatsGetCreditedPeopleParams,
+        result: v2::stats::CreditedPeople,
+        scope: none,
+        class: C1,
+        mutation: none,
+        origins: [Local, Ssh, Relay],
+    },
+    /// The desktop is on, as it says every few minutes: the core asks for the published statistics, in the background.
     StatsLookIn => "stats/lookIn" {
         params: v2::stats::StatsLookInParams,
         result: JsonValue,

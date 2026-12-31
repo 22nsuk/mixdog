@@ -67,21 +67,13 @@ import { HeightSeat } from './transcript-height-motion';
 import { paintsNothing } from './transcript-list-row-nodes';
 import { connectorCardIds } from './connectors-model';
 import { useRoomContacts } from './agent-room-parts';
+import { messageSenderOf } from './message-sender';
 import type { DesktopPromptContent, DesktopSubmitOptions } from '../shared/contract';
 import type { ConversationProps } from './conversation-pane-props';
-import { hostedLineNode, type TurnCardsSeat, transcriptRowNode } from './conversation-support';
+import { type TurnCardsSeat, transcriptRowNode } from './conversation-support';
 import type { Snapshot, TranscriptItem } from './desktop-types';
-import {
-  goesOnAfter,
-  groupSteps,
-  lastTurnEnd,
-  type ToolActivityRow,
-  type TranscriptRowModel,
-  transcriptDayDividerAt,
-  type TurnWorkRow,
-} from './transcript-rows';
+import { groupSteps, isUnsaid, lastTurnEnd, type TranscriptRowModel, transcriptDayDividerAt } from './transcript-rows';
 import { handoffsShownAt, repliesWith, silentEndsOf, wholeIndex, wholeRows } from './turn-fold';
-import type { WorkingLine } from './working-line';
 import { showsResponseFooter } from './transcript-row';
 import type { SessionWork } from './session-work';
 import type { TurnEndWork } from './transcript-status';
@@ -140,20 +132,15 @@ function LiveThinkingRow({
   row,
   options,
   feed,
-  said,
 }: {
   row: TranscriptRowModel;
   options: TranscriptRowNodeOptions;
   feed: SnapshotFeed<Snapshot['spinner']>;
-  /** The band stands in the header of `row`, the group its turn ends in or the line of its folded work. */
-  said?: Parameters<WorkingLine>[0];
 }): ReactNode {
   const shellSpinner = useSyncExternalStore(feed.subscribe, feed.get, feed.get);
   const spinner = usePaneSpinner(String(options.snapshot.sessionId || '').trim(), shellSpinner);
   const snapshot = spinner === options.snapshot.spinner ? options.snapshot : { ...options.snapshot, spinner };
-  return said
-    ? hostedLineNode(row as ToolActivityRow | TurnWorkRow, { ...options, snapshot }, said)
-    : transcriptRowNode(row, { ...options, snapshot });
+  return transcriptRowNode(row, { ...options, snapshot });
 }
 
 // A line outside any run, in the bubble column (tool-round records, cards).
@@ -553,7 +540,7 @@ export function useConversationRowRenderer({
     turnLoopRef.current = { shown, read };
     return shown;
   }, [settledItems, liveItems, liveLoop, silentEnds]);
-  const latestEnd = turnRuns ? undefined : (silentEnds.get(String(latestCompletion?.id)) ?? latestCompletion);
+  const latestEnd = running ? undefined : (silentEnds.get(String(latestCompletion?.id)) ?? latestCompletion);
   const turnEndWork = useMemo<TurnEndWork | null>(
     () => (sessionWork ? { ...sessionWork, latest: latestEnd } : null),
     [sessionWork, latestEnd]
@@ -610,7 +597,7 @@ export function useConversationRowRenderer({
       const whole = wholeRows(rows);
       const own = wholeIndex(rows, index);
       const connectorIdsOf = (target: TranscriptRowModel): string[] =>
-        target._tag === 'ToolActivity' && !readOnly ? connectorCardIds(target.items) : [];
+        target._tag === 'ToolActivity' && !target.cardless && !readOnly ? connectorCardIds(target.items) : [];
       /** Whether a coding transcript's row, but the working band and a turn's gap, paints anything: a report a hand-off
        *  line shows does not, nor a round of waiting questions that are not the card's. */
       const paints = (target: TranscriptRowModel, at: number): boolean => {
@@ -618,6 +605,7 @@ export function useConversationRowRenderer({
         if (taskReportHidden(whole, wholeIndex(rows, at), waiting)) return false;
         if (target._tag !== 'ToolActivity' || handoffsShownAt(rows, at).length > 0) return true;
         const shows = (step: TranscriptItem): boolean => {
+          if (isUnsaid(step)) return false;
           const { rest, asked, waiting: asks } = splitAskUser([step], cardKey !== undefined, cardKey);
           return asks || rest.length > 0 || asked.length > 0;
         };
@@ -648,14 +636,7 @@ export function useConversationRowRenderer({
           questionCard,
           cardKey,
         };
-        if ((targetRow._tag === 'ToolActivity' || targetRow._tag === 'TurnWork') && targetRow.line !== undefined) {
-          options.line = targetRow.line
-            ? (said) => createElement(LiveThinkingRow, { row: targetRow, options, feed: spinnerFeed, said })
-            : null;
-        } else if (targetRow._tag === 'ToolActivity') {
-          options.goesOn = goesOnAfter(whole, own);
-        }
-        return targetRow._tag === 'Thinking' && !targetRow.hosted
+        return targetRow._tag === 'Thinking'
           ? createElement(LiveThinkingRow, { row: targetRow, options, feed: spinnerFeed })
           : transcriptRowNode(targetRow, options);
       };
@@ -698,6 +679,7 @@ export function useConversationRowRenderer({
           disclosureScope,
           connectorCards,
           waiting,
+          historyStart,
         });
       };
       if (row._tag === 'BandRest') return rowNode(row);
@@ -802,6 +784,7 @@ function agentChatRow(
     disclosureScope,
     connectorCards,
     waiting,
+    historyStart,
   }: {
     rowNode: (row: TranscriptRowModel) => ReactNode;
     label: ReturnType<typeof useRoomContacts>['label'];
@@ -813,6 +796,7 @@ function agentChatRow(
     disclosureScope: string;
     connectorCards: readonly ReactNode[] | null;
     waiting: ReadonlySet<string>;
+    historyStart: boolean;
   }
 ): ReactNode {
   // The turn's hand-off lines, at the row that carries them (handoffLinesAt).
@@ -849,10 +833,13 @@ function agentChatRow(
   if (row._tag === 'UserMessage' && chatRoutineTriggerOf(row.item)) {
     return asideRow(createElement(AgentRoutineTrigger, { item: row.item, sessionId: disclosureScope }));
   }
-  const place = agentChatPlace(rows, index, cardKey);
+  const place = agentChatPlace(rows, index, { cardKey, historyStart });
   const speaker = place?.side === 'agent' ? place.speaker || homeAgent : '';
   const member = speaker ? label(speaker) : null;
-  const named = member && item?.room?.name ? { ...member, name: item.room.name } : member;
+  const sender = row._tag === 'UserMessage' && place?.bot ? messageSenderOf(row.item) : null;
+  // A row keeps the name it was said or sent under.
+  const saidAs = sender?.name || item?.room?.name;
+  const named = member && saidAs ? { ...member, name: saidAs } : member;
   // Agent mode has no coding chrome: the completion footer stays out, and the
   // changed-files card moves out of the bubble into the column below it.
   // A greeting's suggestions comment (greeting-suggestions.ts) leaves its text.
@@ -865,7 +852,9 @@ function agentChatRow(
   if (group && group.at(-1) !== index) return null;
   const runs = group?.map((at) => (rows[at] as { item: TranscriptItem }).item) ?? [];
   const cardPlace =
-    group && place ? { ...place, first: agentChatPlace(rows, group[0], cardKey)?.first ?? place.first } : place;
+    group && place
+      ? { ...place, first: agentChatPlace(rows, group[0], { cardKey, historyStart })?.first ?? place.first }
+      : place;
   // Another bot's message into this chat is that bot's bubble (place.bot),
   // never the user's; its answer to this chat's send is its report card.
   const botMessage = row._tag === 'UserMessage' && place?.bot ? row.item : undefined;
@@ -882,7 +871,7 @@ function agentChatRow(
   const copyText = chatCopyText(rows, index, Boolean(routine));
   const bubble = createElement(
     AgentChatRow,
-    { place: cardPlace, member: named, card: Boolean(routine), after, copyText },
+    { place: cardPlace, member: named, card: Boolean(routine), after, copyText, sender },
     body
   );
   // The turn's end seats its visualize cards under its reply (or the error

@@ -2,114 +2,24 @@
 // costs it counted (`window.work`).
 import assert from 'node:assert/strict';
 import { fileURLToPath } from 'node:url';
+import puppeteer from 'puppeteer-core';
 import { appStyles } from './app-styles.mjs';
 import { build } from './cached-build.mjs';
 import { pageAssets } from './page-assets.mjs';
 import { warmPage } from './shared-chrome.mjs';
+import { installVirtualClock, VIRTUAL_CLOCK_ARGS } from './virtual-clock.mjs';
 
 const HARNESS = `
-  import { useCallback, useLayoutEffect, useRef, useSyncExternalStore } from 'react';
   import { createRoot } from 'react-dom/client';
   import { flushSync } from 'react-dom';
   import { setHistoryPositions } from '../../../../packages/protocol-client/src/rows.ts';
-  import { PaneKeyContext } from './pane-key-context';
-  import { SurfaceActiveContext } from './surface-activity';
   import { wantsMarkdownParse } from './markdown-worker-client';
-  import { SteerContext } from './steer-actions';
-  import { TranscriptList } from './TranscriptList';
-  import { getReplyStyle, saveReplyStyle } from './reply-style-store';
+  import { saveReplyStyle } from './reply-style-store';
+  import { Conversation, conversationState, pane, session, setConversation as set } from './test-support/conversation';
   import { settledReplyText } from './transcript-list-markdown-prefetch';
-  import { openReaderPlace } from './transcript-list-reader-place';
+  import { openReaderPlace, owedReaderPlace } from './transcript-list-reader-place';
+  import { toggleToolActivityExpandAll } from './tool-activity-expansion';
   import { wholeRows } from './turn-fold';
-  import { TurnChangesContext } from './TurnChangesCard';
-  import { useConversationLinkSurfaces } from './use-conversation-link-surfaces';
-  import { useConversationRowRenderer } from './use-conversation-row-renderer';
-  import { useTranscriptRows } from './use-conversation-rows';
-  import { useTranscriptFollow } from './use-transcript-follow';
-  import { useTranscriptReveal } from './use-transcript-reveal';
-
-  window.mixdogDesktop = {
-    invokeCapability: async () => ({ value: null }), perfLog() {},
-    readReplyStyle: async () => getReplyStyle(), writeReplyStyle: async style => style,
-  };
-  const steer = { actions: { sendNow() {}, cancel() {}, retry() {} }, draft: { current: null }, canSendNow: true };
-  const noop = () => {};
-  const session = 'work';
-  // nudges: by row key, a box put at the end of what the row draws. provisional: the rows are a stored preview.
-  // bandRest: the rows reach the conversation's live end. spinner: what the core says of the running turn.
-  let state = {
-    items: [], busy: true, liveItem: null, liveThought: null, nudges: {}, active: true, visit: 0, dock: 0,
-    provisional: false, bandRest: false, spinner: null,
-  };
-  const listeners = new Set();
-  const store = {
-    subscribe: listener => { listeners.add(listener); return () => listeners.delete(listener); },
-    get: () => state,
-  };
-  const pane = {};
-
-  function Shell() {
-    const { items, busy, liveItem, liveThought, nudges, active, visit, dock, provisional, bandRest, spinner } =
-      useSyncExternalStore(store.subscribe, store.get);
-    const viewport = useRef(null);
-    const content = useRef(null);
-    const scrollToEndRef = useRef(noop);
-    const setAnchorBottomRef = useRef(noop);
-    const follow = useTranscriptFollow({ viewport, content, sessionKey: session, scrollToEndRef, setAnchorBottomRef });
-    pane.follow = follow;
-    const { transcriptRows, settledTurnKeys } = useTranscriptRows({
-      identity: session, sessionKey: session, settledItems: items, settledRowItems: items, failedTurnKeys: [],
-      precomputedTurnKeys: null, pendingItems: [], steerItems: [], liveItem, liveThought, busy, commandBusy: false,
-      commandActivityVisible: false, commandActivityStartedAt: 0, optimisticActivityStartedAt: 0,
-      following: follow.following, bandRest,
-    });
-    pane.rows = transcriptRows;
-    const links = useConversationLinkSurfaces({}, {
-      turnChangesSessionId: session, turnChangesBusy: busy, turnChangesRunning: false, runningTurnKey: '',
-    });
-    const { renderTranscriptRow } = useConversationRowRenderer({
-      snapshot: { sessionId: session, busy, spinner: busy ? spinner : null }, disclosureScope: session, readOnly: false, transitioning: false,
-      onOpenSettings: noop, settledItems: items, settledTurnKeys, optimisticActivityStartedAt: 0,
-      submit: async () => true, questionCard: null, agentMode: false,
-    });
-    const renderRow = useCallback((row, index, rows) => {
-      const node = renderTranscriptRow(row, index, rows);
-      const nudge = nudges[row.key];
-      if (!nudge) return node;
-      const height = 'calc(' + nudge.px + 'px + var(--late-' + nudge.name + ', 0px))';
-      return <>{node}<i className="nudge" style={{ display: 'block', height }}>
-        {nudge.pending && <span hidden data-transcript-pending="" />}
-      </i></>;
-    }, [nudges, renderTranscriptRow]);
-    const revealed = useTranscriptReveal({
-      identity: session, visit, enabled: active, draft: false, viewport, content,
-      hasScrollGesture: follow.hasScrollGesture, pinned: follow.following, provisional,
-    });
-    useLayoutEffect(() => { if (revealed) pane.onReveal?.(); }, [revealed, visit]);
-    return <SurfaceActiveContext.Provider value={active}><SteerContext.Provider value={steer}>
-      <TurnChangesContext.Provider value={links.turnChangesSurface}>
-        <section className="conversation">
-          <div className="transcript-shell">
-            <div className="transcript" ref={viewport} role="log" tabIndex={0} onScroll={follow.handleScroll}
-              onWheel={follow.handleWheel} onPointerDown={follow.handlePointerDown} onPointerUp={follow.handlePointerUp}
-              style={revealed ? undefined : { visibility: 'hidden' }}>
-              <div className="thread">
-                <TranscriptList sessionKey={session} rows={transcriptRows} viewport={viewport} content={content}
-                  shouldAnchorBottom={follow.following} scrollToEndRef={scrollToEndRef}
-                  setAnchorBottomRef={setAnchorBottomRef} markProgrammaticScroll={follow.markProgrammaticScroll}
-                  hasScrollGesture={follow.hasScrollGesture} hasTouchScroll={follow.holdsScrollCorrections}
-                  touchHoldsCorrections={follow.touchHoldsCorrections}
-                  onSelectionAutoScroll={follow.handleSelectionAutoScroll}
-                  onSelectionHold={follow.handleSelectionHold} onFollowYield={follow.pause}
-                  onFollowReturn={follow.resume} renderRow={renderRow} />
-              </div>
-            </div>
-          </div>
-          {dock > 0 && <div className="composer-region" style={{ height: dock }} />}
-        </section>
-      </TurnChangesContext.Provider>
-    </SteerContext.Provider></SurfaceActiveContext.Provider>;
-  }
 
   const view = () => document.querySelector('.transcript');
   const frame = () => new Promise(requestAnimationFrame);
@@ -124,10 +34,6 @@ const HARNESS = `
       still = next === last ? still + 1 : 0;
       last = next;
     }
-  };
-  const set = next => {
-    state = { ...state, ...next };
-    flushSync(() => listeners.forEach(listener => listener()));
   };
   const rowsShown = () => document.querySelectorAll('.transcript-virtual-row').length;
   const rowOf = key => document.querySelector('.transcript-virtual-row[data-timeline-key="' + CSS.escape(key) + '"]');
@@ -163,13 +69,14 @@ const HARNESS = `
     return Math.round(px);
   };
   const topOf = box => box.getBoundingClientRect().top;
-  /** The block of a reply, or the row, in the middle of the view: the next one down where that is between two. */
+  /** The block of a reply, or the row, in the middle of the view: the next one down where that is between two (a reply's
+   *  row starts far over the line read). */
   const underEye = () => {
     const port = view().getBoundingClientRect();
     let box = null;
     for (let y = port.top + port.height / 2; !box; y += 4) {
       const line = document.elementFromPoint(port.left + port.width / 2, y);
-      box = line.closest('[data-md-unit]') ?? line.closest('.transcript-virtual-row');
+      box = line.closest('[data-md-unit]') ?? (line.closest('.markdown') ? null : line.closest('.transcript-virtual-row'));
     }
     return { box, top: topOf(box) };
   };
@@ -181,7 +88,109 @@ const HARNESS = `
     });
   };
 
+  let root = null;
+  const mount = () => flushSync(() => { root = createRoot(document.getElementById('root')); root.render(<Conversation />); });
+  /** Reads the page as the next frame paints it: after its callbacks, and after every observer of size made before. */
+  const asPainted = read => new Promise(resolve => requestAnimationFrame(() => {
+    const observer = new ResizeObserver(() => { observer.disconnect(); resolve(read()); });
+    observer.observe(document.body);
+  }));
+  /** The text blocks in view, by reply and block, and where each stands. */
+  const linesInView = () => {
+    const port = view().getBoundingClientRect();
+    const lines = new Map();
+    for (const box of document.querySelectorAll('.markdown > [data-md-unit]')) {
+      const { top, bottom } = box.getBoundingClientRect();
+      if (bottom > port.top && top < port.bottom) lines.set(box.closest('.transcript-virtual-row').dataset.timelineKey + box.dataset.mdUnit, top - port.top);
+    }
+    return lines;
+  };
+
   window.fixture = {
+    /** What the worst frame \`act\` brings, as painted, leaves unshown, and how far a line in view moves from one frame to
+     *  the next, until the page stands. */
+    async painted(act, ...args) {
+      const worst = { unshown: 0, moved: 0 };
+      let lines = new Map();
+      let still = 0;
+      act?.(...args);
+      while (still < 20) {
+        const seen = await asPainted(() => view() && view().style.visibility !== 'hidden' ? { lines: linesInView(), unshown: unshown() } : null);
+        if (!seen) { still = 0; continue; }
+        let moved = 0;
+        for (const [key, top] of seen.lines) if (lines.has(key)) moved = Math.max(moved, Math.abs(top - lines.get(key)));
+        still = seen.unshown === 0 && moved < 1 ? still + 1 : 0;
+        lines = seen.lines;
+        worst.unshown = Math.max(worst.unshown, seen.unshown);
+        worst.moved = Math.max(worst.moved, Math.round(moved));
+      }
+      return worst;
+    },
+    /** \`act\` opens a conversation, and in the frame that first shows it, or \`later\` frames after, the reader begins with
+     *  \`begin\`: what each of \`steps\` (in views, one a frame) shows blank as it is painted unheard. */
+    async blankAtOpening(act, begin, steps, later = 0) {
+      act();
+      while (!(await asPainted(() => view()?.style.visibility !== 'hidden')));
+      if (later > 0) window.fixture[begin](Math.sign(steps[0]));
+      for (let at = 0; at < later; at += 1) await frame();
+      const blanks = [];
+      for (const step of steps) {
+        if (later === 0) window.fixture[begin](Math.sign(step));
+        pane.follow.pause();
+        window.fixture.scroll(step * view().clientHeight);
+        blanks.push(blank());
+        await frame();
+      }
+      return blanks;
+    },
+    /** A finger comes down on the view and stays there. */
+    finger() {
+      const target = rowsInView()[0];
+      const box = target.getBoundingClientRect();
+      const touch = new Touch({ identifier: 1, target, clientX: box.left + 20, clientY: 400 });
+      target.dispatchEvent(new TouchEvent('touchstart', { bubbles: true, cancelable: true, touches: [touch], targetTouches: [touch], changedTouches: [touch] }));
+    },
+    key(sign) { view().dispatchEvent(new KeyboardEvent('keydown', { key: sign < 0 ? 'PageUp' : 'PageDown', bubbles: true })); },
+    /** The conversation is left for another and come back to. */
+    async leave() { set({ active: false }); await settle(); },
+    comeBack() { set({ active: true, visit: conversationState().visit + 1 }); },
+    /** A part of the first row in view that takes a size only the frame's layout tells of, and then \`px\` more of its row. */
+    async lateRow(px) {
+      const [row] = rowsInView();
+      const part = document.createElement('i');
+      part.style.cssText = 'position:absolute;height:1px;width:var(--late-part,1px)';
+      row.append(part);
+      await settle();
+      const observer = new ResizeObserver(([{ contentRect }]) => {
+        if (contentRect.width < 2) return;
+        observer.disconnect();
+        const more = document.createElement('div');
+        more.style.height = px + 'px';
+        row.append(more);
+      });
+      observer.observe(part);
+      await settle();
+    },
+    /** It takes that size: how far, in px, the view stands from its end in each frame then painted. */
+    async lateRowGrows(frames) {
+      const before = view().scrollHeight;
+      await frame();
+      document.documentElement.style.setProperty('--late-part', '9px');
+      const gaps = [];
+      for (let at = 0; at < frames; at += 1) {
+        if (at > 0) await frame();
+        // The frame has been painted.
+        await new Promise(resolve => { const { port1, port2 } = new MessageChannel(); port1.onmessage = resolve; port2.postMessage(0); });
+        gaps.push(Math.round(view().scrollHeight - view().clientHeight - view().scrollTop));
+      }
+      return { gaps, grown: Math.round(view().scrollHeight - before) };
+    },
+    /** The conversation is left and one of \`items\` is entered. */
+    enter(items) {
+      root.unmount();
+      set({ items: items.map(item => setHistoryPositions(item, item.id, item.id)), liveItem: null, busy: false, visit: conversationState().visit + 1 });
+      mount();
+    },
     /** A conversation of \`rows\` rows at its followed end, its last reply streaming. */
     async open(rows, given = []) {
       const items = given.map(item => setHistoryPositions(item, item.id, item.id));
@@ -196,10 +205,8 @@ const HARNESS = `
         count += 11;
       }
       items.push({ kind: 'user', id: 'live-prompt', text: 'Write the reply', at: 9_000_000 });
-      state = { ...state, items, liveItem: { kind: 'assistant', id: 'live', text: 'The reply streams in with a first paragraph.', at: 9_000_100, streaming: true } };
-      flushSync(() =>
-        createRoot(document.getElementById('root')).render(<PaneKeyContext.Provider value="pane"><Shell /></PaneKeyContext.Provider>)
-      );
+      set({ items, liveItem: { kind: 'assistant', id: 'live', text: 'The reply streams in with a first paragraph.', at: 9_000_100, streaming: true } });
+      mount();
       await document.fonts.ready;
       await settle();
       return wholeRows(pane.rows).length;
@@ -224,13 +231,14 @@ const HARNESS = `
       text.appendData(' more');
     },
     piece() {
-      set({ liveItem: { ...state.liveItem, text: state.liveItem.text + ' More words come in for the reply.' } });
+      const { liveItem } = conversationState();
+      set({ liveItem: { ...liveItem, text: liveItem.text + ' More words come in for the reply.' } });
     },
     /** A tool call is recorded: the text so far settles and the next one begins under it. */
     tool() {
-      const { id, text, at } = state.liveItem;
+      const { items, liveItem: { id, text, at } } = conversationState();
       set({
-        items: [...state.items,
+        items: [...items,
           { kind: 'assistant', id, text, at },
           { kind: 'tool', id: 'call-' + at, name: 'read', args: { path: 'src/x.ts' }, result: 'ok', completedAt: at + 1 }],
         liveItem: { kind: 'assistant', id: 'live-' + at, text: 'And on with the next part.', at: at + 2, streaming: true },
@@ -324,8 +332,13 @@ const HARNESS = `
       await settle();
       return { frames, says: rowsInView().map(row => row.textContent).join(' ') };
     },
+    /** The list still owes its reader the place it was opened at. */
+    owed: () => owedReaderPlace('pane', session),
+    openPlace(id, place) { openReaderPlace('pane', session, { position: id, ...place }); },
+    /** All that a tool call says is opened, or shut again. */
+    expandAll() { flushSync(toggleToolActivityExpandAll); },
     set, settle, frame, view, rowOf, pane,
-    state: () => state,
+    state: conversationState,
     mounted: () => [...document.querySelectorAll('.transcript-virtual-row')].map(row => row.dataset.timelineKey),
   };
 `;
@@ -334,7 +347,7 @@ const HARNESS = `
 const PROBE = `(() => {
   const work = (window.work = {
     reset() {
-      Object.assign(work, { measured: new Set(), reads: 0, forced: 0, changes: 0, rendered: 0 });
+      Object.assign(work, { measured: new Set(), reads: 0, forced: 0, changes: 0, rendered: 0, commits: 0 });
       changes.takeRecords();
       told.takeRecords();
       dirty = false;
@@ -350,7 +363,10 @@ const PROBE = `(() => {
   // A read of layout is forced when the page changed since it was last laid out.
   const read = () => {
     if (changes.takeRecords().length > 0) dirty = true;
-    if (dirty) work.forced += 1;
+    if (dirty) {
+      work.forced += 1;
+      work.onForced?.();
+    }
     dirty = false;
   };
   const laidOut = () => { changes.takeRecords(); dirty = false; };
@@ -393,7 +409,7 @@ const PROBE = `(() => {
   work.reset();
   window.__REACT_DEVTOOLS_GLOBAL_HOOK__ = {
     supportsFiber: true, renderers: new Map(), inject: () => 1, checkDCE() {},
-    onCommitFiberRoot: (_id, root) => visit(root.current), onCommitFiberUnmount() {}, onPostCommitFiberRoot() {},
+    onCommitFiberRoot: (_id, root) => { work.commits += 1; visit(root.current); }, onCommitFiberUnmount() {}, onPostCommitFiberRoot() {},
   };
 })()`;
 
@@ -439,18 +455,52 @@ const bundle = () =>
     )
   ));
 
-/** A conversation of `rows` rows at its followed end, its last reply streaming. `launch` starts the file's Chrome
- *  (warmPage); at a `ratio` of 0 the page has that Chrome's own. */
-export async function openedList(t, rows, { launch, ratio = 1, items = [], style = 'full' } = {}) {
+let builtWorker;
+/** The app's own parser worker, from its source: the bundle's import of it names a file no server gives. */
+const parserWorker = () =>
+  (builtWorker ??= build({
+    entryPoints: [fileURLToPath(new URL('../markdown-parser.worker.ts', import.meta.url))],
+    bundle: true,
+    write: false,
+    format: 'iife',
+    conditions: ['worker'],
+    logLevel: 'silent',
+    define: { 'process.env.NODE_ENV': '"production"' },
+  }).then(({ outputFiles }) => outputFiles[0].text));
+
+/** A conversation of `rows` rows at its followed end, its last reply streaming. `worker`: replies are parsed by the app's
+ *  worker, as in the app, not only on the page. `launch` starts the file's Chrome
+ *  (warmPage); at a `ratio` of 0 the page has that Chrome's own. `virtualTime`: its frames, timers and motions go by a clock
+ *  of their own, for a file whose every page does. */
+export async function openedList(
+  t,
+  rows,
+  { launch, ratio = 1, items = [], style = 'full', worker = false, width = 1100, virtualTime = false } = {}
+) {
+  if (virtualTime) launch = (options) => puppeteer.launch({ ...options, args: VIRTUAL_CLOCK_ARGS });
   const page = await warmPage(t, { launch, replyStyle: style });
   const errors = [];
   page.on('pageerror', (error) => errors.push(String(error.stack ?? error)));
   t.after(() => assert.deepEqual(errors, []));
-  await page.setViewport({ width: 1100, height: 900, deviceScaleFactor: ratio });
+  await page.setViewport({ width, height: 900, deviceScaleFactor: ratio });
   await page.setContent(
-    '<!doctype html><html><head><style>html,body,#root{height:100%;margin:0}.conversation{height:100vh}</style></head><body><div id="root"></div></body></html>'
+    '<!doctype html><html><head><style>html,body,#root{height:100%;margin:0}</style></head><body><div id="root"></div></body></html>'
   );
+  if (virtualTime) await installVirtualClock(page);
   await page.evaluate(PROBE);
+  if (worker) {
+    await page.evaluate(
+      (source) => {
+        const url = URL.createObjectURL(new Blob([source], { type: 'text/javascript' }));
+        window.Worker = class extends Worker {
+          constructor() {
+            super(url);
+          }
+        };
+      },
+      await parserWorker()
+    );
+  }
   await (await bundle())(page);
   assert.ok(
     (await page.evaluate((count, given) => window.fixture.open(count, given), rows, items)) >= rows,

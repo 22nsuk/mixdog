@@ -111,6 +111,20 @@ export function useStreamingFloors({
     [motionHostRef, releaseStreamingFloor]
   );
 
+  /** The step over the text of the row `el` holds changed by `by` px: the floor it stands on goes with it. */
+  const shiftStreamingFloor = useCallback((key: unknown, el: HTMLElement, by: number) => {
+    const peak = streamingPeaksRef.current.get(key);
+    if (peak === undefined) return;
+    streamingPeaksRef.current.set(key, peak + by);
+    const hold = streamingShrinkHoldsRef.current.get(key);
+    if (hold) {
+      hold.floor += by;
+      hold.content += by;
+    }
+    const floor = Number.parseFloat(el.style.minHeight);
+    if (floor) el.style.minHeight = `${floor + by}px`;
+  }, []);
+
   /** Observes the content box of the streaming row `el` holds: the height it lays out at under the row's floor. */
   const watchStreamingContent = useCallback(
     (key: unknown, el: HTMLElement) => {
@@ -253,12 +267,15 @@ export function useStreamingFloors({
   // A reveal step's floors are settled without reading layout: only a floor whose row's own state has ended it (its
   // reply settled, or the parse it waited for landed) is let go, before the change is laid out, and a body gone to parse
   // stands on the height the list holds for it. Dips are held by the floor already, and the rows' sizes are taken from
-  // the resize that lays them out. (A followed end is still pinned in the same pass, which reads the scroll extent.)
-  const releaseEndedStreamingFloors = useCallback(() => {
+  // the resize that lays them out. (A followed end is still pinned in the same pass, which reads the scroll extent.) True
+  // when one was let go.
+  const releaseEndedStreamingFloors = useCallback((): boolean => {
+    let released = false;
     for (const key of [...streamingPeaksRef.current.keys()]) {
       const el = rowElementsRef.current.get(key);
       if (!el?.isConnected) {
         releaseStreamingFloor(key, el);
+        released = true;
         continue;
       }
       const pending = Boolean(el.querySelector('[data-transcript-pending]'));
@@ -266,10 +283,13 @@ export function useStreamingFloors({
       if (hold && pending) hold.sawPending = true;
       if ((!pending && !el.querySelector('.message.streaming')) || (hold?.sawPending && !pending)) {
         releaseEndedFloor(key, el);
+        released = true;
       } else if (pending && !hold && el.style.minHeight) {
         el.style.minHeight = '';
+        released = true;
       }
     }
+    return released;
   }, [releaseEndedFloor, releaseStreamingFloor, rowElementsRef]);
 
   const syncMountedStreamingShrinks = useCallback((): boolean => {
@@ -314,6 +334,7 @@ export function useStreamingFloors({
     streamingContentRef,
     settleExpiredStreamingShrinksRef,
     clearAllStreamingShrinkHolds,
+    shiftStreamingFloor,
     unwatchStreamingContent,
     syncStreamingShrinkHold,
     releaseEndedStreamingFloors,

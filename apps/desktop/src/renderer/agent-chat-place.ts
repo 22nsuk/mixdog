@@ -6,7 +6,8 @@ import { asRecord } from './text-format';
 import { desktopToolDisplayIdentity } from './transcript-tool-core';
 import { toolActivityResultValue } from './transcript-tool-result';
 import type { TranscriptItem } from './desktop-types';
-import type { TranscriptRowModel } from './transcript-rows';
+import { messageSenderOf } from './message-sender';
+import { opensLocalDay, type TranscriptRowModel } from './transcript-rows';
 import {
   type RoutineTrigger,
   isRoutineQuietReply,
@@ -20,8 +21,10 @@ export interface AgentChatPlace {
   speaker: string;
   /** `kind:name` of the routine whose result this bubble is. */
   source?: string;
-  /** Another bot's message into this chat: its name carries the "봇 메시지" tag. */
+  /** Another bot's message into this chat: its name carries the "봇" tag. */
   bot?: boolean;
+  /** Another session's message: it carries its own sender and time, so it joins no run and is no part of the user's. */
+  sentIn?: boolean;
   first: boolean;
   last: boolean;
   /** The key of the run's next bubble; none on its last. */
@@ -123,12 +126,6 @@ export function roomQuestionSeatsAt(
  *  now, appended under a fresh id per turn and dropped between turns. */
 export function isRoomTypingItem(item: TranscriptItem | undefined): boolean {
   return item?.kind === 'notice' && item.room?.kind === 'typing';
-}
-
-/** The bot that sent a user-kind row (`fromAgent`, a bot's `session send`
- *  into this chat); '' for the user's own and a lead's message. */
-function chatBotSenderOf(item: TranscriptItem | undefined): string {
-  return item?.kind === 'user' && typeof item.fromAgent === 'string' ? item.fromAgent : '';
 }
 
 /** A tool round's `session` calls, aggregated members included, in call
@@ -842,7 +839,7 @@ export function taskWaitPromptAt(rows: readonly TranscriptRowModel[], index: num
   return handoffIndexOf(rows).waitPrompts.has(index);
 }
 
-type Sender = { side: AgentChatSide; speaker: string; source?: string; bot?: boolean };
+type Sender = { side: AgentChatSide; speaker: string; source?: string; bot?: boolean; sentIn?: boolean };
 
 /** A schedule's or webhook's result stored before results carried their routine marker: the agent's own Markdown bubble
  *  in a chat (AgentRoutineBody), and a message the conversation find reads. */
@@ -866,8 +863,11 @@ function rowSender(rows: readonly TranscriptRowModel[], index: number, cardKey?:
   // bot's message into this chat is that bot's bubble, not the user's.
   if (row._tag === 'UserMessage') {
     if (chatRoutineTriggerOf(row.item)) return { side: 'aside', speaker: '' };
-    const bot = chatBotSenderOf(row.item);
-    return bot ? { side: 'agent', speaker: bot, bot: true } : { side: 'user', speaker: '' };
+    const sender = messageSenderOf(row.item);
+    if (!sender) return { side: 'user', speaker: '' };
+    return sender.agentId
+      ? { side: 'agent', speaker: sender.agentId, bot: true }
+      : { side: 'user', speaker: '', sentIn: true };
   }
   const item = rowItem(row);
   if (row._tag === 'AssistantPart' && item) {
@@ -897,7 +897,6 @@ function rowTime(row: TranscriptRowModel | undefined): number {
   return typeof at === 'number' && Number.isFinite(at) && at > 0 ? at : 0;
 }
 
-const dayOf = (at: number) => new Date(at).toDateString();
 const minuteOf = (at: number) => Math.floor(at / 60_000);
 
 /** Whether the typing bubble at `rows[index]` (the live band, or a room's
@@ -955,11 +954,12 @@ export function routineGroupOf(rows: readonly TranscriptRowModel[], index: numbe
   return members.sort((a, b) => a - b);
 }
 
-/** The chat place of `rows[index]`; null for a row outside the grouping. */
+/** The chat place of `rows[index]`; null for a row outside the grouping. `historyStart`: no older rows are still to come
+ *  over these. While some are, whether the first message held begins a run or a day cannot be told, and it shows neither. */
 export function agentChatPlace(
   rows: readonly TranscriptRowModel[],
   index: number,
-  cardKey?: string
+  { cardKey, historyStart }: { cardKey?: string; historyStart: boolean }
 ): AgentChatPlace | null {
   const own = rowSender(rows, index, cardKey);
   if (!own) return null;
@@ -981,19 +981,18 @@ export function agentChatPlace(
   const sentMeanwhile = (row: TranscriptRowModel) => Boolean(rowItem(row)?.steer || rowItem(row)?.steered);
   const grouped = (hit: { sender: Sender; row: TranscriptRowModel } | null) =>
     (own.side === 'agent' || own.side === 'user') &&
+    !own.sentIn &&
+    !hit?.sender.sentIn &&
     hit?.sender.side === own.side &&
     hit.sender.speaker === own.speaker &&
     Boolean(hit.sender.bot) === Boolean(own.bot) &&
     (hit.sender.source ?? '') === (own.source ?? '') &&
     sentMeanwhile(hit.row) === sentMeanwhile(rows[index]) &&
     together(hit.row);
-  let newDay = false;
-  if (at) {
-    let previous = 0;
-    for (let back = index - 1; back >= 0 && !previous; back -= 1) previous = rowTime(rows[back]);
-    newDay = !previous || dayOf(previous) !== dayOf(at);
-  }
+  const newDay = at > 0 && opensLocalDay(at, index, (back) => rowTime(rows[back]), historyStart) === true;
+  const above = neighbour(-1);
+  const opensRun = above ? !grouped(above) : historyStart;
   const below = neighbour(1);
   const next = below && grouped(below) ? String(below.row.key) : undefined;
-  return { ...own, first: newDay || !grouped(neighbour(-1)), last: next === undefined, next, at, newDay };
+  return { ...own, first: newDay || opensRun, last: next === undefined, next, at, newDay };
 }

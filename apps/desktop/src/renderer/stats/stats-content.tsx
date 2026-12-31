@@ -1,28 +1,31 @@
 // The statistics without a frame: their pages, what is chosen on them and what comes from where. The app's window
 // (StatsWindow.tsx) and the page of the web (web/) each put them into a frame of their own.
-import { type ReactNode, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { type ReactNode, type RefObject, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 
-import { t } from '../i18n';
+import type { DayRange } from '../DateRangePicker';
+import { t, uiFormatLocale } from '../i18n';
 import type { SettingsSection } from '../slash-commands';
 import { Select } from '../ui/select';
 import { ChartGrounds } from './stats-charts';
 import { DashboardPage } from './stats-dashboard';
 import {
-  languageName,
+  type EffortSpeed,
   makerNames,
-  NO_FIGURES,
+  type ModelFilter,
   sharesOf,
   type SpeedSort,
   STATS_PERIODS,
   type StatsFigures,
   type StatsPeriod,
+  type StatsSpan,
   statsAgents,
+  TREND_FACTS,
   type TrendFact,
   trendFacts,
 } from './stats-figures';
-import { type Choice, hasAny, type PageId, PAGES } from './stats-menu';
+import { periodName, rangeName } from './stats-format';
+import { type Choice, type PageId, PAGES } from './stats-menu';
 import {
-  collecting,
   ConnectorsPage,
   ExtensionsPage,
   MixPage,
@@ -34,12 +37,14 @@ import {
   SpeedTrendPage,
   type StatsView,
 } from './stats-pages';
-import { Empty, LayoutContext, LoadingContext, type StatsLayout, StatsScroller } from './stats-parts';
+import { Empty, LayoutContext, LoadingContext, NoFigures, type StatsLayout, StatsScroller } from './stats-parts';
 import { placeholderFigures } from './stats-placeholder';
+import { advised, dayAfter, daysIn, rangeAnswer, SWEET_PERIOD } from './stats-range';
+import { type DayBounds, PeriodPick } from './stats-range-picker';
 import type { StatsApi, StatsRoutes } from './stats-routes';
 import { SweetPage } from './stats-sweet';
 import { type OpenedValue, ValuePage, ValueTrendPage } from './stats-value';
-import type { useSharedFigures } from './use-shared-figures';
+import type { SharedFigures, useSharedFigures } from './use-shared-figures';
 import './stats.css';
 
 /** What only the app has: the providers and settings of the person at it. Without them nothing on the pages is about
@@ -55,18 +60,15 @@ const NOBODY: StatsRoutes = {
   ready: true,
   connected: false,
   runs: () => false,
-  canRun: () => false,
   placeOf: () => 'unknown',
   saving: false,
   isSaving: () => false,
   apply: async () => undefined,
 };
 
-/** Reads the figures of the wanted periods; from where, and when anew, is its own affair. */
+/** Reads the figures of the wanted periods and days; from where, and when anew, is its own affair. */
 export type UseFigures = typeof useSharedFigures;
 
-/** Rooms of a window of about 800, 990 and 1040 px. */
-export type RoomSize = 'tight' | 'slim' | 'full';
 export interface RoomEdges {
   /** What of the room's width is not the page's, on a desktop: its edges, and the scrollbar's room. */
   beside: number;
@@ -94,7 +96,7 @@ function StatsRoom({
 }: {
   phone: boolean;
   edges: RoomEdges;
-  onSize(size: RoomSize): void;
+  onSize(size: { width: number; tight: boolean }): void;
   children: ReactNode;
 }) {
   const room = useRef<HTMLDivElement>(null);
@@ -116,7 +118,7 @@ function StatsRoom({
   const tight = phone || (size.width > 0 && size.width < 660);
   const slim = !tight && size.width < 780;
   const small = phone && size.width - besidePhone < least;
-  useLayoutEffect(() => onSize(tight ? 'tight' : slim ? 'slim' : 'full'), [onSize, tight, slim]);
+  useLayoutEffect(() => onSize({ width: size.width, tight }), [onSize, size.width, tight]);
   const layout = useMemo<StatsLayout>(
     () => ({
       phone,
@@ -142,26 +144,57 @@ function StatsRoom({
   );
 }
 
-/** The period all others are a part of. */
-const LONGEST: StatsPeriod = 30;
-
-/** The row the choices stand in. */
-export function StatsTools({
-  line = false,
-  many = false,
-  children,
-}: {
-  /** On a line of its own. */
-  line?: boolean;
-  many?: boolean;
-  children: ReactNode;
-}) {
-  return (
-    <div className="pubstats-tools" data-line={line ? '' : undefined} data-many={many ? '' : undefined}>
-      {children}
-    </div>
-  );
+/** Newer figures do not change a page under the eyes of who has just opened it: they are for the next page, or for who stays
+ *  on this one so long. */
+const STAY_MS = 4 * 60_000;
+interface Standing {
+  page: PageId;
+  /** Its days. */
+  of: string;
+  figures: StatsFigures;
+  /** The file their recommended efforts are from, where they have none of their own. */
+  advice: SharedFigures | undefined;
+  /** When newer ones may take their place. */
+  until: number;
 }
+
+/** The figures of the days somebody chose, made once of the same answers. */
+function useRangeAnswer(
+  range: DayRange | null,
+  days: ReadonlyArray<SharedFigures | undefined>,
+  advice: SharedFigures | undefined
+) {
+  const made = useRef<{ range: DayRange; of: typeof days; answer: SharedFigures | undefined } | null>(null);
+  if (!range) return undefined;
+  const of = [...days, advice];
+  if (made.current?.range !== range || of.some((one, at) => one !== made.current?.of[at]))
+    made.current = { range, of, answer: rangeAnswer(days, range, advice) };
+  return made.current.answer;
+}
+/** The days there are to choose from end before the open day, which only the file of 1 day names: those of 7 and 30 days
+ *  end on it or before it. The first of them is the earliest that any file names. */
+function boundsOf(open: SharedFigures | undefined, others: ReadonlyArray<SharedFigures | undefined>): DayBounds | null {
+  if (typeof open !== 'object') return null;
+  const to = dayAfter(open.to, -1);
+  const [firstDay] = [open, ...others]
+    .flatMap((file) => (typeof file === 'object' && file.firstDay ? [file.firstDay] : []))
+    .sort();
+  return firstDay && firstDay <= to ? { firstDay, to } : null;
+}
+/** Why there are none to choose from, once the file of the open day is answered. */
+function missingBounds(open: SharedFigures | undefined): string | undefined {
+  if (open === undefined) return undefined;
+  return open === 'offline' ? t('Not connected') : t('Collecting data');
+}
+/** Among the periods: the days one chooses oneself. */
+const CUSTOM = 'custom';
+
+/** What stands before the period: which figure the curves show, and a page's own choices. */
+type Beside = Choice | 'view';
+/** How wide each is on the title's line, and wider where its words need it: a longer one is cut there. */
+const WIDE: Record<Beside, number> = { view: 120, models: 120, agent: 132 };
+/** On a phone, and on a line of its own, it has what its words need. */
+const LEAST_WIDE = 72;
 
 export function useStatsContent({
   first = 'dashboard',
@@ -169,6 +202,7 @@ export function useStatsContent({
   useFigures,
   person,
   edges,
+  name,
   onPage,
 }: {
   first?: PageId;
@@ -176,89 +210,116 @@ export function useStatsContent({
   useFigures: UseFigures;
   person?: StatsPerson;
   edges: RoomEdges;
+  /** The title, where it may have no room beside the choices. */
+  name?: RefObject<HTMLElement | null>;
   /** Another page is opened, from the menu or from a page. */
   onPage?(page: PageId): void;
 }) {
   const [page, setPage] = useState<PageId>(first);
-  const [period, setPeriod] = useState<StatsPeriod>(7);
+  /** One for all pages, once it is chosen. */
+  const [asked, setAsked] = useState<StatsPeriod | null>(null);
+  /** In place of the period: the days somebody chose. */
+  const [range, setRange] = useState<DayRange | null>(null);
+  const [picking, setPicking] = useState(false);
+  /** They stand while a file is asked for anew. */
+  const [bounds, setBounds] = useState<DayBounds | null>(null);
   const [agent, setAgent] = useState('all');
   const [models, setModels] = useState('all');
   const [sort, setSort] = useState<SpeedSort | null>(null);
-  const [spans, setSpans] = useState<Partial<Record<PageId, StatsPeriod>>>({});
-  const [spoken, setSpoken] = useState('all');
   const [fact, setFact] = useState<TrendFact>('kept');
   const [opened, setOpened] = useState<OpenedValue | null>(null);
-  const [model, setModel] = useState<string | null>(null);
+  /** The row of model performance that was pressed. */
+  const [speed, setSpeed] = useState<Pick<EffortSpeed, 'model' | 'effort'> | null>(null);
   const routes = person?.routes ?? NOBODY;
 
-  const { title, hint, choices: offered, curves, noDay, has } = PAGES[page];
-  const days = curves ? (spans[page] ?? LONGEST) : noDay && period === 1 ? 7 : period;
-  // One day has no course of its own: its curves are the end of the seven days'.
-  const from = curves && days === 1 ? 7 : days;
-  // With nothing for the page in this period, the longest one tells whether there is any at all.
-  const [isBare, setBare] = useState(false);
-  const wanted: StatsPeriod[] = page === 'dashboard' && days === 1 ? [1, 7] : [from];
-  if (isBare && from !== LONGEST) wanted.push(LONGEST);
-  const figures = useFigures(person?.api, wanted);
-  const found = figures.of(from);
-  const bare = typeof found === 'object' && !has(found);
-  if (bare !== isBare) setBare(bare);
-  const longest = figures.of(LONGEST);
-  const answer = bare && longest === undefined ? undefined : found;
-  const isCollecting = bare && typeof longest === 'object' && !hasAny(longest);
-  const isElsewhere = bare && (typeof longest === 'object' ? has(longest) : !hasAny(found));
+  const { title, hint, choices: offered, opensOn = STATS_PERIODS[0], has } = PAGES[page];
+  const period = asked ?? opensOn;
+  const spans: StatsSpan[] = range ? daysIn(range) : [period];
+  /** The days somebody chose recommend no effort of themselves. */
+  const isAdvised = range !== null && page === 'sweet';
+  const advisers: StatsSpan[] = isAdvised ? [SWEET_PERIOD] : [];
+  const figures = useFigures(person?.api, spans, [...(picking ? [1 as const] : []), ...advisers]);
+  const told = boundsOf(figures.of(1), STATS_PERIODS.map(figures.of));
+  if (told && (told.to !== bounds?.to || told.firstDay !== bounds.firstDay)) setBounds(told);
+  const advice = isAdvised ? figures.of(SWEET_PERIOD) : 'few';
+  const chosen = useRangeAnswer(range, spans.map(figures.of), advice);
+  const newest = range ? chosen : figures.of(period);
+  const of = range ? `${range.startDay} ${range.endDay}` : `${period}`;
+  // What the page stands on: the newest there was when it was opened or its days were chosen, for as long as somebody reads
+  // it. Until the figures of another period are there, its places stay and its words are bars. One without the page's
+  // figures shows nothing, and another page stands on none but its own. Recommended efforts that were not to be had come to
+  // the figures that stand there as soon as they are.
+  const held = useRef<Standing | null>(null);
+  if (typeof newest === 'object') {
+    const now = held.current;
+    const stands =
+      now?.page === page &&
+      now.of === of &&
+      (now.figures === newest || (Date.now() < now.until && (has(now.figures) || !has(newest))));
+    if (!stands) held.current = { page, of, figures: newest, advice, until: Date.now() + STAY_MS };
+    else if (typeof advice === 'object' && typeof now.advice !== 'object')
+      held.current = { ...now, figures: advised(now.figures, advice), advice };
+  } else if (newest || held.current?.page !== page) held.current = null;
+  const answer = typeof newest === 'object' ? held.current?.figures : newest;
+  const [, setTurn] = useState(0);
+  // biome-ignore lint/correctness/useExhaustiveDependencies: what is held is new with the page and its days
+  useEffect(() => {
+    const now = held.current;
+    if (typeof newest !== 'object' || !now || now.figures === newest) return undefined;
+    const turn = setTimeout(() => {
+      now.until = 0;
+      setTurn((count) => count + 1);
+    }, now.until - Date.now());
+    return () => clearTimeout(turn);
+  }, [newest, page, of]);
   /** The page has nothing but a word in its middle. */
-  const isEmpty = typeof answer === 'string' || (bare && answer !== undefined);
-  // Another period takes the place of the one in sight once it is there.
-  const held = useRef<{ figures: StatsFigures; days: StatsPeriod } | null>(null);
-  if (typeof answer === 'object') held.current = { figures: answer, days };
-  else if (answer) held.current = null;
+  const isEmpty = typeof answer === 'string' || (answer !== undefined && !has(answer));
+  const known = held.current?.figures;
+  const isStanding = known !== undefined && has(known);
   const ready = models !== 'ready' || routes.ready;
-  const loading = !ready || (answer === undefined && !held.current);
-  const shown = loading ? { figures: placeholderFigures(), days } : held.current;
+  /** Whether any are held is known in a moment: until then nothing on the page changes. */
+  const isLooking = answer === undefined && ![...spans, ...advisers].some(figures.isAwaited);
+  const loading = !ready || (answer === undefined && !isLooking && !(isStanding && held.current?.of === of));
+  /** Nothing is known of the page yet, or not which of its models are wanted. */
+  const isBlank = loading && (!ready || !isStanding);
+  const shown = isBlank ? placeholderFigures(period) : known;
 
-  const agents = useMemo(() => statsAgents(routes.agents, shown?.figures), [routes.agents, shown?.figures]);
-  // Kept code alone is told by language, of all agents together.
-  const languages = (typeof answer === 'object' ? answer : held.current?.figures)?.languages ?? [];
-  const lang = page === 'speed' && languages.some((one) => one.lang === spoken) ? spoken : 'all';
+  const agents = useMemo(() => statsAgents(routes.agents, shown, agent), [routes.agents, shown, agent]);
   // Kept code leads, with figures or before the first of them: another fact is never shown in its place.
   const facts: TrendFact[] =
-    shown?.figures && page === 'speedTrend'
-      ? ['kept', ...trendFacts(shown.figures).filter((one) => one !== 'kept')]
-      : [];
+    shown && page === 'speedTrend' ? ['kept', ...trendFacts(shown).filter((one) => one !== 'kept')] : [];
   const trend = facts.includes(fact) ? fact : 'kept';
-  const choices: ReadonlyArray<Choice | 'view'> = [
-    ...(facts.length > 1 ? (['view'] as const) : []),
-    ...offered.filter((one) => (one === 'lang' ? loading || languages.length > 0 : one !== 'agent' || lang === 'all')),
-  ];
+  const choices: readonly Beside[] = [...(page === 'speedTrend' ? (['view'] as const) : []), ...offered];
 
   const goTo = (next: PageId) => {
+    held.current = null;
     setPage(next);
     setOpened(null);
-    setModel(null);
+    setSpeed(null);
     onPage?.(next);
+  };
+  /** From a field of the dashboard: its page is of all agents and models too. */
+  const goOn = (next: PageId) => {
+    setAgent('all');
+    setModels('all');
+    goTo(next);
   };
 
   const makers = useMemo(() => {
-    const found = new Set(typeof answer === 'object' ? sharesOf(answer).map(({ maker }) => maker) : []);
+    const found = new Set(known ? sharesOf(known).map(({ maker }) => maker) : []);
     return makerNames().filter(({ id }) => !found.size || found.has(id) || id === models);
-  }, [answer, models]);
-  const filter =
-    loading || models === 'all' || !choices.includes('models')
-      ? undefined
-      : models === 'ready'
-        ? ({ model }: { model: string }) => routes.runs(model)
-        : ({ maker }: { maker: string }) => maker === models;
+  }, [known, models]);
+  const filterOf = (user?: string): ModelFilter | undefined => {
+    if (isBlank || models === 'all' || !choices.includes('models')) return undefined;
+    return models === 'ready' ? ({ model }) => routes.runs(model, user) : ({ maker }) => maker === models;
+  };
 
   const body = () => {
     if (answer === 'offline') {
       return <Empty text={t('Not connected')} action={t('Try again')} onAction={figures.again} />;
     }
-    if (answer && isCollecting) return collecting();
-    if (answer && isElsewhere) return <Empty text={t('No data in this period')} />;
-    const known = answer === 'few' ? null : shown?.figures;
-    // Before anything that was chosen: it is not what leaves the page empty.
-    if (page !== 'dashboard' && !(known && has(known))) return collecting();
+    if (!shown && isLooking) return null;
+    if (!shown || isEmpty) return <NoFigures />;
     if (choices.includes('models') && models === 'ready' && ready && !routes.connected) {
       return (
         <Empty
@@ -269,32 +330,29 @@ export function useStatsContent({
       );
     }
     const view: StatsView = {
-      figures: known ?? NO_FIGURES,
+      figures: shown,
       agents,
-      filter,
+      filter: filterOf(),
+      filterOf,
       agent,
       sort,
       onSort: setSort,
       routes,
+      isOwn: Boolean(person),
       onConnectProvider: () => person?.onLeave('providers'),
     };
     switch (page) {
-      case 'dashboard': {
-        const worth = shown?.days === 1 ? figures.of(7) : known;
+      case 'dashboard':
         return (
           <DashboardPage
             view={view}
-            worth={typeof worth === 'object' ? worth : null}
-            onPage={goTo}
+            onPage={goOn}
             onDiscipline={(key) => {
-              setAgent('lead');
-              setModels('all');
               setSort({ key, turned: false });
-              goTo('speed');
+              goOn('speed');
             }}
           />
         );
-      }
       case 'picks':
         return <PicksPage view={view} />;
       case 'share':
@@ -303,15 +361,15 @@ export function useStatsContent({
         return (
           <SpeedPage
             view={view}
-            lang={lang}
-            onOpen={(pressed) => {
+            onOpen={(pressed, sorted) => {
               goTo('speedTrend');
-              setModel(pressed);
+              setFact(sorted);
+              setSpeed(pressed);
             }}
           />
         );
       case 'speedTrend':
-        return <SpeedTrendPage figures={view.figures} days={days} fact={trend} opened={model} />;
+        return <SpeedTrendPage view={view} fact={trend} opened={speed} />;
       case 'sweet':
         return <SweetPage view={view} />;
       case 'plans':
@@ -329,103 +387,140 @@ export function useStatsContent({
           />
         );
       case 'valueTrend':
-        return <ValueTrendPage figures={view.figures} days={days} opened={opened} />;
+        return <ValueTrendPage view={view} opened={opened} />;
       case 'extensions':
-        return <ExtensionsPage figures={view.figures} api={person?.api} onInstall={() => person?.onLeave('plugins')} />;
+        return <ExtensionsPage view={view} api={person?.api} onInstall={() => person?.onLeave('plugins')} />;
       case 'connectors':
-        return <ConnectorsPage figures={view.figures} onLeave={() => person?.onLeave()} />;
+        return <ConnectorsPage view={view} onLeave={() => person?.onLeave()} />;
     }
   };
 
-  /** A choice as a list, `width` px wide or as wide as its room. */
-  const choose = (which: Choice | 'view', width?: number) => {
+  /** Under the period: between the title's line and the page, which on a phone makes room for it. */
+  const days = range && <p className="pubstats-days">{rangeName(range)}</p>;
+
+  /** A phone's line has room for the longest words of all its choices at once; in other languages it has not. */
+  const isBrief = phone && /^(ja|ko|zh)/.test(uiFormatLocale());
+  /** A choice as a list, `width` px wide, and more where its words need it: the same whichever is
+   *  chosen, as one that grew with its word would move the others. */
+  const choose = (which: Beside | 'period', width: number) => {
+    // Of a list of names what stands for all of them is whole, and what stands for some where the line has room for it.
+    const least = person && choices.length <= 2 && (isBelow || !line.tight) ? 2 : 1;
+    const forNames = (options: ReadonlyArray<{ label: string }>) =>
+      options.slice(0, isBrief ? undefined : least).map((one) => one.label);
+    const list = <T extends string>(
+      label: string,
+      value: T,
+      options: ReadonlyArray<{ value: T; label: string; description?: string }>,
+      onChange: (value: T) => void,
+      { words = forNames(options), disabled }: { words?: readonly string[]; disabled?: boolean } = {}
+    ) => (
+      <Select<T>
+        key={which}
+        label={label}
+        width={width}
+        words={words}
+        value={value}
+        options={options}
+        disabled={disabled}
+        onChange={onChange}
+      />
+    );
     switch (which) {
       case 'view':
-        return (
-          <Select<TrendFact>
-            key={which}
-            label={t('View')}
-            width={width}
-            value={trend}
-            options={facts.map((key) => {
-              const { name, tip } = speedFacts()[key];
-              return { value: key, label: name, description: tip };
-            })}
-            onChange={setFact}
-          />
+        return list(
+          t('View'),
+          trend,
+          facts.map((key) => {
+            const { name, tip } = speedFacts()[key];
+            return { value: key, label: name, description: tip };
+          }),
+          setFact,
+          { words: TREND_FACTS.map((key) => speedFacts()[key].name), disabled: facts.length < 2 }
         );
-      case 'period':
+      case 'period': {
+        const periods = [
+          ...STATS_PERIODS.map((one) => ({ value: `${one}`, label: periodName(one) })),
+          { value: CUSTOM, label: t('Custom') },
+        ];
         return (
-          <Select
+          <PeriodPick
             key={which}
-            label={t('Period')}
-            width={width}
-            value={String(days)}
-            options={STATS_PERIODS.filter((one) => one > 1 || !noDay).map((one) => ({
-              value: String(one),
-              label: one === 1 ? t('1 day') : t('{{count}} days', { count: one }),
-            }))}
-            onChange={(value) => {
-              const chosen = Number(value) as StatsPeriod;
-              if (curves) setSpans((now) => ({ ...now, [page]: chosen }));
-              else setPeriod(chosen);
+            range={range}
+            note={!phone && days}
+            bounds={bounds}
+            missing={missingBounds(figures.of(1))}
+            picking={picking}
+            onApply={(days) => {
+              setRange(days);
+              setPicking(false);
             }}
-          />
+            onClose={() => setPicking(false)}
+          >
+            {list(
+              t('Period'),
+              range || picking ? CUSTOM : `${period}`,
+              periods,
+              (value) => {
+                setPicking(value === CUSTOM);
+                if (value === CUSTOM) return;
+                setRange(null);
+                setAsked(STATS_PERIODS.find((one) => `${one}` === value) ?? period);
+              },
+              // In long words the last one is cut on a phone, and not the title: the days are told under it.
+              {
+                words: periods.slice(0, phone && !isBrief ? STATS_PERIODS.length : undefined).map(({ label }) => label),
+              }
+            )}
+          </PeriodPick>
         );
+      }
       case 'agent':
-        return (
-          <Select
-            key={which}
-            label={t('Agent')}
-            width={width}
-            value={agent}
-            options={[
-              { value: 'all', label: t('All agents') },
-              ...agents.map(({ id, name }) => ({ value: id, label: name })),
-            ]}
-            onChange={setAgent}
-          />
+        return list(
+          t('Agent'),
+          agent,
+          [{ value: 'all', label: t('All agents') }, ...agents.map(({ id, name }) => ({ value: id, label: name }))],
+          setAgent
         );
-      case 'models':
-        return (
-          <Select
-            key={which}
-            label={t('Model')}
-            width={width}
-            value={models}
-            options={[
-              { value: 'all', label: t('All models') },
-              ...(person ? [{ value: 'ready', label: t('Usable models') }] : []),
-              ...makers.map(({ id, name }) => ({ value: id, label: name })),
-            ]}
-            onChange={setModels}
-          />
-        );
-      case 'lang':
-        return (
-          <Select
-            key={which}
-            label={t('Language')}
-            width={width}
-            value={lang}
-            options={[
-              { value: 'all', label: t('All languages') },
-              ...languages.map(({ lang: id }) => ({
-                value: id,
-                label: id === 'other' ? t('Other') : languageName(id),
-              })),
-            ]}
-            onChange={setSpoken}
-          />
-        );
+      case 'models': {
+        const all = [
+          { value: 'all', label: t('All models') },
+          ...(person ? [{ value: 'ready', label: t('Usable models') }] : []),
+        ];
+        const named = (some: typeof makers) => [...all, ...some.map(({ id, name }) => ({ value: id, label: name }))];
+        // As wide with every maker: which of them the figures have may change.
+        return list(t('Model'), models, named(makers), setModels, { words: forNames(named(makerNames())) });
+      }
     }
   };
 
-  const [size, setSize] = useState<RoomSize>('full');
+  const [line, setLine] = useState({ width: 0, tight: false });
+  /** The page and the width at which the title would be cut beside the choices: they have a line of their own there. */
+  const [crowded, setCrowded] = useState('');
+  const here = `${page} ${line.width}`;
+  useLayoutEffect(() => {
+    if (name?.current && name.current.scrollWidth > name.current.clientWidth) setCrowded(here);
+  });
+  const isBelow = (line.tight && choices.length > 1) || (choices.length > 0 && crowded === here);
+  const head = (
+    <div className="pubstats-tools">
+      {!isBelow && choices.map((one) => choose(one, phone ? LEAST_WIDE : WIDE[one]))}
+      {choose('period', 88)}
+    </div>
+  );
+  const below = (
+    <>
+      {phone && days}
+      {isBelow && (
+        <div className="pubstats-tools" data-line="">
+          {choices.map((one) => choose(one, LEAST_WIDE))}
+        </div>
+      )}
+    </>
+  );
   const room = (
-    <StatsRoom phone={phone} edges={edges} onSize={setSize}>
+    <StatsRoom phone={phone} edges={edges} onSize={setLine}>
       <LoadingContext.Provider value={loading}>
-        <StatsScroller key={`${page} ${days} ${agent} ${models} ${lang} ${loading}`}>
+        <StatsScroller key={`${page} ${of} ${agent} ${models} ${loading}`}>
           <div
             className="pubstats-body"
             data-loading={loading ? '' : undefined}
@@ -439,5 +534,8 @@ export function useStatsContent({
       </LoadingContext.Provider>
     </StatsRoom>
   );
-  return { page, goTo, title, hint, isEmpty, choices, choose, size, room };
+  // Without any figures the page says itself that the server is out of reach.
+  const since = answer === 'offline' ? null : figures.since;
+  /** `head`: the choices on the title's line; `below`: what has a line of its own under it. */
+  return { page, goTo, title, hint, since, head, below, room };
 }

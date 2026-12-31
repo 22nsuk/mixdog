@@ -163,19 +163,6 @@ export function createSessionsApi(ctx: DirectContext): SessionsApi {
     },
     setFast: async (enabled, sessionId) =>
       (await withDirectErrors(capability.invoke('setFast', [enabled], optionalId(sessionId)))).snapshot,
-    // The core announces a frame the relay refused as `ui/relayPayloadRefused` on the app feed (the size and the ceiling, each null
-    // when the relay reported none); the window shows the toast.
-    subscribeRelayPayloadRefused: (listener) =>
-      connection.onEvent((event) => {
-        if (event.type !== 'notification') return;
-        const { method, params } = (
-          event as { notification: { method: string; params?: { bytes?: unknown; limit?: unknown } } }
-        ).notification;
-        if (method !== 'ui/relayPayloadRefused') return;
-        const size = (value: unknown): number | null =>
-          typeof value === 'number' && Number.isFinite(value) && value > 0 ? value : null;
-        listener({ bytes: size(params?.bytes), limit: size(params?.limit) });
-      }),
 
     // ── chat ──
     submitNewTask: async (prompt, options = {}, draft = {}) =>
@@ -186,7 +173,10 @@ export function createSessionsApi(ctx: DirectContext): SessionsApi {
     // One request: the connection itself sends a lost reply's request again under the press's `opId`.
     takeOverTurn: (sessionId, takeover) => svc('takeOverTurn', [trimmed(sessionId), takeover]),
     inheritSession: async (sourceSessionId, selection, options) => {
-      const asked = options as { compact?: unknown; beforePosition?: string; throughPosition?: string } | null | undefined;
+      const asked = options as
+        | { compact?: unknown; beforePosition?: string; throughPosition?: string }
+        | null
+        | undefined;
       return withDirectErrors(
         (await session.chat()).inheritSession(trimmed(sourceSessionId), selection ?? null, {
           compact: asked?.compact === true,
@@ -236,6 +226,7 @@ export function createSessionsApi(ctx: DirectContext): SessionsApi {
     previewUndo: (sessionId, position) => withDirectErrors(session.previewUndo(trimmed(sessionId), position)),
     undoToPoint: (sessionId, request) => withDirectErrors(session.undoToPoint(trimmed(sessionId), request)),
     abandonUndo: (sessionId, opId) => withDirectErrors(session.abandonUndo(trimmed(sessionId), opId)),
+    repairSession: (sessionId) => withDirectErrors(session.repairSession(trimmed(sessionId))),
     setVisibleSessions: (sessionIds) => states.setVisible(sessionIds),
 
     // ── the states ──

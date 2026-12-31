@@ -366,8 +366,8 @@ function ReplyStyleChoice({ pending }: Pick<PanelContext, 'pending'>) {
         value={value}
         disabled={Boolean(pending) || !replyStyleWritable()}
         options={[
-          { value: 'concise', label: t('Concise') },
           { value: 'full', label: t('Full') },
+          { value: 'concise', label: t('Concise') },
         ]}
         onChange={(next) => {
           setError('');

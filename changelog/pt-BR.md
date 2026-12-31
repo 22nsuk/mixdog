@@ -4,6 +4,50 @@ Principais mudanças, das mais recentes para as mais antigas. O pipeline de Depl
 
 ## Unreleased
 
+Esta atualização permite responder a qualquer cartão de solicitação com suas próprias palavras, mantém a leitura estável enquanto os chats abrem ou atualizam e abre arquivos grandes e páginas `localhost` no celular.
+
+### Novos recursos
+
+- **Responder direto nos cartões** — Adicionada a opção de digitar sua própria resposta em cartões de pergunta, aprovação, terminal e segredos; tokens e senhas ficam no cartão, inclusive no celular, sem aparecer no chat.
+- **Largura da conversa** — Adicionada a opção de escolher Padrão, Ampla ou Largura total para as conversas em Configurações → Tema (#711).
+- **`localhost` no celular** — Adicionada a abertura de links `localhost` do PC no painel de navegador do celular; páginas que o celular não consegue exibir abrem como visualização do navegador do PC.
+- **Fórmulas em frases e tabelas** — Adicionada a exibição de `$...$` como fórmulas matemáticas dentro de frases e tabelas, enquanto preços como `$10` e variáveis como `$PATH` continuam como texto (#712).
+
+### Alterações
+
+- Bots agora mostram a publicação, o comentário ou o e-mail inteiro no cartão para que você possa editar antes de enviar; anexar arquivos, fazer login e formulários simples não pedem mais confirmação.
+- Arquivos no celular agora abrem em qualquer tamanho, vídeos reproduzem enquanto carregam com avanço livre e arquivos do Office são baixados no formato original.
+- O painel lateral agora salva arquivos no formato original, permite arrastar imagens ampliadas para mover e abre imagens altas na largura do painel.
+- A visualização do navegador do PC no celular foi ajustada para ficar mais nítida e se mover com mais suavidade.
+- Estatísticas agora oferece intervalos de 7 dias, 30 dias e datas personalizadas, e Desempenho lista os modelos por esforço de raciocínio.
+- Em Estatísticas, o esforço recomendado agora usa sempre os últimos 30 dias e só aparece quando economiza claramente o limite.
+- A página Patrocinadores em Configurações agora carrega os patrocinadores e colaboradores atuais sempre que é aberta, exibindo a última lista quando estiver offline.
+- Comandos em segundo plano, como servidores, não marcam mais a conversa como em andamento, a menos que o agente esteja aguardando por eles.
+- No Windows, o aplicativo agora fica menos lento enquanto builds ou testes usam todo o processador.
+- Respostas e conversas muito longas agora abrem mais rápido, começando pelo final (#709).
+- Páginas, vídeos e Visualizar ocultos agora descansam para usar menos memória, enquanto chamadas, gravações, reprodução de áudio e picture-in-picture continuam normalmente.
+- O ícone do aplicativo foi ajustado para remover a borda prateada e ficar mais nítido em tamanhos pequenos.
+- Os botões foram ajustados para que os da parte inferior no celular dividam a largura, os de adicionar em listas usem um ícone de mais e Excluir/Remover confirmem em vermelho sólido.
+- Em tablets e PCs com tela sensível ao toque, botões que só apareciam com o mouse agora surgem ao tocar — como remover anexos ou abrir e descartar arquivos alterados — com um menu `⋯` para branches.
+- Mensagens de outra sessão ou de um bot agora mostram remetente e horário em um balão contornado; toque no nome para abrir essa sessão.
+
+### Correções de bugs
+
+- Corrigido o problema em que projetos em uma unidade de rede mapeada como `P:` eram salvos pelo caminho `\\server`, impedindo que fossem encontrados novamente e quebrando builds (#713).
+- Corrigida a perda de respostas parciais, relatórios de agentes ou tarefas em segundo plano e comandos em espera quando o app reinicia ou trava no meio do trabalho; as conversas agora marcam a interrupção e entregam os relatórios ao reiniciar.
+- Corrigido o deslocamento do trecho em leitura ao abrir um chat, recolher chamadas de ferramentas, carregar imagens ou receber uma resposta em streaming.
+- Corrigidas recusas por limite de taxa que geravam erros repetidos ou incorretos e bloqueavam outros modelos; a conta ou modelo afetado agora aguarda até o horário indicado.
+- Corrigidas falhas nas respostas do Antigravity quando uma mensagem era enviada enquanto ele trabalhava.
+- Corrigido o terminal de uma conversa abrindo em uma pasta diferente da sua pasta de trabalho.
+- Corrigida a visualização do navegador do PC no celular trocando de vídeo para imagens estáticas ou mostrando a página anterior.
+- Corrigidos menus suspensos e botões de menu no celular abrindo ao começar a rolar, em vez de abrir apenas com um toque (#717).
+- Corrigidos toques acidentais em celulares, tablets e PCs com tela sensível ao toque que acionavam botões ocultos ou cancelavam uma tarefa em andamento no Studio.
+- Corrigidos alguns planos ausentes em Estatísticas e alguns trabalhos contados duas vezes.
+- Corrigido o seletor de modelos que não exibia nem selecionava modelos em Ramificar sessão e se esticava por toda a janela ao escolher o modelo de um agente.
+- Corrigido o problema em que imagens recusadas pelo Dreamina continuavam em andamento e bloqueavam as seguintes; agora falham com o motivo do Dreamina e pausam brevemente novas solicitações.
+
+## v1.5.10 - 2026-12-28
+
 <!-- release banner
 title: Seu próprio campo de mensagem
 text: Exiba apenas os botões e informações que você mais usa.
@@ -28,10 +72,10 @@ Esta versão permite personalizar o campo de mensagem e o menu esquerdo no PC e 
 
 ### Novos recursos
 
-- **Exibição da resposta** — Adicionada a opção de escolher “Concisa” (padrão) ou “Completa” em Configurações → Geral → Exibição da resposta. Quando recolhida, uma única linha acima da resposta exibe apenas as ferramentas — a ferramenta em execução ou, ao concluir, o que foi feito como arquivos editados, comandos executados e arquivos lidos com o total de linhas adicionadas e removidas —; ao clicar, todo o trabalho se expande conectado por uma linha, incluindo o raciocínio, enquanto o andamento, a espera de agentes e o horário de conclusão aparecem abaixo da resposta.
-- **Exibição do raciocínio** — Adicionada a opção de ver o raciocínio do modelo. Ele fica oculto quando recolhido e aparece junto ao restante do trabalho ao expandir a linha de trabalho acima da resposta.
+- **Exibição da resposta** — Adicionada a opção de escolher “Completa” (padrão) ou “Concisa” em Configurações → Geral → Exibição da resposta. Completa mantém uma linha de trabalho acima de cada texto; Concisa mostra uma única linha acima do texto mais recente indicando o que está acontecendo agora. Pressione uma linha para abrir o trabalho abaixo dela.
+- **Exibição do raciocínio** — Adicionada a leitura do raciocínio de um modelo quando o provedor o compartilha. Enquanto o modelo pensa, sua linha indica isso junto com o tempo decorrido; pressione-a para ler o raciocínio.
 - **Armazenamento** — Adicionada a seção Configurações → Armazenamento para ver o que ocupa espaço, conferir uma prévia do que será removido e limpar itens um a um ou com “Limpar tudo”. Novos downloads e a geração de imagens ou vídeos também pausam quando o espaço livre em disco fica baixo.
-- **Estatísticas** — Adicionada a janela Estatísticas para comparar modelos populares, todas as contas de assinatura conectadas e o desempenho, incluindo um gráfico de linhas de desempenho ao longo do tempo com escolha da métrica e de 1, 7 ou 30 dias; um pop-up pergunta uma única vez se você quer participar, contabilizando seus últimos 7 dias imediatamente e exibindo os números desde o primeiro participante. Coleta apenas números de uso — nunca dados pessoais nem o conteúdo de chats, código ou arquivos — e você pode desativar sua participação em Configurações → Geral a qualquer momento, enquanto o número de conexões e a versão do aplicativo são contabilizados independentemente da participação.
+- **Estatísticas** — Adicionada a janela Estatísticas para comparar os modelos, assinaturas e extensões que as pessoas usam, além do desempenho dos modelos em um dia ou ao longo do tempo. Ela abre para quem participa, o que um pop-up pergunta uma única vez; participar inclui seus últimos 30 dias. Apenas números de uso são coletados — nunca dados pessoais nem o conteúdo de chats, código ou arquivos — e os dados de todos são somados para o aplicativo e uma página web pública. Você pode desativar isso em Configurações → Geral a qualquer momento; o número de conexões e a versão do aplicativo são contabilizados independentemente da participação.
 - **Layout do campo de mensagem** — Adicionados layouts separados para o campo de mensagem no PC e no celular, bem como para Nova tarefa e chats. Em Configurações → Campo de mensagem, escolha entre Uso, Contexto, Horário, Projeto, Outras conversas, PR, Resultados, Agendamentos e Studio; cada item abre logo acima do campo de mensagem.
 - **Modo de janela separada** — Adicionadas janelas separadas para conversas, terminal, navegador, Visualizar, Studio e Configurações, até em outro monitor. Arraste uma aba ou o título de um painel para fora para abrir e de volta para retornar; fechar a janela de um terminal destacado encerra o terminal (#420).
 - **Painéis flexíveis** — Adicionada a opção de empilhar, reordenar e destacar painéis como Arquivos e Uso entre painéis laterais e divisões arrastando seus ícones ou títulos.
@@ -57,6 +101,7 @@ Esta versão permite personalizar o campo de mensagem e o menu esquerdo no PC e 
 - Em comandos longos, o agente verifica o andamento de vez em quando e fica em silêncio quando não há nada a informar. A lista em segundo plano mostra comandos apenas após 5 segundos. Quando um comando em segundo plano ou um agente termina, o resultado é informado brevemente uma única vez na conversa para consumir menos da sua cota.
 - Saídas longas de comandos, resultados extensos de busca e imagens antigas foram ajustados para consumir menos da sua cota, preservando falhas e totais finais.
 - Depois de compactar uma conversa, os arquivos e skills em que você estava trabalhando são recarregados automaticamente para continuar sem reler o mesmo conteúdo. O tempo de espera para resumir conversas longas também aumentou para até 10 minutos, reduzindo interrupções durante a compactação.
+- Conversas longas agora continuam funcionando enquanto o resumo é escrito, em vez de parar para esperar por ele. Uma conversa próxima do limite do próprio modelo ainda pode aguardar brevemente.
 - Em Contexto, os valores de tokens por seção ficam mais próximos do uso real quando suportado e não mostram mais o sinal de aproximação antes dos números; além disso, o espaçamento e o rodapé da janela Contexto foram ajustados.
 - O rótulo dos valores calculados pelo preço de tabela foi padronizado em todo o aplicativo como “Valor API”.
 - A lista Uso e Configurações → Provedores agora compartilham uma mesma ordem personalizada de provedores; arraste os nomes dos provedores para reordenar.
@@ -65,6 +110,7 @@ Esta versão permite personalizar o campo de mensagem e o menu esquerdo no PC e 
 - O menu de branches de “Nova tarefa” agora inclui a caixa “Nova worktree” para criar uma worktree com nome legível de duas palavras — compartilhada pela conversa e seus agentes — apenas quando marcada ou solicitada, mantendo as worktrees sem uso recolhidas.
 - A limpeza de worktrees agora considera quando a pasta foi usada pela última vez, remove várias worktrees de uma vez em Configurações → Worktrees e ignora qualquer worktree ainda em uso.
 - As respostas em streaming agora deslizam para cima com suavidade enquanto novas palavras surgem gradualmente, animações repetitivas como indicadores de carregamento rodam de forma fluida e as linhas de ferramentas abrem e fecham juntas.
+- As mensagens agora exibem o horário de envio ao lado dos botões ao passar o cursor, e sempre nos celulares.
 
 ### Correções de bugs
 
@@ -99,6 +145,11 @@ Esta versão permite personalizar o campo de mensagem e o menu esquerdo no PC e 
 - Corrigidos documentos do Word criados a partir de HTML que deixavam um PDF de verificação na mesma pasta e documentos editados salvos com outro nome que deixavam ali uma cópia de trabalho (#338).
 - Corrigida a falha ao iniciar agentes que trabalham em uma cópia separada do projeto quando suas dependências não podiam ser instaladas.
 - Corrigido o problema em que agentes já encerrados impediam a remoção de worktrees.
+- Corrigido o travamento do ponteiro do mouse quando o Computer Use estava ativo e o processador ficava totalmente ocupado.
+- Corrigida a taxa de acerto de cache exibindo 100% mesmo quando parte do prompt não vinha do cache.
+- Corrigido o problema em que, após a chegada de um resultado em segundo plano, uma resposta já concluída era solicitada novamente ou terminava com um ponto isolado.
+- Corrigido o problema em que modelos ocultos em Gerenciamento de modelos continuavam aparecendo nos seletores de modelo do painel Workflows (#710, thanks @Clyde0909).
+- Corrigido o problema em que a próxima aprovação era cancelada com um erro antigo de armazenamento mesmo depois de o armazenamento se recuperar (#707, thanks @22nsuk).
 
 ## v1.5.9 - 2026-12-24
 

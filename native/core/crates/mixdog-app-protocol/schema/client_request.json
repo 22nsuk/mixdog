@@ -9034,6 +9034,9 @@
             "null"
           ]
         },
+        "fit": {
+          "description": "A picture made for the phone's screen, with what the file is: `{width, height, known?}` in pixels, `known` the version the phone holds (`fitted::FitAsk`)."
+        },
         "page": {
           "description": "An HTML page as a paired phone builds it, instead of what the file is: `{known?, first?}` answers its text, `{ranges}` pieces of its file, `{assets, room}` many of the files it names (`visualize_pane::project_page`, `project_assets`)."
         },
@@ -11719,12 +11722,19 @@
     "SharedStatsQuery": {
       "additionalProperties": false,
       "properties": {
+        "day": {
+          "description": "The day before today the figures are about, `YYYY-MM-DD`, in place of a period.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "held": {
           "description": "Answers with the figures kept and asks the server nothing; otherwise it is asked for the newest each time.",
           "type": "boolean"
         },
         "period": {
-          "description": "Days the figures cover: 1, 7 or 30. Without it only `sharing` is answered and nothing is fetched.",
+          "description": "Days the figures cover up to today: 1, 7 or 30. Without it and `day` only `sharing` is answered and nothing is fetched.",
           "format": "uint32",
           "minimum": 0.0,
           "type": [
@@ -12340,6 +12350,19 @@
         "id",
         "settings"
       ],
+      "type": "object"
+    },
+    "StatsGetCreditedPeopleParams": {
+      "additionalProperties": false,
+      "description": "Params of `stats/getCreditedPeople`.",
+      "properties": {
+        "threadId": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
       "type": "object"
     },
     "StatsGetSharedStatsParams": {
@@ -13902,6 +13925,19 @@
       "required": [
         "opId",
         "text",
+        "threadId"
+      ],
+      "type": "object"
+    },
+    "ThreadRepairParams": {
+      "additionalProperties": false,
+      "description": "Params of `thread/repair`.",
+      "properties": {
+        "threadId": {
+          "type": "string"
+        }
+      },
+      "required": [
         "threadId"
       ],
       "type": "object"
@@ -16699,7 +16735,7 @@
       "type": "object"
     },
     {
-      "description": "Secret answer of a `provide-secret` human gate, from a local or SSH desktop, never a paired relay.",
+      "description": "The secret of a `provide-secret` human gate, from a local or SSH desktop, or the value an open takeover ends in, from a paired phone too: for any other request id a relay connection is refused `permissionDenied`.",
       "properties": {
         "id": {
           "$ref": "#/definitions/RequestId"
@@ -17448,6 +17484,29 @@
         },
         "params": {
           "$ref": "#/definitions/ThreadUndoAbandonParams"
+        }
+      },
+      "required": [
+        "id",
+        "method",
+        "params"
+      ],
+      "type": "object"
+    },
+    {
+      "description": "The user's own request to repair a thread whose stored log is damaged (`ThreadState.damage`): everything from the damage on is moved aside and the thread goes on from before it. A thread that is not damaged answers the same success.",
+      "properties": {
+        "id": {
+          "$ref": "#/definitions/RequestId"
+        },
+        "method": {
+          "enum": [
+            "thread/repair"
+          ],
+          "type": "string"
+        },
+        "params": {
+          "$ref": "#/definitions/ThreadRepairParams"
         }
       },
       "required": [
@@ -24404,7 +24463,30 @@
       "type": "object"
     },
     {
-      "description": "The desktop looks for an update: the core asks for the published statistics with it, in the background.",
+      "description": "Session read action `getCreditedPeople`: the sponsors and contributors the home page publishes.",
+      "properties": {
+        "id": {
+          "$ref": "#/definitions/RequestId"
+        },
+        "method": {
+          "enum": [
+            "stats/getCreditedPeople"
+          ],
+          "type": "string"
+        },
+        "params": {
+          "$ref": "#/definitions/StatsGetCreditedPeopleParams"
+        }
+      },
+      "required": [
+        "id",
+        "method",
+        "params"
+      ],
+      "type": "object"
+    },
+    {
+      "description": "The desktop is on, as it says every few minutes: the core asks for the published statistics, in the background.",
       "properties": {
         "id": {
           "$ref": "#/definitions/RequestId"

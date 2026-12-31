@@ -139,9 +139,9 @@ fn valid_key(detail: &str) -> Map<String, Value> {
     out
 }
 
-/// `planFromTokens(...tokens)`: the ChatGPT plan of the first token carrying the claim.
-fn openai_plan(tokens: [Option<&Value>; 2]) -> Value {
-    for token in tokens.into_iter().flatten().filter_map(Value::as_str) {
+/// `planFromTokens(...tokens)`: the ChatGPT plan of the first token carrying the claim, else the one kept as the tokens were given.
+fn openai_plan(stored: &Value) -> Value {
+    for token in ["id_token", "access_token"].map(|key| stored.get(key)).into_iter().flatten().filter_map(Value::as_str) {
         let plan = decode_jwt_payload(token)
             .and_then(|claims| claims.get("https://api.openai.com/auth").cloned())
             .and_then(|auth| auth.get("chatgpt_plan_type").and_then(Value::as_str).filter(|plan| !plan.is_empty()).map(str::to_owned));
@@ -149,7 +149,7 @@ fn openai_plan(tokens: [Option<&Value>; 2]) -> Value {
             return Value::String(plan);
         }
     }
-    Value::Null
+    text(stored.get("plan_type")).map_or(Value::Null, |plan| json!(plan))
 }
 
 fn describe_openai(tokens: &Value, now: f64) -> Value {
@@ -165,7 +165,7 @@ fn describe_openai(tokens: &Value, now: f64) -> Value {
     if let Some(account_id) = account_id {
         fields.push(("accountId", json!(account_id)));
     }
-    fields.push(("plan", openai_plan([tokens.get("id_token"), tokens.get("access_token")])));
+    fields.push(("plan", openai_plan(tokens)));
     with_fields(credential_status(has_refresh, expires_at, source, now), fields)
 }
 
@@ -179,7 +179,10 @@ fn describe_grok(tokens: &Value, now: f64) -> Value {
         Some("own") => "Mixdog token store",
         _ => text(tokens.get("source")).unwrap_or("oauth"),
     };
-    with_fields(credential_status(has_refresh, expires_at, detail, now), identity_fields(tokens.get("user_id"), tokens.get("email")))
+    let mut fields = identity_fields(tokens.get("user_id"), tokens.get("email"));
+    let plan = tokens.get("access_token").and_then(Value::as_str).and_then(mixdog_ai::providers::grok::token_plan);
+    fields.extend(plan.map(|(number, name)| name.map_or_else(|| ("planId", json!(number.to_string())), |name| ("plan", json!(name)))));
+    with_fields(credential_status(has_refresh, expires_at, detail, now), fields)
 }
 
 fn describe_muse_code(tokens: &Value) -> Value {
@@ -235,6 +238,9 @@ fn describe_antigravity(provider: &str, tokens: &Value, now: f64) -> Value {
     if cli {
         if let Some(plan) = text(tokens.get("plan")) {
             out.insert("plan".into(), json!(plan));
+        }
+        if let Some(id) = text(tokens.get("tier_id")) {
+            out.insert("planId".into(), json!(id));
         }
     } else {
         let project = text(tokens.get("project_id"));

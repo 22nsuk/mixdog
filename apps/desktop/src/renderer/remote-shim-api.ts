@@ -133,7 +133,7 @@ export const createRemoteApi = (ctx: RemoteShimContext): DesktopApi => {
   const hostSelection = <T>(selection: T): T =>
     ctx.peerRouteEffortAuto === true ? selection : (hostRouteKeys(selection) as T);
   // The worker can only answer same-origin requests.
-  const laneUrl = (assetId: string, variant?: string): string => {
+  const laneUrl = (assetId: string, variant?: string, version?: string): string => {
     const base = ctx.serverBase || location.origin;
     return remoteMediaLaneUrl({
       base,
@@ -142,6 +142,7 @@ export const createRemoteApi = (ctx: RemoteShimContext): DesktopApi => {
       supported: base === location.origin && mediaLaneSupported(ctx.peerMediaE2ee),
       assetId,
       variant,
+      version,
     });
   };
   // Host file downloads: thin RPC stubs (the UI and sinks build on them). A
@@ -338,6 +339,7 @@ export const createRemoteApi = (ctx: RemoteShimContext): DesktopApi => {
     previewUndo: (sessionId, position) => call('previewUndo', [sessionId, position]),
     undoToPoint: (sessionId, request) => call('undoToPoint', [sessionId, request]),
     abandonUndo: (sessionId, opId) => call('abandonUndo', [sessionId, opId]),
+    repairSession: (sessionId) => call('repairSession', [sessionId]),
     // What this page paints, apart from the delivery subscription below: the
     // desktop holds a notification back only for a session named here.
     reportScreenSessions: (sessionIds) => {
@@ -485,10 +487,10 @@ export const createRemoteApi = (ctx: RemoteShimContext): DesktopApi => {
       }
       return listenOn(ctx.browserApprovalListeners, listener);
     },
-    browserApprovalDecide: async (id, decision, reason) => {
+    browserApprovalDecide: async (id, decision, reason, sendText) => {
       const entry = ctx.browserApprovals.get(id);
       if (!entry) return;
-      if (entry.answer(decision, reason)) {
+      if (entry.answer(decision, reason, sendText)) {
         ctx.browserApprovals.delete(id);
       } else {
         // Sending failed before leaving the client: restore the card until the core resolves it or the link drops.
@@ -734,6 +736,15 @@ export const createRemoteApi = (ctx: RemoteShimContext): DesktopApi => {
   Object.defineProperty(api, 'remoteTermSizeOwner', { enumerable: true, get: () => ctx.peerTermSizeOwner === true });
   // Read per access: a reconnect may reach a host that predates `usageRequests`.
   Object.defineProperty(api, 'remoteUsageRequests', { enumerable: true, get: () => ctx.peerUsageRequests === true });
+  // Read per access: only a host advertising `secretInput` takes the value a takeover ends in from this device. A secret card
+  // (`provideSecretInput`) is never answered from here.
+  Object.defineProperty(api, 'provideHandoffValue', {
+    enumerable: true,
+    get: () =>
+      ctx.peerSecretInput === true
+        ? (requestId: string, value: string) => call<boolean>('provideHandoffValue', [requestId, value])
+        : undefined,
+  });
   Object.defineProperty(api, 'listHostDirectories', {
     enumerable: true,
     get: () => (ctx.peerHostDirectories === true ? (path: string) => call('listHostDirectories', [path]) : undefined),

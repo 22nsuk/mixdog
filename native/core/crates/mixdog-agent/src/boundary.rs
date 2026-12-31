@@ -11,6 +11,7 @@ use mixdog_core_api::domain::provider::Usage;
 
 use crate::compact::fresh::antigravity_fresh_replay_limit;
 use crate::compact::fresh::projected_fresh_replay_bytes;
+use crate::compact::triggers::MediaExcess;
 
 use crate::env::Clock;
 use crate::env::CompactError;
@@ -106,6 +107,16 @@ pub fn headroom_trigger_cap(model_window: u64, target_tokens: u64, margin: u64) 
     model_window_trigger_cap(model_window).max(target_tokens.saturating_add(margin))
 }
 
+/// The share of the trigger a session may run past it while its summary is written.
+const OVERRUN_SHARE: f64 = 0.1;
+
+/// How far past `trigger` requests may leave while a summary is written: never into the least headroom of the model.
+fn overrun_tokens(trigger: u64, model_window: u64, configured_reserve: u64) -> u64 {
+    let most = model_window_trigger_cap(model_window).max(model_window.saturating_sub(MODEL_WINDOW_HEADROOM_FLOOR_TOKENS));
+    let room = most.saturating_sub(configured_reserve).saturating_sub(trigger);
+    ((trigger as f64 * OVERRUN_SHARE) as u64).min(crate::compact::prep::PREP_WRITING_TOKENS).min(room)
+}
+
 /// Minimum share of the compaction trigger before an expired cache compacts a session.
 const COLD_COMPACT_MIN_CONTEXT_PERCENT: f64 = 10.0;
 
@@ -183,6 +194,8 @@ impl ContextReading {
 pub struct CompactPolicy {
     pub boundary_tokens: u64,
     pub trigger_tokens: u64,
+    /// How far past the trigger requests may leave while the session's summary is still being written.
+    pub overrun_tokens: u64,
     pub reserve_tokens: u64,
     pub request_reserve_tokens: u64,
     pub configured_reserve_tokens: u64,
@@ -236,7 +249,8 @@ impl CompactPolicy {
         // A chosen window that reaches into the model's headroom compacts before it: the provider still needs room for the
         // request's output and reserve there.
         // A stated model window below the session's own is stale: the session's window is the least the model takes.
-        let headroom_cap = positive(s.model_window).map(|model| headroom_trigger_cap(model.max(window.unwrap_or(0)), target, margin));
+        let model_window = positive(s.model_window).map(|model| model.max(window.unwrap_or(0)));
+        let headroom_cap = model_window.map(|model| headroom_trigger_cap(model, target, margin));
         let policy_trigger = headroom_cap.map_or(policy_trigger, |cap| policy_trigger.min(cap));
         let single_shot = reserve >= policy_trigger;
         let base_trigger =
@@ -246,6 +260,7 @@ impl CompactPolicy {
         Some(Self {
             boundary_tokens: boundary,
             trigger_tokens: trigger,
+            overrun_tokens: if single_shot { 0 } else { overrun_tokens(trigger, model_window.unwrap_or(boundary), configured) },
             reserve_tokens: reserve,
             request_reserve_tokens: s.request_reserve_tokens.min(reserve),
             configured_reserve_tokens: configured,
@@ -290,6 +305,7 @@ impl CompactPolicy {
                 self.context_window.unwrap_or(self.boundary_tokens),
                 self.token_calibration,
             ),
+            overrun_tokens: self.overrun_tokens,
             token_calibration: self.token_calibration,
         }
     }
@@ -476,7 +492,10 @@ impl Run {
             if let Some(compactor) = self.env.compactor.clone() {
                 let pre_key = PreparedTranscriptKey::of(compactor.as_ref(), &self.messages);
                 if let Some(preflight) = compactor.preflight_attachments(&self.messages).await {
-                    self.messages = preflight.messages;
+                    let mut messages = preflight.messages;
+                    // The thinking behind a rewritten message was signed over what it held.
+                    crate::recovery::rebind_thinking(&self.messages, &mut messages, crate::recovery::RoundEnd::Continue);
+                    self.messages = messages;
                     self.forget_transcript_readings();
                     // The continuation was built on the inline prefix: a kept anchor would skip the rewritten
                     // messages and leave the server holding the full attachment.
@@ -531,15 +550,18 @@ impl Run {
     /// The proactive/reactive compaction decision and execution before each
     /// provider request. A new route needs its own tools and pressure check.
     async fn pre_send_compact_pass(&mut self, skip_proactive: bool) -> Result<BeforeSend, AgentError> {
-        let (Some(compactor), Some(settings)) = (self.env.compactor.clone(), self.config.compact.clone()) else {
+        let Some(compactor) = self.env.compactor.clone() else {
             return Ok(BeforeSend::Ready);
         };
-        let Some(policy) = CompactPolicy::resolve(&settings) else {
-            return Ok(BeforeSend::Ready);
+        let Some(policy) = self.config.compact.as_ref().and_then(CompactPolicy::resolve) else {
+            return Ok(self.uncompacted(compactor.as_ref(), !skip_proactive && compactor.request_media(&self.messages)));
         };
         let overflow = self.reactive_overflow_error.take();
         let reactive = overflow.is_some();
-        self.prepare_compactor(compactor.as_ref()).await;
+        // The boundary took this transcript's key just now; only a preflight that rewrote it left none.
+        if self.prepared_transcript.is_none() {
+            self.prepare_compactor(compactor.as_ref()).await;
+        }
         let tools = self.request_tools();
         let session = self.session_pressure_for(compactor.as_ref(), &tools).await;
         let pressure = self.pressure_tokens(&policy, compactor.as_ref(), reactive, session.tokens);
@@ -549,7 +571,8 @@ impl Run {
         let over =
             !session.unanchored && !(policy.single_shot && session.single_shot_consumed) && self.ordinary_pressure_over_trigger(pressure, trigger, &session);
         let guard_stopped = self.compaction_guard.is_stopped();
-        let mut should = !skip_proactive && !guard_stopped && (reactive || media_pressure || over);
+        let mut should =
+            !skip_proactive && !guard_stopped && (reactive || media_pressure || (over && !self.runs_on_past_trigger(compactor.as_ref(), &policy, pressure)));
         let budget = if should { policy.target_budget() } else { policy.boundary_tokens };
         let trigger_kind = if reactive { CompactTrigger::Reactive } else { CompactTrigger::Auto };
         // A proactive pass never replaces the transcript with an equal-sized
@@ -579,7 +602,7 @@ impl Run {
                 self.finish_context_overflow(error).await?;
                 return Ok(BeforeSend::Rerouted);
             }
-            return Ok(BeforeSend::Ready);
+            return Ok(self.uncompacted(compactor.as_ref(), !skip_proactive && media_pressure));
         }
         if !should {
             return Ok(BeforeSend::Ready);
@@ -615,7 +638,12 @@ impl Run {
         if ran == Ran::Unchanged && require_reduction && compactor.can_memoize_irreducible() {
             self.irreducible_compact = Some(IrreducibleCompactKey::of(compactor.as_ref(), &self.messages, budget, trigger_kind, tail_reminder.as_deref()));
         }
-        Ok(if ran == Ran::Changed { BeforeSend::Rewritten } else { BeforeSend::Ready })
+        Ok(if ran == Ran::Changed { BeforeSend::Rewritten } else { self.uncompacted(compactor.as_ref(), media_pressure) })
+    }
+
+    /// No compaction changed the transcript: with more media than the route takes, the next preflight takes the old out.
+    fn uncompacted(&self, compactor: &dyn Compactor, media_pressure: bool) -> BeforeSend {
+        if media_pressure && compactor.cut_media(&self.messages, MediaExcess::Stated) { BeforeSend::Rewritten } else { BeforeSend::Ready }
     }
 
     /// The loop's answer to the cache owner's cold decision for the attempt it refused: a delegated agent session
@@ -968,23 +996,35 @@ impl Run {
         }
     }
 
+    /// Whether this request leaves uncompacted past the trigger, its summary being written meanwhile.
+    fn runs_on_past_trigger(&mut self, compactor: &dyn Compactor, policy: &CompactPolicy, pressure: u64) -> bool {
+        let Some(prep) = compactor.summary_prep() else { return false };
+        if !self.precompute_on(&prep) {
+            return false;
+        }
+        let tail_tokens = |messages: &[AgentMessage]| compactor.held_tokens(messages);
+        prep.runs_on(&self.swap_point(policy, &tail_tokens), pressure)
+    }
+
+    fn swap_point<'a>(&'a self, policy: &CompactPolicy, tail_tokens: &'a (dyn Fn(&[AgentMessage]) -> u64 + Sync)) -> crate::compact::prep::SwapPoint<'a> {
+        crate::compact::prep::SwapPoint {
+            session: self.config.thread_id.as_str(),
+            messages: &self.messages,
+            provider: self.provider.id().as_str(),
+            model: &self.model,
+            limits: policy.prep_limits(),
+            tail_tokens,
+        }
+    }
+
     /// The session's held summary for this request, waiting for one still being written; `None` when none fits it.
     async fn take_prepared(&mut self, compactor: &dyn Compactor, policy: &CompactPolicy) -> Result<Option<crate::compact::prep::PreparedSummary>, AgentError> {
         let Some(prep) = compactor.summary_prep() else { return Ok(None) };
         if !self.precompute_on(&prep) {
             return Ok(None);
         }
-        let provider = self.provider.id().as_str().to_owned();
         let tail_tokens = |messages: &[AgentMessage]| compactor.held_tokens(messages);
-        let point = crate::compact::prep::SwapPoint {
-            session: self.config.thread_id.as_str(),
-            messages: &self.messages,
-            provider: &provider,
-            model: &self.model,
-            limits: policy.prep_limits(),
-            tail_tokens: &tail_tokens,
-        };
-        let taken = or_cancelled(&self.cancel, prep.take(&point)).await.ok_or(AgentError::Aborted)?;
+        let taken = or_cancelled(&self.cancel, prep.take(&self.swap_point(policy, &tail_tokens))).await.ok_or(AgentError::Aborted)?;
         self.bill_prepared(&prep);
         Ok(taken)
     }

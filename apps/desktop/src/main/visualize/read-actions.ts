@@ -4,7 +4,7 @@ import { type ActStepOutcome, actOutcomeLines, actScriptStillRunning } from './a
 import type { VisualizePaneText } from '../../shared/visualize';
 import { visualizePageInspection } from '../../shared/visualize-inspect';
 import type { VisualizeServiceContext } from './context';
-import { readPaneSource } from './pane-source';
+import { openedFile, readPaneSource } from './pane-source';
 import { PROBLEM_SETTLE_ROUNDS } from './problem-tracker';
 import { annotationLines, inspectionFindingsBlock, inspectionSections } from './result-text';
 import { applyVisualizeAnnotationOp, visualizePaneMarks } from '../../shared/visualize-annotations';
@@ -47,59 +47,8 @@ const readingOffscreen = <T>(tab: TabState, what: string, work: (signal: AbortSi
     work
   );
 
-/** Max raw bytes for an inline capture image (~171 KiB base64, safely inside
- *  the 192 KiB host result budget / 256 KiB RPC frame cap and all API caps). */
-export const MAX_INLINE_CAPTURE_BYTES = 128 * 1024;
-const MAX_INLINE_CAPTURE_EDGE = 1568;
-
-/** Encodes a captured PNG into an inline image within MAX_INLINE_CAPTURE_BYTES
- *  (downscaling and JPEG-compressing via Electron's nativeImage when needed). */
-export async function encodeInlineCapture(png: Buffer): Promise<VisualizeInlineImage> {
-  const electron = await import('electron').catch(() => null);
-  const nativeImage = electron?.nativeImage;
-  if (nativeImage) {
-    let image = nativeImage.createFromBuffer(png);
-    if (!image.isEmpty()) {
-      const size = image.getSize();
-      const longest = Math.max(size.width, size.height);
-      if (longest <= MAX_INLINE_CAPTURE_EDGE && png.length <= MAX_INLINE_CAPTURE_BYTES) {
-        return { mimeType: 'image/png', data: png.toString('base64') };
-      }
-      if (longest > MAX_INLINE_CAPTURE_EDGE) {
-        image =
-          size.width >= size.height
-            ? image.resize({ width: MAX_INLINE_CAPTURE_EDGE, quality: 'good' })
-            : image.resize({ height: MAX_INLINE_CAPTURE_EDGE, quality: 'good' });
-        const resizedPng = image.toPNG();
-        if (resizedPng.length <= MAX_INLINE_CAPTURE_BYTES) {
-          return { mimeType: 'image/png', data: resizedPng.toString('base64') };
-        }
-      }
-      for (const quality of [82, 70, 55]) {
-        const jpeg = image.toJPEG(quality);
-        if (jpeg.length <= MAX_INLINE_CAPTURE_BYTES) {
-          return { mimeType: 'image/jpeg', data: jpeg.toString('base64') };
-        }
-      }
-      const { width } = image.getSize();
-      for (const targetWidth of [1280, 1024, 800, 640]) {
-        if (width <= targetWidth) continue;
-        const scaled = image.resize({ width: targetWidth, quality: 'good' });
-        for (const quality of [75, 60, 45]) {
-          const jpeg = scaled.toJPEG(quality);
-          if (jpeg.length <= MAX_INLINE_CAPTURE_BYTES) {
-            return { mimeType: 'image/jpeg', data: jpeg.toString('base64') };
-          }
-        }
-      }
-      throw new Error('captured image exceeds the inline size limit; pass input.output to save it to a file');
-    }
-  }
-  if (png.length <= MAX_INLINE_CAPTURE_BYTES) {
-    return { mimeType: 'image/png', data: png.toString('base64') };
-  }
-  throw new Error('captured image exceeds the inline size limit; pass input.output to save it to a file');
-}
+/** The capture as it was drawn: the core makes of it what the session's model reads. */
+const captureImage = (png: Buffer): VisualizeInlineImage => ({ mimeType: 'image/png', data: png.toString('base64') });
 
 /** The size an off-screen read lays pages out at: an explicit `viewport`, else
  *  the side panel's last measured size, else the default (`panel`: whether the
@@ -346,7 +295,7 @@ async function actTab(
   let image: VisualizeInlineImage | undefined;
   if (taken && run.png) {
     if (output) await writeFile(output, run.png);
-    else image = await encodeInlineCapture(run.png);
+    else image = captureImage(run.png);
   }
   const held = heldTurn(ctx, request.sessionId) !== null;
   const suffix = held && !tab.verify ? ' (the side panel shows the tab unchanged when this turn ends)' : '';
@@ -417,7 +366,9 @@ export function createReadActions(ctx: ReadContext) {
       const tab = ctx.tabs.findTab(request.sessionId, request.tab);
       if (tab.url) throw new Error(`tab ${tab.id} lives in the browser panel; capture it with the browser tool`);
       if (displaysMissingLive(tab)) throw new Error(`tab ${tab.id}'s file is missing`);
-      const output = request.output ? await resolveCaptureOutput(request.cwd, request.output, request.scratchDir) : null;
+      const output = request.output
+        ? await resolveCaptureOutput(request.cwd, request.output, request.scratchDir)
+        : null;
       // During an agent turn the tab is drawn off screen, never shown.
       const held = offscreen(ctx, request.sessionId, tab);
       let drawn = '';
@@ -440,7 +391,7 @@ export function createReadActions(ctx: ReadContext) {
           ...problemsOf(tab),
         };
       }
-      const image = await encodeInlineCapture(png);
+      const image = captureImage(png);
       return {
         text: withProblems(tab, `Captured tab ${tab.id}${drawn}.`),
         tabs: [summary(tab)],
@@ -491,7 +442,7 @@ export function createReadActions(ctx: ReadContext) {
         if ((shown.missing && pane.version === undefined) || !pane.path) {
           throw new Error(`tab ${shown.id}'s file is missing`);
         }
-        return readPaneSource({ path: pane.path, root: pane.root ?? shown.cwd, target: pane.target });
+        return readPaneSource({ path: pane.path, target: pane.target });
       }
       const tab = ctx.tabs.findTab(sessionId, tabId);
       const pane = displayedPanes(tab)[index];
@@ -507,11 +458,11 @@ export function createReadActions(ctx: ReadContext) {
 
     /** The live file behind displayed pane `index`, for the OS to open: a
      *  kept version's pane names the file it was kept from. */
-    paneFile(sessionId: string, tabId: string, index: number): string {
+    async paneFile(sessionId: string, tabId: string, index: number): Promise<string> {
       const shown = ctx.holds.get(sessionId)?.shown.host.tabs.find((candidate) => candidate.id === tabId);
       const shownPane = shown?.panes[index];
       if (shown && (!shownPane?.path || shownPane.inline)) throw new Error(`tab ${tabId} has no file in pane ${index}`);
-      if (shownPane && shownPane.version === undefined) return shownPane.path;
+      if (shownPane && shownPane.version === undefined) return openedFile(shownPane);
       const tab = ctx.tabs.findTab(sessionId, tabId);
       if (tab.verify) throw new Error(`tab ${tab.id} is not shown`);
       const live = shownPane
@@ -522,7 +473,7 @@ export function createReadActions(ctx: ReadContext) {
             tab.targets
           )[index];
       if (tab.url || tab.inline || !live?.path) throw new Error(`tab ${tab.id} has no file in pane ${index}`);
-      return live.path;
+      return openedFile(live);
     },
   };
 }

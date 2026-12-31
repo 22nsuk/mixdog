@@ -450,6 +450,11 @@ impl HandedCalls {
         lock(&self.tools).get(name).is_some()
     }
 
+    /// [`crate::tools::kept_generation`] of the turn's call `call_id` of `tool`.
+    pub async fn kept_generation(&self, call_id: &str, tool: &str, label: Option<&str>) -> Option<crate::tools::Admission> {
+        crate::tools::kept_generation(&self.env, call_id, tool, label).await
+    }
+
     /// The session's artifact store for offloading large tool results, if configured.
     pub fn artifacts(&self) -> Option<Arc<dyn ArtifactStore>> {
         self.artifacts.clone()
@@ -1097,8 +1102,9 @@ mod tests {
         }
         calls.let_go("c1").await;
 
-        let next =
-            tokio::time::timeout(Duration::from_secs(5), calls.call_by(edit("c2", "a.txt"), due)).await.expect("the next call waited for the one let go of");
+        let next = tokio::time::timeout(mixdog_testkit::HANG_LIMIT, calls.call_by(edit("c2", "a.txt"), due))
+            .await
+            .expect("the next call waited for the one let go of");
         assert_eq!(next.message.tool_call_id(), Some("c2"));
         approvals.approve.notify_one();
         let first = first.await;
@@ -1190,13 +1196,13 @@ mod tests {
 
         // Second call completes while first is still inside its tool implementation.
         let second =
-            tokio::time::timeout(Duration::from_secs(5), calls.call_by(second_call, due)).await.expect("sibling call must not wait on first call's lane");
+            tokio::time::timeout(mixdog_testkit::HANG_LIMIT, calls.call_by(second_call, due)).await.expect("sibling call must not wait on first call's lane");
         assert_eq!(second.message.text(), "ok:second");
 
         // Releasing first does not disturb anything else and lets first finish cleanly.
         calls.let_go("c1").await;
         release.notify_one();
-        let first = tokio::time::timeout(Duration::from_secs(5), first).await.expect("first completes");
+        let first = tokio::time::timeout(mixdog_testkit::HANG_LIMIT, first).await.expect("first completes");
         assert_eq!(first.message.text(), "ok:first");
         let recorded = seen.lock().unwrap().clone();
         assert!(recorded.iter().any(|s| s == "second:true"), "{recorded:?}");
@@ -1281,7 +1287,7 @@ mod tests {
     async fn until_started<T>(running: &mut (impl Future<Output = T> + Unpin), starts: &mut tokio::sync::watch::Receiver<usize>, count: usize) {
         tokio::select! {
             _ = running => panic!("the calls ended while their tools were held"),
-            held = tokio::time::timeout(Duration::from_secs(5), starts.wait_for(|started| *started == count)) => {
+            held = tokio::time::timeout(mixdog_testkit::HANG_LIMIT, starts.wait_for(|started| *started == count)) => {
                 drop(held.expect("the tools start").expect("the tool is kept"));
             }
         }
@@ -1294,7 +1300,7 @@ mod tests {
         for ignore_user_input_wake in [false, true] {
             let wake = mixdog_tools::exec::WakeHub::new();
             let board = crate::agent_tool::board::JobBoard::of_tool_calls(Arc::new(Fixed), None);
-            let background = crate::tools::ToolBackground { wake: Some(wake.clone()), calls: board.clone() };
+            let background = crate::tools::ToolBackground { wake: Some(wake.clone()), on_input: true, calls: board.clone() };
             let (calls, mut starts, release) = reporting_with(Arc::new(MockExecutions::default()), spec("web_fetch"), Some(background));
             let call = ToolCall { id: "c1".into(), name: "web_fetch".into(), arguments: json!({ "url": "https://example.com" }), native_type: None };
             let space = mixdog_core_api::domain::computer::CoordinateSpace::FramePixels;

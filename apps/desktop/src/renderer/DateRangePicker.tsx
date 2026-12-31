@@ -101,13 +101,22 @@ function DayClock({
 
 export function DateRangePicker({
   value,
+  minDay = '',
   maxDay,
+  mostDays,
+  timed = true,
   disabled = false,
   onChange,
 }: {
   value: DayRange;
+  /** First selectable date, if there is one: earlier days show as later ones do. */
+  minDay?: string;
   /** Last selectable date. Later days still show, greyed and unpickable. */
   maxDay: string;
+  /** The longest range: once one end is picked, days farther from it are unpickable. */
+  mostDays?: number;
+  /** A clock for each end, for ranges that need not be whole days. */
+  timed?: boolean;
   disabled?: boolean;
   onChange: (next: DayRange) => void;
 }) {
@@ -133,17 +142,25 @@ export function DateRangePicker({
   const from = preview ? preview[0] : value.startDay;
   const to = preview ? preview[1] : value.endDay;
 
+  const reach = anchor && mostDays ? [addDays(anchor, 1 - mostDays), addDays(anchor, mostDays - 1)] : null;
+  const first = reach && reach[0] > minDay ? reach[0] : minDay;
+  const last = reach && reach[1] < maxDay ? reach[1] : maxDay;
+  const isOut = (day: string) => day < first || day > last;
+  // The one day of the shown month that Tab reaches; the arrows go on from there.
+  const open = cells.filter((day) => monthOf(day) === month && !isOut(day));
+  const tabbed = [from, to].find((day) => open.includes(day)) ?? open[0];
+
   const pick = (day: string) => {
-    if (day > maxDay) return;
+    if (isOut(day)) return;
     if (!anchor) {
       setAnchor(day);
       setHover(day);
       return;
     }
-    const [first, last] = anchor <= day ? [anchor, day] : [day, anchor];
+    const [startDay, endDay] = anchor <= day ? [anchor, day] : [day, anchor];
     setAnchor(null);
     setHover(null);
-    onChange({ ...value, startDay: first, endDay: last });
+    onChange({ ...value, startDay, endDay });
   };
 
   const onKeyDown = (event: KeyboardEvent<HTMLDivElement>) => {
@@ -152,6 +169,7 @@ export function DateRangePicker({
     if (!day || !step) return;
     event.preventDefault();
     const next = addDays(day, step);
+    if (isOut(next)) return;
     setMonth(monthOf(next));
     queueMicrotask(() => grid.current?.querySelector<HTMLButtonElement>(`[data-day="${next}"]`)?.focus());
   };
@@ -164,7 +182,7 @@ export function DateRangePicker({
           className="mx-daterange-step"
           aria-label={t('Previous month')}
           title={t('Previous month')}
-          disabled={disabled}
+          disabled={disabled || month <= first}
           onClick={() => setMonth(shiftMonth(month, -1))}
         >
           <ChevronLeft aria-hidden="true" />
@@ -175,7 +193,7 @@ export function DateRangePicker({
           className="mx-daterange-step"
           aria-label={t('Next month')}
           title={t('Next month')}
-          disabled={disabled || monthOf(maxDay) <= month}
+          disabled={disabled || monthOf(last) <= month}
           onClick={() => setMonth(shiftMonth(month, 1))}
         >
           <ChevronRight aria-hidden="true" />
@@ -206,8 +224,8 @@ export function DateRangePicker({
               data-range={rangeEdge(day, from, to, selected)}
               aria-label={dayFormat.format(parseDay(day))}
               aria-pressed={selected}
-              disabled={disabled || day > maxDay}
-              tabIndex={day === from ? 0 : -1}
+              disabled={disabled || isOut(day)}
+              tabIndex={day === tabbed ? 0 : -1}
               onMouseEnter={() => anchor && setHover(day)}
               onFocus={() => anchor && setHover(day)}
               onClick={() => pick(day)}
@@ -217,8 +235,8 @@ export function DateRangePicker({
           );
         })}
       </div>
-      <DayClock edge="startTime" range={value} disabled={disabled} onChange={onChange} />
-      <DayClock edge="endTime" range={value} disabled={disabled} onChange={onChange} />
+      {timed && <DayClock edge="startTime" range={value} disabled={disabled} onChange={onChange} />}
+      {timed && <DayClock edge="endTime" range={value} disabled={disabled} onChange={onChange} />}
     </div>
   );
 }

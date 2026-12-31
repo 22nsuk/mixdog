@@ -1,5 +1,5 @@
-//! Phase 1 blob reclamation (FORMAT.md §4.3): a log rewrite deletes no blob directly, and `blob_gc::collect_blobs`
-//! reclaims unreferenced strict JSON slot blobs once the rewrite folder is removed; a session whose blobs are missing
+//! Blob reclamation (FORMAT.md §4.3): a log rewrite deletes no blob directly, and `blob_gc::collect_blobs`
+//! reclaims the unreferenced ones a log wrote once the rewrite folder is removed; a session whose blobs are missing
 //! or corrupt still opens and lists as far as its data allows (§4.5).
 #![allow(clippy::disallowed_methods, clippy::disallowed_types, reason = "test-only file and index checks")]
 
@@ -228,8 +228,7 @@ async fn close_log(w: LogWriter) -> Projection {
 }
 
 /// A rewrite deletes no blob directly; once the rewrite settles (its `sessions-rewrite/<id>` folder is gone),
-/// `blob_gc::collect_blobs` reclaims an unreferenced strict JSON slot blob (`HeaderChange`) while keeping both the
-/// blob the rewritten log still names and untyped JSON blobs (`Run.detail`) that Phase 1 leaves alone.
+/// `blob_gc::collect_blobs` reclaims what the log wrote and names no more, and keeps the blob the rewritten log still names.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_rewrite_leaves_its_unreferenced_slot_blob_for_collection() {
     let env = Env::new();
@@ -237,7 +236,7 @@ async fn a_rewrite_leaves_its_unreferenced_slot_blob_for_collection() {
     let secret_meta = meta("secret", &big("secret 482913"));
     let gone_slot = secret_meta.blobs()[0].digest.clone();
     let secret_run = run("r1", &big("secret 482913"));
-    let untyped_run = secret_run.blobs()[0].digest.clone();
+    let gone_run = secret_run.blobs()[0].digest.clone();
     let change = meta("note", &big("kept change"));
     let kept = change.blobs()[0].digest.clone();
     let w = env.commit(w, vec![secret_meta, secret_run, change]).await;
@@ -275,13 +274,11 @@ async fn a_rewrite_leaves_its_unreferenced_slot_blob_for_collection() {
     // Step 6-8 of the rewrite itself deletes no blob directly.
     assert!(BlobStore::new(&env.data).path(&gone_slot).is_file(), "the rewrite itself deletes no blob directly");
     assert!(BlobStore::new(&env.data).path(&kept).is_file(), "the change the new log still names stays");
-    // The collector reclaims the unreferenced strict slot blob (`HeaderChange`) and keeps the live and untyped ones.
     let report = crate::blob_gc::collect_blobs_for_test(&env.data).unwrap();
     assert!(report.completed());
-    assert_eq!(report.deleted_files, 1);
-    assert!(!BlobStore::new(&env.data).path(&gone_slot).exists(), "collector reclaims unreferenced HeaderChange slot blob");
+    assert_eq!(report.deleted_files, 2);
+    assert!([&gone_slot, &gone_run].iter().all(|digest| !BlobStore::new(&env.data).path(digest).exists()));
     assert!(BlobStore::new(&env.data).path(&kept).is_file(), "the change the new log still names stays");
-    assert!(BlobStore::new(&env.data).path(&untyped_run).is_file(), "Phase 1 conservatively leaves untyped Run.detail JSON alone");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -355,6 +352,9 @@ async fn a_session_that_lost_state_opens_read_only_until_the_blob_is_back() {
     let deps = env.deps();
     let refused = on_lane(move |l| LogWriter::open(l, opened, deps).err()).await;
     assert!(matches!(refused, Some(OpenAppendError::BodiesLost(_))), "{refused:?}");
+    let (data, deps) = (env.data.clone(), env.deps());
+    let repaired = on_lane(move |l| repair_damage(l, &data, "s1", &deps, &mut || Ok(())).err()).await;
+    assert!(matches!(repaired, Some(RepairError::BodiesLost(_))), "a cut brings no blob back: {repaired:?}");
     let path = blobs.path(&lost.digest);
     std::fs::write(&path, &lost.bytes).unwrap();
     let opened = env.reopen("s1").await.unwrap();

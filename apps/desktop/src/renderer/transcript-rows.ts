@@ -69,6 +69,8 @@ export type TranscriptRowModel =
       /** The keys of those that show whole under the closed line. */
       shown?: readonly string[];
       open: boolean;
+      /** The turn is still to end. */
+      runs?: true;
       /** The turn is at work in it: the line tells what it works on. */
       line?: true;
       /** With `line`: the calls and thoughts it tells of, whether words came after them, and whether they still come. */
@@ -94,17 +96,18 @@ export type TranscriptRowModel =
       /** A running turn ends in this group: its next call lands here, so the
        *  group does not read finished between two calls (appendLiveTranscriptRows). */
       open?: boolean;
-      /** The turn is at work in this group, which opens over its header: `true` while the turn's working line stands in
-       *  that header and the band under it shows nothing, `false` while the line stands under the messages that wait. */
-      line?: boolean;
       /** Reports of what failed in the background, which stand in a row of their own whatever comes around them. */
       apart?: true;
       /** The row stands in the turn's work opened under its line (`TurnWork`). */
       inside?: true;
       /** It has no header of its own: what it holds stands open. */
       bare?: true;
+      /** With `bare`: the line over it tells of the one thought it holds alone, whose words stand open. */
+      alone?: true;
       /** The work is folded: the row shows only what its calls made for the person. */
       made?: true;
+      /** With `bare`: what its calls made for the person stands in a `made` row of its own. */
+      cardless?: true;
     }
   | {
       _tag: 'Thinking';
@@ -112,12 +115,10 @@ export type TranscriptRowModel =
       turnKey: string;
       /** false: nothing runs, the row only keeps the band's room (use-conversation-rows.ts `useNextTurnRoom`). */
       active: boolean;
-      /** The working line stands in the header of the group the turn is at work in (`line`). */
-      hosted?: true;
-      /** What the turn does now, for a line of the band's own: the group it ends in, or the text it is writing. */
+      /** What the turn does now: the group it ends in, or the text it is writing. */
       work?: ToolActivityRow;
       writing?: true;
-      /** The line of the turn's folded work, which tells what goes on there: the band has the mark, the time and the tokens. */
+      /** The turn's work it stands under, which tells what goes on there: the band has the mark, the time and the tokens. */
       fold?: TurnWorkRow;
     }
   | {
@@ -148,20 +149,26 @@ export interface WokenBy {
   other: number;
 }
 
-/** Whether anything was said, sent or done after the row at `index`: not where its turn is at work, stopped or ended. */
-export function goesOnAfter(rows: readonly TranscriptRowModel[], index: number): boolean {
-  for (let at = index + 1; at < rows.length; at += 1) {
-    const row = rows[at] as TranscriptRowModel;
-    if (row._tag === 'UserMessage' || row._tag === 'ToolActivity') return true;
-    if (row._tag === 'AssistantPart' && row.item.kind === 'assistant') return true;
-  }
-  return false;
-}
-
 /** What a tool group holds in the order it happened: its calls, and the model's thoughts among them. */
 export const groupSteps = (row: ToolActivityRow): readonly TranscriptItem[] => row.steps ?? row.items;
 
 export const isThought = (item: TranscriptItem | undefined): boolean => item?.kind === 'thought';
+
+/** A thought of which the person has no word: its provider keeps it to itself, or none has come yet. */
+export const isUnsaid = (step: TranscriptItem): boolean =>
+  isThought(step) && (step.redacted === true || !String(step.text ?? '').trim());
+
+/** What the last calls and thoughts of a stretch of work are. */
+export function stepsAtEnd({ rows }: TurnWorkRow): readonly TranscriptItem[] {
+  const work = rows.findLast((row) => row._tag === 'ToolActivity');
+  return work ? groupSteps(work) : [];
+}
+
+/** The thought that `steps` end in, where the person has words of it. */
+export function endingThought(steps: readonly TranscriptItem[]): TranscriptItem | undefined {
+  const last = steps.at(-1);
+  return last && isThought(last) && !isUnsaid(last) ? last : undefined;
+}
 
 function isCompletionTranscriptItem(item: TranscriptItem | undefined): boolean {
   return item?.kind === 'turndone';
@@ -392,15 +399,17 @@ function isTurnWork(item: TranscriptItem | undefined): boolean {
   return item?.kind === 'tool' && isVisibleTranscriptItem(item) && !isTaskReportCard(item);
 }
 
+/** A row of report cards alone, or the line they are folded behind. */
+function holdsReports(row: TranscriptRowModel | undefined): boolean {
+  if (row?._tag === 'TurnWork') return row.rows.every(holdsReports);
+  return row?._tag === 'ToolActivity' && groupSteps(row).every(isTaskReportCard);
+}
+
 /** Where `rows` end before the report cards that close them, and before the gap that opens their turn when they open
  *  one: a turn's end holds what it holds by the rows before them. */
 export function endBeforeTrailingReports(rows: readonly TranscriptRowModel[]): number {
   let end = rows.length;
-  while (end > 0) {
-    const row = rows[end - 1];
-    if (row?._tag !== 'ToolActivity' || !groupSteps(row).every(isTaskReportCard)) break;
-    end -= 1;
-  }
+  while (end > 0 && holdsReports(rows[end - 1])) end -= 1;
   const gap = rows[end - 1];
   return end < rows.length && gap?._tag === 'TurnGap' && gap.turnKey === rows[end]?.turnKey ? end - 1 : end;
 }
@@ -1108,7 +1117,6 @@ export function appendLiveTranscriptRows({
   opening = false,
   closing = false,
   turnRunning = false,
-  hostsLine,
   bandTaken,
   prior,
 }: {
@@ -1146,8 +1154,6 @@ export function appendLiveTranscriptRows({
   written?: boolean;
   /** The session reports a running turn: the tool group it ends in stays open. */
   turnRunning?: boolean;
-  /** Whether the turn's working line can stand in the header of the group the turn is at work in. */
-  hostsLine?: (group: ToolActivityRow) => boolean;
   /** Whether the row the band would stand under has its place already: a band that shows nothing is no row. */
   bandTaken?: (above: TranscriptRowModel | undefined, turnKey: string) => boolean;
 }): TranscriptRowModel[] {
@@ -1205,11 +1211,6 @@ export function appendLiveTranscriptRows({
   // Unread prompts are not output of the running turn.
   const opened = turnRunning && (!opening || thinks) ? openTailToolActivity(builder.rows) : -1;
   const work = builder.rows[opened] as ToolActivityRow | undefined;
-  // Under a group that began with the reports that woke the turn, the line stands in the room kept for it.
-  const hosts = thinking && work !== undefined && isTurnWork(groupSteps(work)[0]) && hostsLine?.(work) === true;
-  // Messages that wait stand under the turn's work, and the line goes on under them.
-  const hosted = hosts && steerItems.length === 0;
-  if (hosts) builder.rows[opened] = lineRowOf(work, hosted);
   const tail = builder.rows.at(-1);
   const writing = tail?._tag === 'AssistantPart' && (tail.live === true || written);
   steerItems.forEach((item, index) => {
@@ -1232,8 +1233,7 @@ export function appendLiveTranscriptRows({
       bandTurnKey,
       {
         active: thinking || optimisticSubmission,
-        ...(hosted ? { hosted } : {}),
-        ...(work && !hosted ? { work } : {}),
+        ...(work ? { work } : {}),
         ...(writing ? { writing } : {}),
       },
       prior?.at(-1),
@@ -1290,17 +1290,6 @@ function pushLiveThought(
   builder.groupKeyMemory.keys.set(String(thought.id), group.key);
   builder.rows[at] = row;
   return at;
-}
-
-/** The group the turn is at work in, by its row (`line`). */
-const lineRows = new WeakMap<ToolActivityRow, ToolActivityRow>();
-function lineRowOf(group: ToolActivityRow, line: boolean): ToolActivityRow {
-  let row = lineRows.get(group);
-  if (row?.line !== line) {
-    row = { ...group, line };
-    lineRows.set(group, row);
-  }
-  return row;
 }
 
 /** A turn's end in a row of its own, not folded into its reply. */
@@ -1382,7 +1371,7 @@ function pushThinkingRow(
   builder: TranscriptRowBuilder,
   sessionKey: string,
   turnKey: string,
-  shows: Pick<Extract<TranscriptRowModel, { _tag: 'Thinking' }>, 'active' | 'hosted' | 'work' | 'writing'>,
+  shows: Pick<Extract<TranscriptRowModel, { _tag: 'Thinking' }>, 'active' | 'work' | 'writing'>,
   held?: TranscriptRowModel,
   /** The running turn the band stands for: its identity while messages queue under it and leave. */
   keyTurn = turnKey
@@ -1396,7 +1385,6 @@ function pushThinkingRow(
       held.key === key &&
       held.turnKey === turnKey &&
       held.active === shows.active &&
-      held.hosted === shows.hosted &&
       held.work === shows.work &&
       held.writing === shows.writing
       ? held
@@ -1447,7 +1435,7 @@ function openTailToolActivity(rows: TranscriptRowModel[]): number {
   return tail;
 }
 
-const TURN_CHROME_KINDS = new Set(['user', 'turndone', 'statusdone', 'notice', 'thought']);
+const TURN_CHROME_KINDS = new Set(['user', 'turndone', 'statusdone', 'repaired', 'notice', 'thought']);
 
 /** Whether the turn produced assistant or tool output before it ended — a
  *  retry then continues from that output instead of resubmitting the prompt.
@@ -1508,10 +1496,26 @@ function messageDatedAt(row: TranscriptRowModel, loop: TurnLoop | undefined): nu
   return replyEndedAt(row.item, row.completion, loop && turnLoopEndOf(loop, row.completion));
 }
 
+/** Whether what is dated `at`, at `index`, opens a local day: `datedAt` tells the time of each row before it, 0 for one
+ *  that says nothing of the day. Undefined while it cannot be told: no dated row before it is loaded, and older rows are
+ *  still to come. */
+export function opensLocalDay(
+  at: number,
+  index: number,
+  datedAt: (back: number) => number,
+  historyStart: boolean
+): boolean | undefined {
+  for (let back = index - 1; back >= 0; back -= 1) {
+    const before = datedAt(back);
+    if (before) return localDay(before) !== localDay(at);
+  }
+  return historyStart ? true : undefined;
+}
+
 /** The date shown above `rows[index]`: the message's time when its local day is not the day of the last dated message
  *  shown before it, or when it is the conversation's first dated message; 0 for none. Rows with no time of their own
- *  (tool rounds, undated records) say nothing of the day and are passed over. Undefined while it cannot be told: no
- *  dated message before it is loaded yet, or a settled reply has no time yet. */
+ *  (tool rounds, undated records) say nothing of the day and are passed over. Undefined while it cannot be told
+ *  (`opensLocalDay`), or a settled reply has no time yet. */
 export function transcriptDayDividerAt(
   rows: readonly TranscriptRowModel[],
   index: number,
@@ -1521,11 +1525,11 @@ export function transcriptDayDividerAt(
   if (row?._tag !== 'UserMessage' && !(row?._tag === 'AssistantPart' && row.item.kind === 'assistant')) return 0;
   const at = messageDatedAt(row, loop);
   if (!at) return row._tag === 'UserMessage' ? 0 : undefined;
-  for (let back = index - 1; back >= 0; back -= 1) {
+  const datedAt = (back: number): number => {
     const before = rows[back] as TranscriptRowModel;
-    if (!rowShowsItem(before) || hidden?.(back)) continue;
-    const dated = messageDatedAt(before, loop);
-    if (dated) return localDay(dated) === localDay(at) ? 0 : at;
-  }
-  return historyStart ? at : undefined;
+    return rowShowsItem(before) && !hidden?.(back) ? messageDatedAt(before, loop) : 0;
+  };
+  const opens = opensLocalDay(at, index, datedAt, historyStart);
+  if (opens === undefined) return undefined;
+  return opens ? at : 0;
 }

@@ -6,6 +6,50 @@ How to write it, the update banner included: `docs/release-notes.md`.
 
 ## Unreleased
 
+This update lets you answer any prompt card in your own words, keeps your reading place still while chats open or update, and opens large files and `localhost` pages on your phone.
+
+### New features
+
+- **Answer cards directly** — Added typing your own reply on question, approval, shell and secret cards; tokens and passwords stay in the card, on phones too, not in chat.
+- **Conversation width** — Added a choice of Default, Wide or Full width for conversations in Settings → Theme (#711).
+- **`localhost` on your phone** — Added opening your PC's `localhost` links in the phone's browser panel; pages the phone cannot show open as a PC browser view.
+- **Math in sentences and tables** — Added showing `$...$` as math inside sentences and tables, while prices like `$10` and variables like `$PATH` stay text (#712).
+
+### Changes
+
+- Changed bots to show the whole post, comment or email on the card so you can edit it before sending; attaching files, signing in and plain forms no longer ask.
+- Changed files on your phone to open at any size, stream and seek videos, and download Office files as originals.
+- Changed the side panel to save files as originals, drag zoomed pictures to pan, and open tall pictures at panel width.
+- Adjusted the PC browser view on your phone to look sharper and move more smoothly.
+- Changed Statistics to support 7-day, 30-day and custom date ranges, and Performance to list models by reasoning effort.
+- Changed Statistics' recommended effort to always use the last 30 days and appear only when it clearly saves limit.
+- Changed the sponsors page in Settings to load current sponsors and contributors each time it opens, showing the last list offline.
+- Changed background commands like servers so they no longer mark a conversation as working unless the agent is waiting on them.
+- Changed the app on Windows to slow down less while builds or tests take up the whole processor.
+- Changed very long replies and conversations to open faster, starting from the end (#709).
+- Changed hidden pages, videos and Visualize to rest and use less memory, while calls, recordings, audio playback and picture-in-picture continue.
+- Adjusted the app icon to drop the silver rim and look clearer at small sizes.
+- Adjusted buttons so phone bottom buttons share width, list add buttons use a plus icon, and Delete/Remove confirm in solid red.
+- Changed mouse-only buttons on tablets and touch-screen PCs to show on touch—removing attachments, opening or discarding changed files—with a `⋯` menu for branches.
+- Changed messages from another session or bot to show sender and time in an outlined bubble; tap the name to open that session.
+
+### Bug fixes
+
+- Fixed projects on a mapped network drive like `P:` being saved by their `\\server` path, making them unfindable and breaking builds (#713).
+- Fixed restarts or crashes mid-work losing partial replies, agent or background-task reports, or waiting commands; conversations now mark the cut and deliver reports after restart.
+- Fixed what you are reading jumping when opening a chat, folding tool calls, loading images or streaming a reply.
+- Fixed rate-limit refusals causing repeated or wrong errors or blocking other models; the affected account or model now rests until the stated time.
+- Fixed Antigravity replies failing when you sent a message while it was working.
+- Fixed a conversation's terminal opening in a folder other than its working folder.
+- Fixed the PC browser view on your phone switching from video to still images or showing the previous page.
+- Fixed dropdown and menu buttons on your phone opening as you start scrolling instead of only on a tap (#717).
+- Fixed accidental taps on phones, tablets and touch-screen PCs triggering hidden buttons or cancelling a running Studio job.
+- Fixed some plans missing from Statistics and some work being counted twice.
+- Fixed the model picker not showing or selecting models in Fork session, and stretching across the window when choosing an agent's model.
+- Fixed refused Dreamina pictures staying running and blocking later ones; they now fail with Dreamina's reason and pause new requests briefly.
+
+## v1.5.10 - 2026-12-28
+
 <!-- release banner
 title: Your own composer
 text: Show only the buttons and info you reach for most.
@@ -30,10 +74,10 @@ This release lets you tailor the composer and left menu on PC and phone, open co
 
 ### New features
 
-- **Reply style** — Added choosing “Concise” (default) or “Full” under Settings → General → Reply style. When collapsed, a single line above the reply shows only tool activity—the running tool or, once finished, what was done such as files edited, commands run and files read with total added and removed lines—and clicking it expands the full work, including reasoning, along a connected line; progress status, waiting agents and completion time appear below the reply.
-- **Reasoning display** — Added viewing a model’s reasoning. It stays hidden while collapsed and appears alongside the other work when you expand the activity line above the reply.
+- **Reply style** — Added choosing “Full” (default) or “Concise” under Settings → General → Reply style. Full keeps a line of work above each text; Concise shows one line above the newest text for what is going on now. Press a line to open the work under it.
+- **Reasoning display** — Added reading a model’s reasoning where its provider shares it. While the model thinks, its line says so with the time taken; press it to read the reasoning.
 - **Storage** — Added Settings → Storage to see what uses space, preview what will be removed, and clear items one by one or with “Clean up all”. New downloads and image or video generation also pause when free disk space runs low.
-- **Statistics** — Added the Statistics window to compare popular models, every connected subscription account and performance, including a line chart of performance over time with a choice of metric and of 1, 7 or 30 days; a one-time popup asks whether to join, counting your last 7 days right away and showing figures from the first participant on. It collects only usage figures—never personal details or the contents of chats, code or files—and you can turn off joining in Settings → General at any time, while connection counts and app version are counted regardless of joining.
+- **Statistics** — Added a Statistics window that compares the models, subscriptions and extensions people use, and how models perform on a day or over time. It opens for those who join, which a popup asks once; joining includes your last 30 days. Only usage figures are collected, never personal details or the contents of chats, code or files, and everyone’s figures are added up for the app and a public web page. You can turn it off in Settings → General at any time; connection counts and app version are counted regardless of joining.
 - **Composer layout** — Added separate composer layouts for PC and phone, and for New task and chats. In Settings → Composer, pick from Usage, Context, Time, Project, Other conversations, PR, Outputs, Schedules and Studio; each opens right above the composer.
 - **Separate window mode** — Added separate windows for conversations, terminal, browser, Visualize, Studio and Settings, even on another monitor. Drag a tab or panel title out to open one and back in to return it; closing a detached terminal's window ends the terminal (#420).
 - **Flexible panels** — Added stacking, reordering and detaching panels like Files and Usage across side panels and split panes by dragging their icons or titles.
@@ -59,6 +103,7 @@ This release lets you tailor the composer and left menu on PC and phone, open co
 - Changed long-running commands so the agent checks in on them now and then and stays silent when there is nothing to report. The background list shows commands only after 5 seconds. When a background command or agent finishes, its result is reported once briefly in the conversation to use less of your allowance.
 - Adjusted long command output, large search results and older images to use less of your allowance while keeping failures and final totals.
 - Improved conversation compaction to automatically reload active files and skills afterward so work continues without re-reading the same content. Waiting for long conversation summaries was also extended to up to 10 minutes to reduce interruptions during compaction.
+- Changed long conversations to keep working while their summary is written, instead of stopping to wait for it. A conversation close to the model’s own limit may still wait briefly.
 - Changed Context so per-section token figures stay closer to actual usage where supported and no longer show an approximation mark before numbers, and tidied the spacing and footer layout of the Context window.
 - Unified the label for amounts calculated at list prices to “API value” across the app.
 - Changed the Usage list and Settings → Providers to share one custom provider order; drag provider names to reorder.
@@ -67,6 +112,7 @@ This release lets you tailor the composer and left menu on PC and phone, open co
 - Changed New task’s branch menu to add a “New worktree” checkbox so a worktree—shared by the conversation and its agents and given a readable two-word name—is created only when checked or requested, with unused worktrees folded away.
 - Changed worktree cleanup to go by when a folder was last used, remove several worktrees at once in Settings → Worktrees, and skip any worktree still in use.
 - Changed streaming replies to glide up smoothly with new words fading in, repeating motions such as spinners to run smoothly, and tool rows to open and close as one.
+- Changed messages to show when they were sent beside their buttons on hover, and always on phones.
 
 ### Bug fixes
 
@@ -101,6 +147,11 @@ This release lets you tailor the composer and left menu on PC and phone, open co
 - Fixed Word documents created from HTML leaving a verification PDF in the folder, and edited documents saved under another name leaving a working copy there (#338).
 - Fixed agents that work in a separate copy of the project failing to start when its dependencies could not be installed.
 - Fixed finished agents blocking worktree removal.
+- Fixed the mouse pointer lagging when Computer Use was on and the processor was fully busy.
+- Fixed the cache hit rate showing 100% even when part of the prompt did not come from the cache.
+- Fixed a finished reply being requested again, or ending in a lone dot, after a background result arrived.
+- Fixed models hidden in Model management still appearing in the Workflows panel’s model pickers (#710, thanks @Clyde0909).
+- Fixed the next approval being cancelled with an old storage error after storage had recovered (#707, thanks @22nsuk).
 
 ## v1.5.9 - 2026-12-24
 

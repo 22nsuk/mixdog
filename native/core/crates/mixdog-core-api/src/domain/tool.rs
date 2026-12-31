@@ -3,6 +3,7 @@
 //! then calls [`Tool::call`]. Success and failure are typed; nothing is
 //! classified from result text.
 
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -608,6 +609,9 @@ pub struct ToolOutput {
     /// For a committed `edit` whose syntax check was deferred to the enclosing batch, the final
     /// post-edit state to check once after all edits in the batch finish; never stored or sent.
     pub edit_syntax: Option<EditSyntaxCheck>,
+    /// The small files a `read` took whole, each with the sha256 (hex) of the bytes its answer was made of; never
+    /// stored or sent.
+    pub read_files: Vec<(PathBuf, String)>,
 }
 
 /// Closed error-code set (T §1.9). Each renders to today's model text.
@@ -747,14 +751,22 @@ pub trait Tool: Send + Sync {
         None
     }
 
-    /// The action kind this call performs outside the machine where a bot acts or a run owns the session (a schedule, a
-    /// webhook, a room), the only sessions the policy judges it in; an interactive coding session's call stays unclassified.
-    fn bot_outbound_kind(&self, _args: &JsonValue) -> Option<ActionKind> {
+    /// Every action kind this call performs outside the machine where a bot acts or a run owns the session (a schedule, a
+    /// webhook, a room), each once and a deletion first: the only sessions the policy judges it in; an interactive coding
+    /// session's call stays unclassified. `attended`: in a bot's own chat with a person, where only what the call states counts;
+    /// elsewhere also what it may hide.
+    fn bot_outbound_kinds(&self, _args: &JsonValue, _attended: bool) -> Vec<ActionKind> {
+        Vec::new()
+    }
+
+    /// What the card asks about a call [`Self::bot_outbound_kinds`] classified, where that says more than the kind it is judged by.
+    fn outbound_question(&self, _args: &JsonValue, _attended: bool) -> Option<ActionKind> {
         None
     }
 
-    /// What the card asks about a call [`Self::bot_outbound_kind`] classified, where that says more than the kind it is judged by.
-    fn outbound_question(&self, _args: &JsonValue) -> Option<ActionKind> {
+    /// The text a call [`Self::bot_outbound_kinds`] classified sends from files its arguments only name, read in a session at
+    /// `cwd` when the card asks; at most the first `limit` bytes of each. `None` where there is none or it cannot be read.
+    async fn outbound_text(&self, _args: &JsonValue, _cwd: &std::path::Path, _limit: usize) -> Option<String> {
         None
     }
 

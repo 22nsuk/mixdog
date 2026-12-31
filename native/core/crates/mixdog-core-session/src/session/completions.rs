@@ -67,6 +67,39 @@ pub fn is_unwoken(entry: &Value) -> bool {
     entry.get(UNWOKEN) == Some(&Value::Bool(true))
 }
 
+/// The member with a generation's place in the order its set was started ([`in_start_order`]).
+pub(crate) const START_ORDER: &str = "startOrder";
+
+/// Puts the generations among `batch` in the order they were started, in the places generations hold.
+pub(crate) fn in_start_order<T: Clone>(batch: &mut [T], entry: impl Fn(&T) -> &Value) {
+    let order = |one: &T| entry(one).get(START_ORDER).and_then(Value::as_u64);
+    let places: Vec<usize> = (0..batch.len()).filter(|&at| order(&batch[at]).is_some()).collect();
+    let mut generations: Vec<T> = places.iter().map(|&at| batch[at].clone()).collect();
+    generations.sort_by_key(order);
+    for (at, generation) in places.into_iter().zip(generations) {
+        batch[at] = generation;
+    }
+}
+
+/// The member with the notice a command's end would have had, had no earlier result given any of its output.
+const WHOLE: &str = "whole";
+
+/// Keeps `whole` beside the message of `entry`, which leaves out what earlier results gave.
+pub(crate) fn keep_whole(entry: &mut Value, whole: String) {
+    entry[WHOLE] = Value::String(whole);
+}
+
+/// `entry` as it is delivered: with its whole notice for its message unless `stands` says of its execution that the
+/// conversation still holds what the message leaves out.
+pub(crate) fn settled_whole(mut entry: Value, stands: impl Fn(&str) -> bool) -> Value {
+    if let Some(whole) = entry.as_object_mut().and_then(|entry| entry.shift_remove(WHOLE))
+        && !entry.get("executionId").and_then(Value::as_str).is_some_and(stands)
+    {
+        entry["message"] = whole;
+    }
+    entry
+}
+
 /// `PROMPT_ORIGIN_CHANNEL` (`shared/prompt-origin.mjs:8`).
 pub const ORIGIN_CHANNEL: &str = "channel";
 

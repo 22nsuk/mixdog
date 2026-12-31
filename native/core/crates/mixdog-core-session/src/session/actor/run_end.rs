@@ -94,6 +94,7 @@ impl SessionActor {
                     if error.data.get("failureReason").and_then(Value::as_str)
                         == Some(mixdog_agent::agent_tool::flow::worker_turns::COMPACT_FAILED_FAILURE)
             ),
+            core_stopped: matches!(outcome, RunOutcome::Interrupted) && slot.cancel.close_reason() == mixdog_agent::interrupt::AbortReason::CoreStop,
             queued: self.queue_starts_unasked(),
             submissions: slot.work.submissions.clone(),
         };
@@ -246,7 +247,9 @@ impl SessionActor {
         // The user's stop of a turn the core's stop was already ending is still the user's.
         let core_stopped = slot.cancel.close_reason() == mixdog_agent::interrupt::AbortReason::CoreStop;
         let goes_on = matches!(outcome, RunOutcome::Interrupted) && (taken_over || (core_stopped && slot.stop.is_none()));
-        let settle = super::super::goal_lane::settle_detail(status, error, slot.automatic, slot.tool_calls, goes_on);
+        let quiet = matches!(&outcome, RunOutcome::Completed(result) if result.termination == Some(mixdog_agent::response::Termination::Quiet));
+        let quiet_check_in = quiet && slot.check_in && slot.injected.is_empty();
+        let settle = super::super::goal_lane::settle_detail(status, error, slot.automatic, slot.tool_calls, goes_on, quiet_check_in);
         // The next turn waits for the settlement, as Node's queue drains after `runTurn` returns.
         self.settling = true;
         self.settling_turn = Some(turn.clone());
@@ -290,13 +293,12 @@ impl SessionActor {
         // A wait on the person the run ended in (its requests were just taken) closes with it.
         let ended_at = self.deps.clock.now_ms();
         slot.paused.close(ended_at);
-        mixdog_rt::uses::task_ended(turn.as_str(), ended_at, matches!(outcome, RunOutcome::Completed(_)));
+        mixdog_rt::uses::task_ended(turn.as_str(), ended_at, matches!(outcome, RunOutcome::Completed(_)), slot.live.tool_cards > 0);
         slot.live.unbilled(slot.live_output.unbilled_tokens());
         for (_, hold) in slot.sends {
             hold.end_at(u64::try_from(ended_at).unwrap_or_default());
         }
         let turn_loop = self.close_loop(&turn, ended_at);
-        let quiet = matches!(&outcome, RunOutcome::Completed(result) if result.termination == Some(mixdog_agent::response::Termination::Quiet));
         match error {
             Some(error) => {
                 // `transcriptMeta` carries the turn's `completionVerb` (`beginTurn`), which the failure's end and completion name.
@@ -357,9 +359,14 @@ impl SessionActor {
                     };
                     self.close_done(&turn, done);
                 }
-                // A quiet end has no reply to record the completion on: the message its last request ended with has it, so the
-                // turn does not read as still open and a later message is kept out of what was sent.
-                if quiet && let Some(mut last) = slot.last_model.clone() {
+                // An end without a reply, be it that of a turn that was answered before its last notice, has none to record the
+                // completion on: the message its last request ended with has it, so the turn does not read as still open and a
+                // later message is kept out of what was sent.
+                let unreplied = |last: &ItemRecord| {
+                    let asks = matches!(&last.body, Slot::Inline(body) if body.get("role").and_then(Value::as_str) == Some("user"));
+                    quiet || asks && matches!(&outcome, RunOutcome::Completed(result) if result.termination.is_none())
+                };
+                if let Some(mut last) = slot.last_model.clone().filter(unreplied) {
                     if let Slot::Inline(body) = &mut last.body {
                         mixdog_agent::interrupt::mark_sent_request_tail(body);
                     }

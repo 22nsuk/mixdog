@@ -262,7 +262,7 @@ pub fn metadata(message: &Value) -> Metadata {
     fields.extend(route_fields(value));
     // `clientSubmissionId` has no key in Node's stored metadata: Node's row takes its `id` from the submission instead
     // (`pushUserOrSyntheticItem(text, id)`), which the item carries here.
-    for key in ["sender", "device", "fromAgent", "checkpointId", "clientSubmissionId"] {
+    for key in ["sender", "device", "fromAgent", "fromSession", "fromName", "checkpointId", "clientSubmissionId"] {
         put_text(&mut fields, key, value);
     }
     let attachments = normalize_attachments(value.get("attachments"));
@@ -1152,10 +1152,10 @@ fn restore_inner(record: &ItemRecord, message: &Value, end: Option<TurnEndForm>,
     out
 }
 
-/// `isContextAckMessage` by its typed marker: the bare `.` acknowledgement of injected context.
+/// `isContextAckMessage` by its typed marker: the acknowledgement of injected context.
 fn is_context_ack(message: &Value) -> bool {
     text_field_at(message, "source") == "context-ack"
-        && message.get("content").and_then(Value::as_str).is_some_and(|c| js_trim(c) == ".")
+        && message.get("content").and_then(Value::as_str).is_some_and(mixdog_protocol::message_class::is_context_ack_text)
         && !message.get("toolCalls").is_some_and(Value::is_array)
 }
 

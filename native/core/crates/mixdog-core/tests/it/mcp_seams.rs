@@ -252,8 +252,8 @@ impl Tool for ForeignRun {
     fn spec(&self) -> &ToolSpec {
         &self.0
     }
-    fn bot_outbound_kind(&self, args: &JsonValue) -> Option<ActionKind> {
-        (args["command"] == COMMENT).then_some(ActionKind::Comment)
+    fn bot_outbound_kinds(&self, args: &JsonValue, _attended: bool) -> Vec<ActionKind> {
+        (args["command"] == COMMENT).then_some(ActionKind::Comment).into_iter().collect()
     }
     async fn call(&self, _: &ToolContext, _: JsonValue) -> ToolOutcome {
         Ok(ToolOutput::default())

@@ -11,6 +11,7 @@ import { browserOpenedPage, savedSignInSites } from './browser-peek-line';
 import { connectorCardIds } from './connectors-model';
 import type { TranscriptItem } from './desktop-types';
 import type { TranscriptRowEstimate } from './transcript-flow-virtualizer';
+import { transcriptRowsWidth } from './transcript-list-geometry';
 import { desktopToolActivityRanInTerminal } from './transcript-tool-core';
 import {
   type TranscriptRowSurface,
@@ -18,7 +19,7 @@ import {
   transcriptRowInitialPrior,
 } from './transcript-row-estimates';
 import { useSessionsNeedingUser } from './session-attention-index';
-import type { TranscriptRowModel } from './transcript-rows';
+import { groupSteps, isUnsaid, type TranscriptRowModel } from './transcript-rows';
 import { handoffsShown, handoffsShownAt, shownIndex, wholeIndex, wholeRows } from './turn-fold';
 import { TRANSCRIPT_RELEARN_ATTRIBUTE, TRANSCRIPT_ROW_ESTIMATE } from './transcript-virtual-cache';
 
@@ -88,7 +89,8 @@ function transcriptVariantsChangedBefore(
 const knownBlank = (row: TranscriptRowModel, variant: string, surface: TranscriptRowSurface) =>
   variant === 'hidden' ||
   (row._tag === 'AssistantPart' && (roomPassIsQuiet(row.item) || routineReplyIsQuiet(row.item))) ||
-  (row._tag === 'Thinking' && (surface === 'room' || row.hosted === true) && !variant) ||
+  (row._tag === 'Thinking' && surface === 'room' && !variant) ||
+  (row._tag === 'ToolActivity' && !variant && groupSteps(row).every(isUnsaid)) ||
   // A chat paints of a tool round only its questions and the lines and cards its calls leave under it: known from
   // the row, not learned from a first paint at an estimate, which moved every row under it once per shape and width.
   (row._tag === 'ToolActivity' && surface !== 'coding' && !variant && !chatRoundPaints(row.items));
@@ -146,7 +148,7 @@ export function useTranscriptRowEstimates({
           else heldVariants.current.delete(row.key);
           const surface = surfaceRef.current;
           // Before the viewport's first observation only: one width read at mount.
-          if (!timelineWidth.current) timelineWidth.current = viewport.current?.clientWidth ?? 0;
+          if (!timelineWidth.current && viewport.current) timelineWidth.current = transcriptRowsWidth(viewport.current);
           // A row measured before is as tall as it was: what other rows seated under it (a turn's cards, a member's
           // questions, a child's line) is in that height and in nothing the row says.
           if (

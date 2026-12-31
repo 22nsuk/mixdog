@@ -6,6 +6,7 @@ import {
   type ReactNode,
   type RefObject,
   useCallback,
+  useLayoutEffect,
   useRef,
   useState,
 } from 'react';
@@ -36,7 +37,8 @@ import { phoneSafeInsets } from './anchored-panel';
 import { t } from './i18n';
 import { usePhoneSurfaceMarked } from './mobile-surface';
 import { ScmContextMenu, type ScmContextMenuItem } from './ScmContextMenu';
-import { useSideViewArrangement } from './side-view-title';
+import { isSideViewAttached } from './side-view-groups';
+import { standsWithAnother, useSideViewArrangement } from './side-view-title';
 import type { useActivityRailLayout } from './use-activity-rail-layout';
 import { useRailDrag } from './use-activity-rail-drag';
 import type { WorkbenchSideViewId } from './workbench-side-view-model';
@@ -91,7 +93,7 @@ export function ActivityRailNavigation({
   room: number;
   /** Everything offered here, in the order More lists it. */
   destinations: readonly RailItem[];
-  /** Those on the rail. */
+  /** Those on the rail: neither hidden, nor in the side panel, nor under another view. */
   items: RailItems;
   layout: ReturnType<typeof useActivityRailLayout>;
   usageHeight: number;
@@ -110,16 +112,36 @@ export function ActivityRailNavigation({
   const byId = new Map(destinations.map((item) => [item.id, item]));
   const nameOf = (id: string) => byId.get(id)?.label ?? '';
   const buttonOf = (id: string) => rail.current?.querySelector<HTMLElement>(`[data-rail-key="${id}"]`);
+  // An icon among the side panels is another arrangement: an older host's rail lets it go there too.
+  const arrangement = useSideViewArrangement();
 
+  /** The item with the focus. React tells no blur of a button it takes out of the document. */
+  const focused = useRef<{ id: string; button: HTMLElement } | null>(null);
+  useLayoutEffect(() => {
+    if (!focused.current || focused.current.button.isConnected) return;
+    const { id } = focused.current;
+    focused.current = null;
+    if (document.activeElement === document.body) (buttonOf(id) ?? moreRef.current)?.focus({ preventScroll: true });
+  });
+
+  /** Where `next` has `id` once no other view stands with it; null while it is hidden or has no place on the rail. */
+  const placeIn = (next: ActivityRailLayout, id: string) => {
+    const offered = destinations.filter((item) => item.id === id || !standsWithAnother(arrangement, item.view));
+    return railPlaceOf(railItems(next, new Set(offered.map((item) => item.id))), id);
+  };
+  /** An item put on the rail leaves the side panel, or the view it stands under. */
   const change = (next: ActivityRailLayout, id: ActivityRailItemId) => {
-    const place = railPlaceOf(railItems(next, new Set(byId.keys())), id);
+    const view = byId.get(id)?.view;
+    const returns = standsWithAnother(arrangement, view);
+    const place = placeIn(next, id);
     const words = { name: nameOf(id), index: (place?.index ?? 0) + 1 };
     let said = t('{{name}}, hidden', words);
     if (place?.section === 'upper') said = t('{{name}}, number {{index}} at the top', words);
     if (place?.section === 'lower') said = t('{{name}}, number {{index}} at the bottom', words);
     mark();
     flushSync(() => {
-      saveLayout(next);
+      if (next !== layout) saveLayout(next);
+      if (view && returns) arrangement?.takeOut(view);
       setSaid(said);
     });
   };
@@ -137,8 +159,6 @@ export function ActivityRailNavigation({
     return id === 'settings' && settingsBelow() ? RAIL_CELL + updateHeight : RAIL_CELL;
   };
   const canMove = (id: string): id is ActivityRailItemId => isRailItem(layout, id) && (movesAll || isPin(id));
-  // An icon among the side panels is another arrangement: an older host's rail lets it go there too.
-  const arranges = useSideViewArrangement() !== null;
   const { drag, landing, handleProps } = useRailDrag({
     rail,
     phone,
@@ -151,6 +171,7 @@ export function ActivityRailNavigation({
     onTake: (id) => byId.get(id)?.onTake?.(),
     onMove: move,
     onHide: hide,
+    returnPlace: (view) => (byId.has(view) ? (placeIn(layout, view) ?? 'more') : null),
   });
 
   const stepOf = (id: ActivityRailItemId, down: boolean): RailPlace | null => {
@@ -177,7 +198,6 @@ export function ActivityRailNavigation({
     if (event.key !== 'Delete' && event.key !== 'Backspace') return;
     event.preventDefault();
     hide(id);
-    moreRef.current?.focus();
   };
 
   const keyshortcuts = (id: ActivityRailItemId, inMenu = false) =>
@@ -189,7 +209,7 @@ export function ActivityRailNavigation({
     if (!item) return null;
     const { button = {}, active } = item;
     const movable = canMove(id);
-    const handle = movable || (item.view && arranges) ? handleProps(id, item.view) : undefined;
+    const handle = movable || (item.view && arrangement) ? handleProps(id, item.view) : undefined;
     const held = drag?.id === id;
     return (
       <Fragment key={id}>
@@ -211,8 +231,13 @@ export function ActivityRailNavigation({
             button.onPointerEnter?.(event);
           }}
           onFocus={(event) => {
+            focused.current = { id, button: event.currentTarget };
             item.onPrefetch?.();
             button.onFocus?.(event);
+          }}
+          onBlur={(event) => {
+            focused.current = null;
+            button.onBlur?.(event);
           }}
           onPointerDown={(event) => {
             if (event.button === 0) item.onPrefetch?.();
@@ -243,6 +268,7 @@ export function ActivityRailNavigation({
       className="rail-gap"
       data-rail-key={RAIL_GAP_KEY}
       data-line={drag.over === 'rail' && !samePlace(drag.gap, drag.home) ? '' : undefined}
+      data-returns={drag.returns && ''}
       data-idle={drag.over === 'more' ? '' : undefined}
       style={{ height: gapHeight }}
     />
@@ -273,7 +299,11 @@ export function ActivityRailNavigation({
     RAIL_CELL;
   // A phone's rail scrolls as a whole.
   const short = !phone && taken > room ? '' : undefined;
-  const activeInMenu = destinations.some((item) => item.active && !railPlaceOf(items, item.id));
+  // More is lit for what the left shows with no icon here, not for what the side panel shows or what stands under another.
+  const activeInMenu = destinations.some(
+    ({ id, active, view }) =>
+      active && !railPlaceOf(items, id) && !(view && arrangement && isSideViewAttached(arrangement.layout, view))
+  );
 
   const menuItem = (item: RailItem): ScmContextMenuItem => {
     const { id } = item;
@@ -286,7 +316,7 @@ export function ActivityRailNavigation({
       onPrefetch: item.onPrefetch,
     };
     if (!canMove(id)) return base;
-    const hidden = layout.hidden.includes(id);
+    const onRail = railPlaceOf(items, id) !== null;
     return {
       ...base,
       held: drag?.id === id,
@@ -296,8 +326,8 @@ export function ActivityRailNavigation({
         'aria-keyshortcuts': keyshortcuts(id, true),
         onKeyDown: (event) => onKeyDown(event, id, true),
       },
-      pinned: !hidden,
-      onTogglePin: id === 'settings' ? undefined : () => (hidden ? show(id) : hide(id)),
+      pinned: onRail,
+      onTogglePin: id === 'settings' ? undefined : () => (onRail ? hide(id) : show(id)),
     };
   };
   return (
@@ -311,7 +341,7 @@ export function ActivityRailNavigation({
             className={point || activeInMenu ? 'active selected' : ''}
             data-activity-more
             data-rail-key="more"
-            data-drop-position={drag?.over === 'more' && drag.home ? 'inside' : undefined}
+            data-drop-position={drag?.over === 'more' && (drag.home || drag.returns) ? 'inside' : undefined}
             data-refuses={drag?.id === 'settings' ? '' : undefined}
             aria-label={t('More')}
             aria-haspopup="menu"

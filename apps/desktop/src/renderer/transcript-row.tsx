@@ -18,7 +18,8 @@ import { MarkdownOpenFileContext, MarkdownSessionContext, MarkdownTranscriptItem
 import type { TranscriptItem } from './desktop-types';
 import { t } from './i18n';
 import { ChatSentAtContext, MessageTime, TranscriptDayDivider } from './transcript-message-time';
-import { useRoomContacts } from './agent-room-parts';
+import { messageSenderOf } from './message-sender';
+import { MessageSourceLine } from './message-source';
 import { stripAgentMessageEnvelope } from '../shared/core-src/runtime/shared/agent-message-envelope.mjs';
 import { NoticeDetailDisclosure } from './ErrorNotice';
 import { localizeSessionNotice } from './session-notice';
@@ -42,7 +43,13 @@ import {
 } from './markdown-worker-client';
 import { CopyControl } from './transcript-primitives';
 import { useTranscriptTextReveal } from './use-transcript-text-reveal';
-import { CompletionStatus, ModelSwitchDivider, useTurnEndWaiting } from './transcript-status';
+import {
+  CompletionStatus,
+  ModelSwitchDivider,
+  RepairDivider,
+  RunningCommands,
+  useTurnEndWaiting,
+} from './transcript-status';
 import { replyEndedAt, useTurnLoopEnd } from './turn-loop';
 import { SteerStatus } from './transcript-steer-status';
 import { AppliedSkills, SkillMentionText, appliedSkillsOf } from './composer-skill-mentions';
@@ -237,6 +244,7 @@ function readsVisible(item: TranscriptItem): boolean {
     return !isTranscriptUndrawnToolRow(item) && !hiddenAggregate;
   }
   if (item.kind === 'statusdone' || item.kind === 'turndone' || item.kind === 'notice') return true;
+  if (item.kind === 'repaired') return true;
   // A thought whose words its provider keeps to itself still says how long it took.
   if (item.kind === 'thought' && item.redacted === true) return true;
   // A reply of only whitespace has no row after a reload either.
@@ -259,18 +267,6 @@ function readsVisible(item: TranscriptItem): boolean {
     // loose completion-wrapper shape hides RUNTIME-injected rows only.
     (item.typed !== true && isInternalTranscriptDisplayText(text, { lenientWrapper: false }))
   );
-}
-
-function transcriptSourceLabel(item: TranscriptItem): string {
-  if (item.kind !== 'user' || item.fromAgent) return '';
-  return String(item.sender || '').toLowerCase() === 'lead' ? 'LEAD' : '';
-}
-
-/** The name of the bot that sent a user-kind row (`fromAgent`), where a
- *  lead's brief would read LEAD. */
-function BotSourceLabel({ agentId }: { agentId: string }) {
-  const { label } = useRoomContacts(true);
-  return <small className="message-source">{label(agentId).name}</small>;
 }
 
 const streamingRowCounts = new Map<string, number>();
@@ -311,7 +307,6 @@ export function showsResponseFooter(item: TranscriptItem, completion?: Transcrip
 export function TranscriptResponseFooter({
   item,
   completion,
-  completionActivityKey,
   trailing = false,
   revealKey = '',
   trailingAction,
@@ -327,7 +322,6 @@ export function TranscriptResponseFooter({
   toolless?: boolean;
   /** What Copy response writes: the replies of the turn that stand with this one (default: this item's text). */
   copyText?: string;
-  completionActivityKey?: string;
   /** Rendered after the turn's cards rather than inside the message. */
   trailing?: boolean;
   /** Row reveal key of the closing assistant part so a trailing footer waits
@@ -373,9 +367,10 @@ export function TranscriptResponseFooter({
       role="group"
       aria-label={t('Response details')}
     >
-      <CompletionStatus item={completion} completionActivityKey={completionActivityKey} toolless={toolless} />
+      <CompletionStatus item={completion} toolless={toolless} />
       {trailingAction}
       {endedAt ? <MessageTime at={endedAt} className="response-time" /> : null}
+      {!waitingOn && <RunningCommands end={completion} />}
       {text && <CopyControl value={text} label="Copy response" className="message-actions response-copy" />}
       <ReplyMoreMenu text={text} forkPosition={historyPositionOf(item) ?? historyPositionOf(completion)} />
     </footer>
@@ -603,7 +598,6 @@ export const TranscriptRow = memo(
   function TranscriptRow({
     item,
     completion,
-    completionActivityKey = '',
     revealKey = '',
     paced = false,
     followed = false,
@@ -634,7 +628,6 @@ export const TranscriptRow = memo(
     followed?: boolean;
     item: TranscriptItem;
     completion?: TranscriptItem;
-    completionActivityKey?: string;
   }) {
     const chatSentAt = useContext(ChatSentAtContext);
     const sessionScope = useContext(MarkdownSessionContext);
@@ -649,12 +642,13 @@ export const TranscriptRow = memo(
     );
     const { menuProps, menuElement, pressOf } = useAttachmentContextMenu(useContext(MarkdownOpenFileContext));
     if (item.kind === 'statusdone' || item.kind === 'turndone') {
-      return <CompletionStatus item={item} />;
+      return <CompletionStatus item={item} alone />;
     }
     if (item.kind === 'notice') return <NoticeRow item={item} sessionId={sessionScope} />;
+    if (item.kind === 'repaired') return <RepairDivider />;
     if (item.kind !== 'user' && item.kind !== 'assistant') return null;
     const user = item.kind === 'user';
-    const sourceLabel = transcriptSourceLabel(item);
+    const sender = messageSenderOf(item);
     const text = user ? userTranscriptDisplayText(item) : String(item.text || '');
     if (user && isTranscriptCancelledStatusText(text)) {
       const cause = isProcessRestartStatusText(text) ? 'restart' : undefined;
@@ -702,11 +696,11 @@ export const TranscriptRow = memo(
         <article
           ref={rowRef}
           className={`message ${user ? 'user' : 'assistant'} ${streaming || live ? 'streaming' : 'settled'} ${item.pending ? 'pending' : ''}`}
+          data-sent-in={sender ? 'true' : undefined}
           aria-live={streaming || announceSettled ? 'off' : undefined}
           aria-busy={item.pending === true ? 'true' : undefined}
         >
-          {sourceLabel && <small className="message-source">{sourceLabel}</small>}
-          {user && item.fromAgent ? <BotSourceLabel agentId={item.fromAgent} /> : null}
+          {sender ? <MessageSourceLine sender={sender} time={sentTime} /> : null}
           {user && item.room?.to?.length ? <RoomAddressChip room={item.room} fromUser /> : null}
           {user &&
             (attachedImages.length > 0 ||
@@ -781,16 +775,15 @@ export const TranscriptRow = memo(
           {user && (
             <div className="message-user-foot">
               <UserMessageActions item={item} copyText={userCopyText(sent, tweaksFold.lines, pastedTexts)} />
-              {chatSentAt === null ? sentTime : null}
+              {chatSentAt === null && !sender ? sentTime : null}
               <SteerStatus item={item} />
-              {chatSentAt === null ? null : sentTime}
+              {chatSentAt === null || sender ? null : sentTime}
             </div>
           )}
           {showFooter && completion && !footerAfterCards && (
             <TranscriptResponseFooter
               item={item}
               completion={completion}
-              completionActivityKey={completionActivityKey}
               copyText={responseCopyText}
               showTime={showTime}
               toolless={toolless}
@@ -808,7 +801,6 @@ export const TranscriptRow = memo(
   (previous, next) =>
     previous.item === next.item &&
     previous.completion === next.completion &&
-    previous.completionActivityKey === next.completionActivityKey &&
     previous.footerAfterCards === next.footerAfterCards &&
     previous.responseCopyText === next.responseCopyText &&
     previous.dayDividerAt === next.dayDividerAt &&

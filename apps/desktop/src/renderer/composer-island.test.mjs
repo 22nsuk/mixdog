@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import test, { after } from 'node:test';
+import { waitFor } from './test-support/wait-for.mjs';
 import React, { act } from 'react';
 import { dialogTitled, footButton, footButtons } from './test-support/parts.mjs';
 import { installTestDom } from './test-support/test-dom.mjs';
@@ -30,6 +31,7 @@ function mount(t) {
     globals: {
       ResizeObserver: class {
         observe() {}
+        unobserve() {}
         disconnect() {}
       },
     },
@@ -260,7 +262,11 @@ test('Stop calls stopShellJob once; a refused stop keeps the row running with a 
       ],
     },
   });
-  await act(() => sleep(40));
+  await waitFor(
+    () =>
+      document.querySelector('.composer-island-row .agent-activity-elapsed')?.textContent ===
+      translate('Island: Stopped')
+  );
   assert.equal(
     document.querySelector('.composer-island-row .agent-activity-elapsed').textContent,
     translate('Island: Stopped')
@@ -439,8 +445,6 @@ test("the usage summary model reads the agents' total and marks floors", async (
   assert.equal(islandUsageSummary({ ...idle, agents: idle }, []).costUsd, null);
   assert.equal(islandUsageSummary(null, []).agentTokens, null);
 });
-
-const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 async function mountFilesMenu(t) {
   const { root, document, window } = mount(t);

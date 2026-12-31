@@ -14,6 +14,7 @@ import { createBrowserPixelPresentation } from './browser-pixel-presentation';
 import { BrowserPageList } from './BrowserPageList';
 import { presentPageNatively } from './native-page-presentation';
 import { BrowserPagePrompts } from './BrowserPagePrompts';
+import { Button } from './ui/primitives';
 import './desktop/browser-isolated-view.css';
 
 /** Metadata cadence while the page draws itself natively. */
@@ -230,7 +231,8 @@ export const IsolatedBrowserView = forwardRef<
       // What opens gives the keyboard back to where it was: here, and so to the page.
       if (opens) keyboard.current?.focus({ preventScroll: true });
       if (pane) pressKey.current(key);
-      else document.body.dispatchEvent(new window.KeyboardEvent('keydown', { ...key, bubbles: true, cancelable: true }));
+      else
+        document.body.dispatchEvent(new window.KeyboardEvent('keydown', { ...key, bubbles: true, cancelable: true }));
     });
     // The shortcut is over, and nothing took the keyboard: the page has it again.
     const ended = ({ ctrlKey, metaKey }: KeyboardEvent) => {
@@ -334,8 +336,8 @@ export const IsolatedBrowserView = forwardRef<
           {unconfirmedText && (
             <div className="browser-input-recovery" role="status">
               <span>{t('Some typed text could not be confirmed. Copy it before retrying.')}</span>
-              <button
-                type="button"
+              <Button
+                size="sm"
                 onClick={() => {
                   void copyTextToClipboard(unconfirmedText).catch((error) =>
                     setActionFailure(String(error?.message || error))
@@ -343,10 +345,10 @@ export const IsolatedBrowserView = forwardRef<
                 }}
               >
                 {t('Copy')}
-              </button>
-              <button type="button" onClick={() => client.clearUnconfirmedText()}>
+              </Button>
+              <Button variant="quiet-danger" size="sm" onClick={() => client.clearUnconfirmedText()}>
                 {t('Clear')}
-              </button>
+              </Button>
             </div>
           )}
         </div>

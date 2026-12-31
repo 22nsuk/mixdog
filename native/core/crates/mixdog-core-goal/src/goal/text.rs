@@ -54,8 +54,9 @@ const RULES: [&str; 8] = [
 
 const SHORT_RULES: &str = "The continuation rules delivered earlier in this Goal still apply: complete only after an evidence audit of every user condition; a reached cap is not completion.";
 
-/// `continuationPrompt(goal, { includeRules, todo })`.
-pub fn continuation_prompt(goal: &Goal, include_rules: bool, todo: &str, todo_available: bool) -> String {
+/// `continuationPrompt(goal, { includeRules, todo })`, with the background `commands` that run: this turn came because the model
+/// awaits none of them.
+pub fn continuation_prompt(goal: &Goal, include_rules: bool, todo: &str, todo_available: bool, commands: &[String]) -> String {
     let mut lines: Vec<String> = vec![
         "<system-reminder>".into(),
         "# Active Goal".into(),
@@ -73,6 +74,12 @@ pub fn continuation_prompt(goal: &Goal, include_rules: bool, todo: &str, todo_av
         lines.push(String::new());
     } else if todo_available {
         lines.push("Todo list: empty. Record the steps with the todo tool.".to_owned());
+        lines.push(String::new());
+    }
+    if !commands.is_empty() {
+        lines.push("Commands still running in the background:".into());
+        lines.extend(commands.iter().map(|command| format!("- {}", escape(command))));
+        lines.push("If the Goal needs the result of one (build, tests) before it can go on, task await it and end the turn; its end wakes you. Never await a server or a watcher.".into());
         lines.push(String::new());
     }
     if include_rules {

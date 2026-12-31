@@ -22,6 +22,9 @@ use tempfile::TempDir;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
+mod support;
+use support::dechunk;
+
 const DEVICE: &str = "6f1d3c2e-8a4b-4c5d-9e7f-0a1b2c3d4e5f";
 const SECRET: &str = "0123456789abcdef";
 
@@ -160,20 +163,6 @@ impl Reply {
     }
 }
 
-fn dechunk(raw: &str) -> String {
-    let mut out = String::new();
-    let mut rest = raw;
-    while let Some((size, tail)) = rest.split_once("\r\n") {
-        let Ok(size) = usize::from_str_radix(size.split(';').next().unwrap_or("").trim(), 16) else { break };
-        if size == 0 || tail.len() < size {
-            break;
-        }
-        out.push_str(&tail[..size]);
-        rest = tail[size..].strip_prefix("\r\n").unwrap_or("");
-    }
-    out
-}
-
 fn claim_body(client: &str, key: &str) -> Value {
     json!({ "deviceId": DEVICE, "clientId": client, "publicKey": key.repeat(87) })
 }
@@ -242,7 +231,7 @@ async fn call(addr: SocketAddr, method: &str, target: &str, headers: &[(&str, St
     let _ = stream.write_all(head.as_bytes()).await;
     let _ = stream.write_all(body).await;
     let mut raw = Vec::new();
-    let _ = mixdog_rt::time::timeout(Duration::from_secs(5), stream.read_to_end(&mut raw)).await;
+    let _ = stream.read_to_end(&mut raw).await;
     let text = String::from_utf8_lossy(&raw).into_owned();
     let (head, body) = text.split_once("\r\n\r\n").unwrap_or((text.as_str(), ""));
     let status = head.split(' ').nth(1).and_then(|code| code.parse().ok()).unwrap_or(0);

@@ -10,6 +10,14 @@ impl DirInner {
         }
     }
 
+    /// The loaded thread `id`, kept loaded until its actor took the report the hold goes with.
+    pub(super) fn loaded_for_notice(&self, id: &ThreadId) -> Option<(Arc<SessionHandle>, NoticeHold)> {
+        match self.lock_shard(id).get(id) {
+            Some(Slot_::Loaded(handle)) => Some((handle.clone(), NoticeHold::enter(&handle.cell))),
+            _ => None,
+        }
+    }
+
     pub(super) fn open(&self, id: &ThreadId, ctx: &CallContext) -> impl Future<Output = Result<Arc<SessionHandle>, CoreError>> + Send {
         self.open_with(id, ctx, true)
     }
@@ -133,10 +141,12 @@ impl DirInner {
     /// when it is opened for use. An open a person waits for: one that took long says which step did.
     pub(super) async fn load_for_open(&self, thread: &ThreadId, for_use: bool) -> Loaded {
         let began = self.deps.clock.now_ms();
-        self.settle_teardowns(thread).await;
+        wait_closing(&self.held_closed, thread).await;
+        wait_closing(&self.teardowns, thread).await;
         if let Some(there) = self.arriving.get().and_then(|arriving| arriving.arriving(thread)) {
             there.await;
         }
+        self.admitting(thread)?;
         let waited = self.deps.clock.now_ms();
         let result = self.load(thread, for_use).await;
         let loaded = self.deps.clock.now_ms();
@@ -335,8 +345,8 @@ impl DirInner {
             }
         };
         let seed_tail = has_window_ends && log.tail.is_empty();
-        let fold_deps = deps.clone();
-        let opened = on_lane_wait(deps.lanes.cpu, &token, move |lane| fold_opened(lane, &fold_deps, log, &ends, seed_tail)).await?;
+        let (fold_deps, thread) = (deps.clone(), id.clone());
+        let opened = on_lane_wait(deps.lanes.cpu, &token, move |lane| fold_opened(lane, &fold_deps, thread, log, &ends, seed_tail)).await?;
         let folded = std::time::Instant::now();
         deps.store.unheld(id).await;
         let (store, thread) = (deps.store.clone(), id.clone());
@@ -588,10 +598,10 @@ impl DirInner {
             #[cfg(any(test, feature = "test-support"))]
             start_fences: Default::default(),
             compaction_cancel: Default::default(),
-            pending_compact: Default::default(),
             gated: Default::default(),
             deferring: Default::default(),
             starting_turns: Default::default(),
+            notices: Default::default(),
             opened_for_use: std::sync::atomic::AtomicBool::new(opened_for_use),
             retention: Default::default(),
             stepped: Default::default(),

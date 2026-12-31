@@ -52,6 +52,10 @@ const BOOT_LOOK: Duration = Duration::from_millis(100);
 /// The grace `stopDaemon` gives a core that did not answer its `/stop` between SIGTERM and SIGKILL (`graceMs`).
 const TERMINATE_GRACE: Duration = Duration::from_secs(20);
 
+/// How long the system may take to end a core it was told to kill. A busy machine took more than Node's 5 s, and this run then failed
+/// though the core was ending. The time the next core gets to be ready: a machine that needs longer for the end would fail its start too.
+const KILL_WAIT: Duration = READY_BOUND;
+
 pub struct OsHost {
     home: PathBuf,
 }
@@ -236,9 +240,8 @@ impl CoreAccess for OsAccess {
             return Ok(None);
         };
         // The file of a core that died without withdrawing it names nobody.
-        if !discovery::names_running_core(pid, &start).map_err(|e| EnsureError::Core(format!("reading the process table: {e}")))? {
-            return Ok(None);
-        }
+        let running = discovery::running_core(pid, &start, port).map_err(|e| EnsureError::Core(format!("reading the process table: {e}")))?;
+        let Some(identity) = running else { return Ok(None) };
         let build = text(core.and_then(|c| c.get("build"))).unwrap_or_default();
         Ok(Some(ServerCore {
             pid,
@@ -246,7 +249,7 @@ impl CoreAccess for OsAccess {
             build,
             instance_id: text(core.and_then(|c| c.get("instanceId"))).unwrap_or_default(),
             state,
-            process_start_time: start,
+            process_start_time: identity.start_ms.to_string(),
             control_port: port,
             model_proxy: value.pointer("/endpoints/modelProxy").is_some_and(|v| !v.is_null()),
             token,
@@ -285,7 +288,8 @@ impl CoreAccess for OsAccess {
     }
 
     fn terminate(&self, core: &ServerCore) -> Result<(), EnsureError> {
-        let ended = crate::verdict::terminate(Self::identity(core)?, TERMINATE_GRACE).map_err(|e| EnsureError::Core(format!("ending the core: {e}")))?;
+        let ended = crate::verdict::terminate(Self::identity(core)?, TERMINATE_GRACE, Some(KILL_WAIT))
+            .map_err(|e| EnsureError::Core(format!("ending the core: {e}")))?;
         if ended { Ok(()) } else { Err(EnsureError::DaemonStop(core.pid)) }
     }
 

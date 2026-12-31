@@ -1522,6 +1522,12 @@
       "/assets/*/rel",
       "/assets/*/known"
      ]
+    },
+    "/fit": {
+     "source": "native/core/crates/mixdog-workspace/src/fitted.rs FitAsk",
+     "fields": [
+      "/known"
+     ]
     }
    },
    "projectFs/writeTextBatch": {
@@ -4057,6 +4063,7 @@
     "request initialize /clientInfo/version",
     "request memory/recall /args/period",
     "request modelProxy/run /call/request/options/hostedTools/*/userLocation/timezone",
+    "request stats/getSharedStats /input/day",
     "request thread/delete /ifIdle/lastUsedAt",
     "request thread/goal/control /args/time_limit_minutes",
     "request transfer/readRange /version",
@@ -4870,6 +4877,7 @@
     "request projectFs/localPage/virtual /ownerId",
     "request projectFs/localPageUrl /ownerId",
     "request projectFs/move /opId",
+    "request projectFs/previewFile /fit/known",
     "request projectFs/previewFile /page/assets/*/known",
     "request projectFs/previewFile /page/known",
     "request projectFs/readText /readId",
@@ -4961,6 +4969,7 @@
     "request skills/skillContent /threadId",
     "request skills/skillsStatus /threadId",
     "request statusline/read /sessionId",
+    "request stats/getCreditedPeople /threadId",
     "request stats/getSharedStats /threadId",
     "request stats/previewStatsReport /threadId",
     "request stats/setStatsSharing /opId",
@@ -5096,6 +5105,7 @@
     "request thread/reapplyTurnChanges /threadId",
     "request thread/rememberPromptHistory /opId",
     "request thread/rememberPromptHistory /threadId",
+    "request thread/repair /threadId",
     "request thread/requestWorktree /input/txId",
     "request thread/requestWorktree /opId",
     "request thread/requestWorktree /threadId",

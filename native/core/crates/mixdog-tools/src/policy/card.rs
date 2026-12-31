@@ -18,6 +18,8 @@ use mixdog_js::js_trim;
 const PAYLOAD_FIELDS: [&str; 6] = ["body", "text", "message", "content", "comment", "subject"];
 const TARGET_FIELDS: [&str; 9] = ["to", "recipient", "recipients", "channel", "channel_id", "chat_id", "thread", "url", "page"];
 const PAYLOAD_LIMIT: usize = 40_000;
+/// The bytes that hold the card's limit of any text: a UTF-16 unit takes at most three in UTF-8.
+pub(super) const PAYLOAD_BYTES: usize = PAYLOAD_LIMIT * 3;
 const MCP_PREFIX: &str = "mcp__";
 /// The detail a shell call's card carries its command under.
 pub const COMMAND_DETAIL: &str = "command";
@@ -47,11 +49,16 @@ pub struct OutboundCard {
 }
 
 impl OutboundCard {
+    /// Shows `text`, which the call sends from a file it names, as the card's read-only body.
+    pub(super) fn show_sent(&mut self, text: &str) {
+        self.payload = slice_utf16(text, PAYLOAD_LIMIT);
+    }
+
     pub fn to_json(&self) -> Value {
         // Node's detail lines come in `DETAIL_FIELDS` order (`requests.mjs`): mail headers, the payment, the delete, the
         // trash card's messages and their remainder; a shell command's line comes first.
-        const ORDER: [&str; 13] =
-            ["command", "effect", "to", "cc", "subject", "merchant", "amount", "currency", "recurrence", "count", "size", "messages", "more"];
+        const ORDER: [&str; 14] =
+            ["command", "effect", "to", "cc", "bcc", "subject", "merchant", "amount", "currency", "recurrence", "count", "size", "messages", "more"];
         let rank = |name: &str| ORDER.iter().position(|known| *known == name).unwrap_or(ORDER.len());
         let mut details: Vec<(&String, &String)> = self.details.iter().collect();
         details.sort_by_key(|(name, _)| rank(name));
@@ -197,9 +204,12 @@ fn first_of(input: &Map<String, Value>, names: &[&str]) -> Option<String> {
 
 fn details_of(category: ActionKind, input: &Map<String, Value>) -> BTreeMap<String, String> {
     let lines: Vec<(&str, Option<String>)> = match category {
-        ActionKind::Email => {
-            vec![("to", first_of(input, &["to", "recipient", "recipients"])), ("cc", first_of(input, &["cc"])), ("subject", first_of(input, &["subject"]))]
-        }
+        ActionKind::Email => vec![
+            ("to", first_of(input, &["to", "recipient", "recipients"])),
+            ("cc", first_of(input, &["cc"])),
+            ("bcc", first_of(input, &["bcc"])),
+            ("subject", first_of(input, &["subject"])),
+        ],
         ActionKind::Payment => vec![
             ("merchant", first_of(input, &["merchant", "payee", "vendor", "seller", "recipient", "to", "description"])),
             ("amount", first_of(input, &["amount", "price", "total", "value"])),
@@ -302,12 +312,19 @@ mod tests {
 
     #[test]
     fn a_mail_card_carries_headers_and_the_editable_fields() {
-        let card = OutboundCard::build("mcp__gmail__send_email", &json!({"to": "a@b.c", "cc": ["d@e.f"], "subject": "s", "body": "b"}), ActionKind::Email);
+        let card = OutboundCard::build(
+            "mcp__gmail__send_email",
+            &json!({"to": "a@b.c", "cc": ["d@e.f"], "bcc": "g@h.i", "subject": "s", "body": "b"}),
+            ActionKind::Email,
+        );
         assert_eq!(card.target, "a@b.c");
         assert_eq!(card.account, "gmail");
         assert_eq!(card.editable, ["body", "subject"]);
         assert_eq!(card.payload, "b");
-        assert_eq!(card.details, BTreeMap::from([("to".into(), "a@b.c".into()), ("cc".into(), "d@e.f".into()), ("subject".into(), "s".into()),]));
+        assert_eq!(
+            card.details,
+            BTreeMap::from([("to".into(), "a@b.c".into()), ("cc".into(), "d@e.f".into()), ("bcc".into(), "g@h.i".into()), ("subject".into(), "s".into())])
+        );
     }
 
     #[test]

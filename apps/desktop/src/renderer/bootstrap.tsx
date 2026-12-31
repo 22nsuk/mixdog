@@ -31,6 +31,7 @@ import { getSessionPanelShown } from './side-panel-preferences';
 import { installMotionVisibility } from './motion-visibility';
 import { installDecorativeMotionSync } from './decorative-motion-sync';
 import { installChatTextSize } from './chat-text-size-preference';
+import { installConversationWidth } from './conversation-width-preference';
 import { applyFontSettings } from './appearance/font-settings';
 import { applyStoredUserTheme } from './appearance/user-theme';
 import { installPreferenceSync } from './preference-sync';
@@ -41,6 +42,7 @@ import { scheduleFontWarmup } from './font-warmup';
 import { defaultSessionLaneStore } from './session-lane-store';
 import { holdStartupReads } from './startup-reads';
 import { announceShellPainted } from './remote-first-screen-hold';
+import { installVideoPosters } from './webview-video-poster';
 
 markBootStage('renderer-entry');
 if (import.meta.env?.DEV) performance.mark('mixdog:startup:renderer-entry');
@@ -57,6 +59,7 @@ const removeFocusModality = installFocusModality();
 window.addEventListener('beforeunload', removeFocusModality, { once: true });
 installTouchGestures();
 installKeyboardFlick(window);
+installVideoPosters();
 // Measured scrollbar reserve BEFORE the first paint: every gutter-paying
 // layout (session rail, transcript column, settings/studio padding, SCM dock)
 // reads --mx-scrollbar-gutter, which is 0 where scrollbars are overlays.
@@ -71,10 +74,11 @@ const removeMotionVisibility = installMotionVisibility();
 window.addEventListener('beforeunload', removeMotionVisibility, { once: true });
 const removeDecorativeMotionSync = installDecorativeMotionSync();
 window.addEventListener('beforeunload', removeDecorativeMotionSync, { once: true });
-// Per-device chat text size BEFORE the first paint, so the transcript never
-// reflows from the default scale to the stored one.
+// Per-device chat text size and conversation width BEFORE the first paint, so
+// the transcript never reflows from the defaults to the stored ones.
 const removeChatTextSize = installChatTextSize();
 window.addEventListener('beforeunload', removeChatTextSize, { once: true });
+window.addEventListener('beforeunload', installConversationWidth(), { once: true });
 // Settings → Theme (fonts, user JSON theme) BEFORE the first paint, like
 // the chat text size: no flash of the default face, size or palette. The
 // theme repaints itself once the light/dark attribute lands.

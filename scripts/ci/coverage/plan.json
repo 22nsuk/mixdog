@@ -105,10 +105,6 @@
       "job": "desktop-computer",
       "slots": [
         {
-          "id": "computer-fast",
-          "producer": "node"
-        },
-        {
           "id": "computer-electron",
           "producer": "node"
         }
@@ -120,6 +116,14 @@
       "workflow": "release-gate.yml",
       "job": "desktop-computer",
       "slots": [
+        {
+          "id": "computer-fast",
+          "producer": "node"
+        },
+        {
+          "id": "visualize-electron",
+          "producer": "node"
+        },
         {
           "id": "computer-slow",
           "producer": "node"
@@ -259,6 +263,10 @@
         },
         {
           "id": "e2e",
+          "producer": "node"
+        },
+        {
+          "id": "relay-slow",
           "producer": "node"
         }
       ]
@@ -894,7 +902,7 @@
       ],
       "requires": [
         {
-          "anyOf": ["windows/desktop-computer/1of2#computer-fast"]
+          "anyOf": ["windows/desktop-computer/2of2#computer-fast"]
         }
       ]
     },
@@ -967,10 +975,24 @@
         "apps/desktop/lib/**/*.electron.test.mjs",
         "apps/desktop/deploy/**/*.electron.test.mjs"
       ],
-      "exclude": ["apps/desktop/src/main/app-start.electron.test.mjs"],
+      "exclude": [
+        "apps/desktop/src/main/app-start.electron.test.mjs",
+        "apps/desktop/src/main/visualize/**/*.electron.test.mjs"
+      ],
       "requires": [
         {
           "anyOf": ["windows/desktop-computer/1of2#computer-electron"]
+        }
+      ]
+    },
+    {
+      "name": "desktop-visualize-electron",
+      "family": "node",
+      "owner": "release-engineering",
+      "include": ["apps/desktop/src/main/visualize/**/*.electron.test.mjs"],
+      "requires": [
+        {
+          "anyOf": ["windows/desktop-computer/2of2#visualize-electron"]
         }
       ]
     },
@@ -1009,6 +1031,17 @@
       "requires": [
         {
           "anyOf": ["linux/relay/1of1#root"]
+        }
+      ]
+    },
+    {
+      "name": "relay-slow",
+      "family": "node",
+      "owner": "release-engineering",
+      "include": ["apps/relay/**/*.slow.test.mjs"],
+      "requires": [
+        {
+          "anyOf": ["linux/mobile/1of1#relay-slow"]
         }
       ]
     },
@@ -1150,9 +1183,13 @@
       "name": "windows-only",
       "family": "node",
       "owner": "release-engineering",
-      "include": [
-        "apps/desktop/scripts/direct-e2e-isolation.test.mjs",
-        "apps/desktop/src/main/browser/profile-import-own-cookies.test.mjs"
+      "windowsOnly": true,
+      "include": ["apps/desktop/**/*.test.mjs"],
+      "exclude": [
+        "apps/desktop/**/*.slow.test.mjs",
+        "apps/desktop/**/*.live.test.mjs",
+        "apps/desktop/**/*.electron.test.mjs",
+        "apps/desktop/src/main/computer/**"
       ],
       "requires": [
         {
@@ -1164,12 +1201,9 @@
       "name": "windows-only-slow",
       "family": "node",
       "owner": "release-engineering",
-      "include": [
-        "apps/desktop/src/main/browser/profile-import-saved-key.slow.test.mjs",
-        "apps/desktop/scripts/deploy-core-prebuild.slow.test.mjs",
-        "apps/desktop/scripts/dev-fast-snapshot.slow.test.mjs",
-        "apps/desktop/scripts/dev-isolated-lifecycle.slow.test.mjs"
-      ],
+      "windowsOnly": true,
+      "include": ["apps/desktop/**/*.slow.test.mjs"],
+      "exclude": ["apps/desktop/src/main/computer/**"],
       "requires": [
         {
           "anyOf": ["windows/desktop-computer/2of2#windows-slow"]
@@ -1180,7 +1214,9 @@
       "name": "windows-only-root",
       "family": "node",
       "owner": "release-engineering",
-      "include": ["src/runtime/shared/file-permissions.test.mjs"],
+      "windowsOnly": true,
+      "include": ["src/**/*.test.mjs", "scripts/**/*.test.mjs"],
+      "exclude": ["**/*.slow.test.mjs", "**/*.live.test.mjs", "**/*.electron.test.mjs"],
       "requires": [
         {
           "anyOf": ["windows/desktop-computer/2of2#windows-only-root"]
@@ -1852,7 +1888,7 @@
         "commands": [
           "node scripts/ci/coverage/cli.mjs reconcile --root . --manifest coverage/manifest.json --evidence evidence --rust-lists rust-lists --sha \"$EXPECTED_SHA\" --run-id \"$GITHUB_RUN_ID\" --attempt \"$GITHUB_RUN_ATTEMPT\" --repository \"$GITHUB_REPOSITORY\" --workflow \"$GITHUB_WORKFLOW_REF\""
         ],
-        "digest": "e74dcc87bbf467104088f14eb7b2c00273f5a38be7203c2c55326ffa2a4a26fb"
+        "digest": "9df4ceb51e78151d318c5061d75d9595a350fb836d925bf88c066eed57ab22c5"
       },
       "release.yml#prepared-runtime-join": {
         "if": "",
@@ -1919,7 +1955,7 @@
     "draftWriters": [
       "node scripts/ci/release-state\\.mjs",
       "upload-release-assets\\.sh",
-      "release-assets\\.mjs (?:upload|verify-desktop|publish-desktop)\\b",
+      "release-assets\\.mjs (?:upload|stage|promote|verify-desktop|publish-desktop)\\b",
       "publish-npm\\.mjs upload-runtime\\b"
     ],
     "runs": {
@@ -1959,6 +1995,12 @@
       "workflow": "mixdogd-warm.yml",
       "job": "warm",
       "reason": "builds the release's macOS programs into the M4 runners' kept build folders only (mixdogd-build.yml with warm: true uploads no artifact); ships, publishes and writes nothing",
+      "owner": "release-engineering"
+    },
+    {
+      "workflow": "mixdogd-warm.yml",
+      "job": "warm-pc",
+      "reason": "builds the release's Linux and Windows programs into the PC runners' kept build folders only (mixdogd-build.yml with warm: true uploads no artifact); ships, publishes and writes nothing",
       "owner": "release-engineering"
     },
     {

@@ -19,7 +19,7 @@ use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::{TcpListener, TcpStream};
 
 mod support;
-use support::{eventually, hold_clock};
+use support::{dechunk, eventually, hold_clock};
 
 const KEY: &str = "dGhlIHNhbXBsZSBub25jZQ==";
 const MASK: [u8; 4] = [0x0a, 0x0b, 0x0c, 0x0d];
@@ -229,20 +229,6 @@ impl Reply {
     }
 }
 
-fn dechunk(raw: &str) -> String {
-    let mut out = String::new();
-    let mut rest = raw;
-    while let Some((size, tail)) = rest.split_once("\r\n") {
-        let Ok(size) = usize::from_str_radix(size.split(';').next().unwrap_or("").trim(), 16) else { break };
-        if size == 0 || tail.len() < size {
-            break;
-        }
-        out.push_str(&tail[..size]);
-        rest = tail[size..].strip_prefix("\r\n").unwrap_or("");
-    }
-    out
-}
-
 /// Reads until the server closes the connection (every caller asks for `Connection: close`).
 async fn read_reply(mut stream: TcpStream) -> Reply {
     let mut out = Vec::new();
@@ -373,9 +359,8 @@ async fn a_request_is_replayed_over_the_leg_and_the_agents_answer_returns() {
     let forwarded = frame["headers"].as_object().expect("headers");
     assert_eq!(forwarded["x-hub-signature-256"], "sha256=abc");
     assert_eq!(forwarded["content-type"], "application/json");
-    assert_eq!(forwarded["cookie"], "a=1");
     assert_eq!(forwarded["upgrade-insecure-requests"], "1");
-    for dropped in ["host", "connection", "content-length", "transfer-encoding", "keep-alive", "upgrade", "te"] {
+    for dropped in ["host", "connection", "content-length", "transfer-encoding", "keep-alive", "upgrade", "te", "cookie"] {
         assert!(!forwarded.contains_key(dropped), "{dropped} stays on its hop");
     }
     // Frames of no interest to a pending request are ignored: not JSON, another type, an id that is not parked.
@@ -389,6 +374,9 @@ async fn a_request_is_replayed_over_the_leg_and_the_agents_answer_returns() {
     assert_eq!(reply.body, "created");
     assert!(reply.has("Content-Type: text/plain; charset=utf-8"));
     assert!(reply.has("Content-Length: 7"));
+    // Whatever type the agent names, a browser gives the document neither scripts nor the origin the phone's keys are kept on.
+    assert!(reply.has("Content-Security-Policy: sandbox; default-src 'none'; frame-ancestors 'none'"));
+    assert!(reply.has("X-Content-Type-Options: nosniff"));
     // Any method goes, and a request without a body or a path beyond the id is told as `/` with an empty body.
     let caller = tokio::spawn(call(rig.addr, "DELETE", hook_path(""), &[], b""));
     let frame = agent.json().await;

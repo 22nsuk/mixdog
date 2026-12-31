@@ -21,6 +21,7 @@
 
 mod actor;
 pub use actor::STOP_NOT_SAVED;
+pub use actor::continues_work;
 pub mod agent_activity;
 #[cfg(test)]
 mod agent_activity_tests;
@@ -44,6 +45,8 @@ mod completions;
 mod control;
 #[cfg(test)]
 mod core_stop_tests;
+#[cfg(test)]
+mod damage_tests;
 pub mod delegation;
 pub mod delete;
 pub mod delivered;

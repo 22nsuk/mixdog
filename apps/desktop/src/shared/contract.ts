@@ -42,6 +42,7 @@ import type {
   DesktopUpdaterState,
   SessionSnapshot,
   DesktopStreamPosition,
+  DesktopThreadRepairResult,
   ToolApprovalDecision,
 } from './contract-session';
 import type {
@@ -269,6 +270,8 @@ export interface PreviewDownloadOptions {
   signal?: AbortSignal;
   /** Kept by the preview across its loads of one file: a download a lost connection cut short goes on from its bytes so far. */
   resume?: object;
+  /** A visualize pane's file itself (`VisualizePaneSource.file`), to be saved on this device, instead of what shows it. */
+  asFile?: boolean;
 }
 
 /** Small, last-writer-wins UI projection shared by Electron and paired web
@@ -537,9 +540,6 @@ export interface DesktopApi {
   lspApplyWorkspaceEdit?(projectPath: string, writes: DesktopWorkspaceTextWrite[]): Promise<void>;
   subscribeLspDiagnostics?(listener: (event: DesktopLspDiagnosticEvent) => void): () => void;
   subscribeLspStatus?(listener: (event: DesktopLspStatusEvent) => void): () => void;
-  /** The relay refused an oversize frame this desktop sent and named no
-   *  client. Surfaced to the user; it blames no call and reaches no phone. */
-  subscribeRelayPayloadRefused?(listener: (detail: { bytes: number | null; limit: number | null }) => void): () => void;
   /** A problem the service or main process detected (sign-in expired, secure
    *  storage failing, a conversation not saved), raised once per condition. */
   subscribeDesktopNotices?(listener: (notice: DesktopNotice) => void): () => void;
@@ -826,6 +826,8 @@ export interface DesktopApi {
   undoToPoint?(sessionId: string, request: DesktopUndoRequest): Promise<DesktopUndoResult>;
   /** `thread/undo/abandon`: give up a pending undo before the conversation is cut. */
   abandonUndo?(sessionId: string, opId: string): Promise<DesktopUndoResult>;
+  /** `thread/repair`: a damaged conversation goes on from before its damage, which is kept aside. */
+  repairSession?(sessionId: string): Promise<DesktopThreadRepairResult>;
   /** Replay a visible lane after its renderer baseline was lost. `cachedOnly` only redelivers an already published live frame. */
   resyncSessionState?(sessionId: string, options?: { fresh?: boolean; cachedOnly?: boolean }): void | Promise<boolean>;
   /** Register every visible session for owner-pipe mirroring. */
@@ -1101,9 +1103,14 @@ export interface DesktopApi {
   resolveToolApprovalForSession(sessionId: string, id: string, decision: ToolApprovalDecision): Promise<boolean>;
   /** Secret input card: hands the value to this PC's main process for the
    *  request id; it is filled into the target field and never leaves this
-   *  PC. On a paired remote client it is present only over an encrypted
-   *  channel to a host that advertised `secretInput`. */
+   *  PC. Absent on a paired remote client. */
   provideSecretInput?(requestId: string, value: string): Promise<boolean>;
+  /** The value a takeover ends in (handoff-answer.ts HandoffValue), handed over
+   *  before the card answers done; false when it was not taken. A paired remote
+   *  client has it while its host advertises `secretInput`: the value crosses
+   *  the end-to-end encrypted channel once and is never queued or sent again,
+   *  so a lost link rejects and the person enters it anew. */
+  provideHandoffValue?(requestId: string, value: string): Promise<boolean>;
   /** Resolves true once the agent is stopped for takeover `id` (its commands
    *  refused, in-flight work drained), false when it ends first. Desktop only. */
   takeoverReady?(sessionId: string, id: string): Promise<boolean>;
@@ -1364,6 +1371,10 @@ export interface DesktopApi {
             };
             /** Click-only submit form field/value rows (secrets masked). */
             formFields?: Array<{ label: string; value: string; masked?: boolean }>;
+            /** The whole text the step sends (secrets redacted, line breaks kept). */
+            sendText?: string;
+            /** The person may change it before allowing. */
+            sendTextEditable?: boolean;
             paths: string[];
             /** Upload or cross-site receiver info: the page's origin, the origin of
              *  the receiving site/frame/form ('' = not confirmed), and each file
@@ -1382,8 +1393,13 @@ export interface DesktopApi {
   /** A paired device only: the sessions with a Browser Use approval waiting on
    *  the host, now and after each change (marks unsubscribed chats until opened). */
   onBrowserApprovalSessions?(listener: (sessionIds: string[]) => void): () => void;
-  /** `reason`: a denial's note for the asking agent (what to do instead). */
-  browserApprovalDecide?(id: string, decision: 'once' | 'session' | 'always' | 'deny', reason?: string): Promise<void>;
+  /** `reason`: a denial's note for the asking agent (what to do instead); `sendText`: the text the person changed on the card. */
+  browserApprovalDecide?(
+    id: string,
+    decision: 'once' | 'session' | 'always' | 'deny',
+    reason?: string,
+    sendText?: string
+  ): Promise<void>;
   browserProfileImportSources?(): Promise<DesktopBrowserImportSource[]>;
   browserProfileImportStart?(request: DesktopBrowserImportRequest): Promise<DesktopBrowserImportResult>;
   onBrowserProfileImportProgress?(listener: (progress: DesktopBrowserImportProgress) => void): () => void;

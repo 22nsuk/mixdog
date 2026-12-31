@@ -23,6 +23,7 @@ import { showDesktopToast } from './desktop-toasts';
 import { t } from './i18n';
 import { useMobileBack } from './mobile-back';
 import { touchPrimaryPointer } from './surface-input-focus';
+import { Button } from './ui/primitives';
 import { takeVisualizeElementPin, useVisualizeElementPinPending } from './visualize-elements-store';
 import { useVisualizeCommentCardPlace, VisualizeCommentCard } from './visualize-comment-card';
 import { type CommentDraft, commentDraftLabel, fullNotice, pinElement } from './visualize-comment-draft';
@@ -33,7 +34,15 @@ import {
   VisualizeCommentMediaBar,
 } from './visualize-comment-media';
 import { keepCommentDraft, keptCommentDraft } from './visualize-page-memory';
-import { fractionStyle, layerBox, liveRegion, paneFrame, paneVideo, regionUnder } from './visualize-comment-pane';
+import {
+  fractionStyle,
+  layerBox,
+  liveRegion,
+  paneFrame,
+  paneVideo,
+  regionUnder,
+  showRegion,
+} from './visualize-comment-pane';
 import { useVisualizePickAnswers, type VisualizePickReason } from './visualize-comment-picks';
 import {
   beginVisualizeCapture,
@@ -276,7 +285,9 @@ export function VisualizeCommentLayer({
       seekTo.pause();
       seekTo.currentTime = pin.target.time;
     }
-    setDraft({ mode: 'edit', pinId: pin.id, rect: placeRegion(pin.target) });
+    const rect = placeRegion(pin.target);
+    if (cropsMedia) showRegion(layer.current, rect);
+    setDraft({ mode: 'edit', pinId: pin.id, rect });
     setNote(pin.note);
   }, [comment, pinOpenPending]);
 
@@ -619,12 +630,12 @@ function VisualizeChoiceConfirm({ proposalKey, active = true }: { proposalKey: s
     // biome-ignore lint/a11y/useSemanticElements: a floating confirm bar, not a form fieldset
     <div className="visualize-choice-confirm" role="group" aria-label={t('Choose {{label}}?', { label })}>
       <span className="visualize-choice-confirm-text">{t('Choose {{label}}?', { label })}</span>
-      <button type="button" className="is-primary" data-trusted-click="" onClick={confirm}>
+      <Button variant="primary" size="sm" data-trusted-click="" onClick={confirm}>
         {t('Choose')}
-      </button>
-      <button type="button" onClick={cancel}>
+      </Button>
+      <Button variant="quiet" size="sm" onClick={cancel}>
         {t('Cancel')}
-      </button>
+      </Button>
     </div>
   );
 }

@@ -217,7 +217,8 @@
       },
       "origins": [
         "local",
-        "ssh"
+        "ssh",
+        "relay"
       ],
       "params": "v2::approval::ApprovalProvideSecretParams",
       "result": "v2::feed::EmptyResult",
@@ -902,6 +903,27 @@
       ],
       "params": "v2::thread::ThreadUndoAbandonParams",
       "result": "v2::thread::ThreadUndoResponse",
+      "scope": {
+        "field": "threadId",
+        "kind": "thread"
+      }
+    },
+    {
+      "class": "C2",
+      "method": "thread/repair",
+      "mutation": {
+        "kind": "none"
+      },
+      "opScope": {
+        "kind": "none"
+      },
+      "origins": [
+        "local",
+        "ssh",
+        "relay"
+      ],
+      "params": "v2::thread::ThreadRepairParams",
+      "result": "v2::thread::ThreadRepairResponse",
       "scope": {
         "field": "threadId",
         "kind": "thread"
@@ -7763,6 +7785,26 @@
     },
     {
       "class": "C1",
+      "method": "stats/getCreditedPeople",
+      "mutation": {
+        "kind": "none"
+      },
+      "opScope": {
+        "kind": "none"
+      },
+      "origins": [
+        "local",
+        "ssh",
+        "relay"
+      ],
+      "params": "v2::stats::StatsGetCreditedPeopleParams",
+      "result": "v2::stats::CreditedPeople",
+      "scope": {
+        "kind": "none"
+      }
+    },
+    {
+      "class": "C1",
       "method": "stats/lookIn",
       "mutation": {
         "kind": "none"
@@ -13721,6 +13763,11 @@
       "delivery": "thread",
       "method": "thread/undoScope/updated",
       "params": "ThreadSectionParams<String>"
+    },
+    {
+      "delivery": "thread",
+      "method": "thread/damage/updated",
+      "params": "ThreadSectionParams<Option<ThreadDamage>>"
     },
     {
       "delivery": "thread",

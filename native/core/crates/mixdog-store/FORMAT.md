@@ -39,7 +39,7 @@ R2, R26–R35, §4.11. Where this file differs from them, §11 lists the decisio
   A gap comes from a group file and from nothing else: a rotation and the segment after a group
   file take `current + 1`; every new file appears whole under its name by one rename, so a
   crash leaves the name or does not; no log file is ever deleted or renumbered except by
-  `session.repair` (§3.4), which removes the newest files down to the damage, so it leaves no
+  `thread/repair` (§3.4), which removes only a damaged group file that is the newest one, so it leaves no
   gap before a file it keeps; a number never wraps (a name has 6 digits; a 7-digit name is not
   a log name and the listing fails on it, §6.3). A file whose name says one kind and whose
   bytes are the other is never read as either: a file after a gap that does not start with a
@@ -193,16 +193,38 @@ journal entries use `ItemKey` = `Text<4096>` and fit as well.
   `damaged{file_no, offset, ordinal}` (catalog `sessions.damage`, JSON as in §8.2); rows before it stay
   pageable; writes answer `storeDamaged`. A positioned read that fails the CRC check in an
   older file marks the session damaged the same way.
-- The only repair is the user-confirmed `session.repair{confirm}`: move the bytes from the
-  damage point to the end of that file, and every newer log file, to
-  `quarantine/session_damage/<escaped "damage/<id>/<file_no>/<offset>">/`, truncate at the
-  damage point, `sync_file`, then append `meta{set:{repairedAt, repairCutOrdinal}}`.
+- The only repair is the user's own request (`thread/repair`; no tool, schedule, webhook or
+  hook asks for it), on the damage an open reports at that moment: damage after the newest
+  usable anchor (§3.5), which alone refuses writes. Older damage leaves the log writable and is
+  never cut, so no row after a usable anchor is lost to it. The steps, under the writer claim,
+  which is checked before the first of them and again right before the truncation:
+  copy the bytes from the damage point to the end of that file, which is the newest one, to
+  `quarantine/session_damage/<escaped "damage/<id>/<file_no>/<offset>">/` and sync them; write
+  `reason.json`; truncate at the damage point; `sync_file`; then
+  append `meta{set:{repairedAt, repairCutOrdinal}}` and a `display` row of kind `repaired`. A
+  kill before the cut leaves the damaged log as it was; one after it leaves a healthy log. A
+  damaged log another log continues past the damage point is refused. The session's index rows
+  go before the truncation and are made again from the log after it; while they are not, the
+  repair has failed, no read answers for the session, and its next open, write, repair or start
+  makes them.
   A place repaired before (the folder holds a `reason.json`) is repaired into
   `damage/<id>/<file_no>/<offset>/<n>`, n = 2, 3, …: no repair replaces another's files. A
   folder without `reason.json` is the same repair, interrupted, and is finished.
   A damaged group file (§3.6) is moved whole, wherever in it the damage was found: it is used
   whole or not at all, and the file before it becomes the newest
   (`store_tests::repairing_a_damaged_group_file_moves_it_whole`).
+- A damaged log is deleted without a repair: its delete mark is written to a new segment past
+  the damage, whose anchor makes the log read as deleted, and the ordinary purge removes the
+  folder.
+- The purge of a deleted session removes everything repairs of it set aside
+  (`quarantine/session_damage/damage%2F<id>%2F*`) before its folder, so a removal that fails is
+  taken up again whole.
+- Older damage that takes a row of the model context (§6.4) leaves the log writable and every
+  turn's read of the context failing. The read tells it, until the context reads again after a
+  compaction or a rewind; a fork and a clear's copy read the context past it, a stand-in
+  (`context::LOST_BODY`) for each row taken. An index
+  rebuilt from such a log holds no row from the damage on: `sessions.damage.ordinal` says where,
+  a context that begins before it reads as damaged, and a fork has one stand-in for those rows.
 
 ### 3.5 Reverse scan
 
@@ -260,7 +282,9 @@ member:
   whole frame by §3.2 inside them with the next ordinal, none a marker, a `checkpoint` or a
   `session`, and exactly `count` of them; any failure is corruption at the marker (§3.4: the
   session opens read-only from there, nothing after it is truncated or returned, the only repair
-  is `session.repair`) — the same policy as a damaged frame, wherever the group is in the log.
+  is `thread/repair`) — the same policy as a damaged frame, wherever the group is in the log. A
+  member that checks and is no valid record (§3.2) is such a failure too: none of the group is
+  used, and a repair cuts from the marker.
   A payload starting `#group ` that is not a marker is `framing` damage.
 
 A group of more than `GROUP_IN_PLACE_MAX` member bytes is not appended: it is a _group file_
@@ -280,7 +304,7 @@ the head's plus `bytes`. It is used whole or not at all:
   the whole file: `damaged{file_no, offset: 0, ordinal: the head's}`. The session opens
   read-only holding exactly the state before the group (the head's checkpoint); a forward read
   returns nothing of the file, the head's checkpoint included. There is no torn tail in a group
-  file and nothing in it is ever truncated; `session.repair` moves it whole (§3.4).
+  file and nothing in it is ever truncated; `thread/repair` moves it whole (§3.4).
   A reader folds the members as it checks them, in bounded memory, into a fold of that open that
   is returned only once the whole group has checked; until then nothing outside the open sees a
   member, and when the check fails the open returns the fold of the head's state
@@ -391,15 +415,19 @@ kept verbatim in the body) and the record's own slot blobs (an item's `body` and
 (`src/blob_gc.rs`, `blob_gc::collect_blobs`, run paced from the idle sweep) scans the
 on-disk roots directly without depending on SQLite index state.
 
-**Phase 1 reclamation (JSON slot blobs only).** Only unreferenced, single-link (`nlink == 1`)
-regular files larger than `INLINE_MAX` whose bytes parse strictly (`deny_unknown_fields`) as
-a store-exclusive JSON slot schema (`CheckpointState`, non-empty `Vec<ReplacementEntry>` with
-object bodies, `HeaderChange`, or `ModelSwitchEntry`) are reclaimed. Non-JSON blobs (images
-in `image-vault`, attachments, staged originals), untyped JSON blobs (user uploads and
-arbitrary `Value` slots whose namespace is shared with `blob/put` and attachments), and
-hard-linked legacy names (`nlink > 1`) are never deleted in Phase 1. A pass over the blobs a
-deleted session's log named as its own slots (`blob_gc::collect_chosen_blobs`) also takes the
-session's header, whose schema is open: the log is what tells its kind. A log rewrite deletes no
+**Reclamation.** Only unreferenced, single-link (`nlink == 1`) regular files larger than `INLINE_MAX`
+that a session's log is proven to have written are reclaimed. The proof is a line (64 hex) in
+`<D>/migration/.blobs-written.tmp-0000000000000000`, added when a log's writer puts a
+blob larger than `INLINE_MAX` no file had the name of, and taken out by the pass that finds the blob
+gone, given or with another name. Every other blob
+(images, attachments, staged originals, what an older core or the migration stored) is never deleted,
+however long nothing names it. Whoever else stores a blob (`BlobStore::put`, `put_with`), or asks by a
+digest whether one is there (`len`, `verify`: a client that finds it does not upload it), marks it by an
+empty file `<D>/blobs/given/<64 hex>` when its bytes are JSON a slot could hold, and it is never taken:
+a draft, a request under way, a room or a report may name it where no pass looks. An older core makes
+no such mark, but every one of them sweeps the tmp names below `migration/` at each start, and with them
+this file; the next start of this core begins it anew, and what was written before stays. `blob_gc::collect_chosen_blobs`, for a session a person deletes, goes
+by the slots its log names, marks included. A log rewrite deletes no
 blob directly (§13); its unreferenced slot blobs become eligible for the collector once the
 rewrite folder is removed.
 
@@ -410,7 +438,8 @@ running). The mark phase scans only an explicit set of log roots under `<D>`: `s
 `sessions-rewrite/*` (`intent`, `old/`, `new/`, `building/`), `migration/stage/`,
 `quarantine/`, and top-level `sessions-backup*` sibling copies of `sessions/` placed directly
 beside `sessions/`. It traces `CheckpointState::header_blobs` inside out-of-line checkpoint
-state blobs. Non-root folders under `<D>` are never stat'd or walked and cannot fail a pass.
+state blobs. Every run of 64 lowercase hex digits counts as a reference, with `sha256:` before it or
+without. Non-root folders under `<D>` are never stat'd or walked and cannot fail a pass.
 Any scan error, unexpected symlink/junction/non-regular entry under a scanned root, or
 concurrent directory move (`log_rewrite`, `repair_damage`) aborts the pass and deletes
 nothing. In-process writers serialise per-digest puts (including dedupe hits) with collection
@@ -421,7 +450,22 @@ delete-pending; readers ignore tombstones and later passes remove any leftover t
 crash or cancellation during deletion leaves only unreferenced files, and the next pass
 finishes.
 
-Nothing in 1.4.5's `prompt-attachments/` (its census files, staged-original holds, cut writes)
+A blob has no name or extension, so what needs a path gets a copy of it,
+`<D>/prompt-attachments/files/<64 hex>/<name>` (`BlobStore::copies_dir`). A picture's copy shares the
+blob's bytes where the disk can (`named_copies`): on Windows it is a hard link and the file's access
+list denies writing to everybody, so the blob stays whole; on macOS, and on Linux where the file
+system clones, it is a clone. Elsewhere, and for any other file, it is a second file. A path that is
+asked for gets a copy only where no file is, whatever the file holds: people work in them. The copies made
+before, by an older core or by a move or a restore are turned into these by a round a week, which asks
+the disk where the bytes lie; `<D>/prompt-attachments/shared` holds the time (epoch ms) of the last. A
+core that does not know of this reads, replaces and deletes them as before.
+
+On NTFS the blobs but pictures, and the files of `<D>/tool-results`, are packed a day after they were
+written (`packed`, XPRESS16K, a round a week, its time in `<D>/storage/packed`). What does not get
+smaller is tried once: `<D>/storage/never-packed` lists it. The system hands every reader the bytes as
+they were.
+
+Nothing else in 1.4.5's `prompt-attachments/` (its census files, staged-original holds, cut writes)
 is read or written; the tracked Node tree (`src/runtime/attachments/`) has no census or staging
 either. Development builds of the index (`user_version` 17, 18) kept `blob_refs`,
 `refs_unknown` and `refs_backfill` tables; they are no longer made or read, an index that still
@@ -435,7 +479,7 @@ a blob without a reference is garbage, never corruption.
 
 ### 4.5 A blob a record names is missing or corrupt
 
-Not produced by the store's own collector (which only unlinks unreferenced Phase 1 slot blobs,
+Not produced by the store's own collector (which only unlinks unreferenced blobs a log wrote,
 §4.3), but possible in data a 1.5.0 census collected or after external deletion/corruption. A
 body whose blob is missing or corrupt (`BlobError::Missing`/`Corrupt`; an I/O error is no loss
 and fails the read as before) never stops a read of the log:
@@ -451,7 +495,9 @@ and fails the read as before) never stops a read of the log:
   may be stale (a lost Stop or tool receipt leaves queue entries that were settled), so the
   log is read-only: `LogWriter::open` refuses (`OpenAppendError::BodiesLost`, answered as
   `storeDamaged`), so nothing executes, checkpoints or is rewritten from it, until the
-  missing blobs are restored and an open reads the log whole. It fails
+  missing blobs are restored and an open reads the log whole. A repair (§3.4) brings no blob
+  back and is refused; a fork and a deletion work. A session read shows a message whose body is
+  lost as a stand-in text (`context::LOST_BODY`), which a fork carries. It fails
   `BlobError::Missing{digest}` when the session's own header is lost and no later
   checkpoint holds it: no session opens without its header.
 - **Index** (rebuild, reconcile, adoption): a record whose body the projection cannot read

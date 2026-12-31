@@ -7,12 +7,14 @@
 // <out>/phone-<step>-<width>.png, from one load of the page.
 // The browser is the instance's own, kept by its supervisor: the first run starts and pairs it, later runs attach.
 import { existsSync } from 'node:fs';
-import { mkdir, readFile } from 'node:fs/promises';
-import { basename, join, resolve } from 'node:path';
+import { mkdir } from 'node:fs/promises';
+import { join, resolve } from 'node:path';
 import { parseArgs } from 'node:util';
 import puppeteer from 'puppeteer-core';
 
 import { ensureInstance, findLeaseByPort, isolatedRoot, phoneBrowserEndpoint } from '../dev-isolated.mjs';
+import { isMainWindow } from '../dom-eval-target.mjs';
+import { PHONE_USER_AGENT, pageSettled, readStep } from './page-settled.mjs';
 
 const { values } = parseArgs({
   options: {
@@ -25,8 +27,7 @@ const { values } = parseArgs({
     chrome: { type: 'string' },
   },
 });
-if (!values.out)
-  throw new Error('usage: phone-shot.mjs --out=<dir> [--port=<cdpPort>] [--eval=<file.eval>]');
+if (!values.out) throw new Error('usage: phone-shot.mjs --out=<dir> [--port=<cdpPort>] [--eval=<file.eval>]');
 const chrome =
   values.chrome ||
   process.env.CHROME ||
@@ -48,7 +49,8 @@ if (!cdpPort) {
   cdpPort = String(info.cdpPort);
 }
 const lease = await findLeaseByPort(root, cdpPort);
-if (!lease) throw new Error(`No isolated instance on CDP ${cdpPort}; start one with dev:isolated:ensure --phone-relay.`);
+if (!lease)
+  throw new Error(`No isolated instance on CDP ${cdpPort}; start one with dev:isolated:ensure --phone-relay.`);
 if (!/^ws:\/\/(?:127\.0\.0\.1|localhost):\d{1,5}\/?$/.test(lease.relayUrl || '')) {
   throw new Error(`Instance is not on a loopback relay (relayUrl=${lease.relayUrl}); start it with --phone-relay.`);
 }
@@ -66,9 +68,7 @@ let browser;
 
 try {
   // The app page itself: a paired instance also hosts remote-transport-peer.html on the same origin.
-  const home = (await desktop.pages()).find((page) =>
-    /^(?:http:\/\/127\.0\.0\.1:\d+\/|file:\/\/.*\/renderer\/index\.html)(?:[?#].*)?$/.test(page.url())
-  );
+  const home = (await desktop.pages()).find((page) => isMainWindow(page.url()));
   if (!home) throw new Error(`No renderer page on CDP ${cdpPort}.`);
   // Purely event-driven wait on the core's `remote` section push (no polling, no arbitrary timers):
   // wait until the core pushes the `remote` section, call getRemoteAccessInfo() to activate remote access,
@@ -86,7 +86,10 @@ try {
         };
         const off = api.sections.subscribe((push) => {
           if (push.kind === 'status' && push.status === 'closed') {
-            done(rejectWait, new Error(push.link?.closed?.message || 'Core connection closed before remote section arrived.'));
+            done(
+              rejectWait,
+              new Error(push.link?.closed?.message || 'Core connection closed before remote section arrived.')
+            );
             return;
           }
           if (
@@ -162,8 +165,7 @@ try {
   });
   const page = (await browser.pages())[0] ?? (await browser.newPage());
   await page.emulate({
-    userAgent:
-      'Mozilla/5.0 (Linux; Android 14; Pixel 7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Mobile Safari/537.36',
+    userAgent: PHONE_USER_AGENT,
     viewport: viewport(widths[0]),
   });
   const problems = [];
@@ -200,49 +202,11 @@ try {
       return run();
     }
   };
-  // What a capture waits for: fonts, the animations that end, a DOM that stopped changing for 100 ms, two frames. A page
-  // that never stops is captured after 3 s and named in `problems`.
-  const settled = (step) =>
-    onPage(async () => {
-      const quiet = await page.evaluate(async () => {
-        const started = performance.now();
-        const within = (wait) =>
-          Promise.race([
-            wait.then(() => true),
-            new Promise((done) => setTimeout(done, Math.max(0, 3000 - (performance.now() - started)), false)),
-          ]);
-        await document.fonts.ready;
-        const ending = document
-          .getAnimations()
-          .filter((animation) => Number.isFinite(animation.effect?.getComputedTiming().endTime));
-        const ended = await within(Promise.allSettled(ending.map((animation) => animation.finished)));
-        const still = await within(
-          new Promise((done) => {
-            let timer;
-            const observer = new MutationObserver(arm);
-            function arm() {
-              clearTimeout(timer);
-              timer = setTimeout(() => {
-                observer.disconnect();
-                done();
-              }, 100);
-            }
-            observer.observe(document.documentElement, {
-              subtree: true,
-              childList: true,
-              attributes: true,
-              characterData: true,
-            });
-            arm();
-          })
-        );
-        const frame = () => new Promise((done) => requestAnimationFrame(done));
-        await frame();
-        await frame();
-        return ended && still;
-      });
-      if (!quiet) problems.push(`${step}: the page was still changing after 3 s`);
-    });
+  // A page that never stops changing is captured all the same and named in `problems`.
+  const settled = async (step) => {
+    if (!(await onPage(() => page.evaluate(pageSettled))))
+      problems.push(`${step}: the page was still changing after 3 s`);
+  };
 
   const files = [];
   const results = {};
@@ -259,8 +223,7 @@ try {
   };
   await shoot('home');
   for (const script of values.eval) {
-    const name = basename(script).replace(/\.[^.]+$/, '');
-    const body = `(async () => { ${await readFile(script, 'utf8')} \n})()`;
+    const { name, body } = await readStep(script);
     results[name] = await onPage(() => page.evaluate(body));
     await shoot(name);
   }

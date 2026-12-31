@@ -4,6 +4,50 @@ Các thay đổi đáng chú ý, mới nhất ở trên cùng. Quy trình Deploy
 
 ## Unreleased
 
+Bản cập nhật này cho phép bạn tự nhập câu trả lời trên mọi thẻ yêu cầu, giữ nguyên vị trí đang đọc khi cuộc trò chuyện mở hoặc cập nhật, đồng thời mở tệp lớn và trang `localhost` trên điện thoại.
+
+### Tính năng mới
+
+- **Trả lời trực tiếp trên thẻ** — Thêm khả năng tự nhập câu trả lời trên các thẻ câu hỏi, phê duyệt, lệnh và thông tin bí mật; token và mật khẩu được giữ trong thẻ ngay cả trên điện thoại, không hiện trong cuộc trò chuyện.
+- **Độ rộng cuộc trò chuyện** — Thêm tùy chọn Mặc định, Rộng hoặc Toàn bộ chiều rộng cho cuộc trò chuyện trong Cài đặt → Giao diện (#711).
+- **`localhost` trên điện thoại** — Thêm khả năng mở các liên kết `localhost` của máy tính trong bảng trình duyệt trên điện thoại; những trang điện thoại không hiển thị được sẽ mở dưới dạng màn hình trình duyệt của máy tính.
+- **Công thức toán trong câu và bảng** — Thêm hiển thị `$...$` dưới dạng công thức toán trong câu và bảng, trong khi các mức giá như `$10` và biến như `$PATH` vẫn giữ nguyên là văn bản (#712).
+
+### Thay đổi
+
+- Bot nay hiển thị toàn bộ bài đăng, bình luận hoặc email trên thẻ để bạn chỉnh sửa trước khi gửi; việc đính kèm tệp, đăng nhập và gửi biểu mẫu đơn giản không còn hỏi xác nhận nữa.
+- Tệp trên điện thoại nay mở được ở mọi dung lượng, video phát trực tuyến và tua tự do, còn tệp Office được tải xuống đúng bản gốc.
+- Bảng bên nay lưu tệp đúng bản gốc, cho phép kéo ảnh đã phóng to để di chuyển và mở các ảnh cao vừa khít chiều rộng bảng.
+- Điều chỉnh màn hình trình duyệt máy tính trên điện thoại để hiển thị sắc nét hơn và chuyển động mượt hơn.
+- Thống kê nay hỗ trợ chọn khoảng 7 ngày, 30 ngày hoặc ngày tùy chỉnh, và Hiệu năng liệt kê mô hình theo mức suy luận.
+- Trong Thống kê, mức suy luận đề xuất nay luôn tính theo 30 ngày gần nhất và chỉ hiện khi tiết kiệm hạn mức rõ rệt.
+- Trang Nhà tài trợ trong Cài đặt nay tải danh sách nhà tài trợ và người đóng góp mới nhất mỗi khi mở, và hiển thị danh sách gần nhất khi ngoại tuyến.
+- Các lệnh chạy nền như máy chủ nay không còn đánh dấu cuộc trò chuyện là đang làm việc, trừ khi agent đang chờ lệnh đó.
+- Trên Windows, ứng dụng nay ít bị chậm hơn khi các tác vụ dựng hoặc kiểm thử dùng hết bộ xử lý.
+- Các câu trả lời và cuộc trò chuyện rất dài nay mở nhanh hơn, bắt đầu từ phần cuối (#709).
+- Các trang, video và Trực quan hóa đang ẩn nay tự nghỉ để dùng ít bộ nhớ hơn, trong khi cuộc gọi, bản ghi âm, phát âm thanh và hình trong hình vẫn tiếp tục.
+- Biểu tượng ứng dụng được điều chỉnh bỏ viền bạc và hiển thị rõ nét hơn ở kích thước nhỏ.
+- Điều chỉnh các nút để nút ở cạnh dưới trên điện thoại chia đều chiều rộng, nút thêm trong danh sách dùng biểu tượng dấu cộng, còn Xóa/Gỡ xác nhận bằng nút đỏ đặc.
+- Trên máy tính bảng và máy tính màn hình cảm ứng, các nút vốn chỉ hiện khi di chuột (như gỡ tệp đính kèm, mở hoặc hủy tệp đã đổi) nay hiện khi chạm, kèm menu `⋯` cho các nhánh.
+- Tin nhắn từ phiên khác hoặc bot nay hiển thị người gửi và thời gian trong khung bong bóng có viền; nhấn vào tên để mở phiên đó.
+
+### Sửa lỗi
+
+- Sửa lỗi các dự án trên ổ đĩa mạng ánh xạ như `P:` bị lưu bằng đường dẫn `\\server`, khiến không thể tìm lại được và làm hỏng quá trình dựng (#713).
+- Sửa lỗi khởi động lại hoặc gặp sự cố giữa chừng làm mất câu trả lời dang dở, báo cáo của agent hay tác vụ nền và các lệnh đang chờ; cuộc trò chuyện nay đánh dấu điểm gián đoạn và gửi lại báo cáo sau khi khởi động lại.
+- Sửa lỗi vị trí đang đọc bị nhảy khi mở cuộc trò chuyện, thu gọn lệnh gọi công cụ, tải ảnh hoặc đang hiển thị câu trả lời trực tuyến.
+- Sửa lỗi từ chối do vượt giới hạn tần suất gây ra lỗi lặp lại, báo sai hoặc chặn các mô hình khác; tài khoản hoặc mô hình bị ảnh hưởng nay tạm nghỉ đến thời điểm được thông báo.
+- Sửa lỗi câu trả lời của Antigravity bị thất bại khi bạn gửi tin nhắn trong lúc mô hình đang làm việc.
+- Sửa lỗi terminal của một cuộc trò chuyện mở ở thư mục khác thay vì thư mục làm việc của nó.
+- Sửa lỗi màn hình trình duyệt máy tính trên điện thoại chuyển từ video sang ảnh tĩnh hoặc hiển thị lại trang trước đó.
+- Sửa lỗi trên điện thoại, nút thả xuống và nút menu tự mở khi bạn bắt đầu cuộn thay vì chỉ mở khi chạm (#717).
+- Sửa lỗi chạm nhầm trên điện thoại, máy tính bảng và máy tính màn hình cảm ứng kích hoạt các nút đang ẩn hoặc hủy một tác vụ Studio đang chạy.
+- Sửa lỗi một số gói bị thiếu trong Thống kê và một số công việc bị tính hai lần.
+- Sửa lỗi bộ chọn mô hình không hiển thị hoặc không chọn được mô hình trong Tách phiên, và bị kéo giãn khắp cửa sổ khi chọn mô hình cho agent.
+- Sửa lỗi ảnh bị Dreamina từ chối vẫn ở trạng thái đang chạy và chặn các yêu cầu sau; nay chúng báo lỗi kèm lý do từ Dreamina và tạm dừng ngắn các yêu cầu mới.
+
+## v1.5.10 - 2026-12-28
+
 <!-- release banner
 title: Tùy chỉnh ô nhập
 text: Chỉ hiện những nút và thông tin bạn hay dùng nhất.
@@ -28,10 +72,10 @@ Bản phát hành này cho phép bạn tùy chỉnh ô nhập và menu bên trá
 
 ### Tính năng mới
 
-- **Kiểu trả lời** — Thêm lựa chọn “Ngắn gọn” (mặc định) hoặc “Đầy đủ” trong Cài đặt → Chung → Kiểu trả lời. Khi thu gọn, một dòng phía trên câu trả lời chỉ hiện hoạt động công cụ — công cụ đang chạy hoặc, khi hoàn tất, những gì đã làm như tệp đã sửa, lệnh đã chạy và tệp đã đọc kèm tổng số dòng thêm và xóa —; nhấn vào để mở rộng toàn bộ quá trình gồm cả suy luận được nối bằng đường kẻ, còn trạng thái tiến độ, chờ agent và thời gian hoàn tất hiển thị bên dưới câu trả lời.
-- **Hiển thị suy luận** — Thêm khả năng xem quá trình suy luận của mô hình. Phần này được ẩn khi thu gọn và hiện cùng các bước khác khi bạn mở rộng dòng thao tác phía trên câu trả lời.
+- **Kiểu trả lời** — Thêm lựa chọn “Đầy đủ” (mặc định) hoặc “Ngắn gọn” trong Cài đặt → Chung → Kiểu trả lời. “Đầy đủ” giữ một dòng thao tác phía trên mỗi đoạn văn bản; “Ngắn gọn” hiển thị một dòng phía trên đoạn văn bản mới nhất cho biết việc đang diễn ra. Nhấn vào dòng đó để mở các bước thực hiện bên dưới.
+- **Hiển thị suy luận** — Thêm khả năng đọc quá trình suy luận của mô hình khi nhà cung cấp chia sẻ thông tin này. Trong lúc mô hình đang suy nghĩ, dòng trạng thái sẽ báo rõ kèm thời gian đã dùng; nhấn vào để đọc phần suy luận.
 - **Bộ nhớ lưu trữ** — Thêm mục Cài đặt → Bộ nhớ lưu trữ để xem phần nào đang chiếm dung lượng, xem trước những gì sẽ bị xóa và dọn từng mục hoặc dùng “Dọn dẹp tất cả”. Các lượt tải xuống mới cũng như việc tạo ảnh, video sẽ tự tạm dừng khi dung lượng đĩa trống xuống thấp.
-- **Thống kê** — Thêm cửa sổ “Thống kê” để so sánh các mô hình phổ biến, mọi tài khoản gói đăng ký đã kết nối và hiệu năng, gồm biểu đồ đường cho hiệu năng theo thời gian với tùy chọn chỉ số và khoảng 1, 7 hoặc 30 ngày; một cửa sổ bật lên hỏi tham gia một lần duy nhất, tính ngay 7 ngày gần nhất của bạn và hiển thị số liệu ngay từ người tham gia đầu tiên. Ứng dụng chỉ thu thập số liệu sử dụng — không bao giờ thu thập thông tin cá nhân hay nội dung cuộc trò chuyện, mã nguồn hoặc tệp — và bạn có thể tắt việc tham gia bất cứ lúc nào trong Cài đặt → Chung, còn số lượt kết nối và phiên bản ứng dụng vẫn được đếm bất kể bạn có tham gia hay không.
+- **Thống kê** — Thêm cửa sổ “Thống kê” để so sánh các mô hình, gói đăng ký và tiện ích mở rộng mà mọi người sử dụng, cùng hiệu năng của mô hình theo từng ngày hoặc theo thời gian. Cửa sổ mở cho những ai tham gia, được hỏi một lần qua cửa sổ bật lên; khi tham gia sẽ tính cả 30 ngày gần nhất của bạn. Ứng dụng chỉ thu thập số liệu sử dụng — không bao giờ thu thập thông tin cá nhân hay nội dung cuộc trò chuyện, mã nguồn hoặc tệp — và cộng gộp số liệu của mọi người để hiển thị trong ứng dụng và trên một trang web công khai. Bạn có thể tắt bất cứ lúc nào trong Cài đặt → Chung; số lượt kết nối và phiên bản ứng dụng vẫn được đếm bất kể bạn có tham gia hay không.
 - **Bố cục ô nhập** — Thêm bố cục ô nhập riêng cho máy tính và điện thoại, cũng như riêng cho “Tác vụ mới” và cuộc trò chuyện. Trong Cài đặt → Ô nhập, chọn từ Mức dùng, Ngữ cảnh, Thời gian, Dự án, Cuộc trò chuyện khác, PR, Kết quả, Lịch và Studio; mỗi mục mở ngay phía trên ô nhập.
 - **Chế độ cửa sổ riêng** — Thêm cửa sổ riêng cho cuộc trò chuyện, terminal, trình duyệt, Trực quan hóa, Studio và Cài đặt, kể cả trên màn hình khác. Kéo thẻ hoặc tiêu đề bảng ra ngoài để mở và kéo ngược vào trong để đưa về chỗ cũ; đóng cửa sổ của terminal đã tách sẽ kết thúc terminal đó (#420).
 - **Bảng linh hoạt** — Thêm khả năng xếp chồng, sắp xếp lại và tách rời các bảng như Tệp và Mức dùng giữa các bảng bên và khung chia bằng cách kéo biểu tượng hoặc tiêu đề của bảng.
@@ -57,6 +101,7 @@ Bản phát hành này cho phép bạn tùy chỉnh ô nhập và menu bên trá
 - Với các lệnh chạy lâu, agent nay thỉnh thoảng kiểm tra tiến độ và giữ im lặng khi không có gì cần báo. Danh sách chạy nền chỉ hiển thị những lệnh đã chạy quá 5 giây. Khi một lệnh chạy nền hoặc agent hoàn tất, kết quả chỉ được báo ngắn gọn một lần trong cuộc trò chuyện để tiết kiệm hạn mức.
 - Điều chỉnh đầu ra lệnh dài, kết quả tìm kiếm lớn và ảnh cũ để tiêu tốn ít hạn mức hơn nhưng vẫn giữ lại thông tin lỗi và tổng kết cuối cùng.
 - Cải thiện quá trình nén cuộc trò chuyện để tự động nạp lại các tệp và kỹ năng đang làm việc sau khi nén, giúp tiếp tục công việc mà không phải đọc lại nội dung cũ. Thời gian chờ tóm tắt cuộc trò chuyện dài cũng được tăng lên tối đa 10 phút để giảm tình trạng gián đoạn giữa chừng.
+- Các cuộc trò chuyện dài nay vẫn tiếp tục hoạt động trong lúc bản tóm tắt đang được viết, thay vì dừng lại để chờ. Nếu cuộc trò chuyện đã gần tới giới hạn của chính mô hình, vẫn có thể phải chờ trong chốc lát.
 - Mục “Ngữ cảnh” nay giữ số token của từng phần sát với mức dùng thực tế hơn ở các mô hình hỗ trợ và không còn hiện dấu xấp xỉ trước con số, đồng thời tinh chỉnh gọn gàng khoảng cách và bố cục phần chân của cửa sổ Ngữ cảnh.
 - Thống nhất nhãn gọi các khoản tính theo giá niêm yết thành “Quy đổi API” trên toàn ứng dụng.
 - Danh sách “Mức dùng” và Cài đặt → Nhà cung cấp nay dùng chung một thứ tự nhà cung cấp tùy chỉnh; kéo tên nhà cung cấp để sắp xếp lại.
@@ -65,6 +110,7 @@ Bản phát hành này cho phép bạn tùy chỉnh ô nhập và menu bên trá
 - Menu nhánh của “Tác vụ mới” nay có hộp kiểm “Worktree mới” để chỉ tạo worktree mang tên hai từ dễ đọc — dùng chung cho cuộc trò chuyện và các agent của nó — khi được chọn hoặc yêu cầu, đồng thời gập gọn các worktree không dùng.
 - Việc dọn dẹp worktree nay dựa theo thời điểm thư mục được dùng gần nhất, cho phép xóa nhiều worktree cùng lúc trong Cài đặt → Worktree và bỏ qua những worktree đang được sử dụng.
 - Câu trả lời đang phát trực tuyến nay trượt lên mượt mà thay vì nhảy theo từng dòng, các từ mới hiện dần lên, chuyển động lặp như vòng xoay tải chạy êm ái và các dòng công cụ đóng mở liền mạch cùng lúc.
+- Tin nhắn nay hiển thị thời gian gửi cạnh các nút thao tác khi di chuột qua, và luôn hiển thị trên điện thoại.
 
 ### Sửa lỗi
 
@@ -99,6 +145,11 @@ Bản phát hành này cho phép bạn tùy chỉnh ô nhập và menu bên trá
 - Sửa lỗi tài liệu Word tạo từ HTML để lại tệp PDF kiểm tra trong cùng thư mục, và tài liệu đã chỉnh sửa khi lưu dưới tên khác để lại bản sao chỉnh sửa tại đó (#338).
 - Sửa lỗi agent làm việc trên bản sao riêng của dự án không khởi động được khi không thể cài đặt các gói phụ thuộc.
 - Sửa lỗi agent đã kết thúc vẫn chặn việc xóa worktree.
+- Sửa lỗi con trỏ chuột bị giật khi bật Computer Use và bộ xử lý đang tải hết công suất.
+- Sửa lỗi tỷ lệ trúng bộ nhớ đệm hiển thị 100% ngay cả khi một phần lời nhắc không đến từ bộ nhớ đệm.
+- Sửa lỗi câu trả lời đã hoàn tất bị yêu cầu lại hoặc kết thúc chỉ với một dấu chấm duy nhất sau khi có kết quả chạy nền gửi về.
+- Sửa lỗi các mô hình đã ẩn trong “Quản lý mô hình” vẫn xuất hiện trong bộ chọn mô hình của bảng “Quy trình” (#710, thanks @Clyde0909).
+- Sửa lỗi lượt phê duyệt tiếp theo bị hủy kèm lỗi bộ nhớ lưu trữ cũ sau khi bộ nhớ lưu trữ đã khôi phục (#707, thanks @22nsuk).
 
 ## v1.5.9 - 2026-12-24
 

@@ -145,11 +145,13 @@ export function GitPanel({ api }: { api?: Partial<DesktopApi> } = {}) {
           description={status?.installed ? `gh ${status.version || ''}`.trim() : undefined}
           status={cli.label}
           tone={cli.tone}
+          dataAttributes={flowLive ? { 'data-asks': '' } : undefined}
           control={
             <>
               {!loading && !status?.installed && (
                 <>
                   <Button
+                    size="sm"
                     disabled={busyAny}
                     onClick={() =>
                       act('install', () =>
@@ -162,13 +164,14 @@ export function GitPanel({ api }: { api?: Partial<DesktopApi> } = {}) {
                   >
                     {busy === 'install' ? t('Installing…') : t('Install')}
                   </Button>
-                  <Button disabled={busyAny} onClick={() => open(CLI_DOWNLOAD_URL)}>
+                  <Button size="sm" disabled={busyAny} onClick={() => open(CLI_DOWNLOAD_URL)}>
                     {t('Download ↗')}
                   </Button>
                 </>
               )}
               {status?.installed && !status.authenticated && !flowLive && (
                 <Button
+                  size="sm"
                   disabled={busyAny || !canConnect}
                   onClick={() =>
                     act('connect', () =>
@@ -181,14 +184,10 @@ export function GitPanel({ api }: { api?: Partial<DesktopApi> } = {}) {
                   {t('Connect')}
                 </Button>
               )}
-              {flowLive && deviceCode.active && (
-                <Button disabled={busyAny} onClick={deviceCode.opened ? deviceCode.reopen : deviceCode.openGithub}>
-                  {deviceCode.opened ? t('Open GitHub again ↗') : t('Copy & open GitHub ↗')}
-                </Button>
-              )}
               {flowLive && (
                 <Button
-                  variant="quiet-danger"
+                  variant="quiet"
+                  size="sm"
                   disabled={busyAny}
                   onClick={() =>
                     act('cancel', () =>
@@ -201,9 +200,19 @@ export function GitPanel({ api }: { api?: Partial<DesktopApi> } = {}) {
                   {t('Cancel')}
                 </Button>
               )}
+              {flowLive && deviceCode.active && (
+                <Button
+                  size="sm"
+                  disabled={busyAny}
+                  onClick={deviceCode.opened ? deviceCode.reopen : deviceCode.openGithub}
+                >
+                  {deviceCode.opened ? t('Open GitHub again ↗') : t('Copy & open GitHub ↗')}
+                </Button>
+              )}
               {status?.authenticated && (
                 <Button
                   variant="quiet-danger"
+                  size="sm"
                   disabled={busyAny}
                   onClick={() =>
                     act('logout', () =>

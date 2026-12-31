@@ -618,7 +618,7 @@ impl ProviderAdapter for AnthropicAdapter {
         let secret = self.credentials.current().await.map_err(exhausted)?;
         self.drop_refused_speed(&request.model, &mut plain, &secret);
         plain.write(None);
-        self.non_streaming(&request, plain.wire, &secret, plain.manifest.as_ref(), plain.speed).await
+        self.non_streaming(&request, plain.wire, &secret, plain.manifest.as_ref(), plain.speed, plain.summarizes_thinking).await
     }
 
     async fn attempt(&self, request: Arc<ModelRequest>) -> Result<Box<dyn ModelStream>, ProviderError> {
@@ -1323,6 +1323,7 @@ impl AnthropicAdapter {
         if let Some(fitter) = &self.images {
             fitter.fit_map(&request, &mut built.map).await?;
         }
+        let prefix = self.engine.is_none().then(|| super::prefix_trace::fingerprint(&built.map));
         let (manifest, map) = if self.engine.is_none() && request.options.tail_gate.is_some() {
             let (manifest, map) = self.manifest_of_map(built.map).await?;
             (Some(Arc::new(manifest)), map)
@@ -1331,11 +1332,12 @@ impl AnthropicAdapter {
         };
         Ok(Plain {
             wire: WireRequest { transport: TransportKind::Http1, method: "POST".to_owned(), url: built.url, headers: built.headers, body: Vec::new() },
-            prefix: built.prefix,
+            prefix,
             manifest,
             body: Some(Value::Object(map)),
             known_tools: built.known_tools,
             speed: built.speed,
+            summarizes_thinking: built.summarizes_thinking,
         })
     }
 
@@ -1348,7 +1350,9 @@ impl AnthropicAdapter {
         {
             body.shift_remove("speed");
             plain.speed = "";
-            plain.prefix.drop_setting("speed");
+            if let Some(prefix) = plain.prefix.as_mut() {
+                prefix.drop_setting("speed");
+            }
         }
     }
 
@@ -1623,11 +1627,7 @@ impl AnthropicAdapter {
         if self.engine.is_some() {
             return false;
         }
-        let Some(mut feature) = claude_floors::rejection(status, text) else { return false };
-        // The refusal names the display alike whatever was asked of it: one that asked for no updates was refused the display.
-        if feature == Feature::ProgressUpdates && !super::betas::sent_display_updates(&super::codec::beta_names(wire)) {
-            feature = Feature::ThinkingDisplay;
-        }
+        let Some(feature) = claude_floors::rejection(status, text) else { return false };
         // A 400 can name `output_config` or the beta for another reason: only a request that carried an effort update
         // was refused one. Any other surfaces as it is, and the model keeps its updates.
         if feature == Feature::EffortUpdates
@@ -1698,6 +1698,7 @@ impl AnthropicAdapter {
         secret: &Secret,
         manifest: Option<&Arc<WireManifest>>,
         speed: &'static str,
+        summarizes_thinking: bool,
     ) -> Result<Box<dyn ModelStream>, ProviderError> {
         if let Some(body) = super::nonstream::body(&wire.body) {
             wire.body = body;
@@ -1725,8 +1726,8 @@ impl AnthropicAdapter {
         })?;
         // The turn's replay is owned as the streamed turn's is (the wire's owner, `createProviderReplay('anthropic', …)`,
         // anthropic-request-utils.mjs:552), so the next request of the same route reads it back.
-        let relays_updates = super::betas::sent_display_updates(&super::codec::beta_names(&wire));
-        Ok(Box::new(AnthropicStream::ready(super::nonstream::events(self.codec.owner(), &request.model, &message, relays_updates)).with_tail(tail)))
+        let events = super::nonstream::events(self.codec.owner(), &request.model, &message, summarizes_thinking);
+        Ok(Box::new(AnthropicStream::ready(events).with_tail(tail)))
     }
 
     /// Asks the session's cache owner to admit one write of `admit.request`, whose body has the cache layout
@@ -1874,8 +1875,8 @@ impl AnthropicAdapter {
             self.drop_refused_speed(&request.model, &mut plain, &secret);
             let mut plan = self.plan(&request, &mut plain, &secret, directive);
             plain.write(plan.as_ref());
-            let Plain { mut wire, prefix, manifest, known_tools, mut speed, .. } = plain;
-            if self.engine.is_none() {
+            let Plain { mut wire, prefix, manifest, known_tools, mut speed, summarizes_thinking, .. } = plain;
+            if let Some(prefix) = prefix {
                 super::prefix_trace::record_send(session, &options.send_identity, prefix);
             }
             if let Some(max) = shrunk_max_tokens
@@ -1911,11 +1912,7 @@ impl AnthropicAdapter {
                 };
                 if (200..300).contains(&response.status) {
                     // The transport mark is the stream's, raised on each body chunk (`anthropic-sse.mjs:275`): health only.
-                    let decoder = self.codec.decoder_with_partial_and_tools(
-                        &request,
-                        super::betas::sent_display_updates(&super::codec::beta_names(&wire)),
-                        known_tools.clone(),
-                    );
+                    let decoder = self.codec.decoder_with_partial_and_tools(&request, summarizes_thinking, known_tools.clone());
                     let thread = plan.as_mut().and_then(Plan::take_session).map(|session| session.with_decoder(decoder.clone()));
                     let stream = Box::new(
                         AnthropicStream::new(response.body, Box::new(decoder.clone()))
@@ -2047,7 +2044,7 @@ impl AnthropicAdapter {
                 // A gateway that 404s the streaming endpoint but serves non-streaming: one non-streaming re-issue,
                 // nothing having streamed yet (anthropic.mjs:363-368).
                 if self.codec.flavor() == Flavor::ApiKey && rejected.status == Some(404) {
-                    return self.non_streaming(&request, wire, &secret, manifest.as_ref(), speed).await;
+                    return self.non_streaming(&request, wire, &secret, manifest.as_ref(), speed, summarizes_thinking).await;
                 }
                 if self.codec.flavor() == Flavor::OAuth {
                     word_oauth_refusal(&mut err, &rejected, &refusal, &secret.key);

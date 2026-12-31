@@ -64,7 +64,6 @@ fn sonnet_caps() -> ModelCaps {
         max_output_tokens: Some(16384),
         fast_mode: false,
         context_window: None,
-        thinking_display_updates: false,
     }
 }
 
@@ -703,6 +702,7 @@ fn status_table_headers_and_quota_flags() {
     let quota = codec.classify(&response(
         429,
         &[
+            ("anthropic-ratelimit-unified-status", "rejected"),
             ("Anthropic-Ratelimit-Unified-Representative-Claim", "five_hour"),
             ("anthropic-ratelimit-unified-reset", "1800000000"),
             ("retry-after", "30"),

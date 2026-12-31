@@ -21,16 +21,16 @@ import {
 import { connectionTimeline, type ConnectionTimeline } from '../../desktop/src/renderer/remote-connection-timeline.ts';
 import { setRemoteHostName, setRemoteHostOpenAccess } from '../../desktop/src/renderer/remote-host-access-state.ts';
 import { notifyMediaSessionChanged } from '../../desktop/src/renderer/remote-media-session-state.ts';
-import { publishMediaKey, revokeMediaKey } from '../../desktop/src/renderer/remote-media-lane.ts';
+import { publishHeldKey, publishMediaKey, revokeMediaKey } from '../../desktop/src/renderer/remote-media-lane.ts';
 import { currentDeviceId, savePcName } from '../../desktop/src/renderer/remote-saved-pcs.ts';
 import type { SendLink } from '../../desktop/src/renderer/remote-shim-call-watch.ts';
+import { heldMediaKey, pairingScope } from '../../desktop/src/renderer/remote-stored-view-vault.ts';
 import {
   NATIVE_BACKGROUND_EVENT,
   NATIVE_FOREGROUND_EVENT,
   NATIVE_NETWORK_CHANGE_EVENT,
   nativeAppInfo,
 } from '../../desktop/src/shared/native-app.ts';
-import { readRelayPayloadRejection } from '../../desktop/src/shared/remote-payload-limit.ts';
 import {
   REMOTE_SECURE_CHANNEL_READY_EVENT,
   type RemoteShimContext,
@@ -182,8 +182,15 @@ function applyReadyHello(
   if (media) {
     ctx.mediaSid = media.sid;
     publishMediaKey(media.sid, media.key, { base: ctx.serverBase || location.origin, token: ctx.currentToken });
+    if (ctx.e2eePairing && ctx.deviceId) {
+      const scope = pairingScope({ serverBase: ctx.serverBase, deviceId: ctx.deviceId, ...ctx.e2eePairing });
+      heldMediaKey(ctx.deviceId.toLowerCase(), scope).then(
+        (held) => held && publishHeldKey(media.sid, held),
+        // Nothing is kept.
+        () => undefined
+      );
+    }
   }
-  ctx.limits.learnRoutingCaps(hello);
   setRemoteHostOpenAccess(hello.remoteOpenAccess === 1);
   if (typeof hello.hostName === 'string') {
     setRemoteHostName(hello.hostName);
@@ -523,7 +530,6 @@ export function bootPhone(ctx: RemoteShimContext, env: PhoneEnv): PhoneBoot {
         clearMedia();
         resyncOnWake = true;
         resyncAfterProbe = false;
-        ctx.limits.resetLearnedCaps();
         if (info.remote && !phone?.link.suspended) reportRemoteConnectionIssue('websocket-closed', undefined, code);
         note((t) =>
           t.closed(closeLabel(code, reason, info), redialInFront() && !terminalOfClose(code, reason, ctx.deviceKeys))
@@ -557,12 +563,8 @@ export function bootPhone(ctx: RemoteShimContext, env: PhoneEnv): PhoneBoot {
         listIfOffline = false;
         ctx.pcList?.open();
       },
-      resyncHint: (word) => {
-        if (generation !== pairingGeneration) return;
-        // A `frame-too-large` notice carries the ceiling the relay enforces: learned, and told to the user.
-        const rejected = readRelayPayloadRejection(word, false);
-        if (rejected) ctx.limits.applyRelayPayloadRejection(rejected);
-        wakeView(true);
+      resyncHint: () => {
+        if (generation === pairingGeneration) wakeView(true);
       },
       // A leg can be replaced in front, even midway through releasing the previous leg's threads.
       kept: () => {

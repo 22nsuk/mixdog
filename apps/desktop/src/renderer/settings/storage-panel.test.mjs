@@ -120,8 +120,10 @@ test('cleaning up all offers what is disposable by kind, all checked, and shows 
   const total = page.row('Total');
   assert.equal(button(total).textContent, 'Cancel');
   assert.equal(button(page.row('Worktrees')).disabled, true, 'one deletion at a time');
+  const progress = () => total.querySelector('[role="progressbar"]').getAttribute('aria-valuenow');
+  assert.equal(progress(), null, 'no share while it only reads');
   await page.tell(() => core.step({ done: 1, freedBytes: 3 * GB }));
-  assert.equal(total.querySelector('[role="progressbar"]').getAttribute('aria-valuenow'), '50');
+  assert.equal(progress(), '50');
 
   await page.click(button(total));
   assert.equal(core.calls.at(-1)[0], 'storage/cancelStorageClean');
@@ -139,6 +141,17 @@ test('cleaning up all offers what is disposable by kind, all checked, and shows 
   );
   await page.click(retryOf(total));
   assert.deepEqual(cleaned(core).at(-1), ['t1'], 'what changed is chosen anew from the list');
+});
+
+test('only the first measurement turns: later ones leave the known figures as they stand', async (t) => {
+  const core = fakeStorageCore(disk());
+  core.measure(true);
+  const page = await open(t, core);
+  const turning = () => page.window.document.querySelectorAll('.storage-working > *').length;
+  assert.equal(turning(), 8);
+  await page.tell(() => core.measure(false));
+  await page.tell(() => core.measure(true));
+  assert.equal(turning(), 0);
 });
 
 test('a kind lists its largest first, disposable ones checked; what is in use says why and stays', async (t) => {
@@ -168,6 +181,16 @@ test('a kind lists its largest first, disposable ones checked; what is in use sa
   assert.equal(button(page.row('Worktrees')).textContent, 'Cancel', 'the run shows on the row it was started from');
 });
 
+test('a Shift press gives the whole range the state the pressed row got', async (t) => {
+  const page = await open(t, fakeStorageCore(disk()));
+  await page.click(button(page.row('Worktrees')));
+  const box = (name) => page.item(name).querySelector('input');
+  await page.click(box('Select all'));
+  await page.click(box('w1'));
+  await page.click(box('w3'), { shiftKey: true });
+  assert.deepEqual([box('w1').checked, box('w3').checked], [false, false]);
+});
+
 test('irreplaceable items are never checked by the app, and a press on them asks once more', async (t) => {
   const core = fakeStorageCore(disk());
   core.shownIn.set('m1', ['a', 'b', 'c']).set('m2', ['c', 'd']);
@@ -189,6 +212,27 @@ test('irreplaceable items are never checked by the app, and a press on them asks
   await page.click(page.item('Select all').querySelector('input'));
   await page.click(page.submit());
   assert.equal(page.questions[1].split('\n').at(-1), 'No longer shown in 4 conversations', 'each conversation once');
+});
+
+test('media whose use is unknown is not asked about as if no conversation showed it', async (t) => {
+  const core = fakeStorageCore([
+    storageItem('m1', 'media', 30 * MB, { detail: { conversations: 3 } }),
+    storageItem('m2', 'media', 20 * MB),
+  ]);
+  // One log that cannot be read: the core tells no count for the whole choice.
+  const look = core.answers['storage/previewStorageClean'];
+  core.answers['storage/previewStorageClean'] = (params) => ({ ...look(params), conversations: undefined });
+  const page = await open(t, core);
+  await page.click(button(page.row('Images and video')));
+  await page.click(page.item('Select all').querySelector('input'));
+  page.refuse();
+  await page.click(page.submit());
+  assert.deepEqual(page.questions[0].split('\n'), [
+    'Delete 2 items · 50 MB',
+    "Items that can't be restored",
+    'Images and video: 2',
+    "Couldn't check which conversations use them.",
+  ]);
 });
 
 test('what a worktree alone holds is looked at as he presses, told, and agreed to for that very work', async (t) => {

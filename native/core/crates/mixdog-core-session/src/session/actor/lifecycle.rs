@@ -134,6 +134,10 @@ impl SessionActor {
             self.retry_due |= self.outbox.awaits_retry();
             return;
         };
+        // A log that takes no write takes the delete mark alone: what waited for it is never written.
+        if self.acked.takes_no_write() && set.get(mixdog_store::summary::DELETED) == Some(&Value::Bool(true)) {
+            self.fail_all(CoreError::BarrierFailed { scope: "thread".into(), io_kind: "storeDamaged".into() });
+        }
         let meta = Record::Meta(MetaRecord { op: None, change: Slot::Inline(HeaderChange { set, ..Default::default() }) });
         self.accept_record(meta, Class::Control, Display::None, Vec::new(), vec![Effect::MarkAck(marked)]);
     }
@@ -208,14 +212,15 @@ impl SessionActor {
 
     /// `evictable` (`retention.mjs`): unwatched with nothing live ([`Self::quiet`]) and not busy ([`Self::session_busy`]), with no
     /// in-core start waiting out the core's hold on it (`ControlCell::deferring`) or `turn_start` waiting on pre-admission gates,
-    /// no side question waiting for its answer (an unload cancels it), and no request of another session waiting here
-    /// ([`Self::shows_waiting_request`]). The background work `sessionBusy` also counts is read apart, off the actor
-    /// ([`Self::on_idle_evict`]).
+    /// no side question waiting for its answer (an unload cancels it), no request of another session waiting here
+    /// ([`Self::shows_waiting_request`]), and no active Goal waiting for work, be it an agent's, whose end only a loaded thread
+    /// hears. The background work `sessionBusy` also counts is read apart, off the actor ([`Self::on_idle_evict`]).
     fn evictable(&self) -> bool {
         self.quiet()
             && !self.session_busy()
             && !self.side_asks.in_flight()
             && !self.shows_waiting_request()
+            && !self.goal_waits()
             && self.cell.deferring.load(SeqCst) == 0
             && self.cell.starting_turns.load(SeqCst) == 0
             && !self.cell.retention.held()
@@ -260,6 +265,7 @@ impl SessionActor {
             || self.settling
             || self.quota.settling > 0
             || !self.settling_retries.is_empty()
+            || !self.repairs.is_empty()
             || self.starting
             || self.goal_checking
             || self.cell.attached() != 0
@@ -498,6 +504,7 @@ impl SessionActor {
             (self.turn_busy(), "turn-busy"),
             (self.pending_undo_blocking(), "pending-undo"),
             (self.goal_scheduled, "goal-scheduled"),
+            (self.goal_waits(), "goal-waiting"),
             (self.compactions > 0, "compacting"),
             (self.compaction_held(), "compaction-held"),
             (self.cell.deferring.load(SeqCst) != 0, "deferring"),
@@ -572,8 +579,8 @@ impl SessionActor {
         if let Some(at) = kept_until {
             directory.keep_agent_until(&self.id, at);
         }
-        // Left, or a subscriber / `for_use` open came back and it stays: either way a close has its answer.
-        let stopped = directory.unload(&self.id, &self.cell, self.close_work("other"), only_unused);
+        // Left, or a subscriber / `for_use` open came back or a report is on its way and it stays: either way a close has its answer.
+        let stopped = directory.unload(&self.id, &self.cell, self.close_work("other"), only_unused, self.tombstoned);
         tracing::debug!(thread = %self.id, unloaded = stopped.is_some(), "an idle thread's unload");
         if let Some(stopped) = stopped {
             mixdog_rt::turn_trace!(
@@ -610,7 +617,7 @@ impl SessionActor {
             if let Some(at) = kept_until {
                 directory.agent_idle_ends(&self.id, at);
             }
-            if only_unused {
+            if !self.tombstoned {
                 self.arm_idle_evict();
             }
         }

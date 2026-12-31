@@ -59,9 +59,8 @@
    (VisualizePane keptTabs). A kept body stays laid out at the same size but
    transparent: hidden with display:none, a page frame (its own renderer)
    dropped its picture and came back as one blank frame when shown again.
-   Transparent alone, its page still ran every frame unseen: at rest
-   (VisualizePane useBodyRest) it lies out of the clip, where it gets none, and
-   it wakes under the shown body before it is shown (useShownTab). */
+   Transparent alone, its page still ran every frame unseen: its panes rest
+   (below), and it wakes under the shown body before it is shown (useShownTab). */
 .visualize-bodies {
   position: relative;
   isolation: isolate;
@@ -77,15 +76,18 @@
   opacity: 0;
   pointer-events: none;
 }
-.visualize-bodies > .visualize-body[data-kept="resting"] {
-  transform: translateX(-200%);
+/* What fills the screen stays the user's though another tab is opened behind it. */
+.visualize-body[data-kept] :fullscreen {
+  pointer-events: auto;
+}
+/* A pane nobody sees: of a kept tab, behind the one shown alone, or of a panel that lies covered. At rest (VisualizePane
+   useBodyRest) it lies out of the window, wherever in the split it is, and the browser gives its pages no frames. */
+.visualize-pane-cell[data-unseen="resting"] {
+  transform: translateX(-200vw);
 }
 /* An inline frame has the app's own origin: Chromium runs its animations out of the clip too, each step a frame of the
    app's window. In this process it is drawn again in the frame that shows it, so it need not wait to rest. */
-.visualize-bodies > .visualize-body[data-kept] .visualize-zoom-layer:has(> iframe[data-visualize-inline]),
-.visualize-body.is-solo
-  > .visualize-pane-cell:not(.is-solo)
-  .visualize-zoom-layer:has(> iframe[data-visualize-inline]) {
+.visualize-pane-cell[data-unseen] .visualize-zoom-layer:has(> iframe[data-visualize-inline]) {
   content-visibility: hidden;
 }
 /* Too narrow for side by side: panes stack and split the height. */
@@ -186,8 +188,7 @@ html[data-mixdog-mobile-tabs] .visualize-pane-enlarge > svg {
   color: var(--mx-text-muted);
   box-shadow: var(--mx-floating);
 }
-/* One pane shown alone: the others stay mounted, unseen, each in the box it has when it is shown alone. A capture of the
-   tab waits for its pages to draw, so these are transparent, in the clip: hidden otherwise, a page may get no frame. */
+/* One pane shown alone: the others stay mounted, unseen, each in the box it has when it is shown alone. */
 .visualize-body.is-solo > .visualize-pane-cell:not(.is-solo) {
   position: absolute;
   inset: 0;
@@ -248,11 +249,19 @@ html[data-mixdog-mobile-tabs] .visualize-pane-enlarge > svg {
 .visualize-pane-content[data-touch-zoom] {
   touch-action: none;
 }
+/* A picture larger than its pane is moved with the mouse (useDragScroll). */
+.visualize-pane-content[data-pannable] {
+  cursor: grab;
+  user-select: none;
+}
+.visualize-pane-content[data-pannable]:active {
+  cursor: grabbing;
+}
 /* Phone: the zoom pill floats over the bottom of the panel (zoom-pill.css:
-   36px tall, 12px above the edge). The panes end above it, so a fitted
+   --mx-touch tall, 12px above the edge). The panes end above it, so a fitted
    picture's bottom and the end of a zoomed one's scroll are never under it. */
 html[data-mixdog-mobile-tabs] .visualize-pane:has(> .browser-zoom-pill) > .visualize-bodies {
-  margin-bottom: calc(36px + 2 * 12px);
+  margin-bottom: calc(var(--mx-touch) + 2 * 12px);
 }
 /* Holds a pane's content; the zoom bar scales it (transform + 1/scale size),
    so it always fills the pane. It takes the pane's height by stretching, not
@@ -260,11 +269,16 @@ html[data-mixdog-mobile-tabs] .visualize-pane:has(> .browser-zoom-pill) > .visua
 .visualize-zoom-layer {
   flex: none;
   width: 100%;
-  height: 100%;
+  height: calc(100% * var(--visualize-zoom, 1));
   display: flex;
   align-items: center;
   justify-content: center;
   transform-origin: 0 0;
+}
+/* A tall picture (tallPicture, zoom-range.ts) opens at the pane's width, as high as that makes it. */
+.visualize-zoom-layer:has(> img[data-tall]) {
+  height: auto;
+  margin: auto;
 }
 /* A pane frame and, while a reload loads, the hidden frame over it that
    replaces it once loaded (BufferedFrame): same box, so the page lays out as
@@ -483,66 +497,6 @@ html[data-mixdog-mobile-tabs] .visualize-pane:has(> .browser-zoom-pill) > .visua
 .visualize-inline-error-label {
   display: block;
   color: var(--mx-text-muted);
-}
-
-/* "All visuals": every target the session opened, newest first. */
-.visualize-history {
-  flex: 0 0 auto;
-  max-height: 45%;
-  margin: 0;
-  padding: 4px 0;
-  list-style: none;
-  overflow-y: auto;
-  font-size: 12px;
-  line-height: 18px;
-  border-bottom: 1px solid var(--mx-border);
-  background: var(--mx-bg-base);
-}
-.visualize-history-item {
-  display: flex;
-  align-items: baseline;
-  gap: 8px;
-  width: 100%;
-  padding: 3px 10px;
-  border: 0;
-  font: inherit;
-  text-align: left;
-  color: inherit;
-  background: transparent;
-  cursor: pointer;
-}
-.visualize-history-item:hover {
-  background: color-mix(in srgb, currentColor 8%, transparent);
-}
-.visualize-history-item:not(.is-open) .visualize-history-label {
-  color: var(--mx-text-muted);
-}
-.visualize-history-kind {
-  /* Wide enough for the longest kind (MARKDOWN), so every label starts in one column. */
-  flex: 0 0 auto;
-  min-width: 6.5em;
-  font-size: 10px;
-  text-transform: uppercase;
-  letter-spacing: 0.04em;
-  color: var(--mx-text-muted);
-}
-.visualize-history-label {
-  flex: 1 1 auto;
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-.visualize-history-versions,
-.visualize-history-time,
-.visualize-history-state {
-  flex: 0 0 auto;
-  font-size: 11px;
-  color: var(--mx-text-muted);
-  font-variant-numeric: tabular-nums;
-}
-.visualize-history-item.is-open .visualize-history-state {
-  color: var(--mx-text-strong, inherit);
 }
 
 /* Source view: read-only, line-numbered, highlighted. */

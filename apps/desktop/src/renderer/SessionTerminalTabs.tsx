@@ -5,10 +5,10 @@ import { ReadyTerminalPane } from './app-shell-components';
 import { t } from './i18n';
 import { reportBootSurfaceReady, reportBootSurfaceStage } from './boot-metrics';
 import { clearTerminalPane, disposeTerminalPane, terminalPaneModule } from './lazy-widgets';
-import { useForegroundMedia } from './media-lifecycle';
 import { getTerminalActivityStates, holdTerminalFocus, subscribeTerminalActivity } from './terminal-activity-store';
 import type { TerminalActivityState } from '../shared/terminal-activity';
 import { wrappedNavigationIndex } from './list-navigation';
+import { useWindowAttention } from './window-attention';
 import {
   DockHeaderRow,
   DockOverflowMenu,
@@ -340,7 +340,7 @@ export function SessionTerminalTabs({
   const activity = useSyncExternalStore(subscribeTerminalActivity, getTerminalActivityStates);
   // The selected tab of a shown terminal in a focused, visible window is the
   // one the user is looking at: it holds focus, so it never turns "finished".
-  const engaged = useForegroundMedia(active);
+  const engaged = useWindowAttention(active);
   useEffect(
     () => (engaged && state.activeId ? holdTerminalFocus(state.activeId) : undefined),
     [engaged, state.activeId]
@@ -351,7 +351,8 @@ export function SessionTerminalTabs({
   const hasUnboundTab = state.tabs.some((tab) => !tab.cwd);
   // biome-ignore lint/correctness/useExhaustiveDependencies: hasTabs/hasUnboundTab bind newly opened tabs to the session execution root without reselecting.
   useEffect(() => {
-    if (onClose) return;
+    // A window of its own opens no tab as the root moves: only a tab without a folder takes it.
+    if (onClose && !hasUnboundTab) return;
     followSessionTerminalRoot(sessionId, cwd, followedRoot.current !== null && followedRoot.current !== cwd);
     followedRoot.current = cwd;
   }, [sessionId, cwd, hasTabs, hasUnboundTab]);

@@ -10,6 +10,7 @@ use mixdog_core_api::domain::keepalive::TransportKind;
 use mixdog_core_api::domain::provider::DeliveryState;
 use mixdog_core_api::domain::provider::ErrorKind;
 use mixdog_core_api::domain::provider::ErrorResponse;
+use mixdog_core_api::domain::provider::MediaHost;
 use mixdog_core_api::domain::provider::ModelRequest;
 use mixdog_core_api::domain::provider::ProviderError;
 use mixdog_core_api::domain::provider::RequestOptions;
@@ -410,6 +411,15 @@ impl WireCodec for GoogleCodec {
             Target::Vertex { .. } => WireBranch::VertexGemini,
         }
     }
+    fn media_host(&self, request: &ModelRequest) -> MediaHost {
+        use mixdog_image_egress::route::WireBranch;
+        match (&self.target, self.image_branch(request)) {
+            (Target::Gemini { origin }, _) if origin == GEMINI_ORIGIN => MediaHost::Gemini,
+            (_, WireBranch::VertexGemini) => MediaHost::VertexGemini,
+            (_, WireBranch::VertexClaude) => MediaHost::VertexClaude,
+            _ => MediaHost::Unstated,
+        }
+    }
     /// As [`Self::image_branch`]: the open models and Claude on Vertex AI have no audio or video form.
     fn media_wire(&self, request: &ModelRequest) -> mixdog_core_api::domain::media_input::MediaWire {
         use mixdog_core_api::domain::media_input::MediaWire;
@@ -582,7 +592,7 @@ impl GoogleCodec {
             // The location only prices the answer; a request that cannot be placed was never sent.
             let location = self.partner_location(request, &model, global).map(|(location, _)| location).unwrap_or_default();
             let known = crate::providers::anthropic::known_tool_names(request, "vertex-ai");
-            return Box::new(claude::decoder(&model, &location, known));
+            return Box::new(claude::decoder(&self.claude_caps, request, &model, &location, known));
         }
         Box::new(self.gemini_decoder(request))
     }

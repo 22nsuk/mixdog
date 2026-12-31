@@ -8,6 +8,7 @@ import React, {
   useLayoutEffect,
   useMemo,
   useRef,
+  useReducer,
   useContext,
   useState,
   useSyncExternalStore,
@@ -16,7 +17,7 @@ import React, {
 import { callShellOutputs, type LiveShellOutput } from './desktop-snapshot-store';
 import type { TranscriptItem } from './desktop-types';
 import { firstMatchIn } from './conversation-find-highlight';
-import { ConversationFindQueryContext, FoldedFindHint, toolItemsFindText } from './conversation-find-hint';
+import { ConversationFindQueryContext, foldCase, FoldedFindHint, toolItemsFindText } from './conversation-find-hint';
 import { BrowserPeekLine, SavedSignInLines, browserOpenedPage } from './browser-peek-line';
 import {
   onTerminalCommandAvailabilityChanged,
@@ -34,6 +35,7 @@ import {
   type TerminalRunState,
 } from './terminal-run-status';
 import { desktopToolActivityTerminalRuns, toolWorkSummary, type ToolActivityTerminalRun } from './transcript-tool-core';
+import { thinkingLabel } from './activity-verbs';
 import { t } from './i18n';
 import { registerIdleReclaim } from './idle-reclaim';
 import { preloadMarkdownBody } from './markdown-body-loader';
@@ -49,14 +51,12 @@ import { ToolComputerReadinessCard } from './transcript-computer-card';
 import { usePersistedThumbnail } from './persisted-thumbnail';
 import { rememberVisualizeTabTitles, visualizeCallTabTitle } from './visualize-card-model';
 import { useToolOutcomeUnknown } from './connection-link-store';
-import { formatElapsed } from './text-format';
-import { type LineCounts, lineCountsOf, ToolDiffCounts } from './tool-line-counts';
-import { useClock } from './use-clock';
+import { lineCountsOf, ToolDiffCounts } from './tool-line-counts';
 import { CodeDiff } from './transcript-diff';
 import { TurnChangesContext, useToolTurn } from './TurnChangesCard';
 import { requestSessionDiffTurn } from './session-diff-focus';
 import { CopyControl, TextShimmer } from './transcript-primitives';
-import { ChangingSlot, ChangingWords } from './transcript-word-change';
+import { ChangingSlot } from './transcript-changing-slot';
 import { StreamingMarkdownFallbackContext } from './StreamingMarkdownBody';
 import {
   capPresentation,
@@ -66,22 +66,25 @@ import {
   type ToolActivityPreviewMode,
   type ToolActivityPresentation,
 } from './transcript-tool-preview';
-import { FullToolOutputButton, fullOutputButtonLabel, useFullToolOutput } from './tool-full-output';
+import { FullToolOutputButton, useFullToolOutput } from './tool-full-output';
 import { useToolOutputPrefetch } from './tool-output-prefetch';
 import { TranscriptArtifacts } from './transcript-artifacts-ui';
 import { announceDisclosureToggle } from './transcript-disclosure-toggle';
 import { END_TOLERANCE_PX, scrollMetrics, standsAtEnd } from './transcript-follow-rules';
-import { isThought } from './transcript-rows';
-import { thoughtReader, type ThoughtPart } from './thought-text';
+import { endingThought, isThought } from './transcript-rows';
+import { transcriptRowNamespace } from './transcript-virtual-cache';
+import { lastTitle, thoughtReader, type ThoughtPart } from './thought-text';
 import {
-  forgetChosenWork,
-  lineStands,
-  setOpenedWork,
+  callsMade,
   thoughtSummary,
+  toolItemStartedAt,
   useLiveThought,
-  useOpenedWork,
-  type WorkingLine,
+  useModelThinks,
+  useRunningSince,
+  useThoughtTitle,
 } from './working-line';
+import { forgetChosenWork } from './chosen-work';
+import { useElapsed, workingTime, WorkStatus, WorkTitle } from './turn-work-line';
 import { HeightSeat, type HeightSeatProps } from './transcript-height-motion';
 import { browserPageRequestsAvailable, requestBrowserPage } from './browser-page-request';
 import { useBrowserPageIdentity } from './browser-page-identity';
@@ -89,7 +92,7 @@ import { useLoadableFavicon } from './link-kind-icon';
 import { useLinkOpenPress } from './link-open-question';
 import { linkOpenTarget } from './link-open-target';
 import { webLinkOpensEitherWay } from './web-link-open';
-import { toolActivityCallExpands, useToolActivityView, type ToolActivityExpansion } from './tool-activity-expansion';
+import { toolActivityGroupExpands, useToolActivityView } from './tool-activity-expansion';
 import {
   ToolCode,
   ToolCommand,
@@ -150,12 +153,22 @@ export function resetToolDisclosureScope(scope: string): void {
 /** The name what the reader opened and closed goes by between windows (conversation-handed-over.ts). */
 export const TOOL_DISCLOSURES = 'disclosures';
 
+/** Of a group's key, the part its row's key begins with: another window may key the rows otherwise. */
+const groupsOf = (scope: string): string => `:tool-activity:${transcriptRowNamespace(scope)}:`;
+const LENT_GROUPS = ':tool-activity::';
+
 export function toolDisclosuresOf(scope: string): [string, boolean][] {
-  return [...toolDisclosureStates].filter(([key]) => key.startsWith(`${scope}:`));
+  return [...toolDisclosureStates]
+    .filter(([key]) => key.startsWith(`${scope}:`))
+    .map(([key, open]) => [key.replace(groupsOf(scope), LENT_GROUPS), open]);
 }
 
-export function adoptToolDisclosures(entries: readonly (readonly [string, boolean])[]): void {
-  for (const [key, open] of entries) rememberToolDisclosure(key, open);
+export function adoptToolDisclosures(scope: string, entries: readonly (readonly [string, boolean])[]): void {
+  for (const [key, open] of entries)
+    rememberToolDisclosure(
+      key.replace(LENT_GROUPS, () => groupsOf(scope)),
+      open
+    );
 }
 
 // The expansion view is part of the key: switching it starts from its own
@@ -191,7 +204,6 @@ export function holdToolDisclosureScope(scope: string): () => void {
 registerIdleReclaim(() => {
   for (const scope of leftDisclosureScopes) {
     resetToolDisclosureScope(scope);
-    setOpenedWork(scope, '');
     forgetChosenWork(scope);
   }
   leftDisclosureScopes.clear();
@@ -296,17 +308,16 @@ interface ToolActivityGroupProps {
   turnKey?: string;
   /** Live trailing output reported by the currently running shell call: its row alone hears it. */
   liveOutput?: LiveShellOutput;
-  /** The turn is at work in this group, which opens over its header: its working line, in place of the summary, or null
-   *  while that stands elsewhere. */
-  line?: WorkingLine | null;
-  /** The turn is at work in this group, wherever its line stands: a group with a card or an open call has it under it. */
+  /** The turn is at work in this group. */
   running?: boolean;
-  /** Something came after the group: the turn is not at work, stopped or ended in it. */
-  goesOn?: boolean;
   /** Its turn's work is folded: only what its calls made for the person shows. */
   made?: boolean;
   /** What it holds stands open with no header, under its turn's line. */
   bare?: boolean;
+  /** That line tells of the one thought it holds alone, whose words stand open. */
+  alone?: boolean;
+  /** What its calls made for the person stands in a row of its own. */
+  cardless?: boolean;
 }
 
 /** The arrow of a group's or a row's own header. */
@@ -341,46 +352,13 @@ function sameToolActivityGroupProps(previous: ToolActivityGroupProps, next: Tool
   if ((previous.disclosureScope ?? '') !== (next.disclosureScope ?? '')) return false;
   if ((previous.turnKey ?? '') !== (next.turnKey ?? '')) return false;
   if (previous.groupKey !== next.groupKey) return false;
-  if (previous.liveOutput !== next.liveOutput || previous.line !== next.line) return false;
-  if (previous.running !== next.running || previous.goesOn !== next.goesOn) return false;
-  if (previous.made !== next.made || previous.bare !== next.bare) return false;
+  if (previous.liveOutput !== next.liveOutput) return false;
+  if (previous.running !== next.running) return false;
+  if (previous.made !== next.made || previous.bare !== next.bare || previous.alone !== next.alone) return false;
+  if (previous.cardless !== next.cardless) return false;
   if (previous.items === next.items) return true;
   return (
     previous.items.length === next.items.length && previous.items.every((item, index) => item === next.items[index])
-  );
-}
-
-/** When a tool call started (epoch ms). Transcript items carry their start as
- *  `at`; `startedAt` wins where a projection provides one. */
-function toolItemStartedAt(item: TranscriptItem): number {
-  const ready = desktopToolActivityCategory(item.name, item.args) === 'Patch' && item.inputReadyAt;
-  const value = Number(ready || item.startedAt || item.at || 0);
-  return Number.isFinite(value) && value > 0 ? value : 0;
-}
-
-/** How long work that began at `startedAt` has gone on, from 5s; '' for none (0), so the one-second tick stops with it. */
-function useElapsed(startedAt: number): string {
-  const now = useClock(startedAt > 0);
-  const elapsedMs = startedAt ? now - startedAt : 0;
-  return elapsedMs >= 5_000 ? formatElapsed(elapsedMs) : '';
-}
-
-const workingTime = (elapsed: string): ReactNode =>
-  elapsed && (
-    <span className="tool-working">
-      <span className="tool-working-elapsed">{elapsed}</span>
-    </span>
-  );
-
-/** What stands after a group's words: how long it has run while a call of it does, the lines its edits changed once the
- *  turn is at work in it no more (`counts`). */
-function ToolGroupTail({ startedAt, counts }: { startedAt: number; counts: LineCounts | null }) {
-  const elapsed = useElapsed(startedAt);
-  return (
-    <ChangingSlot of={elapsed ? 'time' : counts ? 'end' : ''}>
-      <ToolDiffCounts counts={counts} total />
-      {workingTime(elapsed)}
-    </ChangingSlot>
   );
 }
 
@@ -402,11 +380,11 @@ export const ToolActivityGroup = React.memo(function ToolActivityGroup({
   disclosureScope = '',
   turnKey = '',
   liveOutput,
-  line,
   running = false,
-  goesOn = false,
   made = false,
   bare = false,
+  alone = false,
+  cardless = false,
 }: ToolActivityGroupProps) {
   const { mode, key: viewKey } = useToolActivityView();
   void warmToolMarkdownBody();
@@ -415,112 +393,42 @@ export const ToolActivityGroup = React.memo(function ToolActivityGroup({
   const calls = useMemo(() => flattenedToolActivityItems(items), [items]);
   const shown = useMemo(() => (items === steps ? calls : flattenedToolActivityItems(steps)), [items, steps, calls]);
   const lastShown = shown.at(-1);
-  // Its provider keeps the words of a redacted thought to itself: a group of those alone has nothing to open.
-  const plain = steps.length > 0 && steps.every((item) => isThought(item) && item.redacted === true);
   // Before the rows render: they name a visualize tab by the title it opened with.
   useMemo(() => rememberVisualizeTabTitles(disclosureScope, items), [disclosureScope, items]);
   // And a completion or a `task` call its command, as the call that started it gave it.
   useMemo(() => rememberStartedTasks(disclosureScope, items), [disclosureScope, items]);
   useLayoutEffect(announceStartedTasks);
-  const readStartedKinds = () => calls.map((item) => startedTask(disclosureScope, item)?.kind ?? '').join();
-  const startedKinds = useSyncExternalStore(subscribeStartedTasks, readStartedKinds, readStartedKinds);
-  const [chosenOpen, toggleOpen] = useRememberedDisclosure(
-    disclosureKey,
-    calls.some((item) => toolActivityCallExpands(item, mode)) || (mode === 'all' && calls.length === 0)
-  );
+  const [chosenOpen, toggleOpen] = useRememberedDisclosure(disclosureKey, toolActivityGroupExpands(calls, mode));
   const groupRef = useRef<HTMLElement | null>(null);
-  const workRef = useRef<HTMLDivElement | null>(null);
-  const [workOpen, toggleWork] = useWorkOverLine(disclosureScope, turnKey, disclosureKey, {
-    hosts: line !== undefined && !plain,
-    running: running && !plain,
-    standsOpen: chosenOpen,
-    stays: () => !goesOn || inUse(workRef.current),
-  });
-  const atWork = line !== undefined || workOpen;
-  const open = (chosenOpen || bare) && !atWork && !plain;
-  // What the line opens stands over it: the line, not the group's top, is what stays in view.
-  const lineRef = useRef<HTMLButtonElement | null>(null);
-  const work = useToolActivityDisclosure(workOpen, lineRef);
+  const open = chosenOpen || bare;
   const { rendered, appear, onLanded, announce } = useToolActivityDisclosure(open, groupRef);
   const handleToggleOpen = () => {
     announce();
     toggleOpen();
   };
-  // Of the two bodies the header opens, the one that changes its state turns its arrow.
-  const stoodOpen = useRef(open || workOpen);
-  const arrow = () =>
-    stoodOpen.current === (open || workOpen)
-      ? null
-      : (groupRef.current?.querySelector<SVGElement>(HEADER_ARROW) ?? null);
-  useLayoutEffect(() => {
-    stoodOpen.current = open || workOpen;
-  });
-  const handleToggleWork = () => {
-    work.announce();
-    // Safari leaves the focus where it was as a button is pressed.
-    if (workRef.current?.contains(document.activeElement)) lineRef.current?.focus({ preventScroll: true });
-    toggleWork();
-    // Folded, it does not open again under its header.
-    if (workOpen && chosenOpen) toggleOpen();
-  };
+  const arrow = () => groupRef.current?.querySelector<SVGElement>(HEADER_ARROW) ?? null;
   const contentId = useId();
-  const workId = useId();
-  const outcomeUnknown = useToolOutcomeUnknown();
-  let pending = false;
-  let startedAt = 0;
-  for (const item of calls) {
-    if (toolItemDone(item) || outcomeUnknown(item.id)) continue;
-    pending = true;
-    const start = toolItemStartedAt(item);
-    if (start && (!startedAt || start < startedAt)) startedAt = start;
-  }
-  // biome-ignore lint/correctness/useExhaustiveDependencies: `startedKinds` stands for what the remembered tasks say
-  const summary = useMemo(
-    () =>
-      items.length > 0
-        ? toolWorkSummary(items, { startedKindOf: (item) => startedTask(disclosureScope, item)?.kind })
-        : thoughtSummary(steps),
-    [items, steps, disclosureScope, startedKinds]
-  );
-  const lineSaid = useRef<HTMLSpanElement | null>(null);
-  const lineSaidId = useId();
-  const lineState = useLineState(line);
-  const over = !pending && !running && line === undefined;
-  const lineCounts = useMemo(() => (over ? lineCountsOf(calls) : null), [over, calls]);
+  // The words of the line of folded work (turn-work-line.tsx), of this group alone.
+  const own = callsMade(items);
+  const thinksOnly = items.length === 0;
+  const works = running && !made && !bare;
+  const thought = works ? endingThought(shown) : undefined;
+  const title = useThoughtTitle(disclosureScope, thought);
+  const tells = works && (thinksOnly || (title !== '' && !open));
+  const rests = own.length === 0 && !thinksOnly;
+  const thinks = useModelThinks(disclosureScope, { tells, stretch: groupKey, calls: own, thought, rests });
+  const now = thinks ? title || thinkingLabel() : '';
+  const label = useMemo(() => (items.length > 0 ? toolWorkSummary(items) : thoughtSummary(steps)), [items, steps]);
+  const counts = useMemo(() => lineCountsOf(own), [own]);
+  const since = useRunningSince(own);
   const browserPage = useMemo(() => desktopToolActivityBrowserPage(items), [items]);
   const openedPage = useMemo(() => browserOpenedPage(items), [items]);
   // An older group on a phone holds cut outputs: read them while the reader
   // rests nearby, so opening a call shows its whole output at once.
   useToolOutputPrefetch(groupRef, disclosureScope, calls);
-  const details = (
-    <ToolActivityDetails
-      items={shown}
-      disclosureKey={disclosureKey}
-      mode={mode}
-      scope={disclosureScope}
-      liveOutput={liveOutput}
-    />
-  );
-  const lastKey = lastShown && activityItemKey(lastShown, shown.length - 1);
-  // History can prepend calls without changing the row key: what those did joins the words at once.
-  const title = line ? (
-    line(lineSaid)
-  ) : (
-    <React.Fragment key={calls[0] && activityItemKey(calls[0], 0)}>
-      <span className="tool-title tool-activity-title" title={summary}>
-        <ChangingWords as="b" said={[{ text: summary }]}>
-          <span>{summary}</span>
-        </ChangingWords>
-      </span>
-      {pending && (
-        <span className="sr-only" role="status">
-          {t('Running')}
-        </span>
-      )}
-      <ToolGroupTail startedAt={startedAt} counts={lineCounts} />
-    </React.Fragment>
-  );
-
+  const lastKey = lastShown ? activityItemKey(lastShown, shown.length - 1) : '';
+  const at = running && !bare && isThought(lastShown) ? lastKey : '';
+  const listKey = `${lastKey}\0${at}`;
   // What the round's calls leave under it (a page, a sign-in, a readiness card, artifacts) eases the row as its calls
   // change it.
   const leaves = (
@@ -550,57 +458,44 @@ export const ToolActivityGroup = React.memo(function ToolActivityGroup({
       ref={groupRef}
       className="tool-activity"
       data-surface="desktop"
-      data-open={open || workOpen ? 'true' : 'false'}
-      data-rendered={rendered || work.rendered ? 'true' : 'false'}
-      data-line={lineState}
+      data-open={open ? 'true' : 'false'}
+      data-rendered={rendered ? 'true' : 'false'}
       // A call the model is still writing, or a thought it is still at, grows its row as a streaming reply does: not
       // announced until it is whole.
       aria-live={calls.some(isProvisionalCall) || lastShown?.streaming === true ? 'off' : undefined}
     >
-      {line && <span className="sr-only" role="status" id={lineSaidId} ref={lineSaid} />}
-      {work.rendered && (
-        <HeightSeat
-          className="tool-activity-work"
-          motionKey={lastKey}
-          collapsed={!workOpen}
-          appear={work.appear}
-          arrow={arrow}
-          onLanded={work.onLanded}
-        >
-          <div className="tool-activity-work-steps" id={workId} ref={workRef}>
-            {details}
-          </div>
-        </HeightSeat>
-      )}
-      {bare ? null : plain ? (
-        // The line's words are read out where they are said, without its clock.
-        <div className="tool-header tool-activity-header" data-disclosure="false" aria-hidden={line ? true : undefined}>
-          {title}
-        </div>
-      ) : (
-        <button
-          ref={lineRef}
-          type="button"
-          className="tool-header tool-activity-header"
-          onPointerDown={(event) => event.stopPropagation()}
-          onClick={atWork ? handleToggleWork : handleToggleOpen}
-          aria-expanded={atWork ? workOpen : open}
-          aria-controls={atWork ? workId : contentId}
-          aria-labelledby={line ? lineSaidId : undefined}
-        >
-          {title}
-          <FoldedStepsHint folded={!open && !workOpen} scope={disclosureScope} steps={steps} />
-          <span className="tool-chevron" aria-hidden="true">
-            <ChevronRight size={16} />
-          </span>
-        </button>
+      {!bare && (
+        <>
+          {running && <WorkStatus label={label} counts={counts} />}
+          <button
+            type="button"
+            className="tool-header tool-activity-header"
+            onPointerDown={(event) => event.stopPropagation()}
+            onClick={handleToggleOpen}
+            aria-expanded={open}
+            aria-controls={contentId}
+          >
+            {/* History can prepend calls without changing the row key: what those did joins the words at once. */}
+            <WorkTitle
+              key={calls[0] && activityItemKey(calls[0], 0)}
+              label={label}
+              counts={counts}
+              now={now}
+              since={thinks || (open ? 0 : since)}
+            />
+            <FoldedStepsHint folded={!open} scope={disclosureScope} steps={steps} />
+            <span className="tool-chevron" aria-hidden="true">
+              <ChevronRight size={16} />
+            </span>
+          </button>
+        </>
       )}
       {rendered && (
         // Easing a page added above the same last step would clip that step until the list catches up.
         <HeightSeat
           className="tool-activity-reveal"
           contentClassName="tool-activity-reveal-clip"
-          motionKey={lastKey}
+          motionKey={listKey}
           collapsed={!open}
           appear={appear}
           arrow={arrow}
@@ -608,11 +503,20 @@ export const ToolActivityGroup = React.memo(function ToolActivityGroup({
           onLanded={onLanded}
         >
           <div className="tool-activity-content" id={contentId}>
-            {details}
+            <ToolActivityDetails
+              items={shown}
+              disclosureKey={disclosureKey}
+              whole={mode === 'whole'}
+              scope={disclosureScope}
+              liveOutput={liveOutput}
+              at={at}
+              alone={alone || (!bare && shown.length === 1)}
+              shuts={!open}
+            />
           </div>
         </HeightSeat>
       )}
-      {leaves}
+      {!cardless && leaves}
     </article>
   );
 }, sameToolActivityGroupProps);
@@ -729,15 +633,25 @@ function disclosureChildKey(parent: string, id: string): string {
 function ToolActivityDetails({
   items,
   disclosureKey,
-  mode,
+  whole,
   scope,
   liveOutput,
+  at,
+  alone,
+  shuts,
 }: {
   items: readonly TranscriptItem[];
   disclosureKey: string;
-  mode: ToolActivityExpansion;
+  /** Each of them starts open. */
+  whole: boolean;
   scope: string;
   liveOutput?: LiveShellOutput;
+  /** The key of the thought the turn is at here; '' for none. */
+  at: string;
+  /** What stands over the list tells of all it holds, one thought or call. */
+  alone: boolean;
+  /** The list is easing shut. */
+  shuts: boolean;
 }) {
   const contentId = useId();
   const outputs = useMemo(() => liveOutput && callShellOutputs(liveOutput), [liveOutput]);
@@ -754,21 +668,17 @@ function ToolActivityDetails({
     <div className="tool-activity-details">
       {items.map((item, index) => {
         const key = activityItemKey(item, index);
-        if (isThought(item)) {
-          return (
-            <ThoughtItem key={key} item={item} disclosureKey={disclosureChildKey(disclosureKey, key)} scope={scope} />
-          );
-        }
-        return (
-          <ToolActivityItem
-            key={key}
-            item={item}
-            disclosureKey={disclosureChildKey(disclosureKey, key)}
-            defaultOpen={toolActivityCallExpands(item, mode)}
-            contentId={`${contentId}-item-${index}`}
-            scope={scope}
-            liveOutput={outputOf?.get(key)}
-          />
+        const row = {
+          item,
+          disclosureKey: disclosureChildKey(disclosureKey, key),
+          defaultOpen: whole,
+          contentId: `${contentId}-item-${index}`,
+          scope,
+        };
+        return isThought(item) ? (
+          <ThoughtItem key={key} {...row} at={key === at} alone={alone} shuts={shuts} />
+        ) : (
+          <ToolActivityItem key={key} {...row} liveOutput={outputOf?.get(key)} />
         );
       })}
     </div>
@@ -983,6 +893,63 @@ function TerminalRunHeader({
   });
 }
 
+/** The header of a row: a plain container, whose disclosure is a stretched sibling button and whose file link a button of
+ *  its own, so controls never nest. Clicks on its text reach the container and toggle. */
+function ToolRowHeader({
+  title,
+  label,
+  opens = true,
+  open,
+  onToggle,
+  contentId,
+  children,
+  end,
+}: {
+  title: string;
+  /** The disclosure's name. */
+  label: string;
+  opens?: boolean;
+  open: boolean;
+  onToggle: () => void;
+  contentId: string;
+  children: ReactNode;
+  /** What ends the row, after its arrow. */
+  end?: ReactNode;
+}) {
+  return (
+    // biome-ignore lint/a11y/noStaticElementInteractions: the stretched sibling button is the keyboard path; this click only widens the target.
+    // biome-ignore lint/a11y/useKeyWithClickEvents: same as above.
+    <div
+      className="tool-header tool-activity-item-header"
+      title={title}
+      data-disclosure={opens ? 'true' : 'false'}
+      onPointerDown={(event) => event.stopPropagation()}
+      onClick={opens ? onToggle : undefined}
+    >
+      {opens && (
+        <button
+          type="button"
+          className="tool-activity-item-toggle"
+          aria-label={label}
+          aria-expanded={open}
+          aria-controls={contentId}
+          onClick={(event) => {
+            event.stopPropagation();
+            onToggle();
+          }}
+        />
+      )}
+      {children}
+      {opens && (
+        <span className="tool-chevron" aria-hidden="true">
+          <ChevronRight size={16} />
+        </span>
+      )}
+      {end}
+    </div>
+  );
+}
+
 function renderToolActivityHeader({
   presentation,
   open,
@@ -999,9 +966,6 @@ function renderToolActivityHeader({
   /** A terminal run's live state and the controls ending its row. */
   run?: { state: TerminalRunState | null; end: ReactNode };
 }) {
-  // The row is a plain container: the disclosure is a stretched sibling
-  // button and the file link a separate button, so controls never nest.
-  // Clicks on the row's text reach the container and toggle like before.
   const metaLine = presentation.hasDetails ? toolActivityMetaLine(presentation) : '';
   let outcome: ReactNode;
   if (run?.state === 'finished') outcome = <span className="tool-activity-item-result">{t('Done')}</span>;
@@ -1014,32 +978,19 @@ function renderToolActivityHeader({
     );
   }
   return (
-    // biome-ignore lint/a11y/noStaticElementInteractions: the stretched sibling button is the keyboard path; this click only widens the target.
-    // biome-ignore lint/a11y/useKeyWithClickEvents: same as above.
-    <div
-      className="tool-header tool-activity-item-header"
+    <ToolRowHeader
       title={[presentation.title, presentation.subject, presentation.resultLabel, metaLine].filter(Boolean).join(' · ')}
-      data-disclosure={presentation.hasDetails ? 'true' : 'false'}
-      onPointerDown={(event) => event.stopPropagation()}
-      onClick={presentation.hasDetails ? onToggle : undefined}
+      label={[presentation.verb, presentation.headerSubject].filter(Boolean).join(' ')}
+      opens={presentation.hasDetails}
+      open={open}
+      onToggle={onToggle}
+      contentId={contentId}
+      end={run?.end}
     >
-      {presentation.hasDetails && (
-        <button
-          type="button"
-          className="tool-activity-item-toggle"
-          aria-label={[presentation.verb, presentation.headerSubject].filter(Boolean).join(' ')}
-          aria-expanded={open}
-          aria-controls={contentId}
-          onClick={(event) => {
-            event.stopPropagation();
-            onToggle();
-          }}
-        />
-      )}
       <span className="tool-title tool-activity-item-title">
         <b>{run?.state === 'running' ? <TextShimmer text={presentation.verb} /> : presentation.verb}</b>
         {presentation.headerSubject && (
-          <small data-kind={presentation.subjectKind}>
+          <small>
             {presentation.subjectIsTarget ? (
               <LocalPathMention path={presentation.targetPath} line={presentation.targetLine}>
                 {presentation.headerSubject}
@@ -1059,13 +1010,7 @@ function renderToolActivityHeader({
           {t('Running')}
         </span>
       )}
-      {presentation.hasDetails && (
-        <span className="tool-chevron" aria-hidden="true">
-          <ChevronRight size={16} />
-        </span>
-      )}
-      {run?.end}
-    </div>
+    </ToolRowHeader>
   );
 }
 
@@ -1423,49 +1368,19 @@ function outcomeUnknownPresentation(base: ToolActivityPresentation): ToolActivit
   return { ...base, pending: false, tone: 'warning', resultLabel: t('Interrupted'), outcomeReason: '' };
 }
 
-/** Where the working line stands while the turn is at work in this group: `now` in its header, `away` elsewhere; `over` once
- *  the turn has gone on from it, undefined where it was not seen at work. */
-function useLineState(line: WorkingLine | null | undefined): 'now' | 'away' | 'over' | undefined {
-  const stood = useRef(false);
-  if (line !== undefined) {
-    stood.current = true;
-    return line ? 'now' : 'away';
-  }
-  return stood.current ? 'over' : undefined;
-}
-
-/** Whether the group the turn is at work in stands open over its header, which `hosts` the turn's line or not (`running`).
- *  What the turn does next opens in place once its group has come: with the row, it would stand there at its full height at
- *  once. One that `standsOpen` under its header as it comes is left there. Once the turn is at work there no more the group
- *  folds, unless it `stays` then: it stands open until the reader folds it. */
-function useWorkOverLine(
-  sessionId: string,
-  turnKey: string,
-  disclosureKey: string,
-  { hosts, running, standsOpen, stays }: { hosts: boolean; running: boolean; standsOpen: boolean; stays: () => boolean }
-): [open: boolean, toggle: () => void] {
-  const [opened, toggle] = useOpenedWork(sessionId, turnKey);
-  const [entered, setEntered] = useState(() => !lineStands(sessionId));
-  useLayoutEffect(() => setEntered(true), []);
-  const [kept, toggleKept, , keep] = useRememberedDisclosure(disclosureKey && `${disclosureKey}:work`);
-  const stoodOpen = useRef(false);
-  const atWork = hosts || running;
-  const working = atWork && opened && entered && (hosts || stoodOpen.current || !standsOpen);
-  const left = !atWork && (kept || (stoodOpen.current && stays()));
-  useLayoutEffect(() => {
-    stoodOpen.current = working;
-    if (left && !kept) keep();
-  });
-  return [working || left, left ? toggleKept : toggle];
+/** Whether the reader has text selected in `steps`, or is back in words that keep their end in view. */
+function readsIn(steps: HTMLElement | null): boolean {
+  if (!steps) return false;
+  const selection = document.getSelection();
+  if (selection && !selection.isCollapsed && selection.containsNode(steps, true)) return true;
+  return steps.querySelector('.thought-words[data-left]') !== null;
 }
 
 /** Whether the reader is at something in `steps`: text selected, the focus, words they scrolled back in, or a transcript
  *  scrolled up to them. */
 function inUse(steps: HTMLElement | null): boolean {
   if (!steps?.isConnected) return false;
-  const selection = document.getSelection();
-  if (selection && !selection.isCollapsed && selection.containsNode(steps, true)) return true;
-  if (steps.contains(document.activeElement) || steps.querySelector('.thought-words[data-left]')) return true;
+  if (readsIn(steps) || steps.contains(document.activeElement)) return true;
   const view = steps.closest<HTMLElement>('.transcript');
   if (!view || standsAtEnd(scrollMetrics(view))) return false;
   const { top, bottom } = steps.getBoundingClientRect();
@@ -1494,118 +1409,136 @@ function FoldedStepsHint({
 /** Memoized: a group draws its calls again whenever one of them changes, and a call whose row did not change keeps it. */
 const ToolActivityItem = React.memo(ToolActivityItemRow);
 
-/** One of the model's thoughts among its calls: each of its parts a row that stands open. */
+/** One of the model's thoughts among its calls: a row that says how long it took and opens its words. The one the turn is
+ *  `at` shows them as they come with no row over them, and so does one `alone` under a header that says the same. */
 const ThoughtItem = React.memo(function ThoughtItem({
   item,
   disclosureKey,
+  defaultOpen,
+  contentId,
   scope,
+  at,
+  alone,
+  shuts,
 }: {
   item: TranscriptItem;
   disclosureKey: string;
+  defaultOpen: boolean;
+  contentId: string;
   scope: string;
+  at: boolean;
+  alone: boolean;
+  shuts: boolean;
 }) {
+  const itemRef = useRef<HTMLElement | null>(null);
   const heard = useLiveThought(scope, item, wholeThought) ?? item;
-  const [asked, setAsked] = useState(false);
-  const whole = useFullToolOutput(scope, heard, asked);
   const live = heard.streaming === true;
+  const [chosenOpen, toggle, , keepOpen] = useRememberedDisclosure(disclosureKey, defaultOpen);
+  const query = useContext(ConversationFindQueryContext);
+  /** The query the reader shut it under, until the find is closed. */
+  const [shutFor, setShutFor] = useState('');
+  if (query === '' && shutFor !== '') setShutFor('');
+  const found = query !== '' && query !== shutFor && toolItemsFindText([heard]).includes(foldCase(query));
+  const was = useRef({ at, found });
+  // Words the reader is at as the turn goes on from them, or that the find had open as it is closed, stay open.
+  const keeps =
+    !chosenOpen && ((was.current.at && !at && inUse(itemRef.current)) || (was.current.found && !found && query === ''));
+  const open = at || alone || chosenOpen || found || keeps;
+  useLayoutEffect(() => {
+    was.current = { at, found };
+    if (keeps) keepOpen();
+  });
+  const { rendered, appear, onLanded, announce } = useToolActivityDisclosure(open, itemRef);
+  // What the turn was at keeps its few lines while the reader is at them, and until it or its list has shut: whole, it would
+  // show another end of the words on its way.
+  const short = useRef(at);
+  if (at) short.current = true;
+  else if (short.current && (!rendered || (open && !shuts && !readsIn(itemRef.current)))) short.current = false;
+  const held = short.current && !at;
+  const [, look] = useReducer((count: number) => count + 1, 0);
+  useEffect(() => {
+    if (!held) return;
+    const onSelection = () => {
+      if (!readsIn(itemRef.current)) look();
+    };
+    document.addEventListener('selectionchange', onSelection);
+    return () => document.removeEventListener('selectionchange', onSelection);
+  }, [held]);
+  const press = () => {
+    announce();
+    setShutFor(open ? query : '');
+    if (open === chosenOpen) toggle();
+  };
+  const whole = useFullToolOutput(scope, heard, open && !live);
   const text = String((typeof whole.item.result === 'string' ? whole.item.result : heard.text) ?? '');
   const [read] = useState(thoughtReader);
   const parts = useMemo(() => read(text, live), [read, text, live]);
-  // What a host that cannot be asked cut off is not offered.
-  const load = whole.copyPending ? whole.load : null;
-  return parts.map((part, index) => {
-    const rest = index === parts.length - 1 ? load : null;
-    return (
-      <ThoughtPartItem
-        // biome-ignore lint/suspicious/noArrayIndexKey: a thought only grows at its end; a part's place is its identity.
-        key={index}
-        part={part}
-        live={live && index === parts.length - 1}
-        disclosureKey={disclosureChildKey(disclosureKey, String(index))}
-        more={rest ? fullOutputButtonLabel(whole, t('Show more')) : ''}
-        waiting={whole.loading}
-        onMore={
-          rest
-            ? () => {
-                setAsked(true);
-                rest();
-              }
-            : undefined
-        }
-      />
-    );
-  });
+  if (!text.trim()) return null;
+  const title = lastTitle(parts);
+  const took = thoughtSummary([heard]);
+  const label = title ? `${took} ${title}` : took;
+  return (
+    <article
+      ref={itemRef}
+      className={`tool-activity-item neutral${short.current ? ' thought-live' : ''}`}
+      data-open={open ? 'true' : 'false'}
+      data-rendered={rendered ? 'true' : 'false'}
+    >
+      {!at && !alone && (
+        <ToolRowHeader title={label} label={label} open={open} onToggle={press} contentId={contentId}>
+          <span className="tool-title tool-activity-item-title">
+            <b>{took}</b>
+            {title && <small>{title}</small>}
+          </span>
+        </ToolRowHeader>
+      )}
+      {rendered && (
+        <HeightSeat
+          className="tool-activity-item-body"
+          contentClassName="tool-activity-item-body-inner"
+          id={contentId}
+          motionKey={`${short.current}|${live}|${text.length}`}
+          collapsed={!open}
+          appear={appear}
+          arrow={() => itemRef.current?.querySelector<SVGElement>(HEADER_ARROW) ?? null}
+          onLanded={onLanded}
+        >
+          {parts.map((part, index) => (
+            // biome-ignore lint/suspicious/noArrayIndexKey: a thought only grows at its end; a part's place is its identity.
+            <section key={index} className="thought-part">
+              {part.title && <p className="thought-title">{part.title}</p>}
+              {part.paragraphs.length > 0 && <ThoughtWords part={part} short={short.current} onEnd={look} />}
+            </section>
+          ))}
+          {!live && <FullToolOutputButton output={whole} />}
+        </HeightSeat>
+      )}
+    </article>
+  );
 });
 
 const wholeThought = (item: TranscriptItem): TranscriptItem => item;
 
-/** A thought's heading over its words, eight lines of them until the reader asks for the rest. Of the one that still comes
- *  the end is in view, and the words before it a scroll away. */
-const ThoughtPartItem = React.memo(function ThoughtPartItem({
+/** The words under a thought's heading: all of them, or eight lines (`short`) with the end in view and the words before it
+ *  a scroll away. */
+const ThoughtWords = React.memo(function ThoughtWords({
   part,
-  live,
-  disclosureKey,
-  more,
-  waiting,
-  onMore,
+  short,
+  onEnd,
 }: {
   part: ThoughtPart;
-  live: boolean;
-  disclosureKey: string;
-  /** The rest of the words is not here: what the button that asks for them says. */
-  more: string;
-  waiting: boolean;
-  onMore?: () => void;
+  short: boolean;
+  /** The reader who had scrolled back in the lines is at their end again. */
+  onEnd: () => void;
 }) {
-  const [open, , , keepOpen] = useRememberedDisclosure(disclosureKey);
-  const itemRef = useRef<HTMLElement | null>(null);
-  const { onLanded, announce } = useToolActivityDisclosure(open, itemRef);
-  const [came] = useState(live);
-  const wordsRef = useClampedWords(!open, came, part);
-  const showMore = () => {
-    if (!open) {
-      announce(true);
-      keepOpen();
-    }
-    onMore?.();
-  };
+  const ref = useClampedWords(short, part, onEnd);
   return (
-    <article ref={itemRef} className="tool-activity-item neutral thought-item">
-      {part.title && (
-        <div className="tool-header tool-activity-item-header" data-disclosure="false">
-          <span className="tool-title tool-activity-item-title">
-            <b>{part.title}</b>
-          </span>
-        </div>
-      )}
-      {part.paragraphs.length > 0 && (
-        <HeightSeat motionKey={live ? part : open} onLanded={onLanded}>
-          <div
-            ref={wordsRef}
-            className="tool-activity-item-prompt thought-words"
-            data-short={open ? undefined : ''}
-            data-came={came ? '' : undefined}
-          >
-            {part.paragraphs.map((paragraph, index) => (
-              // biome-ignore lint/suspicious/noArrayIndexKey: a thought only grows at its end; a paragraph's place is its identity.
-              <ThoughtParagraph key={index} text={paragraph} />
-            ))}
-          </div>
-          {!live && (!open || more) && (
-            <button
-              type="button"
-              className="thought-more"
-              data-rest={more ? '' : undefined}
-              disabled={open && waiting}
-              onPointerDown={(event) => event.stopPropagation()}
-              onClick={showMore}
-            >
-              {open ? more : t('Show more')}
-            </button>
-          )}
-        </HeightSeat>
-      )}
-    </article>
+    <div ref={ref} className="tool-activity-item-prompt thought-words">
+      {part.paragraphs.map((paragraph, index) => (
+        // biome-ignore lint/suspicious/noArrayIndexKey: a thought only grows at its end; a paragraph's place is its identity.
+        <ThoughtParagraph key={index} text={paragraph} />
+      ))}
+    </div>
   );
 });
 
@@ -1625,13 +1558,12 @@ function ThoughtParagraph({ text }: { text: string }) {
 /** How far the words fade out at a side that is cut (13-tool-cards.css). */
 const FADED_PX = 20;
 
-/** Marks a box of words that is cut short (`data-cut`: the sides that are). One whose words `came` in here keeps their end
- *  in view until the reader scrolls back in it (`data-left`), and again once they are at the end. The open find takes the
- *  box to its first match, once: from there it is the reader's. Marked in the page itself, before it is painted: the button
- *  under the box comes and goes with the mark. */
-function useClampedWords(short: boolean, came: boolean, part: ThoughtPart) {
+/** Marks a box of words that is cut short (`data-cut`: the sides that are). It keeps their end in view until the reader
+ *  scrolls back in it (`data-left`), and again once they are at the end (`onEnd`). The open find takes the box to its first
+ *  match, once: from there it is the reader's. Marked in the page itself, before it is painted. */
+function useClampedWords(short: boolean, part: ThoughtPart, onEnd: () => void) {
   const ref = useRef<HTMLDivElement | null>(null);
-  const atEnd = useRef(came);
+  const atEnd = useRef(true);
   const top = useRef(0);
   const query = useContext(ConversationFindQueryContext);
   const found = useRef('');
@@ -1644,8 +1576,8 @@ function useClampedWords(short: boolean, came: boolean, part: ThoughtPart) {
     const below = box.scrollHeight - box.clientHeight - box.scrollTop > END_TOLERANCE_PX;
     if (cut) box.dataset.cut = above && below ? 'both' : above ? 'start' : 'end';
     else delete box.dataset.cut;
-    box.toggleAttribute('data-left', cut && came && !atEnd.current);
-  }, [came, short]);
+    box.toggleAttribute('data-left', cut && !atEnd.current);
+  }, [short]);
   // biome-ignore lint/correctness/useExhaustiveDependencies: `part` is the words searched and measured
   useLayoutEffect(() => {
     const box = ref.current;
@@ -1665,25 +1597,27 @@ function useClampedWords(short: boolean, came: boolean, part: ThoughtPart) {
   }, [measure, part, query, short]);
   useEffect(() => {
     const box = ref.current;
-    if (!box || !came) return;
+    if (!box || !short) return;
     const onScroll = () => {
       // Put there by the find, not by the reader.
       if (box.scrollTop === top.current) return;
+      const left = !atEnd.current;
       if (box.scrollHeight - box.clientHeight - box.scrollTop <= END_TOLERANCE_PX) atEnd.current = true;
       else if (box.scrollTop < top.current) atEnd.current = false;
       top.current = box.scrollTop;
       measure();
+      if (left && atEnd.current) onEnd();
     };
     box.addEventListener('scroll', onScroll, { passive: true });
     return () => box.removeEventListener('scroll', onScroll);
-  }, [came, measure]);
+  }, [short, measure, onEnd]);
   useEffect(() => {
     const box = ref.current;
-    if (!box || typeof ResizeObserver !== 'function') return;
+    if (!box || !short || typeof ResizeObserver !== 'function') return;
     const observer = new ResizeObserver(measure);
     observer.observe(box);
     return () => observer.disconnect();
-  }, [measure]);
+  }, [short, measure]);
   return ref;
 }
 

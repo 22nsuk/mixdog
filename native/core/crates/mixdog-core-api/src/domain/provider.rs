@@ -368,6 +368,13 @@ pub struct EffortProjection {
     pub updates: BTreeMap<usize, String>,
 }
 
+impl EffortProjection {
+    /// The effort in force at the end of the request.
+    pub fn running(&self) -> &str {
+        self.updates.last_key_value().map_or(&self.initial_effort, |(_, effort)| effort)
+    }
+}
+
 /// A sampling temperature: finite and non-negative.
 #[derive(Clone, Copy, Debug)]
 pub struct Temperature(f64);
@@ -727,8 +734,9 @@ pub struct ToolCall {
 /// The account pool's stages (Node `onStageChange`).
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub enum AccountStage {
-    /// `'reconnecting', { message }`: the pool moves on to the next account.
-    Switching { message: String },
+    /// `'reconnecting', { message }`: the pool moves on to the next account, or waits for a cooldown until `retry_at`
+    /// (epoch ms). 0: it sends anew at once. `None`: not told, by a model proxy older than the field.
+    Switching { message: String, retry_at: Option<i64> },
     /// `'account-changed', { provider, accountId, at }`: a fallback became the selected account.
     Changed { provider: String, account_id: String, at: i64 },
 }
@@ -1515,6 +1523,9 @@ pub struct RequestOptions {
     /// Connection pool key; `session_id` when absent.
     pub transport_scope: Option<String>,
     pub effort: Option<String>,
+    /// The automatic adjustment supplied the effort this request runs at, not the person, for the shared statistics on this PC
+    /// alone: no provider is told.
+    pub effort_auto: bool,
     pub model_max_output_tokens: Option<u32>,
     /// One-shot recovery override.
     pub max_output_tokens_override: Option<u32>,
@@ -1587,6 +1598,9 @@ pub struct RequestOptions {
     /// The session a request's own session works for (a web search's, an explorer's), for its ledger row alone: no
     /// provider is told. The header of the request's session is read first.
     pub usage_owner_session_id: Option<String>,
+    /// The task of a request that belongs to no turn (an explorer's, a web search's, a summary's by the Maintainer's own
+    /// model), for the shared statistics on this PC alone: no provider is told, and the ledger row does not name it.
+    pub usage_task_id: Option<String>,
     /// Node `opts.sourceType`: the ledger source of a request that is not a kind the provider is told (a title call is `session-title` while the provider sees a plain request). `request_kind` is the fallback.
     pub source_type: Option<String>,
     /// Node `opts.onToolExcluded`: where a tool the adapter leaves out of this request is reported.
@@ -1983,6 +1997,19 @@ impl ErrorKind {
             )
     }
 }
+/// What a failure is about: what has to change before a request can succeed.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ErrorScope {
+    /// This request: another account or model is refused the same way, and so is the same request later.
+    Request,
+    /// The model asked for, or the group of models whose allowance it draws on, on this account.
+    Model,
+    /// The account, whatever the model.
+    Account,
+    /// The provider's service: no account is at fault.
+    Service,
+}
+
 /// The facts that end a link or stream (SPEC §4.9 cases 1–4).
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub enum TransportFault {
@@ -2172,6 +2199,7 @@ impl std::fmt::Debug for ProviderError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let ProviderErrorFields {
             kind,
+            scope,
             code,
             status,
             retry_after,
@@ -2212,6 +2240,7 @@ impl std::fmt::Debug for ProviderError {
         } = &*self.0;
         f.debug_struct("ProviderError")
             .field("kind", kind)
+            .field("scope", scope)
             .field("code", code)
             .field("status", status)
             .field("retry_after", retry_after)
@@ -2271,6 +2300,9 @@ impl std::ops::DerefMut for ProviderError {
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct ProviderErrorFields {
     pub kind: ErrorKind,
+    /// What the failure is about. The adapter states it where only the provider's words tell; `retry::classify::state_scope`
+    /// fills it from the typed fields where an attempt's failure comes in. `None`: the failure does not say.
+    pub scope: Option<ErrorScope>,
     /// Provider code verbatim (`CODE_KINDS` vocabulary).
     pub code: Option<String>,
     pub status: Option<u16>,
@@ -2285,7 +2317,8 @@ pub struct ProviderErrorFields {
     /// `markProviderRecoveryExhausted(..., { terminal: true })`): a first-byte timeout past the policy's retries. It ends the
     /// send before the non-streaming fallback that an ordinary exhaustion still gets once (`canFallbackNonStreaming`).
     pub recovery_terminal: bool,
-    /// Anthropic `x-should-retry`.
+    /// Anthropic `x-should-retry`, or the adapter's own word: `Some(false)` where the request was refused for good or the
+    /// adapter has tried enough already, so neither the ladder nor the account pool sends it again on this account.
     pub should_retry: Option<bool>,
     pub exposure: Exposure,
     pub delivery: DeliveryState,
@@ -2411,6 +2444,7 @@ impl ProviderError {
     pub fn new(kind: ErrorKind, delivery: DeliveryState) -> Self {
         Self(Box::new(ProviderErrorFields {
             kind,
+            scope: None,
             code: None,
             status: None,
             retry_after: None,
@@ -2501,6 +2535,22 @@ pub trait WireDecoder: Send {
         self.payload_seen()
     }
 }
+/// The service that takes a request's images and documents: a bridge or a cloud of the same wire has limits of its own.
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+pub enum MediaHost {
+    /// It states no limits: a custom or local endpoint, a gateway.
+    #[default]
+    Unstated,
+    Anthropic,
+    /// Claude on Vertex AI.
+    VertexClaude,
+    /// The API, and the backend of a ChatGPT sign-in, which states nothing of its own.
+    OpenAi,
+    Gemini,
+    VertexGemini,
+    /// The proxy of a Grok sign-in.
+    GrokProxy,
+}
 /// Pure wire translation for one provider family: no I/O, no clock.
 // See `WireDecoder`: the `ProviderError` size is fixed by the contract.
 #[allow(clippy::result_large_err)]
@@ -2511,6 +2561,10 @@ pub trait WireCodec: Send + Sync {
     fn image_branch(&self, request: &ModelRequest) -> mixdog_image_egress::route::WireBranch {
         let _ = request;
         mixdog_image_egress::route::WireBranch::Unknown
+    }
+    /// Whose limits on the images and documents of one request `request` meets.
+    fn media_host(&self, _request: &ModelRequest) -> MediaHost {
+        MediaHost::Unstated
     }
     /// The form this codec's endpoint takes an audio or video file in, for `request`. A codec that has not declared one takes
     /// neither.

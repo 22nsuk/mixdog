@@ -53,7 +53,12 @@ export function guestProcessMemoryMb(guest: WebContents): number | undefined {
 }
 
 /** Input into the page and the reads that locate what to act on. */
-function createBrowserReadingTools(state: BrowserGuestStateStore, cdp: Cdp, documents: Documents) {
+function createBrowserReadingTools(
+  state: BrowserGuestStateStore,
+  cdp: Cdp,
+  documents: Documents,
+  whilePictured: (guest: WebContents) => () => void
+) {
   const diagnosticsFor = (guest: WebContents) => state.for(guest);
   const dispatchInput = createBrowserInputDispatch({
     cdp,
@@ -74,7 +79,8 @@ function createBrowserReadingTools(state: BrowserGuestStateStore, cdp: Cdp, docu
     cdp,
     SCREENSHOT_TIMEOUT_MS,
     SCREENSHOT_FALLBACK_TIMEOUT_MS,
-    createBrowserVisualPrivacy({ state, documents, cdp })
+    createBrowserVisualPrivacy({ state, documents, cdp }),
+    whilePictured
   );
   const snapshots = createBrowserSnapshotCapture({
     evaluate: cdp.evaluate,
@@ -187,6 +193,8 @@ function createBrowserPageConfigTools(
     urlPolicy: BrowserUrlPolicy;
     sendToRenderer: (channel: string, ...args: unknown[]) => void;
     beginViewportChange: (guest: WebContents) => () => void;
+    onOwnMetrics: (guest: WebContents) => void;
+    onMetricsCleared: (guest: WebContents) => Promise<void>;
   }
 ) {
   const emulation = createBrowserEmulation({
@@ -201,6 +209,8 @@ function createBrowserPageConfigTools(
       send: (change) => options.sendToRenderer(DESKTOP_IPC.browserGuestViewportChanged, change),
     }),
     beginViewportChange: options.beginViewportChange,
+    onOwnMetrics: options.onOwnMetrics,
+    onMetricsCleared: options.onMetricsCleared,
   });
   const pageState = createBrowserPageState({
     partitionSession: options.partitionSession,
@@ -224,9 +234,12 @@ export function createBrowserCommandToolkit(options: {
   urlPolicy: BrowserUrlPolicy;
   sendToRenderer: (channel: string, ...args: unknown[]) => void;
   beginViewportChange: (guest: WebContents) => () => void;
+  onOwnMetrics: (guest: WebContents) => void;
+  onMetricsCleared: (guest: WebContents) => Promise<void>;
+  whilePictured: (guest: WebContents) => () => void;
 }) {
   const { state, cdp, documents, sessions } = options;
-  const reading = createBrowserReadingTools(state, cdp, documents);
+  const reading = createBrowserReadingTools(state, cdp, documents, options.whilePictured);
   const actions = createBrowserActionTools(
     state,
     cdp,
@@ -241,6 +254,8 @@ export function createBrowserCommandToolkit(options: {
     urlPolicy: options.urlPolicy,
     sendToRenderer: options.sendToRenderer,
     beginViewportChange: options.beginViewportChange,
+    onOwnMetrics: options.onOwnMetrics,
+    onMetricsCleared: options.onMetricsCleared,
   });
   return { ...reading, ...actions, ...config };
 }

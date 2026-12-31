@@ -18,6 +18,8 @@ import { stripRoutineTriggerHeader } from '../shared/core-src/runtime/shared/rou
 import { OPEN_AGENT_PANEL_EVENT, setAgentPanelTab } from './agent-panel-tab';
 import { OPEN_TASK_SESSION_EVENT } from './agent-task-events';
 import type { TranscriptItem } from './desktop-types';
+import type { MessageSender } from './message-sender';
+import { MessageSourceKind, MessageSourceName } from './message-source';
 import { showLocalizedErrorToast } from './desktop-toasts';
 import { registerIdleReclaim } from './idle-reclaim';
 import { t } from './i18n';
@@ -27,7 +29,8 @@ import MarkdownBody from './MarkdownBody';
 import { ReplyMoreMenu } from './message-more-menu';
 import { CopyControl } from './transcript-primitives';
 import { oneLine } from './text-format';
-import { ChromeReimportButton, routineLoginRequiredSite, signInAgainOn } from './browser-login-recovery';
+import { ApprovalWayButton } from './approval-prompt';
+import { ChromeImportWay, routineLoginRequiredSite, signInAgainOn } from './browser-login-recovery';
 import { routineFailureLine, routineHumanNeededLine } from './routine-notice';
 import './agent-chat.css';
 
@@ -210,6 +213,7 @@ export function AgentRoutineCard({ runs, sessionId }: { runs: readonly Transcrip
   const routine = latest ? chatRoutineOf(latest) : null;
   if (!latest || !routine) return null;
   const { status, site } = routineStatus(latest);
+  const signInSite = status === 'login' && sessionId ? site : null;
   const runAgain = () =>
     invokeRoutineCapability(routine.kind === 'webhook' ? 'runWebhookNow' : 'runScheduleNow', [routine.name]);
   // Re-sends the finished run's result without running it again.
@@ -228,9 +232,9 @@ export function AgentRoutineCard({ runs, sessionId }: { runs: readonly Transcrip
         <div className="mx-routine-body" role="status" aria-label={t('Running…')}>
           <span className="mx-routine-running">{t('Running…')}</span>
           <span className="mx-chat-dots" aria-hidden="true">
-            <i />
-            <i />
-            <i />
+            <i className="hop-dot" />
+            <i className="hop-dot" />
+            <i className="hop-dot" />
           </span>
         </div>
       );
@@ -294,29 +298,26 @@ export function AgentRoutineCard({ runs, sessionId }: { runs: readonly Transcrip
         </ul>
       )}
       {renderBody()}
-      <div className="question-foot mx-routine-foot" hidden={status === 'running' || undefined}>
-        {status === 'failed' && (
+      {status !== 'running' && (
+        <div className="approval-ways mx-routine-ways">
+          {signInSite && <ChromeImportWay sessionId={sessionId} />}
+          <ApprovalWayButton label={t('Run history')} onClick={() => openRunHistory(routine.runSessionId, sessionId)} />
+        </div>
+      )}
+      {status === 'failed' && (
+        <div className="question-foot mx-routine-foot">
           <button type="button" className="mx-routine-action" onClick={runAgain}>
             {t('Run again')}
           </button>
-        )}
-        {status === 'login' && site && sessionId && (
-          <>
-            <button type="button" className="mx-routine-action" onClick={() => signInAgainOn(site, sessionId)}>
-              {t('Sign in again')}
-            </button>
-            <ChromeReimportButton sessionId={sessionId} className="mx-routine-action" />
-          </>
-        )}
-        <button
-          type="button"
-          className="mx-routine-action"
-          data-quiet="true"
-          onClick={() => openRunHistory(routine.runSessionId, sessionId)}
-        >
-          {t('Run history')}
-        </button>
-      </div>
+        </div>
+      )}
+      {signInSite && (
+        <div className="question-foot mx-routine-foot">
+          <button type="button" className="mx-routine-action" onClick={() => signInAgainOn(signInSite, sessionId)}>
+            {t('Sign in again')}
+          </button>
+        </div>
+      )}
     </article>
   );
 }
@@ -437,9 +438,9 @@ export function AgentTypingRow({
       >
         <div className="message-body">
           <span className="mx-chat-dots" aria-hidden="true">
-            <i />
-            <i />
-            <i />
+            <i className="hop-dot" />
+            <i className="hop-dot" />
+            <i className="hop-dot" />
           </span>
         </div>
       </div>
@@ -455,8 +456,11 @@ export function AgentChatRow({
   band = false,
   after,
   copyText = '',
+  sender = null,
   children,
 }: {
+  /** Another bot's message into this chat (`place.bot`): who sent it. */
+  sender?: MessageSender | null;
   /** The typing band: its name line is one fixed line (agent-chat.css). */
   band?: boolean;
   /** Under the bubble, in its column (the turn's hand-off lines). */
@@ -501,7 +505,7 @@ export function AgentChatRow({
         ref={row}
         className="mx-chat-row"
         data-side={side}
-        data-first={place?.first ? 'true' : undefined}
+        data-first={place?.first && !place.sentIn ? 'true' : undefined}
         data-last={place?.last ? 'true' : undefined}
         data-card={card ? 'routine' : undefined}
       >
@@ -511,10 +515,17 @@ export function AgentChatRow({
             <div
               className="mx-chat-name"
               data-band={band ? 'true' : undefined}
+              data-sent-in={sender ? 'true' : undefined}
               title={band && member.name ? member.name : undefined}
             >
-              {member.name}
-              {place?.bot && <span className="mx-chat-bot-tag">{t('Bot message')}</span>}
+              {sender ? (
+                <>
+                  <MessageSourceName sender={sender} name={member.name} />
+                  <MessageSourceKind sender={sender} />
+                </>
+              ) : (
+                member.name
+              )}
             </div>
           )}
           <div className="mx-chat-line">

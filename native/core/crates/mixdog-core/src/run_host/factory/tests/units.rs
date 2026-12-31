@@ -16,8 +16,10 @@ fn a_stored_leading_system_row_is_not_part_of_the_loaded_context() {
 /// settled early when there is one and else the stall; an answered call gets none, and no other row is added.
 #[test]
 fn a_stalled_turns_open_calls_each_get_one_result() {
+    use mixdog_agent::agent_tool::watchdog::WATCHDOG_STOP_ERROR;
     use mixdog_agent::message::ToolKind;
     use mixdog_core_api::domain::provider::ToolCall;
+    let stalled_results = |turn: &[Arc<AgentMessage>], early: &[AgentMessage], held| closing_results(turn, early, held, WATCHDOG_STOP_ERROR);
     let call = |id: &str| ToolCall { id: id.into(), name: "shell".into(), arguments: mixdog_protocol::JsonValue::Null, native_type: None };
     let turn: Vec<Arc<AgentMessage>> = [
         AgentMessage::user("go"),
@@ -35,10 +37,7 @@ fn a_stalled_turns_open_calls_each_get_one_result() {
     let told: Vec<(Option<&str>, String, Option<ToolKind>)> = results.iter().map(|r| (r.tool_call_id(), r.text(), r.tool_kind)).collect();
     assert_eq!(
         told,
-        [
-            (Some("early"), "settled".to_owned(), Some(ToolKind::Normal)),
-            (Some("running"), mixdog_agent::agent_tool::watchdog::WATCHDOG_STOP_ERROR.to_owned(), Some(ToolKind::Error)),
-        ]
+        [(Some("early"), "settled".to_owned(), Some(ToolKind::Normal)), (Some("running"), WATCHDOG_STOP_ERROR.to_owned(), Some(ToolKind::Error)),]
     );
     assert!(results.iter().all(|result| result.role() == Role::Tool));
     assert!(stalled_results(&turn[..1], &early, Default::default()).is_empty(), "a turn with no call gets no row");
@@ -109,6 +108,17 @@ fn a_draft_taken_while_its_message_commits_is_queued_before_the_row() {
         });
     }
     assert_eq!(order, ["draft reading", "row row"]);
+}
+
+/// A send being prepared leaves the tool phase in the draft alone: a crash recovers it as sent, a stop before it is told does not.
+#[test]
+fn a_send_being_prepared_leaves_the_tool_phase_in_the_draft_only() {
+    let mut observed = Observed { tools: true, drafted_tools: true, leaving: true, ..Observed::default() };
+    assert_eq!(observed.undrafted(), Some(json!({ "tools": false })));
+    assert_eq!(observed.undrafted(), None, "a later draft does not take it back");
+    assert!(observed.tools);
+    observed.calls_listed(&[]);
+    assert_eq!(observed.undrafted(), Some(json!({ "tools": true })), "the next batch is a tool phase again");
 }
 
 /// The process died again after a recovery's rows landed and before its end record: the next recovery keeps the restart

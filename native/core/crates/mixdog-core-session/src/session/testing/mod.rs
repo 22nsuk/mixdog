@@ -15,6 +15,7 @@ use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::MutexGuard;
 use std::sync::atomic::AtomicBool;
+use std::sync::atomic::AtomicI64;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 
@@ -873,6 +874,7 @@ impl ThreadStore for MemStore {
             })
             .collect();
         Ok(OpenedLog {
+            damage: None,
             header,
             control,
             history_rev: 0,
@@ -2120,6 +2122,41 @@ impl Feed for RecFeed {
     }
 }
 
+/// The runtime of commands whose every end notice leaves out one line earlier results gave, `GIVEN`, until that is forgotten.
+#[derive(Default)]
+pub struct TestEnds {
+    pub forgotten: std::sync::atomic::AtomicBool,
+    /// The executions whose end counts as told.
+    pub told: Mutex<Vec<String>>,
+}
+
+impl TestEnds {
+    pub fn bound(wakes: &mixdog_tools::exec::WakeHub) -> Arc<Self> {
+        let ends = Arc::new(Self::default());
+        let weak = Arc::downgrade(&ends);
+        wakes.bind_notices(weak);
+        ends
+    }
+}
+
+impl mixdog_tools::exec::EndNotices for TestEnds {
+    fn forget_given(&self, _: &ThreadId) {
+        self.forgotten.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    fn take_whole(&self, _: &ThreadId, _: &str) -> Option<String> {
+        Some("GIVEN LAST".to_owned())
+    }
+
+    fn given_stands(&self, _: &ThreadId, _: &str) -> bool {
+        !self.forgotten.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    fn end_stored(&self, execution_id: &str) {
+        lock(&self.told).push(execution_id.to_owned());
+    }
+}
+
 #[derive(Default)]
 pub struct TestAdmission {
     pub seen: Arc<Mutex<Vec<String>>>,
@@ -2266,6 +2303,90 @@ impl Clock for FixedClock {
     fn now_ms(&self) -> i64 {
         self.0.load(Ordering::SeqCst) as i64
     }
+}
+
+/// A session and agent clock that holds its reading and never reaches a deadline.
+pub struct PinnedClock(pub AtomicI64);
+
+impl PinnedClock {
+    pub fn new(ms: i64) -> Arc<Self> {
+        Arc::new(Self(AtomicI64::new(ms)))
+    }
+}
+
+impl Clock for PinnedClock {
+    fn now_ms(&self) -> i64 {
+        self.0.load(Ordering::SeqCst)
+    }
+
+    fn until_ms(&self, _ms: i64) -> Pin<Box<dyn Future<Output = ()> + Send>> {
+        Box::pin(std::future::pending())
+    }
+}
+
+impl mixdog_agent::env::Clock for PinnedClock {
+    fn now_ms(&self) -> i64 {
+        self.0.load(Ordering::SeqCst)
+    }
+}
+
+/// No script compiles as CommonJS.
+pub struct DummySyntax;
+
+#[async_trait::async_trait]
+impl mixdog_tools::exec::ScriptSyntax for DummySyntax {
+    async fn compiles_as_commonjs(&self, _: &ThreadId, _: &str) -> Result<bool, mixdog_core_api::domain::ext::ExtError> {
+        Ok(false)
+    }
+}
+
+/// Shell job strips nobody reads.
+pub struct NoStrips;
+
+impl mixdog_spawn::tasks::TaskPublisher for NoStrips {
+    fn thread_updated(&self, _: &str, _: &mixdog_spawn::tasks::ShellJobsState) {}
+    fn host_updated(&self, _: &mixdog_spawn::tasks::HostShellJobs) {}
+    fn schedule_expiry(&self, _: u64) {}
+}
+
+pub struct NoopYielder;
+
+#[async_trait::async_trait]
+impl mixdog_agent::env::Yielder for NoopYielder {
+    async fn run_yielded(&self, task: futures::future::BoxFuture<'_, bool>, _: Option<&mixdog_agent::cancel::Cancel>) -> Result<(), String> {
+        let _ = task.await;
+        Ok(())
+    }
+}
+
+pub struct NoopLease;
+
+#[async_trait::async_trait]
+impl mixdog_agent::agent_tool::flow::seams::Lease for NoopLease {
+    fn yielder(&self) -> Arc<dyn mixdog_agent::env::Yielder> {
+        Arc::new(NoopYielder)
+    }
+    async fn release(self: Box<Self>) {}
+}
+
+pub struct ImmediateAdmission;
+
+#[async_trait::async_trait]
+impl mixdog_agent::agent_tool::flow::seams::Admission for ImmediateAdmission {
+    async fn acquire(
+        &self,
+        _: &str,
+        _: Option<&str>,
+        _: &mixdog_agent::cancel::Cancel,
+    ) -> Result<Box<dyn mixdog_agent::agent_tool::flow::seams::Lease>, String> {
+        Ok(Box::new(NoopLease))
+    }
+}
+
+pub struct NoopStarts;
+
+impl mixdog_agent::agent_tool::flow::seams::TaskStarts for NoopStarts {
+    fn record(&self, _: &str, _: &str) {}
 }
 
 /// The surface follows the header's persisted `disallowedTools`.
@@ -2690,7 +2811,7 @@ impl mixdog_core_run::run_host::guards::RunningWork for TestWork {
     async fn has_active(&self, _: &str, surface: &str, _: bool) -> bool {
         surface == "agent" && self.0.load(Ordering::SeqCst)
     }
-    fn running(&self, _: &str, surface: &str, _: bool) -> Vec<mixdog_agent::agent_tool::flow::seams::RunningTask> {
+    fn running(&self, _: &str, surface: &str) -> Vec<mixdog_agent::agent_tool::flow::seams::RunningTask> {
         let running = surface == "agent" && self.0.load(Ordering::SeqCst);
         running
             .then(|| mixdog_agent::agent_tool::flow::seams::RunningTask {
@@ -2983,6 +3104,7 @@ impl Rig {
             worker_turns: hook("workerTurns"),
             agent_status: hook("agentStatus"),
             compaction_archive: hook("compactionArchive"),
+            shell_logs: hook("shellLogs"),
             scratch_dir: hook("scratchDir"),
             retention: hook("retention"),
         }

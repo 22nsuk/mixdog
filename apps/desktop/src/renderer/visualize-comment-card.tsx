@@ -9,9 +9,16 @@ import {
 } from 'react';
 
 import { VISUALIZE_ELEMENT_ROLES } from '../shared/visualize-comment-kinds';
-import { rectFromFractions, type VisualizeFeedbackRect, type VisualizePagePick } from '../shared/visualize-feedback';
+import {
+  intersectRect,
+  rectFromFractions,
+  rectOfBox,
+  type VisualizeFeedbackRect,
+  type VisualizePagePick,
+} from '../shared/visualize-feedback';
 import { t } from './i18n';
 import { useMobileBack } from './mobile-back';
+import { Button } from './ui/primitives';
 
 const CARD_WIDTH_PX = 288;
 /** Between the comment card and its target, and the card and the pane's edge (CSS px). */
@@ -39,7 +46,7 @@ export function visualizeCardPlace(
 
 /** The open card sits beside its target (`rect`, fractions of the layer; null
  *  while no card is open, else where `moved` says it is now) and always
- *  inside the pane. */
+ *  inside what the pane shows of the layer. */
 export function useVisualizeCommentCardPlace(
   card: RefObject<HTMLFormElement | null>,
   layer: RefObject<HTMLDivElement | null>,
@@ -48,19 +55,29 @@ export function useVisualizeCommentCardPlace(
 ): void {
   useLayoutEffect(() => {
     const form = card.current;
-    const box = layer.current?.getBoundingClientRect();
-    if (!form || !rect || !box?.width || !box.height) return;
+    const node = layer.current;
+    if (!form || !rect || !node) return;
+    const box = rectOfBox(node.getBoundingClientRect());
+    if (!box.width || !box.height) return;
     const size = form.getBoundingClientRect();
     const target = moved() ?? rect;
+    const pane = node.parentElement?.getBoundingClientRect();
+    const seen = (pane && intersectRect(rectOfBox(pane), box)) ?? box;
+    const x = seen.x - box.x;
+    const y = seen.y - box.y;
     const place = visualizeCardPlace(
-      rectFromFractions(target, { x: 0, y: 0, width: box.width, height: box.height }),
-      box,
+      rectFromFractions(target, { x: -x, y: -y, width: box.width, height: box.height }),
+      seen,
       { width: size.width || CARD_WIDTH_PX, height: size.height }
     );
-    form.style.left = `${place.left}px`;
-    form.style.top = `${place.top}px`;
+    form.style.left = `${place.left + x}px`;
+    form.style.top = `${place.top + y}px`;
   });
 }
+
+/** The card opens from the user's own click or drag and takes the text at once. It is placed only after this: `autoFocus`
+ *  would scroll the pane to where it is not yet. */
+const takeFocus = (field: HTMLTextAreaElement | null): void => field?.focus({ preventScroll: true });
 
 /** The card's form. `pick`: the element a new comment is on, whose path
  *  (with its first child) is offered as crumbs that retarget the comment. */
@@ -112,9 +129,9 @@ export function VisualizeCommentCard({
         <span className="visualize-region-note-number">{number}</span>
         <b className="visualize-region-note-label">{label}</b>
         {editing ? (
-          <button type="button" className="visualize-region-note-delete" onClick={remove}>
+          <Button variant="quiet-danger" size="sm" onClick={remove}>
             {t('Delete')}
-          </button>
+          </Button>
         ) : null}
       </div>
       {crumbs.length > 1 && pick && (
@@ -142,8 +159,7 @@ export function VisualizeCommentCard({
         </nav>
       )}
       <textarea
-        // biome-ignore lint/a11y/noAutofocus: the card opens from the user's own click or drag and takes the text at once
-        autoFocus
+        ref={takeFocus}
         rows={3}
         value={note}
         placeholder={placeholder}
@@ -155,12 +171,12 @@ export function VisualizeCommentCard({
         <span className="visualize-region-note-keys">
           <kbd>Enter</kbd> {editing ? t('Save') : t('Add')} · <kbd>Esc</kbd> {t('Cancel')}
         </span>
-        <button type="button" onClick={close}>
+        <Button variant="quiet" size="sm" onClick={close}>
           {t('Cancel')}
-        </button>
-        <button type="submit" className="is-primary" disabled={!note.trim()}>
+        </Button>
+        <Button type="submit" variant="primary" size="sm" disabled={!note.trim()}>
           {editing ? t('Save') : t('Add')}
-        </button>
+        </Button>
       </div>
     </form>
   );

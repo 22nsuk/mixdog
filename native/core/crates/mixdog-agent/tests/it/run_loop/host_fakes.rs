@@ -47,6 +47,13 @@ impl Steer {
     pub(super) fn push(&self, stage: DrainStage, text: &str) {
         self.push_at(stage, Priority::Next, text);
     }
+    /// The runtime's notice of execution `id`.
+    pub(super) fn push_notice(&self, stage: DrainStage, id: &str) {
+        self.push(stage, "notice");
+        let mut queue = self.0.lock().unwrap();
+        let (_, _, entry) = queue.last_mut().unwrap();
+        (entry.mode, entry.execution) = (SteerMode::TaskNotification, Some(json!({ "id": id })));
+    }
     pub(super) fn push_at(&self, stage: DrainStage, priority: Priority, text: &str) {
         self.0.lock().unwrap().push((
             stage,
@@ -284,7 +291,7 @@ impl Compactor for Compactor100 {
     fn request_media(&self, _: &[AgentMessage]) -> bool {
         self.request_media
     }
-    fn refused_for_size(&self, _: &[AgentMessage]) -> bool {
+    fn cut_media(&self, _: &[AgentMessage], _: mixdog_agent::compact::triggers::MediaExcess) -> bool {
         self.refused.store(self.shrinks, Ordering::Relaxed);
         self.shrinks
     }

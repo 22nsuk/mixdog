@@ -4,6 +4,50 @@ Modifiche rilevanti, dalla più recente. La pipeline di deploy rifiuta di rilasc
 
 ## Unreleased
 
+Questo aggiornamento ti permette di rispondere con parole tue a qualsiasi scheda di richiesta, mantiene fermo il punto di lettura mentre le chat si aprono o si aggiornano e apre sul telefono file di grandi dimensioni e pagine `localhost`.
+
+### Nuove funzionalità
+
+- **Risposta diretta nelle schede** — Aggiunta la possibilità di scrivere una risposta personale nelle schede di domande, approvazione, comandi e segreti; token e password restano nella scheda, anche sul telefono, senza finire in chat.
+- **Larghezza della conversazione** — Aggiunta la possibilità di scegliere Predefinito, Ampia o Larghezza piena per le conversazioni in Impostazioni → Tema (#711).
+- **`localhost` sul telefono** — Aggiunta l’apertura dei link `localhost` del PC nel pannello browser del telefono. Le pagine che il telefono non può mostrare si aprono come vista del browser del PC.
+- **Formule in frasi e tabelle** — Aggiunta la visualizzazione di `$...$` come formule matematiche dentro frasi e tabelle. Prezzi come `$10` e variabili come `$PATH` restano testo normale (#712).
+
+### Modifiche
+
+- I bot mostrano ora l’intero post, commento o messaggio e-mail nella scheda così puoi modificarlo prima dell’invio; allegare file, accedere e inviare moduli semplici non chiedono più conferma.
+- I file sul telefono si aprono ora di qualsiasi dimensione siano, i video si avviano in streaming con ricerca immediata e i file di Office si scaricano nel formato originale.
+- Nel pannello laterale è ora possibile salvare i file nel formato originale, trascinare le immagini ingrandite per spostarsi e aprire le immagini molto alte alla larghezza del pannello.
+- La vista del browser del PC sul telefono è ora più nitida e si muove in modo più fluido.
+- Statistiche supporta ora intervalli di 7 giorni, 30 giorni e date personalizzate, e Prestazioni elenca i modelli per livello di ragionamento.
+- In Statistiche, il livello consigliato si basa ora sempre sugli ultimi 30 giorni e compare solo quando permette un chiaro risparmio sul limite.
+- La pagina degli sponsor in Impostazioni carica ora sponsor e collaboratori aggiornati a ogni apertura, mostrando l’ultimo elenco quando sei offline.
+- I comandi in background, come i server, non indicano più una conversazione come in corso, a meno che l’agente non li stia attendendo.
+- Su Windows l’app rallenta ora di meno quando build o test impegnano l’intero processore.
+- Risposte e conversazioni molto lunghe si aprono ora più velocemente, partendo dalla fine (#709).
+- Pagine, video e Visualizza nascosti vanno ora a riposo per usare meno memoria, mentre chiamate, registrazioni, audio in riproduzione e picture-in-picture continuano.
+- L’icona dell’app non ha più il bordo argentato ed è ora più nitida alle dimensioni ridotte.
+- I pulsanti sono stati rivisti: quelli in basso sul telefono condividono la larghezza, quelli di aggiunta negli elenchi usano un’icona più ed Elimina/Rimuovi confermano in rosso pieno.
+- Su tablet e PC con schermo touch, i pulsanti visibili solo col mouse ora compaiono al tocco, come rimuovere un allegato o aprire e scartare file modificati; i branch hanno un menu `⋯`.
+- I messaggi provenienti da un’altra sessione o da un bot mostrano ora mittente e orario in un fumetto contornato; tocca il nome per aprire quella sessione.
+
+### Correzioni di bug
+
+- Risolto il problema dei progetti su un’unità di rete mappata come `P:` salvati con il percorso `\\server`, che li rendeva introvabili e faceva fallire le build (#713).
+- Risolto il problema per cui riavvii o arresti anomali durante il lavoro facevano perdere risposte parziali, report di agenti o attività in background o comandi in attesa; ora le conversazioni segnalano l’interruzione e consegnano i report al riavvio.
+- Risolto il salto del punto di lettura all’apertura di una chat, alla chiusura delle chiamate agli strumenti, al caricamento delle immagini o durante lo streaming di una risposta.
+- Risolto il problema per cui i rifiuti per limite di utilizzo causavano errori ripetuti o errati o bloccavano altri modelli; ora l’account o il modello interessato resta in pausa fino all’orario indicato.
+- Risolto l’errore delle risposte di Antigravity quando veniva inviato un messaggio mentre stava lavorando.
+- Risolto il problema del terminale di una conversazione che si apriva in una cartella diversa dalla cartella di lavoro.
+- Risolto il problema della vista del browser del PC sul telefono che passava da video a immagini fisse o mostrava la pagina precedente.
+- Risolto il problema dei menu a discesa e dei pulsanti di menu sul telefono che si aprivano iniziando a scorrere anziché solo con un tocco (#717).
+- Risolto il problema dei tocchi accidentali su telefoni, tablet e PC con schermo touch che attivavano pulsanti nascosti o annullavano un’attività di Studio in corso.
+- Risolto il problema di alcuni piani mancanti in Statistiche e di alcune attività conteggiate due volte.
+- Risolto il problema del selettore dei modelli che non mostrava né lasciava scegliere i modelli in Dirama sessione e si allargava per tutta la finestra scegliendo il modello di un agente.
+- Risolto il problema delle immagini rifiutate da Dreamina che restavano in corso bloccando le successive; ora falliscono con il motivo di Dreamina e mettono brevemente in pausa le nuove richieste.
+
+## v1.5.10 - 2026-12-28
+
 <!-- release banner
 title: Il tuo campo di input
 text: Mostra solo i pulsanti e le informazioni che usi di più.
@@ -28,10 +72,10 @@ Questa versione ti permette di personalizzare il campo di input e il menu a sini
 
 ### Nuove funzionalità
 
-- **Vista della risposta** — Aggiunta la possibilità di scegliere «Concisa» (predefinita) o «Completa» in Impostazioni → Generale → Vista della risposta. Quando è compressa, una sola riga sopra la risposta mostra solo gli strumenti — lo strumento in esecuzione oppure, al termine, il lavoro svolto come file modificati, comandi eseguiti e file letti con il totale delle righe aggiunte e rimosse —; toccandola si espande tutto il lavoro collegato da una linea, ragionamento incluso, mentre avanzamento, attesa degli agenti e orario di completamento compaiono sotto la risposta.
-- **Visualizzazione del ragionamento** — Aggiunta la possibilità di visualizzare il ragionamento del modello. Resta nascosto quando è compresso e appare insieme al resto del lavoro quando espandi la riga di lavoro sopra la risposta.
+- **Vista della risposta** — Aggiunta la possibilità di scegliere «Completa» (predefinita) o «Concisa» in Impostazioni → Generale → Vista della risposta. Completa mantiene una riga di lavoro sopra ogni testo; Concisa mostra una sola riga sopra il testo più recente con ciò che sta accadendo ora. Premi una riga per aprire il lavoro sottostante.
+- **Visualizzazione del ragionamento** — Aggiunta la possibilità di leggere il ragionamento di un modello quando il suo provider lo condivide. Mentre il modello pensa, la sua riga lo segnala con il tempo trascorso; premila per leggere il ragionamento.
 - **Archiviazione** — Aggiunta la sezione Impostazioni → Archiviazione per vedere cosa occupa spazio, visualizzare in anteprima cosa verrà rimosso ed eliminare gli elementi uno per uno o con «Pulisci tutto». Anche i nuovi download e la generazione di immagini o video si mettono in pausa quando lo spazio libero su disco scarseggia.
-- **Statistiche** — Aggiunta la finestra Statistiche per confrontare modelli popolari, tutti gli account in abbonamento collegati e le prestazioni, incluso un grafico a linee delle prestazioni nel tempo con scelta dell’indicatore e del periodo tra 1, 7 o 30 giorni; un popup chiede una sola volta se partecipare, conteggiando subito gli ultimi 7 giorni e mostrando i dati fin dal primo partecipante. Raccoglie solo cifre di utilizzo — mai dati personali né il contenuto di chat, codice o file — e puoi disattivare la partecipazione in Impostazioni → Generale in qualsiasi momento, mentre il numero di connessioni e la versione dell’app vengono conteggiati indipendentemente dalla partecipazione.
+- **Statistiche** — Aggiunta la finestra Statistiche per confrontare i modelli, gli abbonamenti e le estensioni utilizzati dagli utenti, oltre alle prestazioni dei modelli in una singola giornata o nel tempo. Si apre per chi sceglie di partecipare tramite un popup mostrato una sola volta; la partecipazione include gli ultimi 30 giorni. Vengono raccolti solo dati di utilizzo — mai informazioni personali né il contenuto di chat, codice o file — e i dati di tutti vengono aggregati per l’app e una pagina web pubblica. Puoi disattivarla in qualsiasi momento in Impostazioni → Generale; il numero di connessioni e la versione dell’app vengono conteggiati indipendentemente dalla partecipazione.
 - **Layout del campo di input** — Aggiunti layout separati per il campo di input su PC e telefono, e per Nuova attività e chat. In Impostazioni → Campo di input, scegli tra Utilizzo, Contesto, Ora, Progetto, Altre conversazioni, PR, Risultati, Pianificazioni e Studio; ciascuno si apre subito sopra il campo di input.
 - **Modalità finestra separata** — Aggiunte finestre separate per conversazioni, terminale, browser, Visualizza, Studio e Impostazioni, anche su un altro monitor. Trascina una scheda o il titolo di un pannello verso l’esterno per aprirlo e verso l’interno per riportarlo indietro; chiudere la finestra di un terminale staccato termina il terminale (#420).
 - **Pannelli flessibili** — Aggiunta la possibilità di impilare, riordinare e staccare pannelli come File e Utilizzo tra pannelli laterali e riquadri divisi trascinandone le icone o i titoli.
@@ -57,6 +101,7 @@ Questa versione ti permette di personalizzare il campo di input e il menu a sini
 - Per i comandi di lunga durata l’agente controlla di tanto in tanto e resta in silenzio quando non c’è nulla da segnalare. L’elenco in background mostra i comandi solo dopo 5 secondi. Al termine di un comando in background o di un agente, il risultato viene segnalato brevemente una sola volta nella conversazione per consumare meno quota.
 - Output lunghi dei comandi, risultati di ricerca estesi e immagini meno recenti sono stati ottimizzati per consumare meno quota pur conservando errori e totali finali.
 - Dopo la compattazione di una conversazione, i file e le skill su cui stavi lavorando vengono ricaricati automaticamente per continuare senza rileggere gli stessi contenuti. Anche l’attesa per il riepilogo di conversazioni lunghe è stata estesa fino a 10 minuti per ridurre le interruzioni durante la compattazione.
+- Le conversazioni lunghe ora continuano a funzionare mentre viene scritto il loro riepilogo, invece di fermarsi ad attenderlo. Una conversazione vicina al limite stesso del modello può comunque attendere brevemente.
 - In Contesto i valori dei token per sezione restano più vicini all’utilizzo effettivo ove supportato e non mostrano più un simbolo di approssimazione davanti ai numeri; inoltre sono stati perfezionati spaziatura e parte inferiore della finestra Contesto.
 - L’etichetta degli importi calcolati a prezzo di listino è stata uniformata in tutta l’app come «Valore API».
 - L’elenco Utilizzo e Impostazioni → Provider condividono ora lo stesso ordine personalizzato dei provider; trascina i nomi dei provider per riordinarli.
@@ -65,6 +110,7 @@ Questa versione ti permette di personalizzare il campo di input e il menu a sini
 - Il menu dei branch di «Nuova attività» ora include la casella «Nuovo worktree» così da creare un worktree con un nome leggibile di due parole — condiviso dalla conversazione e dai suoi agenti — solo se spuntata o richiesta, tenendo ripiegati i worktree inutilizzati.
 - La pulizia dei worktree ora si basa sull’ultimo utilizzo della cartella, rimuove più worktree alla volta in Impostazioni → Worktree e salta quelli ancora in uso.
 - Le risposte in streaming ora scorrono verso l’alto in modo fluido con le nuove parole che compaiono gradualmente, le animazioni ripetute come gli indicatori di caricamento scorrono senza scatti e le righe degli strumenti si aprono e si chiudono all’unisono.
+- I messaggi mostrano ora l’orario di invio accanto ai pulsanti al passaggio del puntatore, e sempre sui telefoni.
 
 ### Correzioni di bug
 
@@ -99,6 +145,11 @@ Questa versione ti permette di personalizzare il campo di input e il menu a sini
 - Risolti i documenti Word creati da HTML che lasciavano un PDF di verifica nella stessa cartella e i documenti modificati salvati con un altro nome che vi lasciavano una copia di lavoro (#338).
 - Risolto il mancato avvio degli agenti che lavorano in una copia separata del progetto quando non è possibile installarne le dipendenze.
 - Risolto il problema degli agenti già terminati che bloccavano la rimozione dei worktree.
+- Risolto il rallentamento del puntatore del mouse quando Computer Use era attivo e il processore era completamente carico.
+- Risolto il tasso di hit della cache che mostrava 100% anche quando parte del prompt non proveniva dalla cache.
+- Risolto il problema per cui, all’arrivo di un risultato in background, una risposta già completata veniva richiesta di nuovo o terminava con un punto isolato.
+- Risolto il problema dei modelli nascosti in Gestione modelli che continuavano a comparire nei selettori di modello del pannello Workflow (#710, thanks @Clyde0909).
+- Risolto il problema per cui l’approvazione successiva veniva annullata con un vecchio errore di archiviazione anche dopo il ripristino dell’archiviazione (#707, thanks @22nsuk).
 
 ## v1.5.9 - 2026-12-24
 

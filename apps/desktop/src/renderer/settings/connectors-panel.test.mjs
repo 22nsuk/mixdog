@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { waitFor } from '../test-support/wait-for.mjs';
 
 import React, { act } from 'react';
 import { createRoot } from 'react-dom/client';
@@ -34,12 +35,8 @@ window.mixdogDesktop = {
   },
 };
 
-const { detectConnectorSource, uniqueServerName } = await import(
-  '../connectors-model.ts'
-);
-const { connectCatalogConnector, connectorLoginState, cancelConnectorLogin } = await import(
-  '../connector-connect.ts'
-);
+const { detectConnectorSource, uniqueServerName } = await import('../connectors-model.ts');
+const { connectCatalogConnector, connectorLoginState, cancelConnectorLogin } = await import('../connector-connect.ts');
 const { connectorById } = await import('../../shared/core-src/runtime/shared/connector-catalog.mjs');
 const { CategoryPanel } = await import('./capability-panels.tsx');
 const { McpEditorDialog } = await import('./mcp-editor-dialog.tsx');
@@ -202,7 +199,7 @@ test('the catalog OAuth row goes 연결 → browser sign-in → 연결됨, and a
 
   // A failed sign-in says so, with its reason, and offers 다시 시도.
   flowState = 'failed';
-  await new Promise((resolve) => setTimeout(resolve, 700));
+  await waitFor(() => connectorLoginState('notion-2').phase === 'failed');
   assert.equal(connectorLoginState('notion-2').phase, 'failed');
   await act(async () => {});
   const failed = pane.host.querySelector('[data-connector-row="notion"]');
@@ -219,7 +216,7 @@ test('the catalog OAuth row goes 연결 → browser sign-in → 연결됨, and a
   await connectCatalogConnector(notion);
   assert.ok(!calls.some(([capability]) => capability === 'addConnectorAccount'));
   assert.deepEqual(calls.find(([capability]) => capability === 'beginMcpOAuthLogin')[1], ['notion-2']);
-  await new Promise((resolve) => setTimeout(resolve, 700));
+  await waitFor(() => connectorLoginState('notion-2').phase === 'connected');
   assert.equal(connectorLoginState('notion-2').phase, 'connected');
   assert.ok(calls.filter(([capability]) => capability === 'mcpStatus').length >= 2, 'the host status confirmed it');
   cancelConnectorLogin('notion-2');
@@ -350,7 +347,7 @@ test('the Gmail detail lists both accounts by address; 연결 해제 on one remo
   const dialog = document.body.querySelector('[data-extension-dialog="connector"]');
   assert.match(dialog.textContent, /work@example\.com/);
   assert.match(dialog.textContent, /me@gmail\.com/);
-  assert.ok(button(dialog, '+ Add account'));
+  assert.ok(dialog.querySelector('[aria-label="Add account"]'));
   assert.equal(button(dialog, 'Add another account'), undefined, 'Gmail adds by app password only');
   assert.equal(button(dialog, 'Disconnect'), undefined, 'Disconnect lives in each row ⋯ menu');
   const menus = dialog.querySelectorAll('.extensions-item .row-overflow-trigger');
@@ -475,7 +472,7 @@ test('without the built-in Google client a second account asks for a key first a
   await click(rowOf(pane.host, 'google-calendar').querySelector('.extensions-row-open'));
   const detail = document.body.querySelector('[data-extension-dialog="connector"]');
   assert.doesNotMatch(detail.textContent, /no built-in Google sign-in/, 'the connected account needs no note');
-  await click(button(detail, '+ Add account'));
+  await click(detail.querySelector('[aria-label="Add account"]'));
   await settle();
   const keyDialog = document.body.querySelector('[data-extension-dialog="connector-key"]');
   assert.ok(keyDialog, 'the own-key dialog opens instead of a doomed sign-in');
@@ -549,7 +546,7 @@ test('an API-key or connection-string connector adds an account through its cred
   ]) {
     calls.length = 0;
     await click(rowOf(pane.host, id).querySelector('.extensions-row-open'));
-    await click(button(document.body.querySelector('[data-extension-dialog="connector"]'), '+ Add account'));
+    await click(document.body.querySelector('[data-extension-dialog="connector"] [aria-label="Add account"]'));
     await settle();
     assert.ok(!calls.some(([capability]) => capability === 'addConnectorAccount'), 'nothing is sent before the key');
     const sheet = document.body.querySelector('[data-extension-dialog="connector-key"]');

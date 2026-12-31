@@ -488,10 +488,11 @@ async fn persist_model_cache_if_current(
     .map_err(|err| format!("write model cache failed: {err}"))
 }
 
-fn adapter_retry_policy() -> RetryPolicy {
+pub(crate) fn adapter_retry_policy() -> RetryPolicy {
     let mut policy = RetryPolicy::codex_default();
     for row in [&mut policy.request, &mut policy.midstream, &mut policy.transport, &mut policy.connection] {
         row.schedule.max_retries = 1;
+        row.schedule.advice.ceiling = Some(crate::providers::google::policy::GEMINI_RETRY_ADVICE_LIMIT);
         row.by_kind.clear();
     }
     policy.recovery = None;
@@ -733,11 +734,15 @@ struct AntigravityCliStream {
     delivery: DeliveryState,
     /// Whether the request holds audio or video.
     media: bool,
+    began: Instant,
 }
+
+/// The CLI repeats a limit or a full server by itself for a little over two minutes before it passes it on.
+const CLI_RETRY_LOOP: Duration = Duration::from_secs(120);
 
 impl AntigravityCliStream {
     fn new(rx: mpsc::Receiver<Result<StreamEvent, ProviderError>>, cancel: CancellationToken, media: bool) -> Self {
-        Self { rx, cancel, delivery: DeliveryState::NotSent, media }
+        Self { rx, cancel, delivery: DeliveryState::NotSent, media, began: Instant::now() }
     }
 }
 
@@ -757,6 +762,9 @@ impl ModelStream for AntigravityCliStream {
                 self.delivery = err.delivery;
                 if self.media {
                     state_prompt_refusal(err);
+                }
+                if matches!(err.kind, ErrorKind::RateLimited | ErrorKind::Overloaded) && self.began.elapsed() >= CLI_RETRY_LOOP {
+                    err.should_retry = Some(false);
                 }
             }
         }
@@ -870,7 +878,7 @@ trait CatalogBackend: Send + Sync {
         let explicit_windows = explicit_window_ids(&config);
         let disabled_models =
             config.models.iter().map(|info| &info.id).chain(config.active_model.iter()).filter(|id| is_disabled_model_id(id)).cloned().collect();
-        Ok(ParsedSessionConfig { config, explicit_windows, disabled_models })
+        Ok(ParsedSessionConfig { config, explicit_windows, disabled_models, tier_id: None })
     }
 }
 
@@ -1009,7 +1017,7 @@ impl AntigravityCliAdapter {
         #[cfg(test)]
         if let Some(backend) = self.catalog_backend.as_ref() {
             let parsed = backend.probe_parsed(binary, gemini_dir).await?;
-            super::credentials::record_plan(&self.credential_file, grant, parsed.config.plan_name.as_deref()).await;
+            super::credentials::record_plan(&self.credential_file, grant, parsed.config.plan_name.as_deref(), parsed.tier_id.as_deref()).await;
             let defaults = active_default_thought(&parsed.config).into_iter().collect();
             return Ok((parsed, defaults));
         }
@@ -1360,7 +1368,7 @@ async fn read_catalog(
         client.initialize().await?;
         let mut parsed = client.open(cwd).await?;
         files = Some(TempDirGuard::for_session(gemini_dir, &parsed.config.session_id, Some(credential_file.io())));
-        super::credentials::record_plan(credential_file, grant, parsed.config.plan_name.as_deref()).await;
+        super::credentials::record_plan(credential_file, grant, parsed.config.plan_name.as_deref(), parsed.tier_id.as_deref()).await;
         let mut defaults: HashMap<String, String> = active_default_thought(&parsed.config).into_iter().collect();
         for model in &mut parsed.config.models {
             if parsed.config.active_model.as_ref() == Some(&model.id) || strip_effort_suffix(&model.id).is_some() {
@@ -2317,6 +2325,21 @@ mod tests {
                 mcp_calls,
                 mcp_servers: Vec::new(),
             })
+        }
+    }
+
+    /// The CLI passes a limit on at once, or after repeating it by itself: only the first is worth another run of it.
+    #[tokio::test]
+    async fn a_limit_the_cli_repeated_for_two_minutes_is_not_sent_again() {
+        for (waited, retry) in [(Duration::ZERO, Some(true)), (CLI_RETRY_LOOP, Some(false))] {
+            let (tx, rx) = mpsc::channel(1);
+            let mut limit = ProviderError::new(ErrorKind::RateLimited, DeliveryState::Accepted);
+            limit.should_retry = Some(true);
+            tx.send(Err(limit)).await.unwrap();
+            let mut stream = AntigravityCliStream::new(rx, CancellationToken::new(), false);
+            stream.began = stream.began.checked_sub(waited).unwrap();
+            let error = stream.next().await.unwrap().unwrap_err();
+            assert_eq!(error.should_retry, retry, "{waited:?}");
         }
     }
 

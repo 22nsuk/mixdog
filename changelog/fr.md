@@ -5,6 +5,50 @@ la section Unreleased est vide, et l'estampille avec la version publiée.
 
 ## Unreleased
 
+Cette mise à jour vous permet de répondre avec vos propres mots sur n’importe quelle carte d’invite, garde votre position de lecture stable à l’ouverture ou à la mise à jour d’une discussion, et ouvre les fichiers volumineux ainsi que les pages `localhost` sur votre téléphone.
+
+### Nouvelles fonctionnalités
+
+- **Répondre directement sur les cartes** — Ajout de la réponse libre sur les cartes de question, d’approbation, de shell et de secrets ; jetons et mots de passe restent dans la carte, même sur téléphone, hors de la discussion.
+- **Largeur de la conversation** — Ajout du choix entre Par défaut, Large ou Pleine largeur pour les conversations dans Réglages → Thème (#711).
+- **`localhost` sur votre téléphone** — Ajout de l’ouverture des liens `localhost` de votre PC dans le panneau navigateur du téléphone. Les pages que le téléphone ne peut pas afficher s’ouvrent sous forme de vue du navigateur du PC.
+- **Formules dans les phrases et tableaux** — Ajout de l’affichage de `$...$` sous forme de formules mathématiques dans les phrases et les tableaux. Les prix comme `$10` et les variables comme `$PATH` restent du texte (#712).
+
+### Modifications
+
+- Les bots affichent désormais toute la publication, le commentaire ou l’e-mail dans la carte pour que vous puissiez le modifier avant l’envoi ; joindre des fichiers, se connecter et les formulaires simples ne demandent plus de confirmation.
+- Les fichiers sur votre téléphone s’ouvrent désormais quelle que soit leur taille ; les vidéos se lisent en streaming avec saut à tout moment, et les fichiers Office se téléchargent en version originale.
+- Le panneau latéral enregistre désormais les fichiers en version originale, permet de faire glisser les images zoomées pour les déplacer et ouvre les images hautes à la largeur du panneau.
+- La vue du navigateur du PC sur votre téléphone est désormais plus nette et plus fluide.
+- Statistiques prend désormais en charge les périodes de 7 jours, 30 jours et les dates personnalisées, et Performances liste les modèles par niveau de raisonnement.
+- Dans Statistiques, le niveau recommandé s’appuie désormais toujours sur les 30 derniers jours et ne s’affiche que s’il économise nettement votre quota.
+- La page Sponsors dans Réglages charge désormais les sponsors et contributeurs actuels à chaque ouverture, et affiche la dernière liste hors ligne.
+- Les commandes en arrière-plan, comme les serveurs, ne marquent plus une conversation comme en cours, sauf si l’agent les attend.
+- Sous Windows, l’application ralentit désormais moins lorsque les builds ou les tests occupent tout le processeur.
+- Les réponses et conversations très longues s’ouvrent désormais plus vite, en commençant par la fin (#709).
+- Les pages, vidéos et Visualiser masqués se mettent désormais en veille pour consommer moins de mémoire ; les appels, les enregistrements, la lecture audio et l’image dans l’image continuent.
+- L’icône de l’application n’a plus de bordure argentée et reste désormais plus nette en petite taille.
+- Les boutons ont été ajustés : en bas sur téléphone ils partagent la largeur, les boutons d’ajout des listes utilisent une icône plus, et Supprimer/Retirer confirment en rouge plein.
+- Sur tablette et PC à écran tactile, les boutons visibles uniquement au survol apparaissent désormais au toucher, comme retirer une pièce jointe ou ouvrir et annuler un fichier modifié ; les branches disposent d’un menu `⋯`.
+- Les messages d’une autre session ou d’un bot affichent désormais l’expéditeur et l’heure dans une bulle encadrée ; appuyez sur le nom pour ouvrir cette session.
+
+### Corrections de bugs
+
+- Correction des projets situés sur un lecteur réseau mappé comme `P:` qui étaient enregistrés avec leur chemin `\\server`, les rendant introuvables par la suite et faisant échouer les builds (#713).
+- Correction des redémarrages ou plantages en cours de travail qui faisaient perdre les réponses partielles, les rapports d’agents ou de tâches en arrière-plan et les commandes en attente ; les conversations marquent désormais la coupure et livrent les rapports après redémarrage.
+- Correction de la position de lecture qui sautait à l’ouverture d’une discussion, au repliement d’appels d’outils, au chargement d’images ou pendant la diffusion d’une réponse.
+- Correction des refus liés aux limites de débit provoquant des erreurs répétées ou erronées ou bloquant d’autres modèles ; le compte ou le modèle concerné se met désormais en pause jusqu’à l’heure indiquée.
+- Correction des réponses d’Antigravity qui échouaient lorsqu’un message était envoyé pendant son travail.
+- Correction du terminal d’une conversation qui s’ouvrait dans un autre dossier que son dossier de travail.
+- Correction de la vue du navigateur du PC sur votre téléphone qui passait de la vidéo à des images fixes ou affichait la page précédente.
+- Correction des menus déroulants et boutons de menu sur téléphone qui s’ouvraient en commençant à défiler dessus ; ils ne s’ouvrent désormais qu’au toucher (#717).
+- Correction des appuis accidentels sur téléphone, tablette et PC à écran tactile qui déclenchaient des boutons masqués ou annulaient une tâche Studio en cours.
+- Correction de certains forfaits manquants dans Statistiques et de certains travaux comptés deux fois.
+- Correction du sélecteur de modèle qui n’affichait ou ne sélectionnait aucun modèle dans Bifurquer la session, et s’étirait sur toute la fenêtre lors du choix du modèle d’un agent.
+- Correction des images refusées par Dreamina qui restaient en cours et bloquaient les suivantes ; elles échouent désormais avec le motif de Dreamina et les nouvelles requêtes patientent brièvement.
+
+## v1.5.10 - 2026-12-28
+
 <!-- release banner
 title: Votre zone de saisie sur mesure
 text: Affichez uniquement les boutons et infos que vous utilisez le plus.
@@ -29,10 +73,10 @@ Cette version vous permet de personnaliser la zone de saisie et le menu de gauch
 
 ### Nouvelles fonctionnalités
 
-- **Affichage des réponses** — Ajout du choix entre « Concis » (par défaut) et « Complet » dans Réglages → Général → Affichage des réponses. En mode replié, une seule ligne au-dessus de la réponse n’affiche que les outils — l’outil en cours ou, une fois terminé, ce qui a été fait comme les fichiers modifiés, les commandes exécutées et les fichiers lus avec le total des lignes ajoutées et supprimées — ; cliquez dessus pour déplier l’ensemble du travail relié par un fil, raisonnement compris, tandis que la progression, l’attente des agents et l’heure de fin s’affichent sous la réponse.
-- **Affichage du raisonnement** — Ajout de l’affichage du raisonnement du modèle. Il reste masqué en mode replié et apparaît avec le reste du travail lorsque vous dépliez la ligne de travail au-dessus de la réponse.
+- **Affichage des réponses** — Ajout du choix entre « Complet » (par défaut) et « Concis » dans Réglages → Général → Affichage des réponses. Le mode Complet garde une ligne de travail au-dessus de chaque texte ; le mode Concis affiche une seule ligne au-dessus du texte le plus récent indiquant ce qui se passe en ce moment. Cliquez sur une ligne pour ouvrir le travail qu’elle contient.
+- **Affichage du raisonnement** — Ajout de la lecture du raisonnement d’un modèle lorsque son fournisseur le partage. Pendant que le modèle réfléchit, sa ligne l’indique avec le temps écoulé ; cliquez dessus pour lire le raisonnement.
 - **Stockage** — Ajout de Réglages → Stockage pour voir ce qui occupe de l’espace, prévisualiser ce qui sera supprimé et effacer les éléments un par un ou via « Tout nettoyer ». Les nouveaux téléchargements et la génération d’images ou de vidéos se mettent également en pause lorsque l’espace disque disponible devient faible.
-- **Statistiques** — Ajout de la fenêtre Statistiques pour comparer les modèles populaires, tous les comptes d’abonnement connectés et les performances, avec un graphique linéaire des performances dans le temps permettant de choisir l’indicateur et la période (1, 7 ou 30 jours) ; une fenêtre contextuelle propose une seule fois de participer, en comptabilisant aussitôt vos 7 derniers jours et en affichant les chiffres dès le premier participant. Elle collecte uniquement des chiffres d’utilisation — jamais de données personnelles ni le contenu des discussions, du code ou des fichiers — et vous pouvez désactiver votre participation dans Réglages → Général à tout moment, tandis que le nombre de connexions et la version de l’application sont comptabilisés que vous participiez ou non.
+- **Statistiques** — Ajout de la fenêtre Statistiques pour comparer les modèles, abonnements et extensions utilisés par la communauté, ainsi que les performances des modèles sur une journée ou dans le temps. Elle s’ouvre aux personnes qui choisissent de participer via une fenêtre contextuelle affichée une seule fois ; participer inclut vos 30 derniers jours. Seuls des chiffres d’utilisation sont collectés — jamais de données personnelles ni le contenu des discussions, du code ou des fichiers — et les chiffres de tous sont cumulés pour l’application et une page web publique. Vous pouvez désactiver cette option dans Réglages → Général à tout moment ; le nombre de connexions et la version de l’application sont comptabilisés que vous participiez ou non.
 - **Disposition de la zone de saisie** — Ajout de dispositions distinctes pour la zone de saisie sur PC et téléphone, ainsi que pour « Nouvelle tâche » et les discussions. Dans Réglages → Zone de saisie, choisissez parmi Utilisation, Contexte, Heure, Projet, Autres conversations, PR, Résultats, Planifications et Studio ; chaque élément s’ouvre juste au-dessus de la zone de saisie.
 - **Mode fenêtre séparée** — Ajout de fenêtres séparées pour les discussions, le terminal, le navigateur, Visualiser, Studio et Réglages, même sur un autre écran. Faites glisser un onglet ou le titre d’un panneau vers l’extérieur pour l’ouvrir et vers l’intérieur pour le ramener ; fermer la fenêtre d’un terminal détaché met fin à ce terminal (#420).
 - **Panneaux modulables** — Ajout de l’empilement, de la réorganisation et du détachement de panneaux comme Fichiers et Utilisation entre panneaux latéraux et volets scindés en faisant glisser leurs icônes ou leurs titres.
@@ -58,6 +102,7 @@ Cette version vous permet de personnaliser la zone de saisie et le menu de gauch
 - Pour les commandes longues, l’agent vérifie périodiquement leur avancement et reste silencieux lorsqu’il n’y a rien à signaler. La liste d’arrière-plan n’affiche les commandes qu’après 5 secondes. Lorsqu’une commande en arrière-plan ou un agent se termine, son résultat est résumé brièvement une seule fois dans la discussion pour consommer moins de quota.
 - Les longues sorties de commandes, les résultats de recherche volumineux et les anciennes images ont été ajustés pour consommer moins de votre quota tout en conservant les erreurs et les totaux finaux.
 - Après la compaction d’une discussion, les fichiers et compétences sur lesquels vous travailliez sont rechargés automatiquement afin de poursuivre sans relire les mêmes contenus. Le délai d’attente pour résumer les longues discussions passe aussi à 10 minutes maximum afin de limiter les interruptions pendant la compaction.
+- Les longues discussions continuent désormais de fonctionner pendant la rédaction de leur résumé, au lieu de s’interrompre pour l’attendre. Une discussion proche de la propre limite du modèle peut toutefois encore patienter brièvement.
 - Dans Contexte, les chiffres de jetons par section restent plus proches de l’utilisation réelle lorsque c’est pris en charge et n’affichent plus de symbole d’approximation devant les nombres ; l’espacement et le bas de la fenêtre Contexte ont également été affinés.
 - Les montants calculés au tarif catalogue sont désormais uniformément libellés « Valeur API » dans toute l’application.
 - La liste Utilisation et Réglages → Fournisseurs partagent désormais un même ordre personnalisé des fournisseurs ; faites glisser le nom des fournisseurs pour les réorganiser.
@@ -66,6 +111,7 @@ Cette version vous permet de personnaliser la zone de saisie et le menu de gauch
 - Le menu des branches de « Nouvelle tâche » comporte désormais une case « Nouveau worktree » qui crée un worktree au nom lisible en deux mots — partagé par la discussion et ses agents — uniquement si elle est cochée ou demandée, tout en repliant les worktrees inutilisés.
 - Le nettoyage des worktrees se base désormais sur la dernière utilisation du dossier, supprime plusieurs worktrees à la fois dans Réglages → Worktrees et ignore ceux qui sont encore utilisés.
 - Les réponses en cours de diffusion glissent désormais vers le haut en douceur avec une apparition progressive des nouveaux mots, les animations répétées comme les indicateurs de chargement tournent avec fluidité et les lignes d’outils s’ouvrent et se referment d’un seul mouvement.
+- Les messages affichent désormais leur heure d’envoi à côté de leurs boutons au survol, et en permanence sur téléphone.
 
 ### Corrections de bugs
 
@@ -100,6 +146,11 @@ Cette version vous permet de personnaliser la zone de saisie et le menu de gauch
 - Correction des documents Word créés à partir de HTML qui laissaient un PDF de vérification dans le même dossier, et des documents modifiés enregistrés sous un autre nom qui y laissaient une copie de travail (#338).
 - Correction des agents travaillant dans une copie séparée du projet qui ne démarraient pas lorsque ses dépendances ne pouvaient pas être installées.
 - Correction des agents terminés qui empêchaient encore la suppression d’un worktree.
+- Correction du pointeur de la souris qui saccadait lorsque Computer Use était activé et que le processeur était saturé.
+- Correction du taux de succès du cache qui affichait 100 % alors qu’une partie du prompt ne provenait pas du cache.
+- Correction d’une réponse déjà terminée qui était redemandée, ou se terminait par un point isolé, après l’arrivée d’un résultat en arrière-plan.
+- Correction des modèles masqués dans Gestion des modèles qui apparaissaient encore dans les sélecteurs de modèle du panneau Workflows (#710, thanks @Clyde0909).
+- Correction de l’approbation suivante qui était annulée avec une ancienne erreur de stockage alors que le stockage s’était rétabli (#707, thanks @22nsuk).
 
 ## v1.5.9 - 2026-12-24
 

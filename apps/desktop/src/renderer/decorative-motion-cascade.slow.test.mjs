@@ -37,9 +37,9 @@ const persistentMark = persistentBand.querySelector('.live-activity-persistent')
 const heading = await markup(React.createElement(TextShimmer, { text: 'Fix the dock', active: true }));
 const spinner = await markup(React.createElement(ProgressSpinner, { size: 14 }));
 const DOTS =
-  '<span class="turn-status-dots"><span></span><span></span><span></span></span>' +
-  '<span class="mx-chat-dots"><i></i><i></i><i></i></span>' +
-  '<span class="agent-room-dots"><i></i><i></i><i></i></span>' +
+  `<span class="turn-status-dots">${'<span class="hop-dot"></span>'.repeat(3)}</span>` +
+  `<span class="mx-chat-dots">${'<i class="hop-dot"></i>'.repeat(3)}</span>` +
+  `<span class="agent-room-dots">${'<i class="hop-dot"></i>'.repeat(3)}</span>` +
   '<span class="composer-island-pulse"></span>' +
   '<span class="mx-handoff-line" data-state="working"><span class="mx-bot-sent-dot"></span></span>' +
   '<div class="session-rail"><ul class="composer-island-jobs"><li><span class="sidebar-resource-icon"></span></li></ul></div>' +
@@ -133,13 +133,11 @@ test('running loops take no main-thread frame, though a React root listens for e
   const recalcs = async () =>
     (await cdp.send('Performance.getMetrics')).metrics.find(({ name }) => name === 'RecalcStyleCount').value;
   // Every loop passes the end of an iteration meanwhile.
-  const whileLooping = async () => {
-    const before = await recalcs();
-    await sleep(Math.max(...loops) + 200);
-    return (await recalcs()) - before;
-  };
-  // A loop's own frame comes back with every iteration; one the page still owed at the start of the count comes once.
-  const taken = (await whileLooping()) && (await whileLooping());
-  assert.equal(taken, 0, 'style recalculations while only loops ran');
+  const before = await recalcs();
+  await sleep(Math.max(...loops) + 200);
+  const taken = (await recalcs()) - before;
+  // A loop taking frames takes them at every refresh near each iteration's end, over a hundred here; a frame the page
+  // still owed when the count started is no loop's.
+  assert.ok(taken < 10, `${taken} style recalculations while only loops ran`);
 });
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));

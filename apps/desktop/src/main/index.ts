@@ -26,7 +26,8 @@ import {
   webContents,
 } from 'electron';
 
-import { BrowserWindow, windowsHeldHidden } from './browser-window';
+import { BrowserWindow, runsUnseen, windowsHeldHidden } from './browser-window';
+import { holdSystemSurfaces } from './unseen-run';
 import { type CoreTakeoverState, takeoverGate } from './takeover-gate';
 import {
   allowsTaskbarFlash,
@@ -71,6 +72,7 @@ import { createTurnAttention, type TurnAttention } from './turn-attention';
 import type { InitializeResponse, WindowFocusEntry } from '../../../../packages/protocol/src/index.ts';
 import { paintedSessionIds, screenSessionIds, watchScreenSessions, windowHasSessionOpen } from './screen-sessions';
 import { micaLibraryPath } from './window-mica';
+import { raiseForegroundPriority } from './window-priority';
 import { onProtocolAttached, publishScreenSessions, watchScreenWindow } from './protocol/screen-sessions-publish';
 import { adoptProfileIfBehind } from './protocol/profile-adopt';
 import { desktopIdentity } from './desktop-identity';
@@ -232,6 +234,7 @@ import { installSyncSpawnDiagnostics } from './sync-spawn-diagnostics';
 import { errorDiagnosticFields } from './diagnostic-error';
 
 const desktopProcessStartedAt = Date.now();
+if (runsUnseen) holdSystemSurfaces({ app, dialog, shell, Notification });
 // A closed launcher stdio pipe makes every later console write raise EPIPE, and an unhandled stream error becomes
 // Electron's fatal main-process dialog.
 for (const stream of [process.stdout, process.stderr]) {
@@ -440,17 +443,30 @@ if (process.platform === 'win32') {
 const configuredRendererHeapMb = Number(process.env.MIXDOG_RENDERER_HEAP_MB);
 const rendererHeapMb =
   Number.isFinite(configuredRendererHeapMb) && configuredRendererHeapMb >= 0 ? Math.floor(configuredRendererHeapMb) : 0;
-if (rendererHeapMb > 0) {
-  app.commandLine.appendSwitch('js-flags', `--max-old-space-size=${rendererHeapMb}`);
-}
+// Where a heap may reach 1 GB, V8 collects only once it is four times what the last collection left, and Chromium on Windows
+// never gives a page of Blink's heap back: a window holding 75 MB stood at 640 MB. Twice, V8's own bound for smaller heaps,
+// keeps it at 470 MB for the same processor time.
+app.commandLine.appendSwitch(
+  'js-flags',
+  [
+    '--heap-growing-percent=100',
+    ...(rendererHeapMb > 0 ? [`--max-old-space-size=${rendererHeapMb}`] : []),
+    app.commandLine.getSwitchValue('js-flags'),
+  ]
+    .filter(Boolean)
+    .join(' ')
+);
 
-// Shell/agent launchers may themselves run below normal priority. The desktop
-// chrome must not inherit that class: keep main at normal while the service
-// explicitly lowers only the compute tree that should yield to the UI.
-try {
-  setPriority(0, osConstants.priority.PRIORITY_NORMAL);
-} catch (error) {
-  console.warn('Mixdog desktop main could not restore normal process priority:', error);
+// Shell/agent launchers may themselves run below normal priority, which the desktop chrome must not inherit.
+// On Windows it runs a step above the agents' commands, so a loaded machine does not freeze the app.
+if (process.platform === 'win32') {
+  raiseForegroundPriority(() => BrowserWindow.getAllWindows());
+} else {
+  try {
+    setPriority(0, osConstants.priority.PRIORITY_NORMAL);
+  } catch (error) {
+    console.warn('Mixdog desktop main could not restore normal process priority:', error);
+  }
 }
 
 const launchOptions = optionsOfLaunch(process.argv);
@@ -1013,6 +1029,7 @@ let unsubscribeCoreObservers: (() => void) | null = null;
 const pcNotificationView = createPcNotificationView({ snapshot: () => localProtocol.snapshot() });
 let notificationVolume = NOTIFICATION_VOLUME_DEFAULT;
 const playNotificationSound = async (): Promise<string> => {
+  if (runsUnseen) return 'suppressed:hidden-run';
   if (notificationVolume === 0) return 'suppressed:volume-muted';
   const { notificationSoundPath, playWindowsNotificationSound, scaledNotificationSound } = await import(
     './notification-sound'
@@ -1090,7 +1107,7 @@ function installBrowserApprovalHooks(mod: BrowserSubsystem): void {
           title: name ? `${name} · ${nativeT('Browser Use approval')}` : nativeT('Browser Use approval'),
           body: nativeT('A tool is waiting for your approval.'),
         }),
-        ...(process.platform === 'win32' ? {} : { icon: trayIconPath() ?? undefined }),
+        ...(process.platform === 'win32' ? {} : { icon: shippedIconPath('mixdog.png') ?? undefined }),
         silent: process.platform === 'win32',
       });
       retainNotification(liveNotifications, notification);
@@ -1331,7 +1348,7 @@ const hostRole = createLocalHostRole({
     createNotification: (content) =>
       new Notification({
         ...localizeServerNotice(content, nativeT),
-        ...(process.platform === 'win32' ? {} : { icon: trayIconPath() ?? undefined }),
+        ...(process.platform === 'win32' ? {} : { icon: shippedIconPath('mixdog.png') ?? undefined }),
         silent: process.platform === 'win32',
       }),
     ...(process.platform === 'win32' ? { playSound: () => playNotificationSound() } : {}),
@@ -1591,8 +1608,7 @@ const backgroundWindow = createBackgroundWindow({
   quitting: appQuitting,
 });
 
-function trayIconPath(): string | null {
-  const name = process.platform === 'win32' ? 'mixdog.ico' : 'mixdog.png';
+function shippedIconPath(name: string): string | null {
   return (
     [...(app.isPackaged ? [join(process.resourcesPath, name)] : []), join(app.getAppPath(), 'build', name)].find(
       (candidate) => existsSync(candidate)
@@ -1603,13 +1619,14 @@ function trayIconPath(): string | null {
 /** Windows and Linux carry a tray icon from launch, whatever the close
  *  setting; macOS has its Dock icon. */
 function syncDesktopTray(): void {
+  if (runsUnseen) return;
   if (quitApproved || process.platform === 'darwin' || !app.isReady()) {
     desktopTray?.dispose();
     desktopTray = null;
     return;
   }
   if (desktopTray) return;
-  const iconPath = trayIconPath();
+  const iconPath = shippedIconPath(process.platform === 'win32' ? 'mixdog.ico' : 'tray.png');
   if (!iconPath) return;
   desktopTray = createDesktopTray({
     iconPath,
@@ -1817,11 +1834,7 @@ function windowsPcAccess(mod: BrowserSubsystem): PcAccess | null {
 // window: closing and reopening the main window keeps their windows.
 /** Brings this PC's window to the front on Settings → Connection. */
 function showLocalConnectionSettings(): void {
-  if (!mainWindow || mainWindow.isDestroyed()) return;
-  if (mainWindow.isMinimized()) mainWindow.restore();
-  mainWindow.show();
-  mainWindow.focus();
-  mainWindow.webContents.send(DESKTOP_IPC.showConnectionSettings);
+  if (activateDesktopWindow(mainWindow)) mainWindow?.webContents.send(DESKTOP_IPC.showConnectionSettings);
 }
 let remoteHostWindows: Promise<RemoteHostWindows> | null = null;
 function loadRemoteHostWindows(): Promise<RemoteHostWindows> {
@@ -1884,7 +1897,7 @@ function scheduleDeferredDesktopServices(window: BrowserWindow): void {
           const update = (await localProtocol.call('config/getUpdateSettings', {})) as { autoUpdate?: boolean } | null;
           return typeof update?.autoUpdate === 'boolean' ? update.autoUpdate : undefined;
         },
-        // The core looks at the published statistics with each check; what fails is left to the next one.
+        // The core looks at the published statistics; what fails is left to the next look.
         () => void localProtocol.call('stats/lookIn', {}).catch(() => undefined),
         (message, data) => {
           diagnostics?.write('updater', { message, ...data });
@@ -3173,11 +3186,7 @@ const showConnectionWindow = createConnectionWindowOpener<DesktopConnection, Bro
     const window = connectionWindows.get(connectionId);
     return window && !window.isDestroyed() ? window : null;
   },
-  focus: (window) => {
-    if (window.isMinimized()) window.restore();
-    window.show();
-    window.focus();
-  },
+  focus: activateDesktopWindow,
   create: (connection) => createWindow(connection),
 });
 

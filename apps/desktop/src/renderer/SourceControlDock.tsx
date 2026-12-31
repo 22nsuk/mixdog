@@ -137,6 +137,8 @@ export function SourceControlDock({
   // `inert` on the mounted-but-hidden pane cannot reach these document.body portals, so surface activity drives their open state.
   const surfaceActive = useSurfaceActive();
   const visibleContextMenu = surfaceActive ? contextMenu : null;
+  const viewSortOpen = visibleContextMenu?.label === t('View & Sort');
+  const viewSortTrigger = useRef<HTMLButtonElement>(null);
   const history = useSourceControlHistory({
     api,
     projectPath,
@@ -229,18 +231,20 @@ export function SourceControlDock({
   useEffect(() => {
     onReadyChange(readinessKey, !projectPath || statusReady);
   }, [onReadyChange, projectPath, readinessKey, statusReady]);
+  const openRowMenu = (label: string, items: () => ScmContextMenuItem[], point: MenuPoint) =>
+    commitImmediateOverlay(() => setContextMenu({ label, items: items(), ...point }));
   /** Right-click AND the keyboard's context key open the SAME menu; the
    *  keyboard has no pointer, so it anchors under the row instead. */
   const rowContextMenu = (label: string, items: () => ScmContextMenuItem[]) => ({
     onContextMenu: (event: React.MouseEvent<HTMLElement>) => {
       event.preventDefault();
       event.stopPropagation();
-      commitImmediateOverlay(() => setContextMenu({ label, items: items(), ...pointerMenuPoint(event) }));
+      openRowMenu(label, items, pointerMenuPoint(event));
     },
     onKeyDown: (event: React.KeyboardEvent<HTMLElement>) => {
       if (!isContextMenuKey(event)) return;
       event.preventDefault();
-      commitImmediateOverlay(() => setContextMenu({ label, items: items(), ...elementMenuPoint(event.currentTarget) }));
+      openRowMenu(label, items, elementMenuPoint(event.currentTarget));
     },
   });
 
@@ -369,9 +373,7 @@ export function SourceControlDock({
   const toggleViewSortMenu = (point: MenuPoint) => {
     commitImmediateOverlay(() =>
       setContextMenu(
-        visibleContextMenu?.label === t('View & Sort')
-          ? null
-          : { label: t('View & Sort'), items: viewSortMenuItems(sortKey, chooseSortKey), ...point }
+        viewSortOpen ? null : { label: t('View & Sort'), items: viewSortMenuItems(sortKey, chooseSortKey), ...point }
       )
     );
   };
@@ -431,7 +433,11 @@ export function SourceControlDock({
   return (
     <div className="dock-source-control">
       {/* ONE portaled context menu for every row grammar in the dock. */}
-      <ScmContextMenu state={visibleContextMenu} onClose={closeContextMenu} />
+      <ScmContextMenu
+        state={visibleContextMenu}
+        onClose={closeContextMenu}
+        anchorRef={viewSortOpen ? viewSortTrigger : undefined}
+      />
       {status && !prOnly && projectSelect && <div className="utility-dock-project-row">{projectSelect}</div>}
       {/* Fixed toolbar: current branch, Push, and Fetch. Git action names and
         their supporting labels intentionally stay in English. */}
@@ -463,8 +469,8 @@ export function SourceControlDock({
             triggerRef={branches.triggerRef}
             panelRef={branches.panelRef}
             panelStyle={branches.panelStyle}
-            clickGuard={branches.clickGuard}
             rowContextMenu={rowContextMenu}
+            onOpenRowMenu={openRowMenu}
             missingChannel={missingChannel}
             guarded={guarded}
             onOpen={branches.openPicker}
@@ -535,7 +541,8 @@ export function SourceControlDock({
               checkAllLabel={checkAllLabel}
               stashReason={stashReason.stash}
               popStashReason={stashReason.pop}
-              viewSortOpen={visibleContextMenu?.label === t('View & Sort')}
+              viewSortOpen={viewSortOpen}
+              viewSortTrigger={viewSortTrigger}
               onSetAllIncluded={setAllIncluded}
               onDiscardAll={discardAllChanges}
               onStash={stashChanges}

@@ -6,16 +6,14 @@ import { FrameSizeObserver } from './test-support/test-dom.mjs';
 const dom = new JSDOM('<!doctype html><body></body>');
 globalThis.DOMParser = dom.window.DOMParser;
 globalThis.document = dom.window.document;
+globalThis.window = dom.window;
 globalThis.ResizeObserver = FrameSizeObserver;
 
 const { _runIdleReclaimForTest } = await import('./idle-reclaim.ts');
 const { enforceRendererCacheBudget, totalBudgetedChars } = await import('./renderer-cache-budget.ts');
-const {
-  createRemotePreviewApi,
-  getMediaSessionEpoch,
-  retainBlobPreviewUrl,
-  subscribeMediaSession,
-} = await import('./remote-file-preview.ts');
+const { createRemotePreviewApi, getMediaSessionEpoch, retainBlobPreviewUrl, subscribeMediaSession } = await import(
+  './remote-file-preview.ts'
+);
 const { buildPageSrcdoc, resolvePageReference } = await import('./remote-page-inliner.ts');
 const { openSandboxedPagePreview, PREVIEW_LINK, sandboxedPageDocument } = await import('./sandboxed-page-preview.ts');
 const { sandboxStorageShimScript } = await import('../shared/sandbox-storage-shim.ts');
@@ -120,11 +118,68 @@ test('an older host, a missing lane, or a lane that does not answer keeps the RP
       assert.equal((await failing.previewProjectFile('p', 'b.mp4')).url, 'blob:test/fallback');
     }
   );
-  // Documents are never streamed: pdf keeps its own path even with a lease.
-  const pdf = createRemotePreviewApi(async () => {
-    return { kind: 'pdf', mime: 'application/pdf', mtimeMs: 1, size: 1e12, mediaAssetId: 'aaaaaaaa-1111' };
-  }, laneUrl);
-  await assert.rejects(pdf.previewProjectFile('p', 'x.pdf'), /too large/);
+});
+
+test('a file of any size no lane serves is read whole in pieces, never of two versions', async () => {
+  let made = null;
+  globalThis.URL.createObjectURL = (blob) => {
+    made = blob;
+    return 'blob:test/large';
+  };
+  const size = 70 * 1024 * 1024 + 5;
+  const marks = [0, 9 * 1024 * 1024, size - 1];
+  let changesAt = Number.POSITIVE_INFINITY;
+  const host = async (method, [, , , offset, length]) => {
+    const meta = { mime: 'application/pdf', mtimeMs: offset >= changesAt ? 2 : 1, size };
+    if (method === 'previewProjectFile') return { kind: 'pdf', ...meta, mtimeMs: 1 };
+    const data = new Uint8Array(Math.min(length, size - offset));
+    for (const mark of marks) if (mark >= offset && mark < offset + data.length) data[mark - offset] = 7;
+    return { ...meta, offset, data };
+  };
+  const progress = [];
+  const { url } = await createRemotePreviewApi(host).previewProjectFile('p', 'x.pdf', null, {
+    onProgress: (received, total) => progress.push([received, total]),
+  });
+  assert.deepEqual(
+    [url, made.size, made.type, progress.at(-1)],
+    ['blob:test/large', size, 'application/pdf', [size, size]]
+  );
+  for (const mark of marks) assert.deepEqual([...new Uint8Array(await made.slice(mark, mark + 1).arrayBuffer())], [7]);
+  changesAt = 30 * 1024 * 1024;
+  await assert.rejects(createRemotePreviewApi(host).previewProjectFile('p', 'x.pdf'), /changed while/);
+});
+
+test('a picture comes as the screen fits it, once per version, and its original only when it is asked for', async () => {
+  const { createRemotePageCache } = await import('./remote-file-preview.ts');
+  const { naturalSize, pictureOriginal } = await import('./fitted-picture.ts');
+  const { blobFromUrl } = await import('./file-download-transfer.ts');
+  let made = 0;
+  globalThis.URL.createObjectURL = () => `blob:test/fitted-${++made}`;
+  globalThis.URL.revokeObjectURL = () => {};
+  const original = Buffer.from('the original');
+  const asked = [];
+  const host = async (method, params) => {
+    asked.push(method);
+    if (method === 'previewProjectFileRange')
+      return { data: original, mime: 'image/png', offset: 0, size: original.length, mtimeMs: 1, version: 'v1' };
+    const { fit } = params[3];
+    assert.deepEqual([fit.width, fit.height], [window.innerWidth, window.innerHeight]);
+    const meta = { kind: 'image', mime: 'image/png', mtimeMs: 1, size: original.length, version: 'v1' };
+    return fit.known === 'v1'
+      ? meta
+      : { ...meta, width: 4000, height: 2000, fitted: 'image/webp', data: Buffer.from('small') };
+  };
+  const cache = createRemotePageCache(() => 'pairing');
+  const first = await createRemotePreviewApi(host, undefined, cache).previewProjectFile('p', 'shot.png');
+  assert.deepEqual(asked, ['previewProjectFile']);
+  assert.equal(pictureOriginal(first.url).fitted, window.innerWidth);
+  assert.deepEqual(naturalSize({ src: first.url, naturalWidth: 1024 }), { width: 4000, height: 2000 });
+  // Another surface: the version is held, so the answer carries no picture and the shown one is still the fitted one.
+  const second = await createRemotePreviewApi(host, undefined, cache).previewProjectFile('p', 'shot.png');
+  assert.equal(pictureOriginal(second.url).width, 4000);
+  assert.deepEqual(asked, ['previewProjectFile', 'previewProjectFile']);
+  assert.equal(await (await blobFromUrl(first.url)).text(), 'the original');
+  assert.equal(asked.at(-1), 'previewProjectFileRange');
 });
 
 test('page references resolve inside the project only', () => {
@@ -185,8 +240,26 @@ test('a remote visualize page carries a fetch for its own files only, read throu
   await assert.rejects(source.fetch('/site/other.bin'), /not part of the visualize tab/);
 });
 
+test('a pane read to be saved is asked for as the file itself, its ranges too; one read to be shown is not', async () => {
+  const { readRemoteVisualizePane } = await import('./remote-file-preview.ts');
+  const calls = [];
+  const call = async (method, params) => {
+    calls.push([method, params]);
+    if (method === 'visualizePaneFile')
+      return { kind: 'document', mime: 'application/octet-stream', size: 2, mtimeMs: 1, rel: 'a.docx', version: '1' };
+    return { data: 'UEs=', mime: 'application/octet-stream', offset: 0, size: 2, mtimeMs: 1, version: '1' };
+  };
+  const { file } = await readRemoteVisualizePane(call, 's1', 'v1', 0, undefined, undefined, { asFile: true });
+  await file.range(0, 2);
+  assert.equal(calls[0][1][3].original, true);
+  assert.deepEqual(calls[1], ['visualizePaneRange', ['s1', 'v1', 'a.docx', 0, 2, 0, true]]);
+  calls.length = 0;
+  URL.revokeObjectURL((await readRemoteVisualizePane(call, 's1', 'v1', 0)).url);
+  assert.equal(calls[0][1][3].original, undefined);
+  assert.equal(calls[1][1].length, 6);
+});
+
 test('the viewer frame is sandboxed to scripts only, hands the document over on ready, and closes', async () => {
-  globalThis.window = dom.window;
   const close = openSandboxedPagePreview('<p>x</p>', 'index.html');
   const frame = document.querySelector('iframe');
   assert.equal(frame.getAttribute('sandbox'), 'allow-scripts');
@@ -211,7 +284,6 @@ test('the viewer frame is sandboxed to scripts only, hands the document over on 
 });
 
 test('the app opens only outside web links the framed page hands over, every time', async () => {
-  globalThis.window = dom.window;
   const opened = [];
   dom.window.open = (...args) => opened.push(args);
   const activation = { isActive: false };
