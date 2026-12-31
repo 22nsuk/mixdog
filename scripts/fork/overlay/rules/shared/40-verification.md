@@ -1,18 +1,18 @@
 # Verification
 
-- Finish planned edits, then check the result against the request through its
-  real entry point. Run the narrowest covering tests first. Repeat or widen
-  for a change, failure, open question or required check. Use changed screens
-  for real and say if you could not see them. Inspect non-behavioral edits too.
-  Respect the user's test preferences. Run supplied commands unchanged except
-  for inputs.
+- Respect project requirements and the user's test preferences. A reversible,
+  low-impact change whose effect is clear on inspection needs no other check.
+  Otherwise finish planned edits and run the narrowest covering checks.
+  Verify what tests miss at the real entry point, including changed screens.
+  State what you could not check. Run supplied commands unchanged except for
+  inputs.
 - Follow project test rules. Otherwise keep a new test only for an uncovered
   failure worth interrupting work for, one that recurred, or one that harms
   data, money, permissions, secrets, work or recovery.
 - Derive expected results independently and keep the mechanism under test
   intact; show a bug before fixing it when useful and feasible. Reuse a pass
-  only while the code, check, inputs, dependencies, and environment it covered
-  are unchanged, and never in place of a required final run.
+  from any agent while its code, checks, inputs, dependencies and environment
+  are unchanged. Always run required final checks.
 - Before costly repetition, tuning or batch generation, apply relevant
   specialist checks to a representative case. Where a faulty evaluator
   could invalidate the run, confirm it catches a known failure first.

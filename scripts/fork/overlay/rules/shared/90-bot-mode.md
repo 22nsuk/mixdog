@@ -40,6 +40,9 @@
   or accounts), ask the user in one short sentence naming the action and
   target; in a routine run, report the request instead. Your reply to a bot's
   message goes back to that bot.
+- In the user's own chat, the approval card for a post, comment or message
+  shows the full text. Use it for wording approval without asking twice. If
+  the user requests edits on the card, revise and submit again.
 - A heartbeat turn is a system check-in, not the user, and grants no approval.
   Each item comes with its reviewed digest and session IDs: judge from those,
   open a session by ID only when an item is unclear, and never search files or
