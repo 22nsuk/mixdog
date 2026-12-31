@@ -269,13 +269,9 @@ pub(crate) fn stated_question(command: &str, shells: &[bool]) -> Option<ActionKi
     GRAVITY.into_iter().find(|kind| effects.contains(kind))
 }
 
-/// Only skip a following word when this option can take it as a value. In particular -r takes
-/// a reviewer on create but is a verdict on review. Unknown options stay conservative.
-fn takes_word(command: &GhCommand<'_>, option: &str) -> bool {
-    if !option.starts_with('-') || option.contains('=') || (!option.starts_with("--") && option.len() > 2) {
-        return false;
-    }
-    let switch = match command.words.as_slice() {
+/// The switches that do not consume a value. In particular -r takes a reviewer on create but is a verdict on review.
+fn is_switch(command: &GhCommand<'_>, option: &str) -> bool {
+    match command.words.as_slice() {
         ["pr", "review", ..] => matches!(option, "-a" | "--approve" | "-c" | "--comment" | "-r" | "--request-changes"),
         ["pr", "create" | "new", ..] => {
             matches!(option, "-d" | "--draft" | "--dry-run" | "-e" | "--editor" | "-f" | "--fill" | "--fill-first" | "--fill-verbose" | "--no-maintainer-edit")
@@ -289,15 +285,50 @@ fn takes_word(command: &GhCommand<'_>, option: &str) -> bool {
             )
         }
         _ => false,
-    };
-    !switch
+    }
+}
+
+/// The first value-taking flag consumes the rest of a short cluster or the next word.
+/// A later value for the same scalar option replaces the previous one in this invocation only.
+fn body_file<'a>(command: &GhCommand<'_>, args: &'a [String]) -> Option<&'a str> {
+    let mut file = None;
+    let mut words = args.iter().map(String::as_str);
+    while let Some(arg) = words.next() {
+        if arg == "--" {
+            break;
+        }
+        if arg.starts_with("--") {
+            let (name, value) = arg.split_once('=').map_or((arg, None), |(name, value)| (name, Some(value)));
+            if !is_switch(command, name) {
+                let value = value.or_else(|| words.next());
+                if matches!(name, "--body-file" | "--notes-file") {
+                    file = value;
+                }
+            }
+        } else if let Some(short) = arg.strip_prefix('-') {
+            for (at, flag) in short.char_indices() {
+                let rest = &short[at + flag.len_utf8()..];
+                if is_switch(command, &format!("-{flag}")) {
+                    if rest.starts_with('=') {
+                        break;
+                    }
+                    continue;
+                }
+                let value = if rest.is_empty() { words.next() } else { Some(rest.strip_prefix('=').unwrap_or(rest)) };
+                if flag == 'F' {
+                    file = value;
+                }
+                break;
+            }
+        }
+    }
+    file
 }
 
 /// The files whose text the `gh` writes of `command` send, as it names them, and the folder a leading `cd` moves to. Only `gh`
 /// may run before them, and none that writes a file, as the folder or the file could change first; empty where a path is not
 /// literal.
 pub(crate) fn body_files(command: &str, shells: &[bool]) -> (Option<String>, Vec<String>) {
-    const FLAGS: [&str; 3] = ["--body-file", "--notes-file", "-F"];
     let powershell = shells.last().is_some_and(|powershell| *powershell);
     let (folder, rest) = split_leading_cd(command, powershell).map_or((None, command.to_owned()), |(folder, rest)| (Some(folder), rest));
     let statements = statements(&rest, powershell);
@@ -307,22 +338,7 @@ pub(crate) fn body_files(command: &str, shells: &[bool]) -> (Option<String>, Vec
         if stated(&args, &rest, &statements).is_none() || command.words == ["api"] {
             continue;
         }
-        let mut words = args.iter().map(String::as_str);
-        while let Some(arg) = words.next() {
-            if arg == "--" {
-                break;
-            }
-            let given = FLAGS.iter().find_map(|flag| {
-                let rest = arg.strip_prefix(flag)?;
-                (rest.is_empty() || *flag == "-F" || rest.starts_with('=')).then_some(rest)
-            });
-            let Some(given) = given else {
-                if takes_word(&command, arg) {
-                    words.next();
-                }
-                continue;
-            };
-            let file = if given.is_empty() { words.next().unwrap_or_default() } else { given.strip_prefix('=').unwrap_or(given) };
+        if let Some(file) = body_file(&command, &args) {
             if file.is_empty() || file == "-" || file.contains(['$', '(', '`']) {
                 return (None, Vec::new());
             }
@@ -453,6 +469,12 @@ mod tests {
             ("gh pr view 7 2>/dev/null; gh pr comment 7 -F a.md", None, vec!["a.md"]),
             ("gh pr create --title \"-Fix\" --body x", None, vec![]),
             ("gh pr create --title \"-Fix\" --body-file a.md", None, vec!["a.md"]),
+            ("gh pr review 7 -cF body.md", None, vec!["body.md"]),
+            ("gh pr review 7 -cFbody.md", None, vec!["body.md"]),
+            ("gh release create v1 -dF notes.md", None, vec!["notes.md"]),
+            ("gh pr create -dtFix -Fbody.md", None, vec!["body.md"]),
+            ("gh pr review 7 --comment --body-file default.md --body-file final.md; gh pr comment 7 -F next.md", None, vec!["final.md", "next.md"]),
+            ("gh pr review 7 -cF one.md -F -", None, vec![]),
             ("gh release create v1 --latest --notes-file N.md", None, vec!["N.md"]),
             ("gh release edit v1 --latest -F N.md", None, vec!["N.md"]),
             ("gh release create v1 --latest=false -FN.md", None, vec!["N.md"]),
