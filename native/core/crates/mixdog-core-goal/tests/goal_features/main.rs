@@ -439,7 +439,11 @@ async fn an_idle_session_continues_an_active_goal_and_repeats_the_rules_only_aft
         assert!(!prompt.contains("Record the steps") && !prompt.contains("Keep the steps in todo"));
     }
     let running = ContinuationInput { commands: vec!["task-b (3m): cargo build && echo <ok>".into()], ..Default::default() };
-    let named = rig.runtime.continuation("s1", running).await.unwrap().prompt.unwrap();
+    let denied = rig.runtime.continuation("s1", running.clone()).await.unwrap().prompt.unwrap();
+    assert!(denied.contains("task-b (3m)") && !denied.contains("task await"), "{denied}");
+    let enabled = ContinuationInput { task_available: true, ..running };
+    let named = rig.runtime.continuation("s1", enabled).await.unwrap().prompt.unwrap();
+    assert!(named.contains("task await"));
     assert!(named.contains("running in the background:\n- task-b (3m): cargo build &amp;&amp; echo &lt;ok&gt;\nIf the Goal needs"), "{named}");
     assert!(!named.contains("Record the steps"));
     assert!(!second.contains("in the background"));

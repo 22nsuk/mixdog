@@ -39,6 +39,18 @@ pub(crate) async fn decision_hold(thread: &str) {
     }
 }
 
+#[derive(Clone, Copy)]
+pub struct GoalTools {
+    todo: bool,
+    task: bool,
+}
+
+impl GoalTools {
+    pub fn from_header(header: &mixdog_store::schema::record::Header) -> Self {
+        Self { todo: super::tool_access::has_todo_tool(header), task: super::tool_access::has_task_tool(header) }
+    }
+}
+
 /// The `goalContinuation` inputs of the facade (`goal-facade-api.mjs`): the session's todo list
 /// as the Goal's block, whether the session waits on an agent or a background command its model
 /// awaits (`awaitingBackgroundWork`), and the background commands that run.
@@ -46,7 +58,7 @@ pub async fn continuation_input(
     todos: &dyn mixdog_tools::state::todo::TodoStore,
     work: &dyn mixdog_core_run::run_host::guards::RunningWork,
     thread: &mixdog_protocol::ThreadId,
-    todo_available: bool,
+    tools: GoalTools,
 ) -> mixdog_core_goal::goal::ContinuationInput {
     let todo = todos.read(thread).await.context_block("Todo list for this Goal:", true);
     let awaiting_work = mixdog_core_run::run_host::guards::awaiting_background_work(work, thread.as_str()).await;
@@ -54,7 +66,7 @@ pub async fn continuation_input(
         let age = task.running_ms.map(mixdog_tools::exec::most_significant_duration).filter(|age| !age.is_empty());
         format!("{}{}: {}", task.task_id, age.map(|age| format!(" ({age})")).unwrap_or_default(), task.label)
     });
-    mixdog_core_goal::goal::ContinuationInput { awaiting_work, commands: commands.collect(), todo, todo_available }
+    mixdog_core_goal::goal::ContinuationInput { awaiting_work, commands: commands.collect(), todo, todo_available: tools.todo, task_available: tools.task }
 }
 
 /// Whether the shell strip `next` lists an ended shell, new to the strip `shown`, whose report never reaches its session (an

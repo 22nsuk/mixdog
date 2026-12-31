@@ -83,6 +83,7 @@ pub struct ContinuationInput {
     pub commands: Vec<String>,
     pub todo: String,
     pub todo_available: bool,
+    pub task_available: bool,
 }
 
 /// The reason of a [`Continuation`] that waits for the session's running work.
@@ -249,7 +250,7 @@ impl GoalRuntime {
         }
         let include_rules = mem.continuation_tier.as_deref() != Some(goal_id.as_str());
         mem.continuation_tier = Some(goal_id);
-        let prompt = continuation_prompt(active, include_rules, &input.todo, input.todo_available, &input.commands);
+        let prompt = continuation_prompt(active, include_rules, &input);
         drop(mem);
         Ok(Continuation { run: true, reason: "idle".into(), goal, prompt: Some(prompt) })
     }
