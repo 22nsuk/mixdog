@@ -69,10 +69,13 @@ impl DirInner {
                                 super::super::close::owner_named(&header),
                                 if for_use { "use" } else { "record" },
                             );
+                            // The context reader reports damage through the directory. A scan before publication
+                            // can finish while the slot is still Loading and lose the only notification.
+                            if loading_for_use.load(std::sync::atomic::Ordering::SeqCst) {
+                                me.ensure_resumed_for_use(handle);
+                            }
                             if for_use {
                                 me.spawn_resumed_tools(handle.clone());
-                            } else if loading_for_use.load(std::sync::atomic::Ordering::SeqCst) {
-                                me.ensure_resumed_for_use(handle);
                             }
                         }
                         tx.send_replace(Some(result));
@@ -368,13 +371,8 @@ impl DirInner {
             if for_use { ResumedToolsMode::Armed } else { ResumedToolsMode::PendingOpen },
             for_use,
         );
-        // The gate shuts before the actor can take a send; for a use open, the history's images are imported in the
-        // background and it opens when each has a verdict. A non-use open defers the scan until first use.
-        if for_use {
-            handle.image_gate.begin();
-        } else {
-            handle.image_gate.mark_pending();
-        }
+        // Block sends before launch. First use claims the scan once, after recovery and publication.
+        handle.image_gate.mark_pending();
         launch();
         // Node recovers an interrupted turn before the session is returned (`turn-checkpoint-recovery.mjs:131`):
         // the first read sees the recovered conversation. A dropped actor ends the wait too.
@@ -391,10 +389,6 @@ impl DirInner {
                 recover_ms = ms(fenced_at, recovered_at),
                 "slow session load"
             );
-        }
-        // The history is read for its images once the recovery has settled it, never beside the recovery's own read.
-        if for_use {
-            drop(mixdog_rt::spawn("image-gate", mixdog_rt::TaskClass::Work, image_gate_run(deps.clone(), id.clone(), handle.image_gate.clone())));
         }
         Ok(handle)
     }
