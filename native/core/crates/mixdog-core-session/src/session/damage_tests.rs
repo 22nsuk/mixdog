@@ -169,6 +169,12 @@ impl World {
         self.open(&ThreadId::from(value["thread"]["id"].as_str().expect("the fork's id"))).await
     }
 
+    async fn summary(&self, id: &ThreadId) -> Value {
+        // An acknowledged turn can still be waiting for the index writer.
+        self.threads.projected().await;
+        serde_json::from_str(&self.index.summary(id.as_str()).await.unwrap().expect("listed")).unwrap()
+    }
+
     /// The conversation takes a message and its answer, stored.
     async fn says(&self, handle: &SessionHandle, prompt: &str) {
         turn(handle, prompt, &format!("op-{}", &prompt[..prompt.len().min(20)])).await;
@@ -314,7 +320,7 @@ async fn a_repaired_conversation_goes_on_from_before_its_damage() {
     let [aside] = kept_aside.as_slice() else { panic!("one repair: {kept_aside:?}") };
     let cut = std::fs::read(aside.join(log_name(0))).unwrap();
     assert!(damaged.ends_with(&cut) && !cut.is_empty(), "the bytes cut off are kept as they were");
-    let summary: Value = serde_json::from_str(&world.index.summary(id.as_str()).await.unwrap().expect("listed")).unwrap();
+    let summary = world.summary(&id).await;
     let messages = context.len() as u64;
     assert_eq!(summary["messageCount"], messages, "the list counts what is there: {summary}");
 
@@ -677,7 +683,7 @@ async fn a_repair_the_index_did_not_follow_is_finished_by_what_comes_next() {
             }
         }
         world.says(&handle, "four").await;
-        let summary: Value = serde_json::from_str(&world.index.summary(id.as_str()).await.unwrap().expect("listed")).unwrap();
+        let summary = world.summary(&id).await;
         assert_eq!(summary["messageCount"], handle.history_context().read().await.expect("the context").len(), "{next}: {summary}");
     }
 }
