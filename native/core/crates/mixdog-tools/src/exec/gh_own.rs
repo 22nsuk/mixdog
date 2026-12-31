@@ -269,6 +269,27 @@ pub(crate) fn stated_question(command: &str, shells: &[bool]) -> Option<ActionKi
     GRAVITY.into_iter().find(|kind| effects.contains(kind))
 }
 
+/// Only skip a following word when this option can take it as a value. In particular -r takes
+/// a reviewer on create but is a verdict on review. Unknown options stay conservative.
+fn takes_word(command: &GhCommand<'_>, option: &str) -> bool {
+    if !option.starts_with('-') || option.contains('=') || (!option.starts_with("--") && option.len() > 2) {
+        return false;
+    }
+    let switch = match command.words.as_slice() {
+        ["pr", "review", ..] => matches!(option, "-a" | "--approve" | "-c" | "--comment" | "-r" | "--request-changes"),
+        ["pr", "create" | "new", ..] => {
+            matches!(option, "-d" | "--draft" | "--dry-run" | "-e" | "--editor" | "-f" | "--fill" | "--fill-first" | "--fill-verbose" | "--no-maintainer-edit")
+        }
+        ["issue", "create" | "new", ..] => matches!(option, "-e" | "--editor"),
+        ["issue" | "pr", "comment", ..] => matches!(option, "-e" | "--editor" | "--edit-last" | "--create-if-none" | "--yes"),
+        ["release", "create" | "edit", ..] => {
+            matches!(option, "-d" | "--draft" | "-p" | "--prerelease" | "--generate-notes" | "--verify-tag" | "--fail-on-no-commits")
+        }
+        _ => false,
+    };
+    !switch
+}
+
 /// The files whose text the `gh` writes of `command` send, as it names them, and the folder a leading `cd` moves to. Only `gh`
 /// may run before them, and none that writes a file, as the folder or the file could change first; empty where a path is not
 /// literal.
@@ -283,23 +304,26 @@ pub(crate) fn body_files(command: &str, shells: &[bool]) -> (Option<String>, Vec
         if stated(&args, &rest, &statements).is_none() || command.words == ["api"] {
             continue;
         }
-        for (at, arg) in args.iter().enumerate() {
-            let Some(given) = FLAGS.iter().find_map(|flag| arg.strip_prefix(flag)) else { continue };
-            // A value such as --title "-Fix" is not a file. Review verdicts, unlike --body, never consume the next word.
-            if arg.starts_with("-F")
-                && !given.is_empty()
-                && let Some(previous) = at.checked_sub(1).map(|i| args[i].as_str())
-                && previous.starts_with('-')
-                && !previous.contains('=')
-                && !(command.words.starts_with(&["pr", "review"]) && matches!(previous, "-a" | "--approve" | "-c" | "--comment" | "-r" | "--request-changes"))
-            {
-                continue;
+        let mut words = args.iter().map(String::as_str);
+        while let Some(arg) = words.next() {
+            if arg == "--" {
+                break;
             }
-            let file = if given.is_empty() { args.get(at + 1).cloned().unwrap_or_default() } else { given.strip_prefix('=').unwrap_or(given).to_owned() };
+            let given = FLAGS.iter().find_map(|flag| {
+                let rest = arg.strip_prefix(flag)?;
+                (rest.is_empty() || *flag == "-F" || rest.starts_with('=')).then_some(rest)
+            });
+            let Some(given) = given else {
+                if takes_word(&command, arg) {
+                    words.next();
+                }
+                continue;
+            };
+            let file = if given.is_empty() { words.next().unwrap_or_default() } else { given.strip_prefix('=').unwrap_or(given) };
             if file.is_empty() || file == "-" || file.contains(['$', '(', '`']) {
                 return (None, Vec::new());
             }
-            files.push(file);
+            files.push(file.to_owned());
         }
     }
     (folder, files)
@@ -426,6 +450,10 @@ mod tests {
             ("gh pr view 7 2>/dev/null; gh pr comment 7 -F a.md", None, vec!["a.md"]),
             ("gh pr create --title \"-Fix\" --body x", None, vec![]),
             ("gh pr create --title \"-Fix\" --body-file a.md", None, vec!["a.md"]),
+            ("gh pr create --title T --draft -Fbody.md", None, vec!["body.md"]),
+            ("gh pr create -d -t T -F body.md", None, vec!["body.md"]),
+            ("gh pr create -r -Fix -Fbody.md", None, vec!["body.md"]),
+            ("gh pr create --title --body-file=x -Fbody.md", None, vec!["body.md"]),
             ("gh pr review 7 --comment -Freview.md", None, vec!["review.md"]),
             ("gh pr review 7 -c -Freview.md", None, vec!["review.md"]),
             ("gh pr review 7 --approve -Freview.md", None, vec!["review.md"]),

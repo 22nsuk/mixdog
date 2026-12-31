@@ -1487,9 +1487,16 @@ function ToolApprovalCard({
       {model.facts && <ApprovalRaw text={model.detail} />}
       {edits && <EditDiff files={edits} />}
       {model.editable.length === 0 && model.details.command && model.payload && (
-        <ApprovalWords form="mono">
-          <pre className="approval-detail">{model.payload}</pre>
-        </ApprovalWords>
+        <>
+          {model.details.payloadTruncated === 'true' && (
+            <p className="approval-note" data-danger="">
+              {t('Preview truncated. Review the full file before approving.')}
+            </p>
+          )}
+          <ApprovalWords form="mono">
+            <pre className="approval-detail">{model.payload}</pre>
+          </ApprovalWords>
+        </>
       )}
       {model.editable.length > 0 && (
         <ApprovalTextEditor

@@ -19,6 +19,18 @@ test('a shell approval shows the command and its file body without making either
     assert.ok(dialog.textContent.includes(command));
     assert.ok(dialog.textContent.includes(payload));
     assert.equal(dialog.querySelector('textarea[aria-label="Text to send, editable"]'), null);
+    const warning = 'Preview truncated. Review the full file before approving.';
+    assert.ok(!dialog.textContent.includes(warning));
+    const clipped = card({
+      ...comment,
+      id: 'shell-clipped',
+      name: 'shell',
+      outbound: { ...comment.outbound, payload, editable: [], details: { command, payloadTruncated: 'true' } },
+    });
+    await ui.show(clipped.element);
+    const preview = ui.doc.querySelector('[role="alertdialog"]');
+    assert.ok(preview.textContent.includes(warning));
+    assert.ok(preview.textContent.includes(payload));
     assert.deepEqual(c.decisions, []);
   } finally {
     await ui.done();

@@ -18,8 +18,8 @@ use mixdog_js::js_trim;
 const PAYLOAD_FIELDS: [&str; 6] = ["body", "text", "message", "content", "comment", "subject"];
 const TARGET_FIELDS: [&str; 9] = ["to", "recipient", "recipients", "channel", "channel_id", "chat_id", "thread", "url", "page"];
 const PAYLOAD_LIMIT: usize = 40_000;
-/// The bytes that hold the card's limit of any text: a UTF-16 unit takes at most three in UTF-8.
-pub(super) const PAYLOAD_BYTES: usize = PAYLOAD_LIMIT * 3;
+/// Read one byte past the longest possible UTF-8 encoding of the preview to detect truncation.
+pub(super) const PAYLOAD_BYTES: usize = PAYLOAD_LIMIT * 3 + 1;
 const MCP_PREFIX: &str = "mcp__";
 /// The detail a shell call's card carries its command under.
 pub const COMMAND_DETAIL: &str = "command";
@@ -52,6 +52,11 @@ impl OutboundCard {
     /// Shows `text`, which the call sends from a file it names, as the card's read-only body.
     pub(super) fn show_sent(&mut self, text: &str) {
         self.payload = slice_utf16(text, PAYLOAD_LIMIT);
+        if self.payload.len() < text.len() {
+            self.details.insert("payloadTruncated".into(), "true".into());
+        } else {
+            self.details.remove("payloadTruncated");
+        }
     }
 
     pub fn to_json(&self) -> Value {
@@ -274,6 +279,22 @@ mod tests {
         let edited = BTreeMap::from([("body".to_owned(), "😀".repeat(201))]);
         let out = apply_edited_args(&json!({"body": "x"}), &edited, &["body".to_owned()]);
         assert_eq!(out["body"], "😀".repeat(201));
+    }
+
+    #[test]
+    fn the_card_distinguishes_a_complete_file_from_a_prefix() {
+        let mut card = OutboundCard::build("shell", &json!({"command":"gh pr review 7 --comment -Fbody.md"}), ActionKind::Review);
+        for unit in ["a", "한", "😀"] {
+            let full = unit.repeat(PAYLOAD_LIMIT / unit.encode_utf16().count());
+            card.show_sent(&full);
+            assert_eq!(card.payload, full);
+            assert!(!card.details.contains_key("payloadTruncated"));
+            let longer = format!("{full}x");
+            assert!(longer.len() <= PAYLOAD_BYTES);
+            card.show_sent(&longer);
+            assert_eq!(card.payload, full);
+            assert_eq!(card.to_json()["details"]["payloadTruncated"], "true");
+        }
     }
 
     #[test]
