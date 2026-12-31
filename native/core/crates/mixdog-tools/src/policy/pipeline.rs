@@ -422,7 +422,7 @@ impl ToolPolicy {
                         && let (AskRequest::Outbound { card, .. }, Some(tool)) = (&mut request, &called)
                         && let Some(text) = tool.outbound_text(&call_args, rq.cwd, PAYLOAD_BYTES).await
                     {
-                        card.show_sent(&text);
+                        card.payload = text;
                     }
                     let answer = self
                         .ask(&rq, AskSpec { name: &call_name, args: &call_args, reason: &reason, request: Some(&request), audit: Some(&audit), account })

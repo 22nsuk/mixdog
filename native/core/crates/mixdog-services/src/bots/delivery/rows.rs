@@ -3,7 +3,7 @@
 use mixdog_core_base::rooms::ids::{agent_id_of_home_session, is_room_thread_session_id};
 use mixdog_js::{js_trim, js_trim_end, json_number, number_to_string, slice_utf16, to_number_of, utf16_len, value_to_string};
 use mixdog_tools::exec::escape_harness_tags;
-use mixdog_tools::policy::card::{COMMAND_DETAIL, command_detail};
+use mixdog_tools::policy::card::{COMMAND_DETAIL, command_detail, payload_preview};
 use serde_json::{Map, Value, json};
 
 pub const ROUTINE_RESULT_SOURCE: &str = "schedule-result";
@@ -702,8 +702,19 @@ pub fn normalize_held_request(value: &Value) -> Value {
     held.insert("tool".into(), json!(clean(field("tool"), 200)));
     held.insert("target".into(), json!(clean(field("target"), 200)));
     held.insert("reason".into(), json!(clean(field("reason"), 400)));
+    let mut shown = Map::new();
+    if let Some(Value::Object(details)) = field("details") {
+        for (name, detail) in details.iter().filter(|(name, _)| *name != COMMAND_DETAIL) {
+            if detail.as_str().is_some_and(|d| !d.is_empty()) {
+                shown.insert(clean(Some(&json!(name)), 40), json!(clean(Some(detail), 200)));
+            }
+        }
+        if let Some(command) = command_detail(field("details")) {
+            shown.insert(COMMAND_DETAIL.into(), json!(command));
+        }
+    }
     if let Some(payload) = field("payload").and_then(Value::as_str).filter(|p| !p.is_empty()) {
-        held.insert("payload".into(), json!(slice_utf16(payload, 4000)));
+        held.insert("payload".into(), json!(payload_preview(payload, 4000, &mut shown)));
     }
     if truthy_of(field("action")) {
         held.insert("action".into(), json!(clean(field("action"), 40)));
@@ -715,18 +726,8 @@ pub fn normalize_held_request(value: &Value) -> Value {
         let cleaned: Vec<Value> = names.iter().filter(|n| n.is_string()).map(|n| json!(clean(Some(n), 40))).collect();
         held.insert("editable".into(), Value::Array(cleaned));
     }
-    if let Some(Value::Object(details)) = field("details") {
-        let mut cleaned = Map::new();
-        for (name, detail) in details.iter().filter(|(name, _)| *name != COMMAND_DETAIL) {
-            if detail.as_str().is_some_and(|d| !d.is_empty()) {
-                cleaned.insert(clean(Some(&json!(name)), 40), json!(clean(Some(detail), 200)));
-            }
-        }
-        // A shell call's command stays whole, as it will run.
-        if let Some(command) = command_detail(field("details")) {
-            cleaned.insert(COMMAND_DETAIL.into(), json!(command));
-        }
-        held.insert("details".into(), Value::Object(cleaned));
+    if field("details").is_some_and(Value::is_object) {
+        held.insert("details".into(), Value::Object(shown));
     }
     if let Some(Value::Array(scopes)) = field("remember") {
         held.insert("remember".into(), Value::Array(scopes.iter().filter(|s| s.is_string()).cloned().collect()));
@@ -883,5 +884,8 @@ mod tests {
         assert_eq!(held["details"], json!({ "command": command, "note": "a b" }));
         let long = normalize_held_request(&json!({ "id": "h1", "details": { "command": "z".repeat(40_005) } }));
         assert_eq!(long["details"]["command"], json!("z".repeat(40_000)));
+        let clipped = normalize_held_request(&json!({ "payload": "z".repeat(4001), "details": { "command": command } }));
+        assert_eq!(clipped["payload"], "z".repeat(4000));
+        assert_eq!(normalize_held_request(&clipped)["details"]["payloadTruncated"], "true");
     }
 }

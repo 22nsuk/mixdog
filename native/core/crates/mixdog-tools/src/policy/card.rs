@@ -17,7 +17,10 @@ use mixdog_js::js_trim;
 
 const PAYLOAD_FIELDS: [&str; 6] = ["body", "text", "message", "content", "comment", "subject"];
 const TARGET_FIELDS: [&str; 9] = ["to", "recipient", "recipients", "channel", "channel_id", "chat_id", "thread", "url", "page"];
-const PAYLOAD_LIMIT: usize = 40_000;
+pub const PAYLOAD_LIMIT: usize = 40_000;
+/// The short detail fields in wire order. Commands have their own, longer limit.
+pub const DETAIL_FIELDS: [&str; 14] =
+    [EFFECT_DETAIL, "to", "cc", "bcc", "subject", "merchant", "amount", "currency", "recurrence", "count", "size", "messages", "more", "payloadTruncated"];
 /// Read one byte past the longest possible UTF-8 encoding of the preview to detect truncation.
 pub(super) const PAYLOAD_BYTES: usize = PAYLOAD_LIMIT * 3 + 1;
 const MCP_PREFIX: &str = "mcp__";
@@ -48,31 +51,29 @@ pub struct OutboundCard {
     pub details: BTreeMap<String, String>,
 }
 
-impl OutboundCard {
-    /// Shows `text`, which the call sends from a file it names, as the card's read-only body.
-    pub(super) fn show_sent(&mut self, text: &str) {
-        self.payload = slice_utf16(text, PAYLOAD_LIMIT);
-        if self.payload.len() < text.len() {
-            self.details.insert("payloadTruncated".into(), "true".into());
-        } else {
-            self.details.remove("payloadTruncated");
-        }
+/// A second transport may shorten a preview further. Preserve a previous warning even if this hop fits.
+pub fn payload_preview(text: &str, limit: usize, details: &mut Map<String, Value>) -> String {
+    let shown = slice_utf16(text, limit);
+    if details.contains_key(COMMAND_DETAIL) && shown.len() < text.len() {
+        details.insert("payloadTruncated".into(), json!("true"));
     }
+    shown
+}
 
+impl OutboundCard {
     pub fn to_json(&self) -> Value {
         // Node's detail lines come in `DETAIL_FIELDS` order (`requests.mjs`): mail headers, the payment, the delete, the
         // trash card's messages and their remainder; a shell command's line comes first.
-        const ORDER: [&str; 14] =
-            ["command", "effect", "to", "cc", "bcc", "subject", "merchant", "amount", "currency", "recurrence", "count", "size", "messages", "more"];
-        let rank = |name: &str| ORDER.iter().position(|known| *known == name).unwrap_or(ORDER.len());
+        let rank = |name: &str| std::iter::once(COMMAND_DETAIL).chain(DETAIL_FIELDS).position(|known| known == name).unwrap_or(DETAIL_FIELDS.len() + 1);
         let mut details: Vec<(&String, &String)> = self.details.iter().collect();
         details.sort_by_key(|(name, _)| rank(name));
-        let details: Map<String, Value> = details.into_iter().map(|(name, value)| (name.clone(), Value::String(value.clone()))).collect();
+        let mut details: Map<String, Value> = details.into_iter().map(|(name, value)| (name.clone(), Value::String(value.clone()))).collect();
+        let payload = payload_preview(&self.payload, PAYLOAD_LIMIT, &mut details);
         json!({
             "category": kind_name(self.asks.unwrap_or(self.category)),
             "target": self.target,
             "account": self.account,
-            "payload": self.payload,
+            "payload": payload,
             "editable": self.editable,
             "details": details,
         })
@@ -286,13 +287,13 @@ mod tests {
         let mut card = OutboundCard::build("shell", &json!({"command":"gh pr review 7 --comment -Fbody.md"}), ActionKind::Review);
         for unit in ["a", "한", "😀"] {
             let full = unit.repeat(PAYLOAD_LIMIT / unit.encode_utf16().count());
-            card.show_sent(&full);
-            assert_eq!(card.payload, full);
-            assert!(!card.details.contains_key("payloadTruncated"));
+            card.payload = full.clone();
+            assert_eq!(card.to_json()["payload"], full);
+            assert!(card.to_json()["details"].get("payloadTruncated").is_none());
             let longer = format!("{full}x");
             assert!(longer.len() <= PAYLOAD_BYTES);
-            card.show_sent(&longer);
-            assert_eq!(card.payload, full);
+            card.payload = longer;
+            assert_eq!(card.to_json()["payload"], full);
             assert_eq!(card.to_json()["details"]["payloadTruncated"], "true");
         }
     }
