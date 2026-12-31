@@ -778,8 +778,8 @@ impl AnthropicDecoder {
         }
         let Some(Unsorted { index, text }) = self.unsorted.take() else { return };
         if note == Some(true) {
-            // Once this update is visible, a space can be the entire delta between two words.
-            if update_shows(&text) || (self.progress_index == Some(index) && !text.is_empty() && text.trim().is_empty()) {
+            // Only the whole update can be an interruption notice. Every later delta belongs to visible prose.
+            if !text.is_empty() && (self.progress_index == Some(index) || update_shows(&text)) {
                 self.show_update(index, &text, out);
             }
         } else if !text.is_empty() {
@@ -1682,6 +1682,8 @@ mod tests {
         assert_eq!(run(&["\n\n"]), "Reading the file.", "an update with no words shows nothing");
         assert_eq!(run(&["This part of the ", "code is ", "next."]), "Reading the file.\n\nThis part of the code is next.");
         assert_eq!(run(&["This"]), "Reading the file.\n\nThis");
+        let quoted = ["Quoted message: ", INTERRUPTED_UPDATE, " Next."];
+        assert_eq!(run(&quoted), format!("Reading the file.\n\n{}", quoted.concat()));
     }
 
     #[test]
