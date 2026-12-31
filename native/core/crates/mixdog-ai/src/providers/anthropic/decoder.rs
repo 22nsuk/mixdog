@@ -766,7 +766,14 @@ impl AnthropicDecoder {
     fn sort_thinking(&mut self, whole: bool, out: &mut Vec<StreamEvent>) {
         let Some(unsorted) = &self.unsorted else { return };
         let note = signature::narrates(self.signature_of(unsorted.index));
-        if note.is_none() && !whole {
+        // Once the signature is known, keep only an ambiguous opening until it diverges
+        // from the interruption notice or the block ends. Replay retains the original bytes.
+        if !whole
+            && (note.is_none()
+                || (note == Some(true)
+                    && self.progress_index != Some(unsorted.index)
+                    && (INTERRUPTED_UPDATE.starts_with(&unsorted.text) || unsorted.text.trim_end() == INTERRUPTED_UPDATE)))
+        {
             return;
         }
         let Some(Unsorted { index, text }) = self.unsorted.take() else { return };
@@ -1633,14 +1640,20 @@ mod tests {
     /// goes back unchanged with the turn. An update that only starts like it is shown whole.
     #[test]
     fn the_notice_of_an_interrupted_response_is_replayed_but_not_shown() {
-        let run = |pieces: &[&str]| {
+        let decode = |pieces: &[&str], early: bool| {
             let mut frames = vec![message_start()];
             for (index, pieces) in [(0, &["Reading the file."][..]), (1, pieces)] {
                 frames.push(json!({ "type": "content_block_start", "index": index, "content_block": { "type": "thinking", "thinking": "" } }));
+                let signature = || json!({ "type": "content_block_delta", "index": index, "delta": { "type": "signature_delta", "signature": signature::signed("narration", 40) } });
+                if early {
+                    frames.push(signature());
+                }
                 for piece in pieces {
                     frames.push(json!({ "type": "content_block_delta", "index": index, "delta": { "type": "thinking_delta", "thinking": piece } }));
                 }
-                frames.push(json!({ "type": "content_block_delta", "index": index, "delta": { "type": "signature_delta", "signature": signature::signed("narration", 40) } }));
+                if !early {
+                    frames.push(signature());
+                }
                 frames.push(json!({ "type": "content_block_stop", "index": index }));
             }
             frames.push(json!({ "type": "message_delta", "delta": { "stop_reason": "max_tokens" }, "usage": { "output_tokens": 1 } }));
@@ -1658,6 +1671,11 @@ mod tests {
             }
             assert_eq!(replayed, pieces.concat());
             shown
+        };
+        let run = |pieces: &[&str]| {
+            let late = decode(pieces, false);
+            assert_eq!(decode(pieces, true), late);
+            late
         };
         assert_eq!(run(&["This part of the response was interrupted before it finished."]), "Reading the file.");
         assert_eq!(run(&["This part of the ", "response was interrupted", " before it finished.", "\n\n"]), "Reading the file.");
