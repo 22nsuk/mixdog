@@ -283,7 +283,10 @@ fn takes_word(command: &GhCommand<'_>, option: &str) -> bool {
         ["issue", "create" | "new", ..] => matches!(option, "-e" | "--editor"),
         ["issue" | "pr", "comment", ..] => matches!(option, "-e" | "--editor" | "--edit-last" | "--create-if-none" | "--yes"),
         ["release", "create" | "edit", ..] => {
-            matches!(option, "-d" | "--draft" | "-p" | "--prerelease" | "--generate-notes" | "--verify-tag" | "--fail-on-no-commits")
+            matches!(
+                option,
+                "-d" | "--draft" | "-p" | "--prerelease" | "--latest" | "--notes-from-tag" | "--generate-notes" | "--verify-tag" | "--fail-on-no-commits"
+            )
         }
         _ => false,
     };
@@ -450,6 +453,10 @@ mod tests {
             ("gh pr view 7 2>/dev/null; gh pr comment 7 -F a.md", None, vec!["a.md"]),
             ("gh pr create --title \"-Fix\" --body x", None, vec![]),
             ("gh pr create --title \"-Fix\" --body-file a.md", None, vec!["a.md"]),
+            ("gh release create v1 --latest --notes-file N.md", None, vec!["N.md"]),
+            ("gh release edit v1 --latest -F N.md", None, vec!["N.md"]),
+            ("gh release create v1 --latest=false -FN.md", None, vec!["N.md"]),
+            ("gh release create v1 --title -Fix --latest -FN.md", None, vec!["N.md"]),
             ("gh pr create --title T --draft -Fbody.md", None, vec!["body.md"]),
             ("gh pr create -d -t T -F body.md", None, vec!["body.md"]),
             ("gh pr create -r -Fix -Fbody.md", None, vec!["body.md"]),
