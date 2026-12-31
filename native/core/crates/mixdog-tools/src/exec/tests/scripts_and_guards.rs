@@ -145,6 +145,7 @@ async fn the_text_of_a_named_body_file_is_read_from_the_calls_folder() {
     let text = async |command: &str, cwd: Option<&str>, limit: usize| {
         rig.shell.outbound_text(&serde_json::json!({ "command": command, "cwd": cwd }), dir.path(), limit).await
     };
+    assert_eq!(text("gh pr review 7 --comment -Fa.md", Some("sub"), 100).await.as_deref(), Some("안녕 body"));
     assert_eq!(text("gh pr comment 7 --body-file a.md", Some("sub"), 100).await.as_deref(), Some("안녕 body"));
     assert_eq!(text("cd sub && gh pr comment 7 -F a.md", None, 6).await.as_deref(), Some("안녕"));
     assert_eq!(text("gh pr comment 7 -F a.md", None, 100).await, None, "no such file");

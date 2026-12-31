@@ -1486,6 +1486,11 @@ function ToolApprovalCard({
       </ApprovalTop>
       {model.facts && <ApprovalRaw text={model.detail} />}
       {edits && <EditDiff files={edits} />}
+      {model.editable.length === 0 && model.details.command && model.payload && (
+        <ApprovalWords form="mono">
+          <pre className="approval-detail">{model.payload}</pre>
+        </ApprovalWords>
+      )}
       {model.editable.length > 0 && (
         <ApprovalTextEditor
           text={text}

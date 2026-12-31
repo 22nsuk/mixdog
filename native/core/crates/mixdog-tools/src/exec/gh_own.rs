@@ -279,16 +279,23 @@ pub(crate) fn body_files(command: &str, shells: &[bool]) -> (Option<String>, Vec
     let statements = statements(&rest, powershell);
     let mut files = Vec::new();
     for args in statements.iter().map_while(|words| gh_args(words)) {
-        if stated(&args, &rest, &statements).is_none() || GhCommand::read(&args).words == ["api"] {
+        let command = GhCommand::read(&args);
+        if stated(&args, &rest, &statements).is_none() || command.words == ["api"] {
             continue;
         }
         for (at, arg) in args.iter().enumerate() {
             let Some(given) = FLAGS.iter().find_map(|flag| arg.strip_prefix(flag)) else { continue };
-            // `--title "-Fix"`: right behind a flag it may be that flag's value.
-            if arg.starts_with("-F") && !given.is_empty() && at > 0 && args[at - 1].starts_with('-') && !args[at - 1].contains('=') {
+            // A value such as --title "-Fix" is not a file. Review verdicts, unlike --body, never consume the next word.
+            if arg.starts_with("-F")
+                && !given.is_empty()
+                && let Some(previous) = at.checked_sub(1).map(|i| args[i].as_str())
+                && previous.starts_with('-')
+                && !previous.contains('=')
+                && !(command.words.starts_with(&["pr", "review"]) && matches!(previous, "-a" | "--approve" | "-c" | "--comment" | "-r" | "--request-changes"))
+            {
                 continue;
             }
-            let file = if given.is_empty() { args.get(at + 1).cloned().unwrap_or_default() } else { given.trim_start_matches('=').to_owned() };
+            let file = if given.is_empty() { args.get(at + 1).cloned().unwrap_or_default() } else { given.strip_prefix('=').unwrap_or(given).to_owned() };
             if file.is_empty() || file == "-" || file.contains(['$', '(', '`']) {
                 return (None, Vec::new());
             }
@@ -419,6 +426,11 @@ mod tests {
             ("gh pr view 7 2>/dev/null; gh pr comment 7 -F a.md", None, vec!["a.md"]),
             ("gh pr create --title \"-Fix\" --body x", None, vec![]),
             ("gh pr create --title \"-Fix\" --body-file a.md", None, vec!["a.md"]),
+            ("gh pr review 7 --comment -Freview.md", None, vec!["review.md"]),
+            ("gh pr review 7 -c -Freview.md", None, vec!["review.md"]),
+            ("gh pr review 7 --approve -Freview.md", None, vec!["review.md"]),
+            ("gh pr review 7 -r -Freview.md", None, vec!["review.md"]),
+            ("gh pr review 7 --body \"-Fix\"", None, vec![]),
             ("gh pr comment 7 -F $f", None, vec![]),
             ("gh pr comment 7 -F -", None, vec![]),
             ("echo new > a.md; gh pr comment 7 -F a.md", None, vec![]),
