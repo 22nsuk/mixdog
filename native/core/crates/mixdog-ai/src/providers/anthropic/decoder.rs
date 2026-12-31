@@ -772,7 +772,7 @@ impl AnthropicDecoder {
             && (note.is_none()
                 || (note == Some(true)
                     && self.progress_index != Some(unsorted.index)
-                    && (INTERRUPTED_UPDATE.starts_with(&unsorted.text) || unsorted.text.trim_end() == INTERRUPTED_UPDATE)))
+                    && (unsorted.text.trim().is_empty() || INTERRUPTED_UPDATE.starts_with(&unsorted.text) || unsorted.text.trim_end() == INTERRUPTED_UPDATE)))
         {
             return;
         }
@@ -1682,6 +1682,7 @@ mod tests {
         assert_eq!(run(&["\n\n"]), "Reading the file.", "an update with no words shows nothing");
         assert_eq!(run(&["This part of the ", "code is ", "next."]), "Reading the file.\n\nThis part of the code is next.");
         assert_eq!(run(&["This"]), "Reading the file.\n\nThis");
+        assert_eq!(run(&["    ", "return result"]), "Reading the file.\n\n    return result");
         let quoted = ["Quoted message: ", INTERRUPTED_UPDATE, " Next."];
         assert_eq!(run(&quoted), format!("Reading the file.\n\n{}", quoted.concat()));
     }
