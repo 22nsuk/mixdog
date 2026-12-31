@@ -286,6 +286,9 @@ async fn a_goal_goes_on_beside_a_command_until_a_turn_awaits_it() {
     parts.work = command.clone();
     let directory = SessionDirectory::new(Arc::new(parts));
     let handle = start_thread(&directory).await;
+    // This turn can await the command. A bare test thread starts without a tool catalog.
+    let params = json!({ "threadId": handle.id, "set": { "tools": [{"name":"goal"}, {"name":"shell"}, {"name":"task"}] }, "unset": [] });
+    handle.request(CoreRequest { method: Method("thread/header/patch"), params, op: None, ctx: CallContext::internal("test") }).await.expect("enable task");
     spy.inner.goal_control(&handle.id, json!({ "action": "create", "objective": "Ship the feature" })).await.expect("create");
     eventually_on!(&[&spy.called, &handle.cell.stepped], || (lock(&spy.inputs).last().is_some_and(|input| input.awaiting_work) && idle(&handle)).then_some(()))
         .await;
