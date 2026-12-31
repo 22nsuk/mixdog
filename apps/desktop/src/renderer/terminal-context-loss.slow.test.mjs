@@ -1,6 +1,5 @@
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
-import { createRequire } from 'node:module';
 import test from 'node:test';
 import { appStyles } from './test-support/app-styles.mjs';
 import { build } from './test-support/cached-build.mjs';
@@ -8,7 +7,7 @@ import { leftOutButTerminal } from './test-support/left-out-libraries.mjs';
 import { freshPage, launchWithWebgl } from './test-support/shared-chrome.mjs';
 import { VIRTUAL_CLOCK } from './test-support/virtual-clock.mjs';
 
-const xtermCss = createRequire(import.meta.url).resolve('@xterm/xterm/css/xterm.css');
+const xtermCss = new URL('./css/xterm.css', import.meta.resolve('@xterm/xterm/package.json'));
 
 /** The app's own terminal pane over a scripted shell: `window.emit` is the shell's output, `window.lose` the GPU taking
  *  the context away. */

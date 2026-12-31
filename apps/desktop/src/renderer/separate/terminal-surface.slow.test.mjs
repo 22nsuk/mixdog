@@ -2,7 +2,6 @@
 // and the app's own panel, surface, xterm, storage, locks and channels between them.
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
-import { createRequire } from 'node:module';
 import { join } from 'node:path';
 import test from 'node:test';
 import { appStyles } from '../test-support/app-styles.mjs';
@@ -13,7 +12,7 @@ import { sharedBrowser } from '../test-support/shared-chrome.mjs';
 import { waitFor } from '../test-support/wait-for.mjs';
 import { clearOrigin, openBeside, openKeeper } from '../test-support/warm-pages.mjs';
 
-const xtermCss = createRequire(import.meta.url).resolve('@xterm/xterm/css/xterm.css');
+const xtermCss = new URL('./css/xterm.css', import.meta.resolve('@xterm/xterm/package.json'));
 const FIRST = 'session-terminal:s';
 const PART = { kind: 'terminal', sessionId: 's', tabIds: [FIRST] };
 
