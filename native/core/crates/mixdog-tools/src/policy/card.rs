@@ -17,7 +17,12 @@ use mixdog_js::js_trim;
 
 const PAYLOAD_FIELDS: [&str; 6] = ["body", "text", "message", "content", "comment", "subject"];
 const TARGET_FIELDS: [&str; 9] = ["to", "recipient", "recipients", "channel", "channel_id", "chat_id", "thread", "url", "page"];
-const PAYLOAD_LIMIT: usize = 40_000;
+pub const PAYLOAD_LIMIT: usize = 40_000;
+/// The short detail fields in wire order. Commands have their own, longer limit.
+pub const DETAIL_FIELDS: [&str; 14] =
+    [EFFECT_DETAIL, "to", "cc", "bcc", "subject", "merchant", "amount", "currency", "recurrence", "count", "size", "messages", "more", "payloadTruncated"];
+/// Read one byte past the longest possible UTF-8 encoding of the preview to detect truncation.
+pub(super) const PAYLOAD_BYTES: usize = PAYLOAD_LIMIT * 3 + 1;
 const MCP_PREFIX: &str = "mcp__";
 /// The detail a shell call's card carries its command under.
 pub const COMMAND_DETAIL: &str = "command";
@@ -46,21 +51,29 @@ pub struct OutboundCard {
     pub details: BTreeMap<String, String>,
 }
 
+/// A second transport may shorten a preview further. Preserve a previous warning even if this hop fits.
+pub fn payload_preview(text: &str, limit: usize, details: &mut Map<String, Value>) -> String {
+    let shown = slice_utf16(text, limit);
+    if details.contains_key(COMMAND_DETAIL) && shown.len() < text.len() {
+        details.insert("payloadTruncated".into(), json!("true"));
+    }
+    shown
+}
+
 impl OutboundCard {
     pub fn to_json(&self) -> Value {
         // Node's detail lines come in `DETAIL_FIELDS` order (`requests.mjs`): mail headers, the payment, the delete, the
         // trash card's messages and their remainder; a shell command's line comes first.
-        const ORDER: [&str; 13] =
-            ["command", "effect", "to", "cc", "subject", "merchant", "amount", "currency", "recurrence", "count", "size", "messages", "more"];
-        let rank = |name: &str| ORDER.iter().position(|known| *known == name).unwrap_or(ORDER.len());
+        let rank = |name: &str| std::iter::once(COMMAND_DETAIL).chain(DETAIL_FIELDS).position(|known| known == name).unwrap_or(DETAIL_FIELDS.len() + 1);
         let mut details: Vec<(&String, &String)> = self.details.iter().collect();
         details.sort_by_key(|(name, _)| rank(name));
-        let details: Map<String, Value> = details.into_iter().map(|(name, value)| (name.clone(), Value::String(value.clone()))).collect();
+        let mut details: Map<String, Value> = details.into_iter().map(|(name, value)| (name.clone(), Value::String(value.clone()))).collect();
+        let payload = payload_preview(&self.payload, PAYLOAD_LIMIT, &mut details);
         json!({
             "category": kind_name(self.asks.unwrap_or(self.category)),
             "target": self.target,
             "account": self.account,
-            "payload": self.payload,
+            "payload": payload,
             "editable": self.editable,
             "details": details,
         })
@@ -197,9 +210,12 @@ fn first_of(input: &Map<String, Value>, names: &[&str]) -> Option<String> {
 
 fn details_of(category: ActionKind, input: &Map<String, Value>) -> BTreeMap<String, String> {
     let lines: Vec<(&str, Option<String>)> = match category {
-        ActionKind::Email => {
-            vec![("to", first_of(input, &["to", "recipient", "recipients"])), ("cc", first_of(input, &["cc"])), ("subject", first_of(input, &["subject"]))]
-        }
+        ActionKind::Email => vec![
+            ("to", first_of(input, &["to", "recipient", "recipients"])),
+            ("cc", first_of(input, &["cc"])),
+            ("bcc", first_of(input, &["bcc"])),
+            ("subject", first_of(input, &["subject"])),
+        ],
         ActionKind::Payment => vec![
             ("merchant", first_of(input, &["merchant", "payee", "vendor", "seller", "recipient", "to", "description"])),
             ("amount", first_of(input, &["amount", "price", "total", "value"])),
@@ -267,6 +283,22 @@ mod tests {
     }
 
     #[test]
+    fn the_card_distinguishes_a_complete_file_from_a_prefix() {
+        let mut card = OutboundCard::build("shell", &json!({"command":"gh pr review 7 --comment -Fbody.md"}), ActionKind::Review);
+        for unit in ["a", "한", "😀"] {
+            let full = unit.repeat(PAYLOAD_LIMIT / unit.encode_utf16().count());
+            card.payload = full.clone();
+            assert_eq!(card.to_json()["payload"], full);
+            assert!(card.to_json()["details"].get("payloadTruncated").is_none());
+            let longer = format!("{full}x");
+            assert!(longer.len() <= PAYLOAD_BYTES);
+            card.payload = longer;
+            assert_eq!(card.to_json()["payload"], full);
+            assert_eq!(card.to_json()["details"]["payloadTruncated"], "true");
+        }
+    }
+
+    #[test]
     fn a_github_comment_card_names_repo_number_account_and_the_body() {
         let card = OutboundCard::build("github", &json!({"action": "pr.comment", "repo": "o/r", "number": 7, "body": "LGTM"}), ActionKind::Comment);
         assert_eq!(card.tool, "github:pr.comment");
@@ -302,12 +334,19 @@ mod tests {
 
     #[test]
     fn a_mail_card_carries_headers_and_the_editable_fields() {
-        let card = OutboundCard::build("mcp__gmail__send_email", &json!({"to": "a@b.c", "cc": ["d@e.f"], "subject": "s", "body": "b"}), ActionKind::Email);
+        let card = OutboundCard::build(
+            "mcp__gmail__send_email",
+            &json!({"to": "a@b.c", "cc": ["d@e.f"], "bcc": "g@h.i", "subject": "s", "body": "b"}),
+            ActionKind::Email,
+        );
         assert_eq!(card.target, "a@b.c");
         assert_eq!(card.account, "gmail");
         assert_eq!(card.editable, ["body", "subject"]);
         assert_eq!(card.payload, "b");
-        assert_eq!(card.details, BTreeMap::from([("to".into(), "a@b.c".into()), ("cc".into(), "d@e.f".into()), ("subject".into(), "s".into()),]));
+        assert_eq!(
+            card.details,
+            BTreeMap::from([("to".into(), "a@b.c".into()), ("cc".into(), "d@e.f".into()), ("bcc".into(), "g@h.i".into()), ("subject".into(), "s".into())])
+        );
     }
 
     #[test]

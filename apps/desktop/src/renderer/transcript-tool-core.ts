@@ -239,6 +239,10 @@ function localizedToolActivityUnit(category: string, done: string, noun: string)
       return t('Stop agent');
     case 'Task|Stopped|background task':
       return t('Stop background task');
+    case 'Task|Awaited|command':
+      return t('Wait for command');
+    case 'Task|Released|command':
+      return t('Stop waiting for command');
     default:
       return localizedToolActivityCategory(category);
   }
@@ -257,16 +261,18 @@ const TOOL_NAMED_UNITS: Record<string, () => string> = {
 const AGENT_CALL_UNIT = 'Agent|call';
 const AGENT_REPLY_UNIT = 'Agent|reply';
 const COMMAND_REPORT_UNIT = 'Shell|Finished|command';
+const TASK_REPORT_UNIT = 'Task|Reported|background task';
 
-/** What a call counts as in its group: the report that a command ended in the background is no command run. */
+/** What a call counts as in its group: the report that a command ended in the background, or still runs, is no command run. */
 function summaryUnit(
   item: TranscriptItem,
   kind: StartedTaskKind | undefined
 ): ReturnType<typeof desktopToolActivityUnit> {
   const unit = desktopToolActivityUnit(item.name, item.args, kind, item.result);
   const { type, status } = asRecord(item.args) ?? {};
-  const ended = unit.category === 'Shell' && type === 'result' && status !== 'check-in';
-  return ended ? { ...unit, unitKey: COMMAND_REPORT_UNIT } : unit;
+  if (type !== 'result' || !(unit.category === 'Shell' || unit.category === 'Task')) return unit;
+  const ended = unit.category === 'Shell' && status !== 'check-in';
+  return { ...unit, unitKey: ended ? COMMAND_REPORT_UNIT : TASK_REPORT_UNIT };
 }
 
 /** What a call of the agent tool did, whoever the agent was: its details name it. */
@@ -724,9 +730,10 @@ const WORK_WORDS: Readonly<Record<string, (count: number) => string>> = {
   [AGENT_CALL_UNIT]: (count) => t('called agents {{count}} times', { count }),
   [AGENT_REPLY_UNIT]: (count) => t('{{count}} agent replies', { count }),
   [COMMAND_REPORT_UNIT]: (count) => t('{{count}} commands finished', { count }),
+  [TASK_REPORT_UNIT]: (count) => t('{{count}} background tasks', { count }),
 };
 
-/** The kinds a summary begins with, in this order: edits, commands, reads, searches. The others follow as they came. */
+/** The kinds that come before others for the last place of a summary: edits, commands, reads, searches. */
 const FIRST_KINDS = [
   'Patch|Edited|file',
   'Shell|Ran|command',
@@ -814,15 +821,12 @@ interface Work {
   unnamed: number;
 }
 
-function workOf(
-  rows: readonly TranscriptItem[],
-  startedKindOf?: (item: TranscriptItem) => StartedTaskKind | undefined
-): Work[] {
+function workOf(rows: readonly TranscriptItem[]): Work[] {
   const kinds = new Map<string, Work>();
   for (const row of rows) {
     const item = reportedGeneration(row);
     const task = desktopToolActivityCategory(item.name, item.args) === 'Task';
-    const unit = summaryUnit(item, task ? namedTask({ kind: startedKindOf?.(item) }, item.result).kind : undefined);
+    const unit = summaryUnit(item, task ? namedTask({}, item.result).kind : undefined);
     const kind = workKind(unit);
     let work = kinds.get(kind);
     if (!work) {
@@ -841,86 +845,23 @@ function workOf(
   return [...kinds.values()];
 }
 
-/** What a group of calls did, the kinds of work in a fixed order and three of them at most, then how many more calls there
- *  were: what the calls set out to do, whatever became of them, which their own rows show. `total`: how many calls it
- *  stands for, where not all of them are here. */
-export function toolWorkSummary(
-  items: readonly TranscriptItem[],
-  {
-    startedKindOf,
-    total = 0,
-  }: { startedKindOf?: (item: TranscriptItem) => StartedTaskKind | undefined; total?: number } = {}
-): string {
-  const works = workOf(flattenedToolActivityItems(items), startedKindOf);
+/** What a group of calls did: the first two kinds of work that came, the best ranked of the others, then how many more calls
+ *  there were, so that only the end of the line changes as more join. It says what the calls set out to do, whatever became
+ *  of them, which their own rows show. `total`: how many calls it stands for, where not all of them are here. */
+export function toolWorkSummary(items: readonly TranscriptItem[], { total = 0 }: { total?: number } = {}): string {
+  const works = workOf(flattenedToolActivityItems(items));
   const count = Math.max(
     total,
     works.reduce((sum, { calls }) => sum + calls, 0)
   );
-  const told = works
-    .map((work) => ({ work, words: workWords(work) }))
-    .filter(({ words }) => words)
-    .sort((a, b) => kindRank(a.work.kind) - kindRank(b.work.kind))
-    .slice(0, 3);
+  const named = works.map((work) => ({ work, words: workWords(work) })).filter(({ words }) => words);
+  const others = named.slice(2).toSorted((a, b) => kindRank(a.work.kind) - kindRank(b.work.kind));
+  const told = [...named.slice(0, 2), ...others.slice(0, 1)];
   if (told.length === 0) return t('{{count}} tools used', { count });
   const phrases = told.map(({ words }) => words).join(summaryListSeparator());
   const more = count - told.reduce((sum, { work }) => sum + work.calls, 0);
   const said = more > 0 ? t('{{phrases}} and made {{count}} more tool calls', { phrases, count: more }) : phrases;
   return said.charAt(0).toLocaleUpperCase(uiFormatLocale()) + said.slice(1);
-}
-
-/** What runs of each unit, for one call and for several at the same time. */
-const RUNNING_UNITS: Readonly<Record<string, 'read' | 'edit' | 'command' | 'search' | 'fetch'>> = {
-  'Read|Read|file': 'read',
-  'Patch|Edited|file': 'edit',
-  'Shell|Ran|command': 'command',
-  'Git|Ran|Git command': 'command',
-  'Search|Searched|pattern': 'search',
-  'Search|Found|glob': 'search',
-  'Search|Found|query': 'search',
-  'Search|Listed|directory': 'search',
-  'Explore|Explored|query': 'search',
-  'Web Research|Researched|query': 'search',
-  'Web Research|Fetched|URL': 'fetch',
-};
-/** Lookups whose own name says more of what goes on than "searching for" what they name. */
-const NAMED_LOOKUPS = new Set(['Explore|Explored|query', 'Search|Listed|directory']);
-const TARGET = '\u0000';
-
-function runningOne(kind: string): string {
-  const options = { target: TARGET };
-  if (kind === 'read') return t('Reading {{target}}', options);
-  if (kind === 'edit') return t('Editing {{target}}', options);
-  if (kind === 'command') return t('Running {{target}}', options);
-  if (kind === 'search') return t('Searching for {{target}}', options);
-  return t('Fetching {{target}}', options);
-}
-
-function runningMany(kind: string | undefined, count: number): string {
-  if (kind === 'read') return t('Reading {{count}} files', { count });
-  if (kind === 'edit') return t('Editing {{count}} files', { count });
-  if (kind === 'command') return t('Running {{count}} commands', { count });
-  if (kind === 'search') return t('Running {{count}} searches', { count });
-  if (kind === 'fetch') return t('Fetching {{count}} pages', { count });
-  return t('Running {{count}} tools', { count });
-}
-
-/** What the calls at work at the same time say on one line: one by its name and what it works on (`detail`, between the
- *  words around it), several of a kind by their number, several kinds by theirs. `kind`: the sentence, whatever its number. */
-export function runningCallWords(
-  calls: readonly TranscriptItem[],
-  present: (call: TranscriptItem) => { verb: string; headerSubject: string; subjectKind: string }
-): { text: string; detail?: string; after?: string; kind?: string } {
-  const units = calls.map((call) => workKind(desktopToolActivityUnit(call.name, call.args)));
-  const kinds = new Set(units.map((unit) => RUNNING_UNITS[unit]));
-  const kind = kinds.size === 1 ? [...kinds][0] : undefined;
-  if (calls.length > 1) return { text: runningMany(kind, calls.length), kind: `many ${kind ?? ''}` };
-  const { verb, headerSubject, subjectKind } = present(calls[0] as TranscriptItem);
-  if (!headerSubject) return { text: verb };
-  // A command's description says what goes on by itself.
-  if (kind === 'command' && subjectKind === 'text') return { text: headerSubject };
-  if (!kind || NAMED_LOOKUPS.has(units[0] ?? '')) return { text: verb, detail: headerSubject };
-  const [text = '', after = ''] = runningOne(kind).split(TARGET);
-  return { text: text.trim(), detail: headerSubject, after: after.trim() };
 }
 
 /** The work-unit name a call is counted under. */

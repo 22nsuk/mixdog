@@ -1,16 +1,14 @@
 use std::collections::HashMap;
-use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use async_trait::async_trait;
 use mixdog_agent::agent_tool::board::{Completion, JobBoard, JobMeta, JobOwner, NewJob};
 use mixdog_agent::agent_tool::flow::job_starter::{JobStarter, StartContext};
-use mixdog_agent::agent_tool::flow::seams::{Admission, Lease, TaskStarts, TurnError, TurnResult, TurnSessions};
+use mixdog_agent::agent_tool::flow::seams::{TurnError, TurnResult, TurnSessions};
 use mixdog_agent::agent_tool::host::{CloseOptions, Hide, MemberClose, MemberOutcome, OpenSession, Sessions};
-use mixdog_agent::env::{Clock as AgentClock, Yielder};
 use mixdog_core_api::ThreadHandle;
 use mixdog_core_api::call::{CallContext, CoreRequest, Reply};
 use mixdog_core_api::domain::common::{AbsPath, EventSource};
@@ -18,59 +16,19 @@ use mixdog_core_api::domain::mock::{MockApprovalGate, MockFileService, MockProgr
 use mixdog_core_api::domain::process::{
     ExitStatus, KillReason, ProcessError, ProcessEvent, ProcessExit, ProcessInfo, ProcessManager, PtySize, SpawnRequest, SpawnedProcess,
 };
-use mixdog_core_api::domain::tool::{SurfaceKind, Tool, ToolContext, ToolIo};
+use mixdog_core_api::domain::tool::{SurfaceKind, Tool, ToolContext, ToolIo, ToolNotify};
 use mixdog_core_api::ids::{Method, OpId, ThreadId, TurnId};
 use mixdog_core_api::work_provenance::{LaunchProvenance, StopOutcome, WorkKind, WorkProvenance, WorkState};
 use mixdog_protocol::{ProcessHandle, ToolCallId};
 use mixdog_rt::CancellationToken;
 use mixdog_store::work_provenance::WorkProvenanceStore;
-use mixdog_tools::exec::{ExecConfig, ExecRuntime, FixedShell, IoLanes, OsPromptElevation, ScriptSyntax, ShellControl, ShellTool, TaskNotifier, WakeHub};
+use mixdog_tools::exec::{ExecConfig, ExecRuntime, FixedShell, IoLanes, OsPromptElevation, ShellControl, ShellTool, TaskNotifier, WakeHub};
 use serde_json::json;
 use tokio::sync::{mpsc, oneshot};
 
-use super::Clock as SessionClock;
 use super::SessionDirectory;
-use super::testing::awaiting;
+use super::testing::{DummySyntax, ImmediateAdmission, NoStrips, NoopStarts, PinnedClock, awaiting};
 use super::undo_work::UndoWorkController;
-
-struct FixedClock(AtomicI64);
-
-impl FixedClock {
-    fn new(ms: i64) -> Arc<Self> {
-        Arc::new(Self(AtomicI64::new(ms)))
-    }
-}
-
-impl SessionClock for FixedClock {
-    fn now_ms(&self) -> i64 {
-        self.0.load(Ordering::SeqCst)
-    }
-
-    fn until_ms(&self, _ms: i64) -> Pin<Box<dyn std::future::Future<Output = ()> + Send>> {
-        Box::pin(std::future::pending())
-    }
-}
-
-impl AgentClock for FixedClock {
-    fn now_ms(&self) -> i64 {
-        self.0.load(Ordering::SeqCst)
-    }
-}
-
-struct DummySyntax;
-#[async_trait]
-impl ScriptSyntax for DummySyntax {
-    async fn compiles_as_commonjs(&self, _thread: &ThreadId, _script: &str) -> Result<bool, mixdog_core_api::domain::ext::ExtError> {
-        Ok(false)
-    }
-}
-
-struct NoopStrips;
-impl mixdog_spawn::tasks::TaskPublisher for NoopStrips {
-    fn thread_updated(&self, _: &str, _: &mixdog_spawn::tasks::ShellJobsState) {}
-    fn host_updated(&self, _: &mixdog_spawn::tasks::HostShellJobs) {}
-    fn schedule_expiry(&self, _: u64) {}
-}
 
 struct ChanSource(mpsc::UnboundedReceiver<ProcessEvent>);
 
@@ -149,37 +107,6 @@ impl ProcessManager for ControlledProcesses {
     fn list(&self) -> Vec<ProcessInfo> {
         Vec::new()
     }
-}
-
-struct NoopYielder;
-#[async_trait]
-impl Yielder for NoopYielder {
-    async fn run_yielded(&self, task: futures::future::BoxFuture<'_, bool>, _cancel: Option<&mixdog_agent::cancel::Cancel>) -> Result<(), String> {
-        let _ = task.await;
-        Ok(())
-    }
-}
-
-struct NoopLease;
-#[async_trait]
-impl Lease for NoopLease {
-    fn yielder(&self) -> Arc<dyn Yielder> {
-        Arc::new(NoopYielder)
-    }
-    async fn release(self: Box<Self>) {}
-}
-
-struct ImmediateAdmission;
-#[async_trait]
-impl Admission for ImmediateAdmission {
-    async fn acquire(&self, _label: &str, _owner: Option<&str>, _cancel: &mixdog_agent::cancel::Cancel) -> Result<Box<dyn Lease>, String> {
-        Ok(Box::new(NoopLease))
-    }
-}
-
-struct NoopStarts;
-impl TaskStarts for NoopStarts {
-    fn record(&self, _call_id: &str, _task_id: &str) {}
 }
 
 #[derive(Default)]
@@ -282,9 +209,14 @@ impl TurnSessions for NoopTurnSessions {
 }
 
 pub(super) fn exec_runtime(dir: &std::path::Path, notifier: Option<Arc<dyn mixdog_tools::exec::TaskNotifier>>) -> Arc<ExecRuntime> {
+    exec_runtime_on(dir, notifier, WakeHub::new())
+}
+
+/// [`exec_runtime`] over the wakes of the sessions whose commands it runs.
+fn exec_runtime_on(dir: &std::path::Path, notifier: Option<Arc<dyn TaskNotifier>>, wake: Arc<WakeHub>) -> Arc<ExecRuntime> {
     let tokens = mixdog_rt::testing::tokens();
     ExecRuntime::new(ExecConfig {
-        tasks: Arc::new(mixdog_spawn::tasks::TaskRegistry::new(Arc::new(NoopStrips), || 1_700_000_000_000)),
+        tasks: Arc::new(mixdog_spawn::tasks::TaskRegistry::new(Arc::new(NoStrips), || 1_700_000_000_000)),
         lanes: IoLanes {
             interactive: tokens.interactive_io,
             durability: tokens.durability_io,
@@ -297,7 +229,7 @@ pub(super) fn exec_runtime(dir: &std::path::Path, notifier: Option<Arc<dyn mixdo
         skill_launcher_dir: None,
         notifier,
         survivors: None,
-        wake: WakeHub::new(),
+        wake,
         policy: Arc::new(mixdog_tools::policy::exec::NodeCommandPolicy),
         elevation: Arc::new(OsPromptElevation),
         oem: None,
@@ -339,7 +271,7 @@ impl UndoHarness {
         let directory = Arc::new(SessionDirectory::new(rig.deps()));
         directory.set_provenance(provenance.clone());
 
-        let clock = FixedClock::new(1_700_000_000_000);
+        let clock = PinnedClock::new(1_700_000_000_000);
         let board = JobBoard::new(clock.clone(), Some(directory.clone()), None);
         board.set_provenance(provenance.clone());
         let sessions = Arc::new(RecordingSessions::default());
@@ -376,6 +308,276 @@ impl UndoHarness {
             options,
             review: None,
         }
+    }
+}
+
+/// The directory as the daemon's channel hands it the ends: stored later than told.
+struct Channel(Arc<SessionDirectory>);
+
+#[async_trait]
+impl TaskNotifier for Channel {
+    async fn finished(&self, owner: &ThreadId, surface: &str, task_id: &str, status: &str, notification: String) -> bool {
+        self.0.finished(owner, surface, task_id, status, notification).await
+    }
+    fn stores_later(&self) -> bool {
+        true
+    }
+}
+
+/// The app closes while commands run, the owner's own or an agent's (`agent`: their ends go to its own queue), or its core is
+/// `killed`: the next start tells of each why it ended, once, in the conversation and in its one card, and wakes the owner only
+/// where it awaited one of them, however many there are. One the person had stopped before is not told again; one whose stop the
+/// owner had not stored is told and wakes nothing, awaited or not; so is any of a conversation the person `archived`, which stays
+/// so. A core started after that tells nothing more and wakes nobody.
+/// The calls' ids are as a session makes them after a compaction (`distinct_id`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_command_the_end_of_the_core_ended_is_told_at_the_next_start() {
+    use super::core_stop_tests::runs_begun;
+    use super::run::{DrainRequest, DrainStage, Priority};
+    use super::tests::{echo, settled_idle, start_thread, turn};
+    use mixdog_agent::agent_tool::flow::seams::WorkerInbox;
+    use mixdog_store::schema::{blob::Slot, record::QueueAction, record::Record};
+
+    for (agent, awaited, killed, archived) in [
+        (false, false, false, false),
+        (false, true, false, false),
+        (true, true, false, false),
+        (false, false, true, false),
+        (false, true, true, false),
+        (false, true, false, true),
+        (false, true, true, true),
+    ] {
+        let case = format!("agent: {agent}, awaited: {awaited}, killed: {killed}, archived: {archived}");
+        let wakes = awaited && !archived;
+        let files = tempfile::tempdir().unwrap();
+        let path = files.path().join("work-provenance.json");
+        let h = UndoHarness::new(Some(path.clone())).await;
+        h.rig.set_script(echo());
+        let runtime = exec_runtime_on(files.path(), Some(Arc::new(Channel(h.directory.clone()))), h.rig.wakes.clone());
+        runtime.set_provenance(h.provenance.clone());
+        let shells = Arc::new(ShellControl::new(runtime.clone(), h.processes.clone()));
+        let providers = Arc::new(mixdog_ai::registry::providers::ProviderRegistry::new(Arc::new(super::testing::NoProviders)));
+        let close = super::close::SessionClose::new(h.directory.clone(), providers, shells.clone(), Arc::new(mixdog_tools::fs::ReadState::new(None)));
+        h.directory.set_exit_close(Arc::new(close)).map_err(|_| "bound").unwrap();
+        let lead = start_thread(&h.directory).await;
+        let owner = lead.id.clone();
+        turn(&lead, "hi", "op-1").await;
+        crate::eventually_on!(&[&lead.cell.stepped], || settled_idle(&lead).then_some(())).await;
+
+        let shell = ShellTool::new(runtime.clone());
+        let ran: &[&str] = if awaited { &["task-server~3", "task-watch~3.2", "task-suite~3"] } else { &["task-server~3", "task-halted~3"] };
+        for call in ran.iter().map(|task| &task["task-".len()..]).chain(["stopped"]) {
+            let mut ctx = h.shell_ctx(owner.as_str(), "turn-1", call, None);
+            if agent {
+                let (inbox, worker) = (super::agent_registry::SessionCompletions::new(h.directory.clone()), owner.clone());
+                ctx.options.notify = Some(ToolNotify(Arc::new(move |text, meta| inbox.enqueue_completion(worker.as_str(), text, meta))));
+            }
+            shell.call(&ctx, json!({ "command": "npm run dev", "background": true })).await.unwrap();
+        }
+        h.provenance.set_awaited(&["task-suite~3".to_owned(), "task-halted~3".to_owned()], true).await;
+        let record_of = |task: &str| files.path().join("spill").join(format!("{task}.owner.json"));
+        let on_record = |task: &str| {
+            let text = std::fs::read_to_string(record_of(task)).unwrap_or_default();
+            serde_json::from_str::<serde_json::Value>(&text).ok().and_then(|record| record["state"].as_str().map(str::to_owned))
+        };
+        let finished = async |task: &str| {
+            let ended = async {
+                while on_record(task).as_deref() != Some("finished") {
+                    tokio::task::yield_now().await;
+                }
+            };
+            awaiting(|| format!("the stored end of {task}, {case}"), ended).await;
+        };
+        let told = |task: &str| {
+            let ends = h.rig.store.records(&owner).into_iter().filter_map(|(_, record)| match record {
+                Record::Queue(queue) if queue.action == QueueAction::Enqueue => match queue.entry {
+                    Some(Slot::Inline(entry)) if entry["executionId"] == task => Some(entry.to_string()),
+                    _ => None,
+                },
+                _ => None,
+            });
+            ends.collect::<Vec<_>>()
+        };
+        assert_eq!(shells.stop_job(&owner, "task-stopped").await, json!({ "stopped": true }), "{case}");
+        finished("task-stopped").await;
+        assert_eq!(told("task-stopped").len(), 1, "{case}");
+        crate::eventually_on!(&[&lead.cell.stepped], || settled_idle(&lead).then_some(())).await;
+
+        let jobs: Vec<_> = ran.iter().map(|task| runtime.get(&owner, task).unwrap()).collect();
+        if !killed {
+            awaiting(|| format!("the app's exit, {case}"), h.directory.shutdown_for("no live session clients")).await;
+        }
+        for (task, job) in ran.iter().zip(&jobs) {
+            if !killed {
+                awaiting(|| format!("the end of {task}, {case}"), job.settled()).await;
+            }
+            let on_disk = async {
+                while on_record(task).is_none() {
+                    tokio::task::yield_now().await;
+                }
+            };
+            awaiting(|| format!("the record of {task}, {case}"), on_disk).await;
+            assert_eq!((told(task).len(), on_record(task).as_deref()), (0, Some("running")), "{case}: its owner took nothing");
+            let shown = h.rig.store.records(&owner).into_iter().any(|(_, record)| match record {
+                Record::Item(item) => matches!(&item.body, Slot::Inline(body) if body.get("completion").is_some_and(|card| card.to_string().contains(task))),
+                _ => false,
+            });
+            assert!(!shown, "{case}: {task} is shown by the core that tells it");
+        }
+        if !awaited {
+            // The person stopped it just before.
+            let mut record: serde_json::Value = serde_json::from_slice(&std::fs::read(record_of("task-halted~3")).unwrap()).unwrap();
+            record["appClosed"] = false.into();
+            record["status"] = "cancelled".into();
+            std::fs::write(record_of("task-halted~3"), record.to_string()).unwrap();
+        }
+        if archived {
+            let mark = super::archive_trees::Mark::Archive(Box::new(|| 1.0));
+            assert!(h.directory.mark_archived(owner.as_str(), &lead.cell.header.load_full(), mark).await.unwrap(), "{case}");
+        }
+        let before = runs_begun(&h.rig, &owner);
+
+        let start = async || {
+            let next = Arc::new(SessionDirectory::new(h.rig.deps()));
+            let provenance = WorkProvenanceStore::open(path.clone(), h.tokens.durability_io).await.unwrap();
+            next.set_provenance(provenance.clone());
+            let runtime = exec_runtime_on(files.path(), Some(Arc::new(Channel(next.clone()))), h.rig.wakes.clone());
+            runtime.set_provenance(provenance);
+            runtime.reconcile_lost_jobs(Arc::new(|_| false)).await;
+            (next, runtime)
+        };
+        let (next, _runtime) = start().await;
+        for task in ran {
+            finished(task).await;
+            let why = match (*task, killed) {
+                ("task-halted~3", _) => "<status>cancelled</status>",
+                (_, true) => "its outcome was lost",
+                (_, false) => "Mixdog closed or was updated while this shell task was running",
+            };
+            let ends = told(task);
+            assert!(ends.len() == 1 && ends[0].contains(why), "{case}: {ends:?}");
+        }
+        assert_eq!(told("task-stopped").len(), 1, "{case}");
+        let lead = next.handle(&owner).expect("opened for the end");
+        if wakes {
+            crate::eventually_on!(&[&lead.cell.stepped], || (runs_begun(&h.rig, &owner) > before).then_some(())).await;
+        }
+        crate::eventually_on!(&[&lead.cell.stepped], || settled_idle(&lead).then_some(())).await;
+        let begun = runs_begun(&h.rig, &owner);
+        assert_eq!(begun - before, usize::from(wakes), "{case}");
+        awaiting(|| format!("the next core's stop, {case}"), next.shutdown()).await;
+
+        let (third, _runtime) = start().await;
+        let lead = third.open_handle(&owner, &CallContext::internal("test")).await.unwrap();
+        let passes = lead.cell.drain_passes.load(Ordering::SeqCst);
+        lead.cell.deliver(super::control::Ctl::Resumed);
+        crate::eventually_on!(&[&lead.cell.stepped], || (lead.cell.drain_passes.load(Ordering::SeqCst) > passes && settled_idle(&lead)).then_some(())).await;
+        assert_eq!(runs_begun(&h.rig, &owner), begun, "{case}: a later core wakes nobody");
+        // The awaited one's turn may have taken the others with it.
+        assert!(wakes || lead.cell.queued.load().len() == ran.len(), "{case}");
+        assert_eq!(third.archive_state(owner.as_str(), &lead.cell.header.load()).archived(), archived, "{case}");
+        h.rig.set_script(Arc::new(|run| {
+            Box::pin(async move {
+                run.port.input_durable().await.expect("input durable");
+                let rest = DrainRequest { stage: DrainStage::Terminal, max_priority: Priority::Next };
+                run.port.take_steers(rest).await.expect("take");
+                super::RunOutcome::Completed(Default::default())
+            })
+        }));
+        turn(&lead, "go on", "op-2").await;
+        crate::eventually_on!(&[&lead.cell.stepped], || (runs_begun(&h.rig, &owner) > begun && settled_idle(&lead)).then_some(())).await;
+        assert!(lead.cell.queued.load().is_empty(), "{case}: the person's next turn is told the rest");
+        assert_eq!(runs_begun(&h.rig, &owner), begun + 1, "{case}");
+        assert!(ran.iter().all(|task| told(task).len() == 1), "{case}: told once");
+        awaiting(|| format!("the third core's stop, {case}"), third.shutdown()).await;
+    }
+}
+
+/// A core that told nobody ran since the commands' own. Where their owner completed a turn in it, or after it, it went on without
+/// them: they are settled untold, awaited or not, and the session is not even opened. Where it did not, they are told as any other.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_end_of_a_command_its_session_went_on_without_is_not_told() {
+    use super::core_stop_tests::runs_begun;
+    use super::tests::{echo, settled_idle, start_thread, turn};
+    use mixdog_store::schema::record::{QueueAction, Record};
+
+    const STARTED: u64 = 1_700_000_000_000;
+    for went_on in [true, false] {
+        let files = tempfile::tempdir().unwrap();
+        let path = files.path().join("work-provenance.json");
+        let h = UndoHarness::new(Some(path.clone())).await;
+        h.rig.set_script(echo());
+        h.rig.clock.0.store(STARTED, Ordering::SeqCst);
+        let runtime = exec_runtime_on(files.path(), Some(Arc::new(Channel(h.directory.clone()))), h.rig.wakes.clone());
+        runtime.set_provenance(h.provenance.clone());
+        let lead = start_thread(&h.directory).await;
+        let owner = lead.id.clone();
+        turn(&lead, "hi", "op-1").await;
+        crate::eventually_on!(&[&lead.cell.stepped], || settled_idle(&lead).then_some(())).await;
+        let shell = ShellTool::new(runtime.clone());
+        let tasks = ["task-server", "task-suite"];
+        for task in tasks {
+            shell
+                .call(&h.shell_ctx(owner.as_str(), "turn-1", &task["task-".len()..], None), json!({ "command": "npm run dev", "background": true }))
+                .await
+                .unwrap();
+        }
+        h.provenance.set_awaited(&["task-suite".to_owned()], true).await;
+        let record = |task: &str| {
+            let text = std::fs::read(files.path().join("spill").join(format!("{task}.owner.json"))).unwrap_or_default();
+            serde_json::from_slice::<serde_json::Value>(&text).unwrap_or_default()
+        };
+        let reaches = async |state: &str| {
+            for task in tasks {
+                let reached = async {
+                    while record(task)["state"] != state {
+                        tokio::task::yield_now().await;
+                    }
+                };
+                awaiting(|| format!("{task} {state}, went on: {went_on}"), reached).await;
+            }
+        };
+        reaches("running").await;
+
+        let since = WorkProvenanceStore::open(path.clone(), h.tokens.durability_io).await.unwrap();
+        let mut other = since.get("task-server").unwrap();
+        (other.task_id, other.origin_thread, other.runtime_id, other.admitted_at_ms) = ("task-other".into(), "other".into(), String::new(), STARTED + 5);
+        drop(since.admit(other).await.unwrap());
+        let between = Arc::new(SessionDirectory::new(h.rig.deps()));
+        if went_on {
+            h.rig.clock.0.store(STARTED + 6, Ordering::SeqCst);
+            let lead = between.open_handle(&owner, &CallContext::internal("test")).await.unwrap();
+            turn(&lead, "go on", "op-2").await;
+            crate::eventually_on!(&[&lead.cell.stepped], || settled_idle(&lead).then_some(())).await;
+        }
+        awaiting(|| "the stop of the core between".to_owned(), between.shutdown()).await;
+        let before = runs_begun(&h.rig, &owner);
+
+        let next = Arc::new(SessionDirectory::new(h.rig.deps()));
+        let provenance = WorkProvenanceStore::open(path.clone(), h.tokens.durability_io).await.unwrap();
+        next.set_provenance(provenance.clone());
+        let runtime = exec_runtime_on(files.path(), Some(Arc::new(Channel(next.clone()))), h.rig.wakes.clone());
+        runtime.set_provenance(provenance.clone());
+        runtime.reconcile_lost_jobs(Arc::new(|_| false)).await;
+        reaches("finished").await;
+        let told = h
+            .rig
+            .store
+            .records(&owner)
+            .into_iter()
+            .filter(|(_, record)| matches!(record, Record::Queue(queue) if queue.action == QueueAction::Enqueue))
+            .count();
+        if went_on {
+            assert_eq!(told, 0);
+            assert!(next.handle(&owner).is_none(), "the session stays closed");
+            assert_eq!(runs_begun(&h.rig, &owner), before);
+            assert!(provenance.holding(owner.as_str()).is_empty());
+        } else {
+            assert_eq!(told, tasks.len());
+            let lead = next.handle(&owner).expect("opened for the ends");
+            crate::eventually_on!(&[&lead.cell.stepped], || (runs_begun(&h.rig, &owner) > before && settled_idle(&lead)).then_some(())).await;
+        }
+        awaiting(|| "the next core's stop".to_owned(), next.shutdown()).await;
     }
 }
 
@@ -630,6 +832,7 @@ async fn queued_send_on_busy_pooled_worker_removes_only_affected_queued_entry() 
             owns_worker_session: false,
             promoted: false,
             has_survivors: false,
+            awaited: false,
             host_pid: std::process::id(),
             runtime_id: h.provenance.runtime_id().to_owned(),
             state: WorkState::Admitted,
@@ -675,6 +878,7 @@ async fn late_completion_after_stop_is_durably_suppressed_while_unrelated_wake_i
             owns_worker_session: true,
             promoted: false,
             has_survivors: false,
+            awaited: false,
             host_pid: std::process::id(),
             runtime_id: h.provenance.runtime_id().to_owned(),
             state: WorkState::Completed,
@@ -702,6 +906,7 @@ async fn late_completion_after_stop_is_durably_suppressed_while_unrelated_wake_i
             owns_worker_session: true,
             promoted: false,
             has_survivors: false,
+            awaited: false,
             host_pid: std::process::id(),
             runtime_id: h.provenance.runtime_id().to_owned(),
             state: WorkState::Completed,
@@ -778,6 +983,7 @@ async fn restart_with_unknown_state_job_reports_unavailable_after_restart_blocke
                 owns_worker_session: true,
                 promoted: false,
                 has_survivors: false,
+                awaited: false,
                 host_pid: 1111,
                 runtime_id: h1.provenance.runtime_id().to_owned(),
                 state: WorkState::Running,
@@ -804,6 +1010,7 @@ async fn restart_with_unknown_state_job_reports_unavailable_after_restart_blocke
                 owns_worker_session: false,
                 promoted: false,
                 has_survivors: false,
+                awaited: false,
                 host_pid: 1111,
                 runtime_id: h1.provenance.runtime_id().to_owned(),
                 state: WorkState::Running,
@@ -986,6 +1193,7 @@ async fn dequeued_worker_followup_is_unconfirmed_unless_worker_turn_stopped() {
             owns_worker_session: false,
             promoted: false,
             has_survivors: false,
+            awaited: false,
             host_pid: std::process::id(),
             runtime_id: h.provenance.runtime_id().to_owned(),
             state: WorkState::Admitted,
@@ -1150,6 +1358,7 @@ async fn stop_turns_waits_for_worker_detached_tool_after_worker_run_clears() {
             owns_worker_session: true,
             promoted: false,
             has_survivors: false,
+            awaited: false,
             host_pid: 0,
             runtime_id: h.provenance.runtime_id().to_owned(),
             state: WorkState::Cancelled,
@@ -1187,9 +1396,9 @@ async fn undo_stops_a_call_moved_to_the_background_and_drops_its_report() {
     let h = UndoHarness::new(None).await;
     let lead = crate::session::tests::start_thread(&h.directory).await;
     let lead_id = lead.id.as_str().to_owned();
-    let calls = JobBoard::of_tool_calls(FixedClock::new(1_700_000_000_000), Some(h.directory.clone()));
+    let calls = JobBoard::of_tool_calls(PinnedClock::new(1_700_000_000_000), Some(h.directory.clone()));
     calls.set_provenance(h.provenance.clone());
-    let controller = UndoWorkController::new(h.provenance.clone(), h.directory.clone(), h.board.clone(), h.shells.clone(), FixedClock::new(1_700_000_000_000))
+    let controller = UndoWorkController::new(h.provenance.clone(), h.directory.clone(), h.board.clone(), h.shells.clone(), PinnedClock::new(1_700_000_000_000))
         .with_tool_calls(calls.clone());
 
     // The launch the call records as it is handed on, then its row, as the call does it.
@@ -1211,6 +1420,7 @@ async fn undo_stops_a_call_moved_to_the_background_and_drops_its_report() {
             owns_worker_session: false,
             promoted: false,
             has_survivors: false,
+            awaited: false,
             host_pid: std::process::id(),
             runtime_id: h.provenance.runtime_id().to_owned(),
             state: WorkState::Running,
@@ -1246,4 +1456,119 @@ async fn undo_stops_a_call_moved_to_the_background_and_drops_its_report() {
     assert!(!calls.is_active(&task_id));
     let late = h.directory.finished_at_hop(&lead.id, "tool", &task_id, "completed", "late explore result".into(), 0).await;
     assert!(!late, "the undone call's report never reaches the session");
+}
+
+/// The directory, with the work of an end undone as the end is sent to it.
+struct UndoneAsItEnds(Arc<SessionDirectory>, Arc<WorkProvenanceStore>);
+
+#[async_trait]
+impl TaskNotifier for UndoneAsItEnds {
+    async fn finished(&self, owner: &ThreadId, surface: &str, task_id: &str, status: &str, notification: String) -> bool {
+        self.0.finished(owner, surface, task_id, status, notification).await
+    }
+
+    async fn told_at_hop(&self, owner: &ThreadId, surface: &str, task_id: &str, status: &str, notification: String, hop: u32) -> mixdog_tools::exec::Told {
+        let target = mixdog_core_api::work_provenance::SuppressionTarget { task_id: task_id.to_owned(), owner_thread: owner.as_str().to_owned() };
+        self.1.suppress_completions("undo-1", &[target], 500).await.unwrap();
+        self.0.told_at_hop(owner, surface, task_id, status, notification, hop).await
+    }
+}
+
+/// The record of a background call stays open only where the next start has its end to tell, and no core shows a card for an end it
+/// leaves to that start.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_background_calls_record_stays_open_only_where_the_next_start_tells_its_end() {
+    use mixdog_store::schema::{blob::Slot, record::Record};
+    use mixdog_tools::exec::Told;
+
+    // What stands as the call ends, whether its record then stays open, and the cards this core showed.
+    for (case, open, cards) in
+        [("told", false, 1), ("core stops", true, 0), ("core stops behind the card", false, 1), ("closed", false, 0), ("gone", false, 0), ("undone", false, 0)]
+    {
+        let h = UndoHarness::new(None).await;
+        let owner = if case == "gone" { ThreadId::from("sess-never-was") } else { crate::session::tests::start_thread(&h.directory).await.id.clone() };
+        let notifier: Arc<dyn TaskNotifier> =
+            if case == "undone" { Arc::new(UndoneAsItEnds(h.directory.clone(), h.provenance.clone())) } else { h.directory.clone() };
+        let calls = JobBoard::of_tool_calls(PinnedClock::new(1_700_000_000_000), Some(notifier));
+        calls.set_provenance(h.provenance.clone());
+        let task = calls.new_task_id();
+        let launch = LaunchProvenance {
+            task_id: task.clone(),
+            kind: WorkKind::AgentTask,
+            origin_thread: owner.as_str().to_owned(),
+            turn_id: Some("turn-1".into()),
+            tool_call_id: Some("c1".into()),
+            parent_task_id: None,
+            operation: Some("explore".into()),
+            label: None,
+            worker_session_id: None,
+            worker_turn_id: None,
+            queued_id: None,
+            owns_worker_session: false,
+            promoted: false,
+            has_survivors: false,
+            awaited: false,
+            host_pid: std::process::id(),
+            runtime_id: h.provenance.runtime_id().to_owned(),
+            state: WorkState::Running,
+            admitted_at_ms: 100,
+            settled_at_ms: None,
+            completion_qid: None,
+        };
+        let lease = h.provenance.admit(launch).await.unwrap();
+        let (end, ended) = oneshot::channel::<()>();
+        let job = NewJob {
+            task_id: Some(task.clone()),
+            operation: "explore".into(),
+            owner: JobOwner { caller_session_id: Some(owner.as_str().to_owned()), ..JobOwner::default() },
+            ..NewJob::default()
+        };
+        calls
+            .start(job, move |_| async move {
+                let _ = ended.await;
+                Err("nothing found".to_owned())
+            })
+            .unwrap();
+        calls.lease_run(&task, lease);
+
+        match case {
+            "core stops" => h.directory.stop_starts(),
+            "core stops behind the card" => {
+                let meta = json!({ "execution_surface": "tool", "execution_id": task, "status": "failed" });
+                assert!(
+                    h.directory.show_completion(&owner, mixdog_agent::agent_tool::board::render_failed_call(&task, "explore", "nothing found"), meta).await
+                );
+                let handle = h.directory.handle(&owner).unwrap();
+                crate::eventually_on!(&[&handle.cell.stepped], || (!handle.cell.view.load().items.is_empty()).then_some(())).await;
+                h.directory.stop_starts();
+            }
+            "closed" => {
+                let providers = Arc::new(mixdog_ai::registry::providers::ProviderRegistry::new(Arc::new(super::testing::NoProviders)));
+                let reads = Arc::new(mixdog_tools::fs::ReadState::new(None));
+                let close = super::close::SessionClose::new(h.directory.clone(), providers, Arc::new(super::testing::NoShells), reads);
+                assert!(close.close(owner.as_str(), "manual").await);
+            }
+            _ => {}
+        }
+        end.send(()).unwrap();
+        let taken = matches!(case, "told" | "core stops behind the card");
+        let answered = async {
+            while !calls.session_undeliverable("", Some(&task)) && !calls.session_delivered("", Some(&task)) {
+                tokio::task::yield_now().await;
+            }
+        };
+        awaiting(|| format!("the answer to the call's end, {case}"), answered).await;
+        assert_eq!(calls.session_delivered("", Some(&task)), taken, "{case}");
+        assert_eq!(h.provenance.get(&task).is_some_and(|record| !record.state.is_terminal()), open, "{case}");
+        let shown = h.rig.store.records(&owner).into_iter().filter(|(_, record)| match record {
+            Record::Item(item) => matches!(&item.body, Slot::Inline(body) if body.get("completion").is_some_and(|card| card.to_string().contains(&task))),
+            _ => false,
+        });
+        assert_eq!(shown.count(), cards, "{case}");
+        if case == "undone" {
+            // The undo that comes between the end's first look and its sending.
+            let late = h.directory.queue_notice(&owner, "tool", &task, "failed", "late".into(), None, 0, false).await;
+            assert_eq!(late, Told::Never);
+        }
+    }
 }

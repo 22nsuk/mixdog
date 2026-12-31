@@ -464,17 +464,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "async-fs"
-version = "2.2.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8034a681df4aed8b8edbd7fbe472401ecf009251c8b40556b304567052e294c5"
-dependencies = [
- "async-lock",
- "blocking",
- "futures-lite",
-]
-
-[[package]]
 name = "async-io"
 version = "2.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -815,15 +804,6 @@ dependencies = [
 
 [[package]]
 name = "block-padding"
-version = "0.3.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a8894febbff9f758034a5b8e12d87918f56dfc64a8e1fe757d65e29041538d93"
-dependencies = [
- "generic-array",
-]
-
-[[package]]
-name = "block-padding"
 version = "0.4.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "710f1dd022ef4e93f8a438b4ba958de7f64308434fa6a87104481645cc30068b"
@@ -984,15 +964,6 @@ name = "bytes"
 version = "1.12.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "fc652a48c352aef3ea3aed32080501cf3ef6ed5da78602a020c991775b0aff04"
-
-[[package]]
-name = "cbc"
-version = "0.1.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "26b52a9543ae338f279b96b0b9fed9c8093744685043739079ce85cd58f289a6"
-dependencies = [
- "cipher 0.4.4",
-]
 
 [[package]]
 name = "cbc"
@@ -3990,7 +3961,6 @@ version = "0.1.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "879f10e63c20629ecabbb64a8010319738c66a5cd0c29b02d63d272b03751d01"
 dependencies = [
- "block-padding 0.3.3",
  "generic-array",
 ]
 
@@ -4000,7 +3970,7 @@ version = "0.2.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3a580c13f0ffc335ef42dd3f6b1a41b726051c5e1656d9a3aa6fddb3c5dfbbf9"
 dependencies = [
- "block-padding 0.4.2",
+ "block-padding",
  "hybrid-array",
 ]
 
@@ -4649,6 +4619,7 @@ dependencies = [
  "regex",
  "reqwest",
  "ring",
+ "rusqlite",
  "rustls",
  "rustls-native-certs",
  "serde",
@@ -4722,7 +4693,6 @@ dependencies = [
  "mixdog-workspace-hack",
  "schemars 0.8.22",
  "serde",
- "serde_json",
  "ts-rs",
 ]
 
@@ -4788,6 +4758,7 @@ dependencies = [
  "mixdog-js",
  "mixdog-protocol",
  "mixdog-rt",
+ "mixdog-testkit",
  "mixdog-workspace-hack",
  "rand 0.9.5",
  "serde",
@@ -4804,7 +4775,6 @@ dependencies = [
 name = "mixdog-app-server-daemon"
 version = "0.0.0"
 dependencies = [
- "arc-swap",
  "async-trait",
  "base64 0.22.1",
  "bytes",
@@ -4839,7 +4809,6 @@ dependencies = [
  "mixdog-daemon-domain-hosts",
  "mixdog-daemon-lifecycle",
  "mixdog-exthost",
- "mixdog-fonts",
  "mixdog-fsio",
  "mixdog-graph-host",
  "mixdog-image-egress",
@@ -4986,9 +4955,10 @@ dependencies = [
 
 [[package]]
 name = "mixdog-cli"
-version = "1.5.9"
+version = "1.5.10"
 dependencies = [
  "async-trait",
+ "base64 0.22.1",
  "chrono",
  "clap",
  "fancy-regex",
@@ -5146,7 +5116,6 @@ dependencies = [
  "mixdog-ledger",
  "mixdog-mcp",
  "mixdog-migrate",
- "mixdog-ooxml-text",
  "mixdog-protocol",
  "mixdog-rt",
  "mixdog-scm",
@@ -5486,6 +5455,7 @@ dependencies = [
  "mixdog-spawn",
  "mixdog-statefile",
  "mixdog-store",
+ "mixdog-testkit",
  "mixdog-tools",
  "mixdog-trace",
  "mixdog-workspace",
@@ -5524,6 +5494,7 @@ dependencies = [
  "mixdog-spawn",
  "mixdog-statefile",
  "mixdog-store",
+ "mixdog-testkit",
  "mixdog-tools",
  "mixdog-workspace",
  "mixdog-workspace-hack",
@@ -5609,7 +5580,6 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "tokio-util",
- "tracing",
 ]
 
 [[package]]
@@ -6061,6 +6031,7 @@ dependencies = [
  "mixdog-ssh",
  "mixdog-statefile",
  "mixdog-store",
+ "mixdog-testkit",
  "mixdog-tools",
  "mixdog-workspace",
  "mixdog-workspace-hack",
@@ -6080,7 +6051,7 @@ dependencies = [
 
 [[package]]
 name = "mixdog-entry"
-version = "1.5.9"
+version = "1.5.10"
 dependencies = [
  "fancy-regex",
  "flate2",
@@ -6273,7 +6244,7 @@ dependencies = [
 
 [[package]]
 name = "mixdog-graph"
-version = "0.1.42"
+version = "0.1.43"
 dependencies = [
  "ast-grep-config",
  "ast-grep-core",
@@ -6494,6 +6465,7 @@ dependencies = [
  "mixdog-protocol",
  "mixdog-rt",
  "mixdog-store",
+ "mixdog-testkit",
  "mixdog-workspace-hack",
  "rusqlite",
  "serde",
@@ -6610,7 +6582,6 @@ dependencies = [
  "mixdog-image-egress",
  "mixdog-imaging",
  "mixdog-js",
- "mixdog-ledger",
  "mixdog-mcp",
  "mixdog-migrate",
  "mixdog-protocol",
@@ -6697,7 +6668,6 @@ dependencies = [
  "mixdog-testkit",
  "mixdog-workspace-hack",
  "serde_json",
- "tempfile",
  "tokio",
  "tokio-tungstenite",
  "url",
@@ -7026,7 +6996,10 @@ dependencies = [
  "futures",
  "hkdf 0.12.4",
  "hmac 0.12.1",
- "jpeg-decoder",
+ "http",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
  "mixdog-app-protocol",
  "mixdog-app-server",
  "mixdog-app-server-transport",
@@ -7064,8 +7037,11 @@ dependencies = [
  "uuid",
  "webpki-roots",
  "webrtc",
+ "windows-sys 0.61.2",
  "zeroize",
  "zlib-rs",
+ "zune-core 0.5.3",
+ "zune-jpeg 0.5.12",
 ]
 
 [[package]]
@@ -7152,15 +7128,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "mixdog-sandboxing"
-version = "0.0.0"
-dependencies = [
- "mixdog-js",
- "mixdog-protocol",
- "mixdog-workspace-hack",
-]
-
-[[package]]
 name = "mixdog-scm"
 version = "0.0.0"
 dependencies = [
@@ -7232,6 +7199,7 @@ version = "0.0.0"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
+ "futures",
  "libc",
  "mixdog-js",
  "mixdog-rt",
@@ -7427,6 +7395,7 @@ dependencies = [
  "mixdog-spawn",
  "mixdog-statefile",
  "mixdog-store",
+ "mixdog-testkit",
  "mixdog-workspace",
  "mixdog-workspace-hack",
  "rand 0.9.5",
@@ -7458,7 +7427,6 @@ dependencies = [
  "sha2 0.10.9",
  "tempfile",
  "tokio",
- "tracing",
  "windows-sys 0.61.2",
 ]
 
@@ -7482,7 +7450,6 @@ dependencies = [
  "mixdog-testkit",
  "mixdog-workspace-hack",
  "rand 0.9.5",
- "regex",
  "regress",
  "rusqlite",
  "serde",
@@ -7508,8 +7475,6 @@ dependencies = [
  "mixdog-termtext",
  "mixdog-tui-style",
  "portable-pty",
- "serde",
- "serde_json",
  "signal-hook",
  "tempfile",
  "vte",
@@ -7574,7 +7539,6 @@ dependencies = [
  "mixdog-patch",
  "mixdog-protocol",
  "mixdog-rt",
- "mixdog-sandboxing",
  "mixdog-scm",
  "mixdog-secrets",
  "mixdog-secure-desktop",
@@ -7587,12 +7551,10 @@ dependencies = [
  "nucleo-matcher",
  "rayon",
  "regex",
- "regress",
  "reqwest",
  "serde",
  "serde_json",
  "sha2 0.10.9",
- "shlex 1.3.0",
  "tempfile",
  "tokio",
  "tokio-tungstenite",
@@ -7605,6 +7567,7 @@ dependencies = [
  "vte",
  "windows-sys 0.61.2",
  "wiremock",
+ "zstd",
 ]
 
 [[package]]
@@ -7682,7 +7645,6 @@ dependencies = [
  "serde_json",
  "tempfile",
  "tokio",
- "tracing",
  "unicode-segmentation",
  "vte",
 ]
@@ -7708,7 +7670,6 @@ dependencies = [
  "mixdog-termtext",
  "mixdog-tui-style",
  "mixdog-view-model",
- "serde",
  "serde_json",
 ]
 
@@ -7722,7 +7683,6 @@ dependencies = [
  "mixdog-testkit",
  "mixdog-tui-style",
  "mixdog-workspace-hack",
- "serde",
  "serde_json",
 ]
 
@@ -7765,6 +7725,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "tokio-util",
+ "tracing",
  "trash",
  "uuid",
  "windows-sys 0.61.2",
@@ -7782,10 +7743,10 @@ dependencies = [
  "brotli",
  "brotli-decompressor",
  "bytemuck",
+ "cbc",
  "cc",
  "chacha20",
  "chrono",
- "cipher 0.4.4",
  "cipher 0.5.3",
  "concurrent-queue",
  "crc32fast",
@@ -7812,7 +7773,6 @@ dependencies = [
  "futures-io",
  "futures-task",
  "futures-util",
- "getrandom 0.2.17",
  "getrandom 0.4.3",
  "hashbrown 0.17.1",
  "hybrid-array",
@@ -7825,7 +7785,6 @@ dependencies = [
  "idna",
  "image",
  "indexmap",
- "inout 0.1.4",
  "inout 0.2.6",
  "libc",
  "linux-raw-sys",
@@ -7844,7 +7803,8 @@ dependencies = [
  "p256",
  "percent-encoding",
  "potential_utf",
- "rand_core 0.6.4",
+ "proc-macro2",
+ "quote",
  "rcgen",
  "regex",
  "regex-automata",
@@ -8054,19 +8014,6 @@ dependencies = [
  "cfg-if",
  "cfg_aliases 0.1.1",
  "libc",
-]
-
-[[package]]
-name = "nix"
-version = "0.29.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "71e2746dc3a24dd78b3cfcb7be93368c6de9963d30f43a6a73998a9cf4b17b46"
-dependencies = [
- "bitflags 2.13.2",
- "cfg-if",
- "cfg_aliases 0.2.2",
- "libc",
- "memoffset",
 ]
 
 [[package]]
@@ -9159,22 +9106,11 @@ dependencies = [
 
 [[package]]
 name = "rand"
-version = "0.8.6"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5ca0ecfa931c29007047d1bc58e623ab12e5590e8c7cc53200d5202b69266d8a"
-dependencies = [
- "libc",
- "rand_chacha 0.3.1",
- "rand_core 0.6.4",
-]
-
-[[package]]
-name = "rand"
 version = "0.9.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b9ef1d0d795eb7d84685bca4f72f3649f064e6641543d3a8c415898726a57b41"
 dependencies = [
- "rand_chacha 0.9.0",
+ "rand_chacha",
  "rand_core 0.9.5",
 ]
 
@@ -9187,16 +9123,6 @@ dependencies = [
  "chacha20",
  "getrandom 0.4.3",
  "rand_core 0.10.1",
-]
-
-[[package]]
-name = "rand_chacha"
-version = "0.3.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e6c10a63a0fa32252be49d21e7709d4d4baf8d231c2dbce1eaa8141b9b127d88"
-dependencies = [
- "ppv-lite86",
- "rand_core 0.6.4",
 ]
 
 [[package]]
@@ -9291,7 +9217,7 @@ dependencies = [
  "paste",
  "profiling",
  "rand 0.9.5",
- "rand_chacha 0.9.0",
+ "rand_chacha",
  "simd_helpers",
  "thiserror 2.0.21",
  "v_frame",
@@ -9598,7 +9524,7 @@ dependencies = [
  "base64 0.23.1",
  "blake3",
  "byteorder",
- "cbc 0.2.1",
+ "cbc",
  "cfb",
  "chacha20poly1305",
  "chrono",
@@ -9694,7 +9620,7 @@ checksum = "56e266edea29122eba8af6ce9f5d7266a7588feb1588550f116ba239a2591a72"
 dependencies = [
  "aes 0.9.4",
  "base64 0.23.1",
- "cbc 0.2.1",
+ "cbc",
  "crc32fast",
  "des",
  "flate2",
@@ -10296,20 +10222,20 @@ dependencies = [
 
 [[package]]
 name = "secret-service"
-version = "4.0.0"
+version = "5.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e4d35ad99a181be0a60ffcbe85d680d98f87bdc4d7644ade319b87076b9dbfd4"
+checksum = "5107b24b91445dd2aa449a258a1807b63240942157292354dc5bfdbeb8bc6db8"
 dependencies = [
- "aes 0.8.4",
- "cbc 0.1.2",
+ "aes 0.9.4",
+ "cbc",
  "futures-util",
- "generic-array",
- "hkdf 0.12.4",
+ "getrandom 0.4.3",
+ "hkdf 0.13.0",
+ "hybrid-array",
  "num",
  "once_cell",
- "rand 0.8.6",
  "serde",
- "sha2 0.10.9",
+ "sha2 0.11.1",
  "zbus",
 ]
 
@@ -10823,12 +10749,6 @@ name = "stable_deref_trait"
 version = "1.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6ce2be8dc25455e1f91df71bfa12ad37d7af1092ae736f3a6cd0e37bc7810596"
-
-[[package]]
-name = "static_assertions"
-version = "1.1.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a2eb9349b6444b326872e140eb1cf5e7c522154d69e7a0ffb0fb81c06b37543f"
 
 [[package]]
 name = "streaming-iterator"
@@ -12182,6 +12102,7 @@ checksum = "4a0e2d11620c50695fe12bbbfde96b3477fe606e7284c22d505c12ce51214514"
 dependencies = [
  "getrandom 0.4.3",
  "js-sys",
+ "serde_core",
  "wasm-bindgen",
 ]
 
@@ -12591,15 +12512,6 @@ dependencies = [
 
 [[package]]
 name = "windows-sys"
-version = "0.59.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1e38bc4d79ed67fd075bcc251a1c39b32a1776bbe92e5bef1f0bf1f8c531853b"
-dependencies = [
- "windows-targets",
-]
-
-[[package]]
-name = "windows-sys"
 version = "0.61.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ae137229bcbd6cdf0f7b80a31df61766145077ddf49416a728b02cb3921ff3fc"
@@ -12843,16 +12755,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "xdg-home"
-version = "1.3.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ec1cdab258fb55c0da61328dc52c8764709b249011b2cad0454c72f0bf10a1f6"
-dependencies = [
- "libc",
- "windows-sys 0.59.0",
-]
-
-[[package]]
 name = "xmlwriter"
 version = "0.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -12905,13 +12807,12 @@ dependencies = [
 
 [[package]]
 name = "zbus"
-version = "4.4.0"
+version = "5.19.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "bb97012beadd29e654708a0fdb4c84bc046f537aecfde2c3ee0a9e4b4d48c725"
+checksum = "ab2f4ff70bd33dde7eeb4f4cc8d227d919fdbb45227c26ea72e4e343fb9ffd7b"
 dependencies = [
  "async-broadcast",
  "async-executor",
- "async-fs",
  "async-io",
  "async-lock",
  "async-process",
@@ -12922,20 +12823,18 @@ dependencies = [
  "enumflags2",
  "event-listener",
  "futures-core",
- "futures-sink",
- "futures-util",
+ "futures-lite",
  "hex",
- "nix 0.29.0",
+ "libc",
  "ordered-stream",
- "rand 0.8.6",
+ "rustix",
  "serde",
  "serde_repr",
- "sha1 0.10.7",
- "static_assertions",
  "tracing",
  "uds_windows",
- "windows-sys 0.52.0",
- "xdg-home",
+ "uuid",
+ "windows-sys 0.61.2",
+ "winnow",
  "zbus_macros",
  "zbus_names",
  "zvariant",
@@ -12943,26 +12842,37 @@ dependencies = [
 
 [[package]]
 name = "zbus_macros"
-version = "4.4.0"
+version = "5.19.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "267db9407081e90bbfa46d841d3cbc60f59c0351838c4bc65199ecd79ab1983e"
+checksum = "c7c03dd632319a517712c52b4839b3ea69b4fe702dc4d695886db808dc5307bd"
 dependencies = [
  "proc-macro-crate",
  "proc-macro2",
  "quote",
- "syn 2.0.119",
+ "syn 3.0.9",
+ "zbus_names",
+ "zvariant",
  "zvariant_utils",
 ]
 
 [[package]]
 name = "zbus_names"
-version = "3.0.0"
+version = "4.3.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4b9b1fef7d021261cc16cba64c351d291b715febe0fa10dc3a443ac5a5022e6c"
+checksum = "812a12be4ead7a59e18ea8f047d08add0066b73bc62fc1467066a2472ae088dd"
 dependencies = [
  "serde",
- "static_assertions",
+ "winnow",
  "zvariant",
+]
+
+[[package]]
+name = "zcheapstr"
+version = "1.4.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2da34e7164b75d803c3197b86e6cf61b874106fbd472c5082575a8bc5fbd0907"
+dependencies = [
+ "serde",
 ]
 
 [[package]]
@@ -13186,37 +13096,41 @@ dependencies = [
 
 [[package]]
 name = "zvariant"
-version = "4.2.0"
+version = "5.15.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2084290ab9a1c471c38fc524945837734fbf124487e105daec2bb57fd48c81fe"
+checksum = "e00fd8728c81d48b67a05acc60dae50faeefd3e22affd54593d1012f6d766346"
 dependencies = [
  "endi",
  "enumflags2",
  "serde",
- "static_assertions",
+ "winnow",
+ "zcheapstr",
  "zvariant_derive",
+ "zvariant_utils",
 ]
 
 [[package]]
 name = "zvariant_derive"
-version = "4.2.0"
+version = "5.15.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "73e2ba546bda683a90652bac4a279bc146adad1386f25379cf73200d2002c449"
+checksum = "ef2672456ba1cb54b5eaec136e63135b3c7495fb938e53b28a62e633496d486d"
 dependencies = [
  "proc-macro-crate",
  "proc-macro2",
  "quote",
- "syn 2.0.119",
+ "syn 3.0.9",
  "zvariant_utils",
 ]
 
 [[package]]
 name = "zvariant_utils"
-version = "2.1.0"
+version = "4.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c51bcff7cc3dbb5055396bcf774748c3dab426b4b8659046963523cee4808340"
+checksum = "4ffb822eb6f6c1e6270fb5b36ed350e44ac6ae864ac333f9e055d72007b507da"
 dependencies = [
  "proc-macro2",
  "quote",
- "syn 2.0.119",
+ "serde",
+ "syn 3.0.9",
+ "winnow",
 ]

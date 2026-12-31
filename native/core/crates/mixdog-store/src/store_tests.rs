@@ -171,6 +171,51 @@ impl Env {
         (w, ordinals)
     }
 
+    async fn repair(&self, id: &str) -> Result<Repaired, RepairError> {
+        self.repair_until(id, None).await
+    }
+
+    /// The repair, ended as a kill would end it before `kill`.
+    async fn repair_until(&self, id: &str, kill: Option<RepairStep>) -> Result<Repaired, RepairError> {
+        let (data, id, deps) = (self.data.clone(), id.to_owned(), self.deps());
+        on_lane(move |l| {
+            repair_damage_with(l, &data, &id, &deps, &mut || Ok(()), &mut |step| {
+                if Some(step) == kill { Err(RepairError::Refused("killed".to_owned())) } else { Ok(()) }
+            })
+        })
+        .await
+    }
+
+    /// `rows` written one batch each, the writer closed: the log ends with a checkpoint.
+    async fn closed_with(&self, id: &str, rows: &[&str]) {
+        let mut w = self.create(id, None).await;
+        for row in rows {
+            w = self.commit(w, vec![item(row)]).await.0;
+        }
+        on_lane(move |l| {
+            let mut w = w;
+            w.close(l).unwrap();
+        })
+        .await;
+    }
+
+    /// One byte changed in the first frame that holds `mark`; with `tail`, also in the newest checkpoint, so no anchor lies
+    /// after the damage.
+    fn damage(&self, id: &str, mark: &str, tail: bool) -> Vec<u8> {
+        let path = self.dir(id).join(log_name(0));
+        let mut bytes = std::fs::read(&path).unwrap();
+        let find = |bytes: &[u8], part: &[u8]| bytes.windows(part.len()).position(|at| at == part);
+        let at = find(&bytes, format!("\"iid\":\"{mark}\"").as_bytes()).expect("the row is in the log");
+        bytes[at + 8] ^= 0x01;
+        if tail {
+            let checkpoint = b"{\"k\":\"checkpoint\"";
+            let at = bytes.windows(checkpoint.len()).rposition(|part| part == checkpoint).expect("a checkpoint");
+            bytes[at + 6] ^= 0x01;
+        }
+        std::fs::write(&path, &bytes).unwrap();
+        bytes
+    }
+
     async fn reopen(&self, id: &str) -> OpenedLog {
         let (dir, blobs, store) = (self.dir(id), BlobStore::new(&self.data), self.store.clone());
         on_lane(move |l| open_log(l, &dir, &blobs, &store as &dyn LineageIndex).unwrap()).await
@@ -254,22 +299,111 @@ async fn the_turns_of_a_session_are_read_in_portions() {
         of("d", "t4"),
     ];
     let (_w, _) = env.commit(w, rows).await;
-    let turns = async |after: &'static str| {
+    let turns = async |span: (&'static str, &'static str)| {
         let store = env.store.clone();
-        let read = move |lane: &InLane<mixdog_rt::MaintenanceIo>| store.turns_on_lane(lane, "s1", after, 2).unwrap().unwrap();
-        let found = tokens().maintenance_io.submit(&CancellationToken::new(), read).unwrap().await.unwrap();
-        assert_eq!((&found.header["owner"], &found.header["effort"], &found.header["sourceName"]), (&json!("cli"), &json!("high"), &json!("agent:x")));
-        let turns = found.turns.into_iter();
-        turns.map(|kept| format!("{} {} {} {}", kept.turn, kept.input["content"], kept.answers, kept.completed)).collect::<Vec<_>>()
+        let read = move |lane: &InLane<mixdog_rt::MaintenanceIo>| {
+            let mut log = store.log_on_lane(lane, "s1");
+            let found = log.turns(span, 2).unwrap().unwrap();
+            assert_eq!((&found.header["owner"], &found.header["effort"], &found.header["sourceName"]), (&json!("cli"), &json!("high"), &json!("agent:x")));
+            let told = |kept: TurnKept| format!("{} {} {} {}", kept.turn, log.read(kept.input)["content"], kept.answers, kept.completed);
+            found.turns.into_iter().map(told).collect::<Vec<_>>()
+        };
+        tokens().maintenance_io.submit(&CancellationToken::new(), read).unwrap().await.unwrap()
     };
-    assert_eq!(turns("t1").await, [r#"t2 "b" 2 true"#, r#"t3 "c!" 0 false"#]);
-    assert_eq!(turns("t3").await, [r#"t4 "d" 0 false"#]);
+    assert_eq!(turns(("t1", "t5")).await, [r#"t2 "b" 2 true"#, r#"t3 "c!" 0 false"#]);
+    assert_eq!(turns(("t3", "t5")).await, [r#"t4 "d" 0 false"#]);
+    assert_eq!(turns(("t1", "t3")).await, [r#"t2 "b" 2 true"#]);
     let store = env.store.clone();
     let read = move |lane: &InLane<mixdog_rt::MaintenanceIo>| {
-        let mut answers = store.answers_on_lane(lane, "s1", "t2").unwrap();
-        (0..answers.count()).map(|at| answers.read(lane, at)["content"].clone()).collect::<Vec<_>>()
+        let mut log = store.log_on_lane(lane, "s1");
+        log.answers("t2").unwrap().into_iter().map(|at| log.read(at)["content"].clone()).collect::<Vec<_>>()
     };
     assert_eq!(tokens().maintenance_io.submit(&CancellationToken::new(), read).unwrap().await.unwrap(), ["b1", "b3"]);
+}
+
+/// What the model wrote is read from any record on, a portion after another, an amended message as it was and as it became.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn what_the_model_wrote_is_read_in_portions() {
+    let env = Env::new();
+    let item = |iid: &str, turn: Option<&str>, role: &str| {
+        let mut item =
+            json!({"k":"item","iid":iid,"role":role,"form":"message","model":true,"visible":true,"refs":[],"body":{"inline":{"content":iid,"role":role}}});
+        item.as_object_mut().unwrap().extend(turn.map(|turn| ("turn".to_owned(), json!(turn))));
+        rec(item)
+    };
+    let amend = rec(json!({"k":"amend","iid":"b1","refs":[],"body":{"inline":{"content":"b1!","role":"assistant"}}}));
+    let rows = vec![
+        item("a", Some("t1"), "user"),
+        item("a1", Some("t1"), "assistant"),
+        item("n1", None, "assistant"),
+        item("b", Some("t2"), "user"),
+        item("b1", Some("t2"), "assistant"),
+        item("c1", Some("t3"), "assistant"),
+        amend,
+    ];
+    let w = env.create("s1", None).await;
+    let (_w, _) = env.commit(w, rows).await;
+    let store = env.store.clone();
+    let read = move |lane: &InLane<mixdog_rt::MaintenanceIo>| {
+        let mut log = store.log_on_lane(lane, "s1");
+        let dated = |turn: &str| turn.starts_with('t');
+        assert_eq!(log.turn_by("t0", dated).unwrap(), 0);
+        let second = log.turn_by("t2x", dated).unwrap();
+        assert!(second > log.turn_by("t1", dated).unwrap());
+        assert_eq!(log.turn_by("t2x", |turn| turn != "t3").unwrap(), 0, "a name that tells no time");
+        let mut told = |from: u64, most: usize| {
+            let (_, found) = log.written(from, most).unwrap().unwrap();
+            let next = found.last().map_or(from, |at| at.ordinal() + 1);
+            (found.into_iter().map(|at| log.read(at)["content"].as_str().unwrap().to_owned()).collect::<Vec<_>>(), next)
+        };
+        let (first, next) = told(0, 2);
+        assert_eq!(first, ["a1", "n1"]);
+        assert_eq!(told(next, 9).0, ["b1", "c1", "b1!"]);
+        assert_eq!(told(second, 1).0, ["b1"]);
+        assert!(store.log_on_lane(lane, "nope").written(0, 1).unwrap().is_none());
+        assert_eq!(store.log_on_lane(lane, "s2").turn_by("t9", dated).unwrap(), 0, "the clock went back between two turns");
+    };
+    let back = env.create("s2", None).await;
+    let _back = env.commit(back, vec![item("x", Some("t5"), "user"), item("y", Some("t4"), "user")]).await;
+    tokens().maintenance_io.submit(&CancellationToken::new(), read).unwrap().await.unwrap();
+}
+
+/// How long a turn was at work is told where its end leaves out what it waited on the person, across the files of a log.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn how_long_a_turn_was_at_work_is_told_without_its_waits_alone() {
+    let env = Env::new();
+    let run = |turn: &str, phase: &str, at: i64| rec(json!({"k":"run","rid":turn,"phase":phase,"at":at}));
+    let approval = |turn: &str, aid: &str, phase: &str, at: i64| rec(json!({"k":"approval","aid":aid,"rid":turn,"phase":phase,"at":at}));
+    let end = |turn: &str, status: &str, at: i64, ms: i64| {
+        let row = json!({ "kind": "turndone", "status": status, "at": at, "elapsedMs": ms, "toolCount": u8::from(turn != "plain") });
+        rec(json!({"k":"item","iid":format!("end {turn}"),"turn":turn,"form":"display","model":false,"visible":true,"refs":[],"body":{"inline":row}}))
+    };
+    let mut rows = Vec::new();
+    // Each at work for ten seconds. Of the second and the third a minute went by over two questions that were open together.
+    for (turn, ms, status) in [("plain", 10_000, "done"), ("left-out", 10_000, "done"), ("left-in", 70_000, "done"), ("stopped", 10_000, "cancelled")] {
+        rows.extend([prompt_of(turn, turn, turn), run(turn, "started", 1000)]);
+        let mut over = 11_000;
+        if turn.starts_with("left") {
+            over += 60_000;
+            let (one, two) = (format!("{turn}-1"), format!("{turn}-2"));
+            rows.extend([approval(turn, &one, "requested", 2000), approval(turn, &two, "requested", 32_000)]);
+            rows.extend((0..6).map(|n| big_item(&format!("{turn}-big-{n}"))));
+            rows.extend([approval(turn, &one, "decided", 42_000), approval(turn, &two, "expired", 62_000)]);
+        }
+        rows.extend([end(turn, status, over, ms), run(turn, if status == "done" { "completed" } else { "interrupted" }, over)]);
+    }
+    rows.push(prompt_of("runs", "runs", "runs"));
+    let w = env.create("s1", None).await;
+    let _w = env.commit(w, rows).await;
+    let worked = async |turn: &'static str| {
+        let store = env.store.clone();
+        let read = move |lane: &InLane<mixdog_rt::MaintenanceIo>| store.log_on_lane(lane, "s1").worked(turn).unwrap();
+        tokens().maintenance_io.submit(&CancellationToken::new(), read).unwrap().await.unwrap()
+    };
+    assert_eq!(worked("plain").await, Some(TurnWorked { at: 11_000, ms: Some(10_000), tools: false }));
+    assert_eq!(worked("left-out").await, Some(TurnWorked { at: 71_000, ms: Some(10_000), tools: true }));
+    assert_eq!(worked("left-in").await, Some(TurnWorked { at: 71_000, ms: None, tools: true }));
+    assert_eq!([worked("stopped").await, worked("runs").await], [None; 2]);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1008,9 +1142,8 @@ async fn repairing_a_damaged_group_file_moves_it_whole() {
     damaged[(g.head_len + g.bytes.len()) / 2] ^= 0x01;
     std::fs::write(&g.path, &damaged).unwrap();
     let opened = g.env.reopen("s1").await;
-    let LogStatus::Damaged(damage) = opened.status else { panic!("{:?}", opened.status) };
-    let data = g.env.data.clone();
-    let quarantine = on_lane(move |l| repair_damage(l, &data, "s1", damage).unwrap()).await;
+    assert!(matches!(opened.status, LogStatus::Damaged(_)), "{:?}", opened.status);
+    let quarantine = g.env.repair("s1").await.unwrap().quarantine;
     assert_eq!(std::fs::read(quarantine.join(log_name(2))).unwrap(), damaged, "the whole file, as it was");
     assert_eq!(list_logs(&g.env.dir("s1")).unwrap(), [0]);
     let opened = g.env.reopen("s1").await;
@@ -1042,8 +1175,7 @@ async fn a_second_repair_of_the_same_place_keeps_the_first_repairs_evidence() {
     let opened = g.env.reopen("s1").await;
     let LogStatus::Damaged(damage) = opened.status else { panic!("{:?}", opened.status) };
     let place = (damage.file_no, damage.offset);
-    let data = g.env.data.clone();
-    let first_dir = on_lane(move |l| repair_damage(l, &data, "s1", damage).unwrap()).await;
+    let first_dir = g.env.repair("s1").await.unwrap().quarantine;
     let first_reason = std::fs::read(first_dir.join(reason)).unwrap();
 
     let opened = g.env.reopen("s1").await;
@@ -1061,14 +1193,220 @@ async fn a_second_repair_of_the_same_place_keeps_the_first_repairs_evidence() {
     let opened = g.env.reopen("s1").await;
     let LogStatus::Damaged(damage) = opened.status else { panic!("{:?}", opened.status) };
     assert_eq!((damage.file_no, damage.offset), place, "the same place is damaged again");
-    let data = g.env.data.clone();
-    let second_dir = on_lane(move |l| repair_damage(l, &data, "s1", damage).unwrap()).await;
+    let second_dir = g.env.repair("s1").await.unwrap().quarantine;
 
     assert_ne!(second_dir, first_dir, "a folder of its own");
     assert_eq!(std::fs::read(first_dir.join(log_name(2))).unwrap(), first, "the first repair's file, as it was");
     assert_eq!(std::fs::read(first_dir.join(reason)).unwrap(), first_reason, "the first repair's reason, as it was");
     assert_eq!(std::fs::read(second_dir.join(log_name(2))).unwrap(), second, "the second repair's file");
     assert_eq!(list_logs(&g.env.dir("s1")).unwrap(), [0]);
+}
+
+/// A repair ended before any of its steps leaves the damaged log byte for byte or the repaired one, never a cut whose bytes
+/// are not in quarantine; the next repair, or none where the cut was made, ends in the same log.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_repair_killed_at_any_step_is_whole_or_not_begun() {
+    for kill in [RepairStep::Copy, RepairStep::Reason, RepairStep::Cut, RepairStep::Sync] {
+        let env = Env::new();
+        env.closed_with("s1", &["a", "b", "c"]).await;
+        let damaged = env.damage("s1", "b", true);
+        let LogStatus::Damaged(damage) = env.reopen("s1").await.status else { panic!("damaged") };
+        env.repair_until("s1", Some(kill)).await.expect_err("killed");
+        let left = std::fs::read(env.dir("s1").join(log_name(0))).unwrap();
+        if kill == RepairStep::Sync {
+            assert_eq!(left, damaged[..damage.offset as usize], "{kill:?}");
+            assert!(matches!(env.repair("s1").await, Err(RepairError::NotDamaged)), "{kill:?}");
+        } else {
+            assert_eq!(left, damaged, "{kill:?}");
+            let done = env.repair("s1").await.unwrap();
+            assert_eq!(std::fs::read(done.quarantine.join(log_name(0))).unwrap(), damaged[damage.offset as usize..], "{kill:?}");
+            assert_eq!(done.cut_bytes, damaged.len() as u64 - damage.offset, "{kill:?}");
+        }
+        let opened = env.reopen("s1").await;
+        assert_eq!((opened.status, opened.fold.rows, opened.fold.next_ordinal), (LogStatus::Clean, 1, damage.ordinal), "{kill:?}");
+    }
+}
+
+/// What the open lets be written is never cut: a healthy log, a torn tail, and one damaged only before its newest anchor.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_log_that_takes_writes_is_not_repaired() {
+    for (what, damage) in [("healthy", None), ("torn", None), ("older", Some("b"))] {
+        let env = Env::new();
+        env.closed_with("s1", &["a", "b", "c"]).await;
+        let path = env.dir("s1").join(log_name(0));
+        if let Some(mark) = damage {
+            env.damage("s1", mark, false);
+        }
+        if what == "torn" {
+            let bytes = std::fs::read(&path).unwrap();
+            std::fs::write(&path, &bytes[..bytes.len() - 3]).unwrap();
+        }
+        let before = std::fs::read(&path).unwrap();
+        assert!(matches!(env.repair("s1").await, Err(RepairError::NotDamaged)), "{what}");
+        assert_eq!(std::fs::read(&path).unwrap(), before, "{what}: nothing cut");
+        assert!(!env.data.join("quarantine").exists(), "{what}: nothing set aside");
+        let (opened, deps) = (env.reopen("s1").await, env.deps());
+        let w = on_lane(move |l| LogWriter::open(l, opened, deps).unwrap()).await;
+        env.commit(w, vec![item("next")]).await;
+    }
+}
+
+/// A step of the caller that fails before the cut, and a data dir another process took over, cut nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_repair_refused_before_the_cut_cuts_nothing() {
+    let env = Env::new();
+    env.closed_with("s1", &["a", "b"]).await;
+    let damaged = env.damage("s1", "b", true);
+    let (data, deps) = (env.data.clone(), env.deps());
+    let refused = on_lane(move |l| repair_damage(l, &data, "s1", &deps, &mut || Err("index".to_owned()))).await;
+    assert!(matches!(refused, Err(RepairError::Refused(why)) if why == "index"));
+    assert_eq!(std::fs::read(env.dir("s1").join(log_name(0))).unwrap(), damaged);
+
+    for lost in [None, Some(RepairStep::Cut)] {
+        let env = Env::new();
+        env.closed_with("s1", &["a", "b"]).await;
+        let damaged = env.damage("s1", "b", true);
+        let owned = Arc::new(MockOwnership::default());
+        let lose = |owned: &MockOwnership| owned.lose(mixdog_core_api::domain::ownership::FenceReason::LockLost);
+        if lost.is_none() {
+            lose(&owned);
+        }
+        let (data, deps) = (env.data.clone(), WriterDeps { ownership: owned.clone(), ..env.deps() });
+        let (refused, asked) = on_lane(move |l| {
+            let mut asked = false;
+            let mut before = || {
+                asked = true;
+                Ok(())
+            };
+            let refused = repair_damage_with(l, &data, "s1", &deps, &mut before, &mut |step| {
+                if Some(step) == lost {
+                    lose(&owned);
+                }
+                Ok(())
+            });
+            (refused, asked)
+        })
+        .await;
+        assert!(matches!(refused, Err(RepairError::Fenced(_))), "{lost:?}: {refused:?}");
+        assert_eq!(std::fs::read(env.dir("s1").join(log_name(0))).unwrap(), damaged, "{lost:?}");
+        assert_eq!((asked, env.data.join("quarantine").exists()), (lost.is_some(), lost.is_some()), "{lost:?}: another process's store is not touched");
+    }
+}
+
+/// A member of an in-place group that is no record, under a group whose bytes check, is damage of the group: nothing of it
+/// is held, and the cut begins at its marker.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_group_with_an_unreadable_member_is_cut_whole() {
+    use crate::framing::encode_into;
+    let env = Env::new();
+    let w = env.create("s1", None).await;
+    drop(env.commit(w, vec![item("a")]).await);
+    let path = env.dir("s1").join(log_name(0));
+    let whole = std::fs::read(&path).unwrap();
+    let mut members = Vec::new();
+    encode_into(&mut members, 2, &item("b").payload);
+    encode_into(&mut members, 3, br#"{"k":"item"}"#);
+    encode_into(&mut members, 4, &item("c").payload);
+    let mut grouped = whole.clone();
+    encode_into(&mut grouped, 2, &crate::schema::frame::group_marker(3, &members));
+    grouped.extend_from_slice(&members);
+    std::fs::write(&path, &grouped).unwrap();
+
+    let at = Damage { file_no: 0, offset: whole.len() as u64, ordinal: 2 };
+    let opened = env.reopen("s1").await;
+    assert_eq!((opened.status, opened.fold.rows, opened.fold.next_ordinal), (LogStatus::Damaged(at), 1, 2));
+    let (rows, read) = recovered(&env, "s1");
+    assert_eq!((rows.len(), read), (2, ForwardEnd::Damaged(at)));
+    let done = env.repair("s1").await.unwrap();
+    assert_eq!(std::fs::read(done.quarantine.join(log_name(0))).unwrap(), grouped[whole.len()..]);
+    assert_eq!(std::fs::read(&path).unwrap(), whole);
+    assert_eq!(env.reopen("s1").await.status, LogStatus::Clean);
+}
+
+/// The context read past damage tells the rows a new index lacks once, wherever its pages end.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rows_an_index_lacks_are_told_once_whatever_the_page() {
+    for after in [&["d", "e"][..], &[]] {
+        let env = Env::new();
+        env.closed_with("s1", &["a", "b", "c"]).await;
+        env.damage("s1", "b", false);
+        env.store.close();
+        std::fs::remove_file(env.data.join(INDEX_FILE)).unwrap();
+        let env = Env { store: open_index(&env.data).unwrap(), ..env };
+        env.store.reconciled().await.unwrap();
+        if !after.is_empty() {
+            let (opened, deps) = (env.reopen("s1").await, env.deps());
+            let w = on_lane(move |l| LogWriter::open(l, opened, deps).unwrap()).await;
+            env.commit(w, after.iter().map(|row| item(row)).collect()).await;
+        }
+        let expected: Vec<&str> = ["a", "damaged-2"].iter().chain(after).copied().collect();
+        for limit in 1..=5 {
+            let (store, sessions) = (env.store.clone(), env.data.join("sessions"));
+            let read = tokens().interactive_io.submit(&CancellationToken::new(), move |l| {
+                let (mut rows, mut cursor) = (Vec::new(), None);
+                loop {
+                    let page = store.context_page_past_damage_on_lane(l, &sessions, &lineage(&[("s1", None)]), None, cursor, limit).unwrap();
+                    rows.extend(page.rows.into_iter().map(|row| row.iid));
+                    let Some(next) = page.next else { return rows };
+                    cursor = Some(next);
+                }
+            });
+            assert_eq!(read.unwrap().await.unwrap(), expected, "pages of {limit}");
+        }
+    }
+}
+
+/// The index follows the cut however far it had read: the rows from the cut on are gone, what is written in their places is
+/// there, and the row claims no damage; also when the process ends between the cut and the index's step.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_index_holds_the_repaired_log_and_no_row_of_the_cut() {
+    for interrupted in [false, true] {
+        let env = Env::new();
+        env.closed_with("s1", &["a", "b", "c"]).await;
+        env.damage("s1", "b", true);
+        env.store.owe_repaired("s1").await.unwrap();
+        env.repair("s1").await.unwrap();
+        let store = if interrupted {
+            env.store.close();
+            let store = open_index(&env.data).unwrap();
+            store.reconciled().await.unwrap();
+            store
+        } else {
+            env.store.rebuild_repaired(env.data.clone(), "s1").await.unwrap();
+            env.store.clone()
+        };
+        let level = || lineage(&[("s1", None)]);
+        let (rows, _) = store.history_page(level(), None, None, 10).await.unwrap();
+        assert_eq!(iids(&rows), ["a"], "interrupted: {interrupted}");
+        let status: (String, Option<String>) = rusqlite::Connection::open(env.data.join(INDEX_FILE))
+            .unwrap()
+            .query_row("SELECT status, damage FROM sessions WHERE id = 's1'", [], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap();
+        assert_eq!(status, ("ok".to_owned(), None), "interrupted: {interrupted}");
+    }
+}
+
+/// A log deleted past its damage opens as deleted, its damaged file untouched, and an index built again from the logs alone
+/// says so too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_damaged_log_takes_the_delete_mark_past_its_damage() {
+    let env = Env::new();
+    env.closed_with("s1", &["a", "b", "c"]).await;
+    let damaged = env.damage("s1", "b", true);
+    let (opened, deps) = (env.reopen("s1").await, env.deps());
+    let w = on_lane(move |l| LogWriter::open_past_damage(l, opened, deps).unwrap()).await;
+    let mark = rec(json!({"k":"meta","change":{"inline":{"set":{"deleted":true},"unset":[]}}}));
+    drop(env.commit(w, vec![mark]).await);
+    assert_eq!(std::fs::read(env.dir("s1").join(log_name(0))).unwrap(), damaged);
+    let opened = env.reopen("s1").await;
+    assert_eq!((opened.status, &opened.fold.header["deleted"]), (LogStatus::Clean, &json!(true)));
+    env.store.close();
+    std::fs::remove_file(env.data.join(INDEX_FILE)).unwrap();
+    let rebuilt = open_index(&env.data).unwrap();
+    rebuilt.reconciled().await.unwrap();
+    let deleted: i64 =
+        rusqlite::Connection::open(env.data.join(INDEX_FILE)).unwrap().query_row("SELECT deleted FROM sessions WHERE id = 's1'", [], |r| r.get(0)).unwrap();
+    assert_eq!(deleted, 1);
 }
 
 /// The open starts from the newest anchor of the newest file however far from its end it lies within the bound: the header
@@ -1236,6 +1574,8 @@ async fn prompt_history_is_deduped_newest_first_and_follows_rewinds() {
     let w = env.create("s1", None).await;
     let (w, ords) = env.commit(w, vec![user("u1", "first"), user("u2", " second  prompt "), answer("a"), user("u3", "first\n")]).await;
     assert_eq!(prompts(&env, "s1").await, ["first", "second  prompt"]);
+    // A log read up to its damage tells none from there on.
+    assert_eq!(lineage_prompts(&env, lineage(&[("s1", Some(ords[1]))]), None).await, ["first"]);
     // Rewinding past the newest "first" falls back to its older occurrence.
     let rewind = rec(json!({"k":"rewind","to_ordinal":ords[3],"reason":"edit"}));
     let (w, _) = env.commit(w, vec![rewind]).await;
@@ -4380,7 +4720,7 @@ async fn sweep_session_ids_matches_sweep_sessions_and_fails_closed() {
 
     // The ids are read alone: whatever else of a row is damaged, its session stays on the list.
     let conn = rusqlite::Connection::open(env.data.join(INDEX_FILE)).unwrap();
-    conn.busy_timeout(std::time::Duration::from_secs(5)).unwrap();
+    conn.busy_timeout(mixdog_testkit::HANG_LIMIT).unwrap();
     let original_l2: String = conn.query_row("SELECT summary FROM sessions WHERE id = 'l2'", [], |r| r.get(0)).unwrap();
     for raw in [r#"{"id":"summary_override","updatedAt":150}"#, r#"{"updatedAt":150}"#] {
         conn.execute("UPDATE sessions SET summary = ?1 WHERE id = 'l2'", [raw]).unwrap();

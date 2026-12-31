@@ -1,4 +1,4 @@
-import { useContext, useId, useReducer, useRef, useState, type ReactNode } from 'react';
+import { useContext, useId, useLayoutEffect, useReducer, useRef, useState, type ReactNode } from 'react';
 import { ImageLightbox, lightboxItemsFor, useLightboxRegistration, type LightboxItem } from './image-lightbox';
 import { t } from './i18n';
 import { usePictureHold } from './local-image-hold';
@@ -52,13 +52,28 @@ export function MarkdownLocalImage({
   const broken = (preview.url !== '' && !live) || (url !== '' && !ready);
   const target = live ? preview.target : null;
   // Until the lookup answers, the live picture may still come, so a kept copy shown meanwhile does not end the hold.
+  // Its box is not taken: the frame has one size (22-markdown.css), and the picture may be taller than it.
   const hold = usePictureHold(session, line, preview.url !== '' || preview.unavailable, ready ? url : '');
   // The host's OS cannot open anything for a paired device (the lightbox offers Download / Share).
   const openDefault = target && !isRemoteHostRenderer() ? () => void openProjectFileInDefaultApp(target) : undefined;
   useLightboxRegistration(button, ready ? { id, src: url, name, target, openDefault } : null);
-  if (!ready && (preview.unavailable || broken || hold.missing)) return <>{children}</>;
+  // The frame may have been seen by the time no picture comes for it: it stays, with the link in it, until the reply is
+  // shown again.
+  const framed = useRef(false);
+  const missing = !ready && (preview.unavailable || broken || hold.missing);
+  useLayoutEffect(() => {
+    if (!missing) framed.current = true;
+  }, [missing]);
+  if (missing)
+    return framed.current ? (
+      <span className="markdown-local-image" data-state="missing">
+        {children}
+      </span>
+    ) : (
+      children
+    );
   if (!ready) {
-    return <span className="markdown-local-image" data-state="loading" aria-hidden="true" style={hold.style} />;
+    return <span className="markdown-local-image" data-state="loading" aria-hidden="true" />;
   }
   return (
     <>
@@ -68,7 +83,6 @@ export function MarkdownLocalImage({
         className="markdown-local-image"
         aria-label={t('Open image')}
         title={name}
-        style={hold.style}
         onClick={(event) => setOpened({ items: lightboxItemsFor(event.currentTarget), startId: id })}
       >
         {/* Eager: the transcript only mounts rows near the viewport anyway, and a

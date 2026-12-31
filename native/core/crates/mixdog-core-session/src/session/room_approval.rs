@@ -28,9 +28,12 @@ use mixdog_protocol::ConnectionKind;
 use mixdog_tools::policy::action::GrantKey;
 use mixdog_tools::policy::action::parse_kind;
 use mixdog_tools::policy::card::COMMAND_DETAIL;
+use mixdog_tools::policy::card::DETAIL_FIELDS;
 use mixdog_tools::policy::card::EFFECT_DETAIL;
 use mixdog_tools::policy::card::EFFECT_UNVERIFIED;
+use mixdog_tools::policy::card::PAYLOAD_LIMIT;
 use mixdog_tools::policy::card::command_detail;
+use mixdog_tools::policy::card::payload_preview;
 use mixdog_tools::policy::offer::Caller;
 use mixdog_tools::policy::offer::Card;
 use mixdog_tools::policy::offer::offered_scopes;
@@ -51,9 +54,7 @@ type Obj = Map<String, Value>;
 const HUMAN_REQUEST_KINDS: [&str; 6] = ["approval", "outbound", "secret", "takeover", "permission", "connector"];
 const CONNECTOR_WIDEN_LEVELS: [&str; 2] = ["needs_approval", "auto"];
 const CONNECTOR_LEVELS: [&str; 3] = ["disabled", "needs_approval", "auto"];
-const DETAIL_FIELDS: [&str; 12] = [EFFECT_DETAIL, "to", "cc", "subject", "merchant", "amount", "currency", "recurrence", "count", "size", "messages", "more"];
 const TEXT_LIMIT: usize = 200;
-const PAYLOAD_LIMIT: usize = 40_000;
 const FAVICON_DATA_URL_LIMIT: usize = 16 * 1024;
 const SNAPSHOT_DATA_URL_LIMIT: usize = 200 * 1024;
 const MAX_SNAPSHOT_DIM: u64 = 4096;
@@ -268,7 +269,7 @@ fn add_outbound_fields(input: &Obj, fields: &mut Obj) {
             }
         }
         let payload = match outbound.get("payload") {
-            Some(Value::String(s)) => slice_utf16(s, PAYLOAD_LIMIT),
+            Some(Value::String(s)) => payload_preview(s, PAYLOAD_LIMIT, &mut shown),
             _ => String::new(),
         };
         let editable: Vec<Value> = outbound.get("editable").and_then(Value::as_array).into_iter().flatten().filter(|v| v.is_string()).cloned().collect();
@@ -383,10 +384,20 @@ fn add_takeover_fields(input: &Obj, fields: &mut Obj) {
     }
     if surface == "browser" {
         add_page_card_fields(&takeover, &mut shown);
+        if takeover.get("signedOut") == Some(&Value::Bool(true)) {
+            shown.insert("signedOut".into(), json!(true));
+        }
     }
     if !accounts.is_empty() && fill_ok {
         shown.insert("accounts".into(), Value::Array(accounts));
         shown.insert("fillId".into(), json!(fill));
+    }
+    if let Some(value) = takeover.get("value") {
+        let (id, name) = (text(value.get("requestId"), 100), text(value.get("name"), 80));
+        if super::secret_input::is_request_id(&id) && !name.is_empty() {
+            let destination = text(value.get("destination"), 2_048);
+            shown.insert("value".into(), json!({ "requestId": id, "name": name, "destination": destination }));
+        }
     }
     fields.insert("takeover".into(), Value::Object(shown));
 }

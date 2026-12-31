@@ -4,6 +4,7 @@ import { Check } from 'lucide-react';
 import {
   createContext,
   type CSSProperties,
+  Fragment,
   type ReactNode,
   type RefObject,
   useContext,
@@ -44,13 +45,15 @@ export const useStatsLayout = () => useContext(LayoutContext);
 /** While the figures load the page stands as it will, its words as bars. */
 export const LoadingContext = createContext(false);
 
+/** Other words are a new piece of the page in the place of the old, which goes nowhere. */
 export function Word({ children }: { children: ReactNode }) {
+  const key = typeof children === 'string' || typeof children === 'number' ? children : undefined;
   return useContext(LoadingContext) ? (
     <i className="pubstats-bone">
       <span>{children}</span>
     </i>
   ) : (
-    children
+    <Fragment key={key}>{children}</Fragment>
   );
 }
 
@@ -148,6 +151,21 @@ export function Big({ children }: { children: string }) {
   );
 }
 
+let pen: CanvasRenderingContext2D | null | undefined;
+/** How wide a 12 px word is drawn. */
+export function penned(text: string, weight: number): number {
+  if (pen === undefined) pen = document.createElement('canvas').getContext?.('2d') ?? null;
+  if (!pen) return text.length * 7;
+  pen.font = `${weight} 12px ${getComputedStyle(document.body).fontFamily}`;
+  return Math.ceil(pen.measureText(text).width) + 2;
+}
+
+/** The room `Act` takes at the end of a row (stats.css), whichever of its words stand there, in px. */
+export function actRoom(...labels: string[]): number {
+  const wide = (text: string) => (penned(text, 500) * 14) / 12;
+  return Math.ceil(Math.max(wide(t('In use')) + 14, ...labels.map((label) => wide(label) + 16)));
+}
+
 /** One place, one width: what is in use says so there, what is not has its button there, and it stays empty while that is
  *  not known and where nothing can be done. */
 export function Act({
@@ -207,6 +225,7 @@ export function Empty({ text, action, onAction }: { text: string; action?: strin
     </div>
   );
 }
+export const NoFigures = () => <Empty text={t('Collecting data')} />;
 
 // ── the page that scrolls, and the lists in it ──
 
@@ -244,7 +263,7 @@ export function StatsScroller({ children }: { children: ReactNode }) {
   );
 }
 
-export const LIST_ROW = 51;
+const LIST_ROW = 51;
 /** Rows drawn beyond the ones in sight. */
 const AHEAD = 12;
 
@@ -256,7 +275,9 @@ export function StatsList({
   heads,
   count,
   row,
+  keyOf,
   onRow,
+  rowHigh = LIST_ROW,
   className = '',
 }: {
   label: string;
@@ -264,8 +285,12 @@ export function StatsList({
   heads: ReactNode;
   count: number;
   row(index: number): ReactNode;
+  /** What it is a row of: another one in its place is drawn anew there. */
+  keyOf(index: number): string;
   /** What pressing a row does; a button in it does the same. */
   onRow?(index: number): (() => void) | undefined;
+  /** Of a row (stats.css). */
+  rowHigh?: number;
   className?: string;
 }) {
   const scroller = useContext(ScrollerContext);
@@ -275,7 +300,7 @@ export function StatsList({
     const follow = () => {
       const page = scroller.box.current;
       if (!page) return;
-      const seen = Math.ceil((page.scrollTop + page.clientHeight) / LIST_ROW);
+      const seen = Math.ceil((page.scrollTop + page.clientHeight) / rowHigh);
       setDrawn((now) => (seen + AHEAD / 2 > now ? seen + AHEAD : now));
     };
     follow();
@@ -283,7 +308,7 @@ export function StatsList({
     return () => {
       scroller.followers.delete(follow);
     };
-  }, [scroller]);
+  }, [scroller, rowHigh]);
   const shown = Math.min(count, drawn);
   return (
     <div
@@ -310,11 +335,11 @@ export function StatsList({
               data-press={press ? '' : undefined}
               onClick={press}
             >
-              {row(index)}
+              <Fragment key={keyOf(index)}>{row(index)}</Fragment>
             </div>
           );
         })}
-        {shown < count && <div style={{ height: (count - shown) * LIST_ROW }} aria-hidden="true" />}
+        {shown < count && <div style={{ height: (count - shown) * rowHigh }} aria-hidden="true" />}
       </div>
     </div>
   );
@@ -330,7 +355,7 @@ export function Head({ children, className, tip }: { children?: ReactNode; class
     <span role="columnheader" className={className}>
       {tip ? (
         // biome-ignore lint/a11y/noNoninteractiveTabindex: it says more once it is reached
-        <span className="pubstats-hint" tabIndex={0} {...told(tip)}>
+        <span tabIndex={0} {...told(tip)}>
           {children}
         </span>
       ) : (

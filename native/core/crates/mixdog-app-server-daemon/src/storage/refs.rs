@@ -36,10 +36,10 @@ struct Log {
 }
 
 /// By the log file's path below the data folder.
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub struct Logs {
     logs: BTreeMap<String, Log>,
-    /// The files and folders the last reading could not read.
+    /// The files and folders the last reading could not read or did not come to.
     unread: BTreeSet<String>,
 }
 
@@ -125,7 +125,8 @@ fn below(data: &Path, path: &Path) -> String {
 }
 
 /// The log files of the conversations `only`, or else all there are, by path below `data`, with their size and time; and what of
-/// it could not be read.
+/// it could not be read. A link is gone through where conversations are laid out, as what was moved elsewhere names what it did:
+/// a listed folder, `sessions/<id>` and the logs in it. Any other is not, and no folder in a `sessions/<id>` is, so the walk ends.
 fn listed(lane: &InLane<MaintenanceIo>, data: &Path, only: Option<&[String]>) -> (BTreeMap<String, (u64, u64)>, BTreeSet<String>) {
     let sessions = data.join("sessions");
     let mut folders: Vec<PathBuf> = match only {
@@ -140,13 +141,12 @@ fn listed(lane: &InLane<MaintenanceIo>, data: &Path, only: Option<&[String]>) ->
     let gone = |error: &std::io::Error| error.kind() == std::io::ErrorKind::NotFound;
     while let Some(dir) = folders.pop() {
         mixdog_rt::job_progress();
-        if mixdog_fsio::is_symlink(lane, &dir) {
-            continue;
-        }
         let entries = match mixdog_fsio::read_dir(lane, &dir) {
             Ok(entries) => entries,
             Err(error) => {
-                if !gone(&error) {
+                // What a link leads nowhere to is not gone, nor is a conversation behind the link to all of them.
+                let cut = |path: &Path| mixdog_fsio::is_symlink(lane, path) && mixdog_fsio::metadata(lane, path).is_err();
+                if !gone(&error) || cut(&dir) || (dir.starts_with(&sessions) && cut(&sessions)) {
                     unread.insert(below(data, &dir));
                 }
                 continue;
@@ -158,18 +158,32 @@ fn listed(lane: &InLane<MaintenanceIo>, data: &Path, only: Option<&[String]>) ->
                 continue;
             };
             let path = entry.path();
-            let meta = match mixdog_fsio::symlink_metadata(lane, &path) {
+            let is_log = entry.file_name().to_string_lossy().starts_with("log.");
+            let mut meta = mixdog_fsio::symlink_metadata(lane, &path);
+            let linked = meta.as_ref().is_ok_and(std::fs::Metadata::is_symlink);
+            if linked {
+                if dir != sessions && !(is_log && dir.parent() == Some(sessions.as_path())) {
+                    if dir.starts_with(&sessions) {
+                        unread.insert(below(data, &path));
+                    }
+                    continue;
+                }
+                meta = mixdog_fsio::metadata(lane, &path);
+            }
+            let meta = match meta {
                 Ok(meta) => meta,
                 Err(error) => {
-                    if !gone(&error) {
+                    if linked || !gone(&error) {
                         unread.insert(below(data, &path));
                     }
                     continue;
                 }
             };
             if meta.is_dir() {
-                folders.push(path);
-            } else if meta.is_file() && (entry.file_name().to_string_lossy().starts_with("log.") || !path.starts_with(&sessions)) {
+                if dir == sessions || !dir.starts_with(&sessions) {
+                    folders.push(path);
+                }
+            } else if meta.is_file() && (is_log || !path.starts_with(&sessions)) {
                 logs.insert(below(data, &path), (meta.len(), meta.modified().map_or(0, millis)));
             }
         }
@@ -183,6 +197,11 @@ fn session_of(path: &str) -> Option<&str> {
 }
 
 impl Logs {
+    /// Before the first reading.
+    pub fn unread() -> Self {
+        Self { logs: BTreeMap::new(), unread: BTreeSet::from(["sessions".to_owned()]) }
+    }
+
     pub fn load(lane: &InLane<MaintenanceIo>, file: &Path) -> Option<Self> {
         let stored: Stored = serde_json::from_slice(&mixdog_fsio::read(lane, file).ok()?).ok()?;
         if stored.version != VERSION {
@@ -247,6 +266,8 @@ impl Logs {
             .map(|(path, (len, modified))| (path, len, modified))
             .collect();
         let changed = !due.is_empty() || self.logs.len() != before;
+        // Whoever stops this leaves told what was not come to: who names something is not known for certain until it is read.
+        self.unread.extend(due.iter().map(|(path, ..)| path.clone()));
         while !due.is_empty() {
             let (folder, halt) = (data.to_path_buf(), stop.clone());
             let read = super::on_lane(lane, stop, move |lane| {
@@ -260,12 +281,10 @@ impl Logs {
             });
             let (left, read) = read.await?;
             due = left;
-            for (path, log) in read {
-                match log {
-                    Some(log) => drop(self.logs.insert(path, log)),
-                    // It is due again the next time.
-                    None => drop(self.unread.insert(path)),
-                }
+            // One that could not be read is due again the next time.
+            for (path, log) in read.into_iter().filter_map(|(path, log)| Some((path, log?))) {
+                self.unread.remove(&path);
+                self.logs.insert(path, log);
             }
         }
         (!stop.is_cancelled()).then_some(changed || self.unread != unread_before)

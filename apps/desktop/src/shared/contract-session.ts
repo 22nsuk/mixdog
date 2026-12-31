@@ -2,6 +2,8 @@
 import type {
   PendingUndoPhase,
   PendingUndoState,
+  ThreadDamage,
+  ThreadRepairResponse,
   ThreadUndoPreviewResponse,
   ThreadUndoResponse,
   TurnReviewErrorCode,
@@ -175,8 +177,7 @@ export type DesktopUndoErrorCode = UndoErrorCode;
 export type DesktopUndoIneligibleCode = UndoIneligibleCode;
 /** A refused undo request's closed cause, as the rejected Error's `detail`. */
 export type DesktopUndoErrorDetail =
-  | { kind: 'undoError'; reason: UndoErrorCode }
-  | { kind: 'undoIneligible'; reason: UndoIneligibleCode };
+  { kind: 'undoError'; reason: UndoErrorCode } | { kind: 'undoIneligible'; reason: UndoIneligibleCode };
 /** Why the runtime refused a turn's undo or reapply (`turnReviewRefused`); a refusal's error carries it as its `code`. */
 export type DesktopTurnReviewErrorCode = TurnReviewErrorCode;
 export type DesktopUndoPromptOffer = UndoPromptOffer;
@@ -191,6 +192,8 @@ export type DesktopInheritResult = {
 export type DesktopUndoResult = ThreadUndoResponse;
 export type DesktopPendingUndoPhase = PendingUndoPhase;
 export type DesktopPendingUndoState = PendingUndoState;
+export type DesktopThreadDamage = ThreadDamage;
+export type DesktopThreadRepairResult = ThreadRepairResponse;
 
 /** Files changed by hand after their turn that an undo restores anyway, each named: one changed later is never taken. */
 export type DesktopUndoForce = { forcePaths?: string[] };
@@ -301,6 +304,8 @@ export interface DesktopShellJobsState {
 
 export interface DesktopShellJobRow extends Readonly<Record<string, unknown>> {
   taskId: string;
+  /** The session whose command it is, in `hostShellJobs`; an older core names none. */
+  threadId?: string;
   command: string;
   /** What the core names the command by on its row (`row_label`). */
   label?: string;
@@ -466,6 +471,8 @@ export interface DesktopSessionState extends Readonly<Record<string, unknown>> {
   /** What an undo preview's token covers on the thread, as one opaque value (`thread/undoScope/updated`): a preview taken
    *  under another value is stale. */
   undoScope?: string;
+  /** The stored conversation is damaged and takes no message (`thread/damage/updated`); absent on a healthy one. */
+  damage?: DesktopThreadDamage | null;
   providerAccountChange?: { provider: string; accountId: string; at: number };
   /** The Lead's live workspace: execution root (`cwd`), worktree binding and
    *  revision. Null while the session never left its project folder. */
@@ -600,11 +607,13 @@ export interface ToolApprovalDecision {
   reason?: string;
   /** ask_user answers, aligned by index with the questions; null = unanswered. */
   answers?: Array<{ selected: string[]; text?: string } | null>;
-  /** ask_user: the composer message that answered the question. */
+  /** ask_user: the composer message that answered the question; `instead`: the person's words. */
   reply?: string;
   /** Human-in-the-loop response (human-gate/requests.mjs); never carries a
-   *  secret value — that goes through provideSecretInput only. */
-  response?: 'approve' | 'deny' | 'edit-and-approve' | 'provide-secret' | 'skip' | 'done';
+   *  secret value — that goes through provideSecretInput or
+   *  provideHandoffValue only. `instead` (secret, takeover) is made by
+   *  handoff-answer.ts `insteadDecision`. */
+  response?: 'approve' | 'deny' | 'edit-and-approve' | 'provide-secret' | 'skip' | 'done' | 'instead';
   /** edit-and-approve: the card's edited text for the request's editable fields. */
   editedArgs?: Record<string, string>;
   /** `session`: allow this action kind for the rest of this session only. */
@@ -746,8 +755,7 @@ export interface DesktopPromptFilePart {
 }
 
 export type DesktopPromptContent =
-  | string
-  | Array<DesktopPromptTextPart | DesktopPromptImagePart | DesktopPromptFilePart>;
+  string | Array<DesktopPromptTextPart | DesktopPromptImagePart | DesktopPromptFilePart>;
 
 export type DesktopPromptPriority = 'now' | 'next' | 'later';
 

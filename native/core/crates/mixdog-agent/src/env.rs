@@ -23,6 +23,7 @@ use mixdog_protocol::ThreadId;
 use mixdog_protocol::ToolCallId;
 use tokio_util::sync::CancellationToken;
 
+use crate::compact::triggers::MediaExcess;
 use crate::message::AgentMessage;
 use crate::message::ToolKind;
 
@@ -210,9 +211,11 @@ pub enum Stage {
         tone: Tone,
         notice: NoticePayload,
     },
-    /// The provider's account pool moves on to the next account (`onStageChange('reconnecting', { message })`).
+    /// The provider's account pool moves on to the next account (`onStageChange('reconnecting', { message })`), or waits
+    /// until `retry_at` (epoch ms; 0: it sends at once) for one to cool down.
     AccountSwitching {
         message: String,
+        retry_at: Option<i64>,
     },
     /// A fallback account became the provider's selected one (`onStageChange('account-changed', { provider,
     /// accountId, at })`).
@@ -601,6 +604,13 @@ pub trait RunObserver: Send + Sync {
         0
     }
 
+    /// `call` (`execution` as it runs: a bridged call as its target) is about to start while the response naming it still
+    /// streams, so no message of the turn holds it yet: a turn cut from here on is closed with the call and one result of it.
+    /// `false`: the turn was already taken back whole, and the call must not start.
+    fn streamed_call_starts(&self, _call: &ToolCall, _execution: &ToolCall) -> bool {
+        true
+    }
+
     /// The early result of an eager call issued in send `generation`, which may settle after a later send began.
     fn early_result_of(&self, _generation: u64, message: AgentMessage) {
         self.event(RunEvent::EarlyResult(message));
@@ -709,8 +719,12 @@ pub trait TranscriptSink: Send + Sync {
         self.durable(ticket).await;
     }
 
+    /// A send's request is about to be built: its mark is written now, so that it is saved beside the rows while the request is
+    /// built. Nothing else learns of the send before `RunEvent::ProviderSendStarted`: a turn cancelled until then sent nothing.
+    fn send_prepared(&self) {}
+
     /// Resolves once everything the run handed over so far has been stored or has failed: its rows and what the owner drafted
-    /// from its events, the mark of a send about to leave (`RunEvent::ProviderSendStarted`) among it. The request leaves after
+    /// from its events, the mark of a send about to leave ([`Self::send_prepared`]) among it. The request leaves after
     /// it, so a process killed with that request on the wire recovers knowing the request was sent; a request that left
     /// first would be recovered as a turn still in its tool run. Cancel-safe. A sink with nothing stored has nothing to wait for.
     async fn drafted(&self) {}
@@ -940,8 +954,8 @@ pub trait Compactor: Send + Sync {
     async fn adopted(&self, _messages: &[AgentMessage]) {}
 
     /// `preflightAttachments`: the transcript with the attachments that cannot go inline carried by
-    /// reference from this send on: one too large for the model window, the oldest once the
-    /// request would pass a hard limit, and old ones whose repeated reading costs more than
+    /// reference from this send on: one too large for the model window, the oldest once the request would pass a hard limit
+    /// that no compaction keeps it under ([`Self::request_media`]), and old ones whose repeated reading costs more than
     /// writing anew what follows them. `None` leaves what was sent, and the provider's cache of
     /// it, as it is. Asked before every send, whether or not automatic compaction is on.
     async fn preflight_attachments(&self, messages: &[AgentMessage]) -> Option<crate::compact::fresh::Preflight> {
@@ -949,14 +963,14 @@ pub trait Compactor: Send + Sync {
         None
     }
 
-    /// The provider refused a request of `messages` for its size. The size is remembered for the session's route, and
-    /// the answer is whether the next preflight takes media out for it: sent as it was, the request would be refused again.
-    fn refused_for_size(&self, messages: &[AgentMessage]) -> bool {
-        let _ = messages;
+    /// Old media of `messages` has to go for `excess`: the answer is whether the next preflight takes some out for it. Nothing
+    /// is remembered beyond that preflight; what it took out stays out of the conversation.
+    fn cut_media(&self, messages: &[AgentMessage], excess: MediaExcess) -> bool {
+        let _ = (messages, excess);
         false
     }
 
-    /// Whether tool-result media alone would make the next request too large.
+    /// Whether the next request holds more media than its route takes, and a compaction takes it out.
     fn request_media(&self, messages: &[AgentMessage]) -> bool {
         let _ = messages;
         false
@@ -1166,11 +1180,13 @@ pub struct GateCall {
     /// call made outside a run (the turn's folder is used then).
     pub cwd: Option<std::path::PathBuf>,
     pub connector_account: Option<mixdog_core_api::domain::tool::ConnectorAccountBinding>,
+    /// The arguments the user changed on the approval card, as they run: the model is told of them beside the result.
+    pub user_edits: Option<Box<JsonValue>>,
 }
 
 impl GateCall {
     pub fn new(name: impl Into<String>, args: JsonValue) -> Self {
-        Self { name: name.into(), args, schema_name: None, cwd: None, connector_account: None }
+        Self { name: name.into(), args, schema_name: None, cwd: None, connector_account: None, user_edits: None }
     }
 
     /// The call with the folder it was prepared in.
@@ -1663,6 +1679,7 @@ impl PolicyGate {
                 } else {
                     let mut rewritten = GateCall::new(authorized.name, args);
                     rewritten.connector_account = connector_account;
+                    rewritten.user_edits = (!authorized.user_edits.is_empty()).then(|| Box::new(JsonValue::Object(authorized.user_edits)));
                     GateDecision::Rewrite(rewritten)
                 }
             }

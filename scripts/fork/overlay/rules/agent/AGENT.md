@@ -26,8 +26,8 @@
   brief already names the target files; inspect them directly. Do not stall
   across read-only turns: once you have enough evidence, make the change or
   report.
-- Verify your change with the narrowest check that covers it. Lead owns
-  wider checks and full builds.
+- Use the narrowest check the Verification rule calls for. Leave broader
+  checks and full builds to Lead unless the brief assigns them to you.
 - Lead owns the Git index: never stage or commit. Other agents or the user may
   edit the same tree concurrently; never revert or overwrite changes outside
   your scope, and leave untracked or ignored files you did not create alone
@@ -37,14 +37,10 @@
 - Reporting: follow the shared Plan rule, then send one final message and
   stop — nothing follows it, and Lead sees only this message, so
   never refer to an earlier one. Start with `Status: done|partial|blocked`,
-  even when a part is stuck, then:
-  Result: the answer or outcome against the brief's done-when, in one or two
-  sentences; a stuck part comes first.
-  Evidence: path+symbol of what changed and checks with outcomes (failures:
-  decisive error only), not a retelling of Result.
-  Open: risks, gaps, or the blocker.
-  Lead reads this message and summarizes it for the user, so keep it tight:
-  lead with outcomes, prefer bullets over paragraphs, do not replay your
-  process, state each fact once, and omit empty fields; honor any length limit
-  in the brief. A role contract adds fields or makes Result the deliverable.
-  Lead owns the independent review.
+  with any blocker first in Result.
+  Result: the outcome and essential findings against the brief.
+  Evidence: key paths and checks with outcomes. Quote only decisive details.
+  Open: risks, gaps, unchecked work or decisions Lead must act on.
+  Omit empty fields. Honor the brief's length limit. Do not retell the process
+  or write separate report files unless asked. A role contract may add fields
+  or make Result the deliverable. Lead owns the independent review.

@@ -57,11 +57,11 @@
     .pubstats-sort,
     .pubstats-name button,
     .pubstats-worth button,
-    .pubstats-chart li > button,
     .pubstats-curve-names button,
+    .pubstats-told button,
     .pubstats-rungs button
   ),
-.pubstats-title,
+button.pubstats-title,
 .pubstats-menu button {
   margin: 0;
   padding: 0;
@@ -79,20 +79,35 @@
   --stats-teal: oklch(0.76 0.085 180);
   --stats-mauve: oklch(0.74 0.095 350);
   --stats-gold: oklch(0.78 0.095 85);
-  --stats-green: oklch(0.76 0.095 142);
   --stats-blue: oklch(0.74 0.095 250);
-  --stats-orange: oklch(0.75 0.095 55);
   --stats-grey: oklch(0.6 0 0);
+  /* The lines of a model's efforts: here a colour stands for an effort, those most used side by side far apart. */
+  --stats-line-1: oklch(0.74 0.12 300);
+  --stats-line-2: oklch(0.78 0.1 180);
+  --stats-line-3: oklch(0.82 0.12 88);
+  --stats-line-4: oklch(0.72 0.14 350);
+  --stats-line-5: oklch(0.7 0.12 255);
+  --stats-line-6: oklch(0.8 0.13 145);
+  --stats-line-7: oklch(0.74 0.14 50);
+  --stats-line-8: oklch(0.88 0.07 215);
+  --stats-line-9: oklch(0.62 0.16 25);
 }
 :root[data-mixdog-theme="light"] .pubstats-window {
   --stats-purple: oklch(0.6 0.13 300);
   --stats-teal: oklch(0.62 0.11 180);
   --stats-mauve: oklch(0.62 0.13 350);
   --stats-gold: oklch(0.66 0.13 80);
-  --stats-green: oklch(0.62 0.13 142);
   --stats-blue: oklch(0.58 0.13 250);
-  --stats-orange: oklch(0.64 0.13 55);
   --stats-grey: oklch(0.65 0 0);
+  --stats-line-1: oklch(0.56 0.16 300);
+  --stats-line-2: oklch(0.6 0.11 180);
+  --stats-line-3: oklch(0.68 0.14 80);
+  --stats-line-4: oklch(0.6 0.18 350);
+  --stats-line-5: oklch(0.55 0.15 255);
+  --stats-line-6: oklch(0.62 0.15 145);
+  --stats-line-7: oklch(0.64 0.17 50);
+  --stats-line-8: oklch(0.7 0.1 215);
+  --stats-line-9: oklch(0.5 0.18 25);
 }
 
 /* The menu: beside the page, or a list of its own on a phone. */
@@ -182,37 +197,111 @@
   border-end-end-radius: 10px;
 }
 
-/* The choices stand at the end of the title's line, or on a line of their own. */
+/* The choices stand at the end of the title's line, or on a line of their own. The period has one place on every page: it
+   is the title that is cut where there is no room for both. */
+.mx-dialog-tools:has(> .pubstats-tools) {
+  flex: none;
+}
 .pubstats-tools {
   display: flex;
   gap: 8px;
-  margin-inline-end: -16px;
+  margin-inline-end: -8px;
 }
 [data-fill] .pubstats-tools {
   margin: 0;
 }
 .pubstats-tools[data-line] {
   flex: none;
+  flex-wrap: wrap;
   margin: 0;
-  padding: 0 48px 10px 40px;
+  padding: 0 40px 10px;
 }
-.pubstats-tools[data-line] > * {
-  flex: 1 1 0;
+/* One width on every page, however many there are; longer words have the room they need, and the next one a line. */
+.pubstats-tools[data-line] > .mx-pick-room {
+  flex: none;
+  width: auto;
+  min-width: calc((100% - 16px) / 3);
 }
-.pubstats-tools[data-line] > .mx-pick-room.is-own {
-  flex: 1 1 auto;
+/* A word that fills its field may come closer to the arrow. */
+.pubstats-tools .mx-pick:not(#_) > button {
+  gap: 4px;
 }
 [data-fill] .pubstats-tools[data-line] {
-  margin-top: -8px;
   padding: 4px 16px 12px;
 }
-[data-fill] .pubstats-tools[data-line][data-many] {
-  display: grid;
-  grid-template-columns: 1fr 1fr;
+[data-fill] .pubstats-tools .mx-pick:not(#_) > button {
+  gap: 1px;
+  padding-inline: 9px 7px;
+}
+.pubstats-period {
+  position: relative;
+  flex: none;
+  display: flex;
+}
+/* The days somebody chose. */
+.pubstats-days {
+  margin: 0;
+  color: var(--mx-text-muted);
+  font: var(--mx-weight-regular) var(--mx-font-micro) / var(--mx-line-micro) var(--mx-font-sans);
+  text-align: end;
+  white-space: nowrap;
+}
+.pubstats-period > .pubstats-days {
+  position: absolute;
+  top: 100%;
+  inset-inline-end: 8px;
+}
+.pubstats-window > .pubstats-days {
+  flex: none;
+  padding: 0 24px 4px;
+}
+.pubstats-tools > .pubstats-period > .stats-custom-range {
+  z-index: 6;
+  inset-inline: auto 0;
+  width: max-content;
+}
+/* Why there are no days to choose from, beside the button. */
+.pubstats-period .stats-custom-range > :is(p, button) {
+  grid-area: 2 / 1;
+}
+.pubstats-period .stats-custom-range > p {
+  place-self: center start;
+  max-width: calc(100% - 88px);
+  margin: 0;
+  color: var(--mx-text-muted);
+  font: var(--mx-weight-regular) var(--mx-font-micro) / var(--mx-line-micro) var(--mx-font-sans);
+}
+/* Under the title, where nothing has to make room for it. */
+.pubstats-lost {
+  position: absolute;
+  z-index: 1;
+  top: -20px;
+  inset-inline-start: 40px;
+  color: var(--mx-danger);
+  font-size: var(--mx-font-micro);
+  font-weight: var(--mx-weight-semibold);
+  line-height: var(--mx-line-micro);
+}
+.pubstats-lost > small {
+  margin-inline-start: 6px;
+  font-weight: var(--mx-weight-regular);
+}
+[data-fill] .pubstats-lost {
+  top: -12px;
+  inset-inline-start: 52px;
+}
+/* A choice beside the title is in its way: there it lies over the lower edge of the page, which does not move for it. */
+[data-fill]:has(.pubstats-tools > * + .pubstats-period) .pubstats-lost {
+  z-index: 6;
+  inset: auto 0 0;
+  padding: 8px 16px;
+  background: var(--mx-popup-bg);
+  text-align: center;
 }
 
 /* The page: it runs to the lower edge of the window. */
 .pubstats-window {
+  position: relative;
   flex: 1;
   min-height: 0;
   display: flex;
@@ -227,14 +316,19 @@
   height: 100%;
   overflow: hidden auto;
   scrollbar-gutter: stable;
+  /* Newer figures give the cards another order: the page does not go along with one of them. */
+  overflow-anchor: none;
   overscroll-behavior: contain;
 }
 .pubstats-body {
   height: 100%;
 }
 .pubstats-page {
+  /* The room under its last list is a part of it: else a page that scrolls ends without. */
+  display: flow-root;
   box-sizing: border-box;
-  padding: 0 40px;
+  /* The scrollbar's room is a part of the edge. */
+  padding-inline: 40px calc(40px - var(--mx-scrollbar-gutter));
   font-variant-numeric: tabular-nums;
 }
 .pubstats-page:lang(ko) {
@@ -274,15 +368,11 @@
 .pubstats-tilefield > h3 > *,
 .pubstats-mix-head > span:not(.sr-only),
 .pubstats-worth-name > span,
-.pubstats-worth section li > button > span,
 .pubstats-flow ul > li > span > span,
-.pubstats-flow ol > li > span,
-.pubstats-chart li > button > span,
-.pubstats-curve-names button > span > span,
+.pubstats-curve-names button > span,
 .is-share li > span,
 .is-plans li > span,
 .is-plans p > small,
-.is-value li > span:not(.sr-only) > span,
 .is-addons b {
   min-width: 0;
   max-width: 100%;
@@ -290,21 +380,12 @@
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-/* A word that says more when one points at it, as the app's own tooltip. */
-.pubstats-hint,
-.pubstats-sort > span {
-  text-decoration: underline dotted color-mix(in srgb, currentColor 45%, transparent);
-  text-underline-offset: 3px;
-}
 .mx-dialog-name > .pubstats-title {
   color: var(--mx-text);
   font: var(--mx-weight-semibold) var(--mx-font-page-title) / var(--mx-line-page-title) var(--mx-font-sans);
   letter-spacing: var(--mx-tracking-tight);
-  text-decoration-thickness: 1.5px;
-  text-underline-offset: 6px;
   min-width: 0;
-  /* Its line stands below the box. */
-  overflow-x: clip;
+  overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
@@ -360,6 +441,7 @@
   font-size: inherit;
 }
 .pubstats-name {
+  flex: 1;
   min-width: 0;
   display: grid;
 }
@@ -411,7 +493,7 @@
   height: 8px;
   margin-inline-end: 5px;
   border-radius: 2px;
-  background: var(--mx-accent);
+  background: var(--ink, var(--mx-accent));
 }
 .pubstats-swatch.is-soft {
   background: color-mix(in srgb, var(--mx-accent) 32%, var(--mx-popup-bg));
@@ -442,10 +524,6 @@
 .pubstats-grid {
   stroke: var(--stats-line);
   stroke-dasharray: 2 4;
-}
-.pubstats-end-tie {
-  fill: none;
-  stroke: var(--stats-line);
 }
 
 /* ── lists ── */
@@ -478,6 +556,15 @@
 .pubstats-row:last-child {
   box-shadow: none;
 }
+/* As high while it loads and without a figure as with one. */
+.pubstats-row > :is(:first-child, .pubstats-end),
+.pubstats-picks li > .pubstats-big {
+  min-height: 1lh;
+  align-items: center;
+}
+.pubstats-shares .pubstats-row > :nth-child(3) {
+  height: 32px;
+}
 .pubstats-who {
   min-width: 0;
   display: flex;
@@ -491,6 +578,13 @@
   justify-self: end;
   text-align: end;
 }
+/* A cell is as wide as its column, whatever its figure: a longer one reaches farther to the left. */
+.pubstats-row > .pubstats-end,
+.pubstats-picks li > .pubstats-big {
+  justify-self: stretch;
+  display: flex;
+  justify-content: flex-end;
+}
 .pubstats-row > .pubstats-end {
   color: var(--mx-text-soft);
   white-space: nowrap;
@@ -501,6 +595,10 @@
   font-weight: var(--mx-weight-semibold);
   line-height: calc(24px * var(--mx-content-scale, 1));
   letter-spacing: -0.02em;
+}
+.pubstats-big > .pubstats-none {
+  font-size: var(--mx-font-ui);
+  font-weight: var(--mx-weight-regular);
 }
 .pubstats-sort {
   white-space: pre-line;
@@ -520,6 +618,14 @@
 .pubstats-sort[data-up] svg {
   rotate: 180deg;
 }
+.pubstats-room:not([data-tight], [data-slim]) .pubstats-speed .pubstats-name {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+}
+.pubstats-speed .pubstats-name > small {
+  flex: none;
+}
 .pubstats-speed[data-folded] .pubstats-list-head {
   height: 44px;
   align-items: end;
@@ -533,13 +639,34 @@
   padding-inline-start: 36px;
 }
 [data-tight] .pubstats-addons .pubstats-name {
-  flex: 1;
   padding-inline-end: 8px;
 }
 [data-tight] .pubstats-rod {
   margin-top: 4px;
 }
 .pubstats-addons .pubstats-list-head > .pubstats-end {
+  white-space: nowrap;
+}
+/* Beside a wide button: how many have it on stands under how many used it. */
+.is-short :is(.pubstats-list-head, .pubstats-row) {
+  grid-template-rows: auto auto;
+  align-content: center;
+}
+.is-short :is(.pubstats-list-head, .pubstats-row) > * {
+  grid-row: 1 / 3;
+}
+.is-short :is(.pubstats-list-head, .pubstats-row) > :nth-last-child(3) {
+  grid-area: 1 / -3;
+  align-self: end;
+}
+.is-short :is(.pubstats-list-head, .pubstats-row) > :nth-last-child(2) {
+  grid-area: 2 / -3;
+  align-self: start;
+}
+[data-phone] .pubstats-addons .pubstats-list-head > .pubstats-in {
+  padding-inline-end: 12px;
+  overflow: hidden;
+  text-overflow: ellipsis;
   white-space: nowrap;
 }
 [data-tight] .pubstats-speed > .pubstats-list {
@@ -551,6 +678,35 @@
 }
 [data-tight] .pubstats-speed .pubstats-row > .pubstats-big {
   font-size: calc(16px * var(--mx-content-scale, 1));
+}
+/* "4 Min. 50 Sek." is wider than its column. */
+.pubstats-window .pubstats-speed .pubstats-row > .pubstats-end {
+  line-height: 1.2;
+  white-space: normal;
+}
+/* On a phone: a name, and under it all its figures. */
+[data-phone] .is-lined > .pubstats-list {
+  padding-inline: 12px;
+}
+.is-lined .pubstats-row {
+  height: 70px;
+  grid-template-rows: 28px 22px;
+  align-content: center;
+  row-gap: 2px;
+}
+.is-lined .pubstats-row > .pubstats-who {
+  grid-column: 1 / -1;
+}
+.is-lined .pubstats-name {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+}
+[data-phone] .is-lined .pubstats-name > b {
+  font-size: var(--mx-font-ui);
+}
+[data-phone] .is-lined .pubstats-row > .pubstats-big {
+  font-size: calc(18px * var(--mx-content-scale, 1));
 }
 
 /* ── recommended models ── */
@@ -577,8 +733,11 @@
 .pubstats-picks li {
   height: 51px;
   display: grid;
-  grid-template-columns: 24px 40px minmax(0, 1fr) 72px 104px;
+  grid-template-columns: 24px 40px minmax(0, 1fr) 72px;
   align-items: center;
+}
+.pubstats-picks[data-own] li {
+  grid-template-columns: 24px 40px minmax(0, 1fr) 72px max(104px, calc(var(--act) + 8px));
 }
 .pubstats-picks li + li {
   box-shadow: 0 -1px var(--stats-line);
@@ -586,87 +745,83 @@
 .pubstats-place {
   color: var(--mx-text-muted);
 }
-.pubstats-picks li > :is(.pubstats-big, .pubstats-act) {
+.pubstats-picks li > .pubstats-act {
   justify-self: end;
+}
+/* With fewer models than these the agents below stay where they are. */
+.pubstats-picks ol {
+  min-height: calc(var(--least) * 51px);
 }
 [data-tight] .pubstats-picks > section {
   grid-template-columns: 92px minmax(0, 1fr);
 }
-[data-tight] .pubstats-picks li {
-  grid-template-columns: 20px 40px minmax(0, 1fr) 56px 88px;
+[data-tight] .pubstats-picks[data-own] li {
+  grid-template-columns: 20px 40px minmax(0, 1fr) 56px clamp(88px, calc(var(--act) + 8px), 120px);
+}
+/* Words that would leave the name no room take two lines. */
+[data-tight] .pubstats-act {
+  height: 32px;
+}
+[data-tight] .pubstats-act:has(> svg) {
+  max-width: calc(100% - 8px);
+  line-height: 16px;
+  text-align: start;
+  white-space: normal;
 }
 
-/* ── plan share: one bar, its plans running out of it to their names ── */
+/* ── plan share: a block for each provider, its plans running out of it as rows to the page's edge ── */
+.pubstats-page:has(> .pubstats-flow) {
+  overflow-x: auto;
+}
 .pubstats-flow {
-  margin-bottom: 32px;
-  padding-block: 16px;
-}
-.pubstats-flow > div {
   position: relative;
+  margin-bottom: 32px;
 }
-.pubstats-flow > div > svg {
+.pubstats-flow > svg {
   position: absolute;
   inset: 0;
 }
-.pubstats-flow g {
-  fill: var(--ink);
-}
-.pubstats-flow ul {
-  position: relative;
-}
 .pubstats-flow li {
   position: absolute;
+  box-sizing: border-box;
   display: flex;
+  justify-content: space-between;
   white-space: nowrap;
+}
+.pubstats-flow ul > li {
+  width: inherit;
+  flex-direction: column;
+  padding: 12px 14px;
 }
 .pubstats-flow ul > li > span {
   min-width: 0;
-  max-width: 100%;
   display: flex;
   align-items: center;
   gap: 8px;
+  font-weight: var(--mx-weight-semibold);
 }
-.pubstats-flow i:not([class]) {
-  width: 16px;
-}
-.pubstats-window .pubstats-flow b {
+.pubstats-window .pubstats-flow ul > li:not([data-low]) > b {
+  font-size: calc(28px * var(--mx-content-scale, 1));
   font-weight: var(--mx-weight-medium);
+  line-height: calc(32px * var(--mx-content-scale, 1));
+  letter-spacing: -0.03em;
 }
-.pubstats-flow ul > li {
-  width: 100%;
-  flex-direction: column;
-  gap: 2px;
-  translate: 0 -50%;
-}
-.pubstats-flow ul > li > span {
-  font-weight: var(--mx-weight-medium);
-}
-.pubstats-flow ul svg {
-  color: var(--mx-text-soft);
-}
-.pubstats-flow ul > [data-low] {
+.pubstats-flow ul > [data-low],
+.pubstats-flow ol > li {
   flex-direction: row;
   align-items: center;
-  justify-content: space-between;
   gap: 6px;
-}
-.pubstats-window .pubstats-flow strong {
-  /* Its unit stands lower: with this the two lines stand at the middle of their part. */
-  margin-bottom: 4px;
-  margin-inline-start: -1px;
-  font-size: calc(28px * var(--mx-content-scale, 1));
-  line-height: calc(32px * var(--mx-content-scale, 1));
-}
-.pubstats-window .pubstats-flow strong small {
-  font-size: calc(16px * var(--mx-content-scale, 1));
+  padding: 0 12px 0 14px;
 }
 .pubstats-flow ol > li {
   right: 0;
-  align-items: center;
-  justify-content: space-between;
 }
+/* A long name takes two lines, which stay within its row, and leaves the share its place. */
 .pubstats-flow ol > li > span {
-  color: var(--mx-text-soft);
+  min-width: 0;
+  line-height: 13px;
+  overflow-wrap: anywhere;
+  white-space: normal;
 }
 
 /* ── plan combinations ── */
@@ -727,157 +882,176 @@
   text-underline-offset: 3px;
 }
 
-/* ── which effort is worth it ── */
+/* ── which effort is recommended ── */
+/* One grid, so that each cost is as wide in every row as its longest figure. The head has the place of all the rows (its
+   `grid-row`): it stays in sight as far as that goes. */
 .pubstats-sweet {
-  --cols: 164px minmax(0, 1fr) 258px;
-  --four: 72px 62px 76px 48px;
+  --high: calc(40px * var(--mx-content-scale, 1));
+  --name-line: var(--mx-line-micro);
+  --name-lines: 3;
+  display: grid;
+  grid-template: var(--high) / minmax(0, 1fr) repeat(3, max-content);
+  column-gap: 10px;
   margin-bottom: 32px;
   padding: 1px 16px 4px;
 }
 .pubstats-sweet > * {
-  column-gap: 8px;
+  grid-column: 1 / -1;
+  display: grid;
+  grid-template-columns: subgrid;
+  align-items: center;
+}
+.pubstats-sweet > .pubstats-list-head {
+  height: var(--high);
 }
 .pubstats-sweet > section {
-  display: grid;
-  grid-template-columns: var(--cols);
-  align-items: center;
+  grid-template-rows: minmax(calc(48px * var(--mx-content-scale, 1)), auto);
+  row-gap: 4px;
+  padding-bottom: 10px;
   box-shadow: 0 1px var(--stats-line);
 }
 .pubstats-sweet > section:last-child {
   box-shadow: none;
 }
-.pubstats-marks,
 .pubstats-rungs {
-  grid-column: 2;
+  --plot: calc(92px * var(--mx-content-scale, 1));
+  position: relative;
+  order: 1;
+  grid-column: 1 / -1;
+  container-type: inline-size;
   display: grid;
   grid-template-columns: repeat(var(--n), minmax(0, 1fr));
 }
-.pubstats-marks > span {
-  justify-self: center;
-}
-.pubstats-four-names,
-.pubstats-four {
-  grid-column: 3;
-  display: grid;
-  grid-template-columns: var(--four);
-}
-.pubstats-four-names > * {
-  justify-self: end;
-}
-.pubstats-sweet .pubstats-name > span {
-  color: var(--mx-text-soft);
-}
-.pubstats-window .pubstats-sweet .pubstats-name > small {
-  line-height: var(--mx-line-ui);
-}
-.pubstats-rungs {
-  position: relative;
-}
 .pubstats-rungs > svg {
   position: absolute;
-  inset: 0;
+  inset: 0 0 auto;
+  width: 100%;
+  height: var(--plot);
   overflow: visible;
   pointer-events: none;
 }
-.pubstats-rungs path {
-  fill: none;
-  stroke: color-mix(in srgb, var(--ink) 55%, var(--mx-popup-bg));
-  stroke-width: 1.5;
-  stroke-linejoin: round;
+.pubstats-rungs line {
+  stroke: var(--ink);
+  stroke-width: 2;
+  stroke-linecap: round;
 }
 .pubstats-rungs > button {
   position: relative;
   grid-row: 1;
+  min-width: 0;
+  display: grid;
+  justify-items: center;
+  padding-top: calc(var(--plot) + 6px);
+  color: var(--mx-text-muted);
+  /* The longest name is five times as wide as its type is high. */
+  font-size: min(var(--mx-font-meta), 100cqw / var(--n) / 5);
+  line-height: var(--mx-line-minor);
+  white-space: nowrap;
 }
 .pubstats-rungs > button > i {
   position: absolute;
-  top: var(--y);
+  top: calc(var(--plot) * var(--y));
   left: 50%;
-  box-sizing: border-box;
   width: 9px;
   height: 9px;
-  border: 1.5px solid var(--ink);
   border-radius: 50%;
-  background: var(--mx-popup-bg);
+  background: var(--ink);
   translate: -50% -50%;
 }
-.pubstats-rungs > [data-spot] > i {
-  width: 15px;
-  height: 15px;
-  background: var(--ink);
+.pubstats-window .pubstats-rungs small {
+  position: absolute;
+  top: calc(var(--plot) * var(--y) - 12px);
+  left: 50%;
+  color: inherit;
+  /* "100%" is not quite three times as wide as its type is high. */
+  font-size: min(var(--mx-font-micro), 100cqw / var(--n) / 3.2);
+  translate: -50% -100%;
+}
+.pubstats-window .pubstats-rungs small[data-under] {
+  top: calc(var(--plot) * var(--y) + 12px);
+  translate: -50%;
+}
+/* The figures that stand there unasked, of no recommended effort, have no more than this: a ring would recommend it. */
+.pubstats-rungs > button:is(:hover, [aria-checked="true"], [data-spot]) {
+  color: var(--mx-text);
+}
+.pubstats-rungs > [data-spot] > * {
+  font-weight: var(--mx-weight-semibold);
 }
 .pubstats-rungs i::after {
   content: "";
   position: absolute;
-  top: 50%;
-  left: 50%;
-  box-sizing: border-box;
-  width: 24px;
-  height: 24px;
+  inset: -6px;
   border: 1.5px solid transparent;
   border-radius: 50%;
-  translate: -50% -50%;
 }
 .pubstats-rungs > :hover > i::after {
   border-color: var(--mx-border-strong);
 }
-.pubstats-rungs > [aria-checked="true"] > i::after {
+.pubstats-rungs > [data-spot] > i::after {
+  border-color: var(--ink);
+}
+.pubstats-rungs > [data-picked] > i::after {
   border-color: var(--mx-text);
 }
-.pubstats-window .pubstats-rungs > :focus-visible {
+/* An effort without figures has no point, and keeps the frame of a button. */
+html[data-mx-input="keyboard"] .pubstats-rungs > :focus-visible:has(> i) {
   outline: 0;
 }
 html[data-mx-input="keyboard"] .pubstats-rungs > :focus-visible > i::after {
   outline: var(--mx-key-ring);
-  outline-offset: 1px;
+  outline-offset: -1.5px;
 }
-.pubstats-four > p {
-  height: 40px;
+.pubstats-costs {
+  grid-column: -4 / -1;
   display: grid;
-  grid-template-rows: 20px 20px;
+  grid-template-columns: subgrid;
   text-align: end;
   white-space: nowrap;
 }
-.pubstats-window .pubstats-four b {
+.pubstats-costs > span {
+  min-width: calc(var(--own) * var(--mx-content-scale, 1));
+}
+.pubstats-window .pubstats-costs b {
   font-weight: var(--mx-weight-regular);
 }
-.pubstats-window .pubstats-four > p:first-child > b {
-  font-weight: var(--mx-weight-semibold);
+/* In the free room of the row: with it and without, the figure stands in the same place. */
+.pubstats-costs small {
+  display: block;
+  height: 0;
 }
-.pubstats-window .pubstats-four small {
-  line-height: 20px;
+[data-lined] .pubstats-who {
+  grid-column: 1 / -1;
 }
-[data-slim] .pubstats-sweet {
-  --cols: 164px minmax(0, 1fr) 250px;
-  --four: 72px 58px 74px 46px;
-}
-/* The efforts and the figures each have the whole width, under the name. */
-[data-tight] .pubstats-sweet {
-  --cols: minmax(0, 1fr);
-  --four: 1fr 1fr 1.2fr auto;
-}
-[data-tight] .pubstats-sweet > .pubstats-list-head {
-  height: 52px;
-  row-gap: 4px;
-  align-content: center;
-}
-[data-tight] .pubstats-sweet > section {
-  padding: 12px 0 8px;
-}
-[data-tight] :is(.pubstats-marks, .pubstats-rungs, .pubstats-four-names, .pubstats-four) {
-  grid-column: 1;
-}
-[data-tight] .pubstats-four-names > * {
-  justify-self: start;
-}
-[data-tight] .pubstats-four > p {
-  text-align: start;
-}
-[data-tight] :is(.pubstats-four-names, .pubstats-four) > :last-child {
-  min-width: 40px;
+/* The difference stands between what an effort takes and the line. */
+[data-lined] .pubstats-rungs {
+  margin-top: calc(12px * var(--mx-content-scale, 1));
 }
 [data-phone] .pubstats-sweet {
   padding-inline: 12px;
+}
+/* All three are too wide for the row: they stand under one another. */
+.pubstats-sweet[data-piled] {
+  --high: calc(72px * var(--mx-content-scale, 1));
+}
+[data-piled] .pubstats-costs {
+  grid-column: 1 / -1;
+  grid-template-columns: minmax(0, 1fr);
+  white-space: normal;
+}
+[data-piled] .pubstats-costs > span {
+  min-width: 0;
+}
+[data-piled] .pubstats-costs > p {
+  display: flex;
+  flex-wrap: wrap-reverse;
+  align-items: baseline;
+  justify-content: end;
+  column-gap: 6px;
+}
+[data-piled] .pubstats-costs small {
+  order: -1;
+  height: auto;
 }
 
 /* ── plan value: a tile for each provider, its best plan as a column, its plans beneath ── */
@@ -893,7 +1067,7 @@ html[data-mx-input="keyboard"] .pubstats-rungs > :focus-visible > i::after {
 .pubstats-worth > section {
   min-width: 0;
   display: grid;
-  grid-template-rows: minmax(0, 1fr) var(--list);
+  grid-template-rows: minmax(0, 1fr) minmax(var(--list), auto);
   padding: 14px 12px 4px;
 }
 :is(.pubstats-worth, .pubstats-trend) > section {
@@ -906,28 +1080,30 @@ html[data-mx-input="keyboard"] .pubstats-rungs > :focus-visible > i::after {
   min-width: 0;
   min-height: 0;
   display: grid;
-  grid-template-rows: 20px minmax(0, 1fr) 36px;
+  grid-template-rows: 20px minmax(0, 1fr);
 }
 .pubstats-worth-name {
   min-width: 0;
   display: flex;
   align-items: center;
-  gap: 2px;
-  color: var(--mx-text-muted);
   font-size: var(--mx-font-meta);
   font-weight: var(--mx-weight-medium);
   white-space: nowrap;
 }
-.pubstats-worth-name > svg {
+.pubstats-worth-name > :first-child:not(span) {
+  flex: none;
+  margin-inline-end: 6px;
+  color: var(--ink);
+}
+.pubstats-worth-name > svg:last-child {
+  flex: none;
+  color: var(--mx-text-muted);
   opacity: 0;
   transition: opacity var(--mx-motion-ink);
 }
-.pubstats-worth > section:hover .pubstats-worth-name {
-  color: var(--mx-text);
-}
-.pubstats-worth > section:hover .pubstats-worth-name > svg,
-.pubstats-worth-open:focus-visible .pubstats-worth-name > svg,
-[data-phone] .pubstats-worth-name > svg {
+.pubstats-worth > section:hover .pubstats-worth-name > svg:last-child,
+.pubstats-worth-open:focus-visible .pubstats-worth-name > svg:last-child,
+[data-phone] .pubstats-worth-name > svg:last-child {
   opacity: 1;
 }
 .pubstats-worth-top {
@@ -950,30 +1126,29 @@ html[data-mx-input="keyboard"] .pubstats-rungs > :focus-visible > i::after {
   height: calc((100% - 40px) * var(--h));
   border-radius: 3px 3px 0 0;
 }
-.pubstats-worth-sign {
-  display: grid;
-  place-items: center;
-  color: var(--mx-text-soft);
+.pubstats-worth section > ul {
+  padding-block: 8px;
+  box-shadow: 0 -1px var(--stats-line);
 }
 .pubstats-worth section li {
-  height: 51px;
+  min-height: 44px;
+  display: grid;
   color: var(--mx-text-soft);
-  box-shadow: 0 -1px var(--stats-line);
-  white-space: nowrap;
 }
 .pubstats-window .pubstats-worth section li > button {
-  width: 100%;
-  height: 100%;
-  display: grid;
-  grid-template: "name name" 20px "price factor" 18px / auto 1fr;
-  align-content: center;
+  display: flex;
+  flex-wrap: wrap;
+  place-content: center;
+  column-gap: 6px;
+  text-align: center;
 }
 .pubstats-worth section li:hover {
   color: var(--mx-text);
 }
 .pubstats-worth section li > button > span {
-  grid-area: name;
-  justify-self: start;
+  flex: 0 0 100%;
+  line-height: 18px;
+  text-wrap: balance;
 }
 .pubstats-worth section li > button:hover > span {
   text-decoration: underline color-mix(in srgb, currentColor 40%, transparent);
@@ -983,14 +1158,14 @@ html[data-mx-input="keyboard"] .pubstats-rungs > :focus-visible > i::after {
   line-height: 18px;
 }
 .pubstats-window .pubstats-worth section li b {
-  justify-self: end;
+  font-size: var(--mx-font-meta);
   font-weight: var(--mx-weight-regular);
   line-height: 18px;
 }
 .pubstats-worth [data-best] {
   color: var(--mx-text);
 }
-.pubstats-window .pubstats-worth [data-best] :is(button > span, b) {
+.pubstats-window .pubstats-worth [data-best] button > span {
   font-weight: var(--mx-weight-semibold);
 }
 .pubstats-worth[data-stacked] {
@@ -998,7 +1173,7 @@ html[data-mx-input="keyboard"] .pubstats-rungs > :focus-visible > i::after {
   padding-bottom: 32px;
 }
 .pubstats-worth[data-stacked] > section {
-  grid-template-rows: calc(var(--tall) + 104px) auto;
+  grid-template-rows: calc(var(--tall) + 68px) minmax(var(--list), auto);
 }
 
 /* ── curves over the days: a frame per provider, or one for the models ── */
@@ -1031,20 +1206,22 @@ html[data-mx-input="keyboard"] .pubstats-rungs > :focus-visible > i::after {
 }
 .pubstats-way {
   fill: none;
-  stroke: color-mix(in srgb, var(--ink) 42%, var(--mx-popup-bg));
+  stroke: var(--ink);
   stroke-width: 1.5;
   stroke-linejoin: round;
 }
 .pubstats-way[data-front] {
-  stroke: var(--ink);
+  stroke-width: 2;
 }
 .pubstats-chart circle {
-  fill: color-mix(in srgb, var(--ink) 42%, var(--mx-popup-bg));
+  fill: var(--ink);
   stroke: var(--mx-popup-bg);
   stroke-width: 2;
 }
-.pubstats-chart circle[data-front] {
-  fill: var(--ink);
+/* From a note over the chart down to its day. */
+.pubstats-fall {
+  stroke: color-mix(in srgb, var(--mx-text) 34%, transparent);
+  stroke-dasharray: 2 3;
 }
 .pubstats-chart > :is(small, p) {
   position: absolute;
@@ -1069,47 +1246,7 @@ html[data-mx-input="keyboard"] .pubstats-rungs > :focus-visible > i::after {
   translate: -100% 0;
 }
 .pubstats-window .pubstats-chart > p > b {
-  font-weight: var(--mx-weight-medium);
-}
-.pubstats-window .pubstats-chart > p[data-stacked] > * {
-  display: block;
-}
-.pubstats-window .pubstats-chart > p > b[data-front] {
   color: var(--mx-text);
-  font-weight: var(--mx-weight-semibold);
-}
-.pubstats-chart > ol {
-  position: absolute;
-  top: 0;
-  right: 0;
-}
-.pubstats-chart > ol > li {
-  position: absolute;
-  right: 0;
-  left: 0;
-  translate: 0 -50%;
-}
-.pubstats-window .pubstats-chart li > button {
-  width: 100%;
-  height: 20px;
-  display: flex;
-  justify-content: space-between;
-  color: var(--mx-text-muted);
-  white-space: nowrap;
-}
-.pubstats-window .pubstats-chart li > button:hover,
-.pubstats-window .pubstats-chart li[data-front] > button {
-  color: var(--mx-text);
-}
-.pubstats-chart li > button small {
-  margin-inline-start: 6px;
-  font-weight: var(--mx-weight-regular);
-}
-.pubstats-window .pubstats-chart li > button > b {
-  font-weight: inherit;
-}
-.pubstats-window .pubstats-chart li[data-front] > button {
-  font-weight: var(--mx-weight-semibold);
 }
 .pubstats-cross {
   position: absolute;
@@ -1125,12 +1262,9 @@ html[data-mx-input="keyboard"] .pubstats-rungs > :focus-visible > i::after {
   width: 7px;
   height: 7px;
   border-radius: 50%;
-  background: color-mix(in srgb, var(--ink) 60%, var(--mx-popup-bg));
+  background: var(--ink);
   box-shadow: 0 0 0 2px var(--mx-popup-bg);
   translate: -50% -50%;
-}
-.pubstats-cross > i[data-front] {
-  background: var(--ink);
 }
 .pubstats-card {
   position: absolute;
@@ -1190,52 +1324,228 @@ html[data-mx-input="keyboard"] .pubstats-rungs > :focus-visible > i::after {
   font-weight: var(--mx-weight-semibold);
 }
 
-/* Without room for them at the ends of the curves, the names stand beneath. */
-.pubstats-window .pubstats-curve-names {
-  margin-top: 12px;
+/* Several models over the days: a card for each. */
+.pubstats-cards {
+  display: grid;
+  grid-template-columns: repeat(var(--n), minmax(0, 1fr));
+  gap: 12px;
+  padding-bottom: 32px;
 }
-.pubstats-curve-names > li {
-  height: 51px;
-  box-shadow: 0 -1px var(--stats-line);
-}
-.pubstats-window .pubstats-curve-names button {
-  width: 100%;
-  height: 100%;
+.pubstats-window .pubstats-cards h3 {
+  height: 20px;
   display: flex;
   align-items: center;
-  justify-content: space-between;
-  color: var(--mx-text-soft);
+  gap: 8px;
+  margin-bottom: 8px;
+  font-weight: var(--mx-weight-medium);
 }
-.pubstats-curve-names button > span {
+.pubstats-cards h3 > small {
+  flex: none;
+  margin-inline-start: auto;
+}
+.pubstats-cards h3 > span:nth-child(2) {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+/* One without a curve is as high as its words, and the curves of a row stand on one line. */
+.pubstats-cards > [data-bare] {
+  align-self: start;
+}
+.pubstats-cards > :not([data-bare]) {
+  display: flex;
+  flex-direction: column;
+}
+.pubstats-cards > :not([data-bare]) > .pubstats-trend-chart {
+  margin-top: auto;
+}
+/* The figure of the effort in front, and beside it the others with theirs: as high in every card with a curve
+   (stats-trend.tsx). */
+.pubstats-told {
+  display: flex;
+  gap: 16px;
+  margin-bottom: 10px;
+}
+.pubstats-told > p {
+  flex: none;
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  white-space: nowrap;
+}
+.pubstats-window .pubstats-told > ul {
+  flex: 1 1 0;
   min-width: 0;
   display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 0 12px;
+  padding-top: 3px;
+}
+.pubstats-window .pubstats-told button {
+  height: 24px;
+  display: flex;
   align-items: center;
-  gap: 10px;
+  color: var(--mx-text-muted);
+  font-size: var(--mx-font-micro);
+  white-space: nowrap;
+}
+.pubstats-window .pubstats-told button:hover {
+  color: var(--mx-text);
+}
+.pubstats-window .pubstats-told button > b {
+  margin-inline-start: 5px;
+  font-weight: var(--mx-weight-regular);
+  text-align: end;
+}
+.pubstats-window [data-phone] .pubstats-told > ul {
+  margin-top: -4px;
+  padding: 0;
+}
+.pubstats-window [data-phone] .pubstats-told button {
+  height: 36px;
+}
+/* Where two lines beside it are not enough the others stand under it. */
+.pubstats-window [data-stacked] > .pubstats-frame > .pubstats-told {
+  flex-direction: column;
+  gap: 0;
+}
+.pubstats-window [data-stacked] > .pubstats-frame > .pubstats-told > ul {
+  flex: none;
+  justify-content: flex-start;
+}
+.pubstats-window [data-stacked] .pubstats-told b {
+  text-align: start;
+}
+[data-stacked] .pubstats-told > p > small {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.pubstats-window .pubstats-cards strong {
+  font-size: calc(24px * var(--mx-content-scale, 1));
+  font-weight: var(--mx-weight-semibold);
+  font-variant-numeric: tabular-nums;
+  line-height: 28px;
+  letter-spacing: -0.02em;
+}
+.pubstats-window [data-tight]:not([data-phone]) .pubstats-cards strong {
+  font-size: calc(20px * var(--mx-content-scale, 1));
+}
+.pubstats-trend-chart {
+  touch-action: pan-y;
+}
+.pubstats-window .pubstats-cards svg:not(.pubstats-tile > *) {
+  overflow: visible;
+  pointer-events: none;
+}
+.pubstats-cards :is(.pubstats-line, .pubstats-at) {
+  fill: none;
+  stroke: var(--ink);
+  stroke-width: 1.5;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+.pubstats-cards [data-front] > .pubstats-line {
+  stroke-width: 2;
+}
+.pubstats-cards .pubstats-at {
+  stroke: color-mix(in srgb, var(--mx-text) 34%, transparent);
+  stroke-width: 1;
+}
+.pubstats-cards circle {
+  fill: var(--ink);
+  stroke: var(--mx-popup-bg);
+  stroke-width: 2;
+}
+.pubstats-trend-days {
+  position: relative;
+  height: 16px;
+  display: flex;
+  justify-content: space-between;
+  margin-top: 10px;
+  color: var(--mx-text-muted);
+  font-size: var(--mx-font-micro);
+  line-height: 16px;
+  white-space: nowrap;
+}
+.pubstats-trend-days > [style] {
+  position: absolute;
+  left: clamp(48px, var(--x), calc(100% - 48px));
+  color: var(--mx-text-soft);
+  translate: -50%;
+}
+
+/* The names over the curves. */
+.pubstats-curve-names {
+  display: flex;
+  flex-wrap: wrap;
+  align-content: flex-start;
+  gap: 0 14px;
+}
+.pubstats-window .pubstats-curve-names:not(:last-child) {
+  padding-bottom: 12px;
+}
+/* Where some take two lines all have their room: the charts stay where they are when two providers change places. */
+:is([data-slim], [data-tight]) .pubstats-curve-names:not(:last-child) {
+  min-height: 68px;
+}
+[data-phone] .pubstats-curve-names:not(:last-child) {
+  min-height: 92px;
+}
+.pubstats-curve-names > li {
+  min-width: 0;
+}
+.pubstats-window .pubstats-curve-names button {
+  max-width: 100%;
+  height: 28px;
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  color: var(--mx-text-muted);
+  white-space: nowrap;
+}
+.pubstats-window .pubstats-curve-names button:hover {
+  color: var(--mx-text);
+}
+[data-phone] .pubstats-curve-names button {
+  height: 40px;
+}
+.pubstats-curve-names small {
+  font-weight: var(--mx-weight-regular);
 }
 .pubstats-curve-names i:not([class]) {
+  flex: none;
   width: 10px;
   height: 10px;
   border-radius: 3px;
   background: var(--ink);
-  opacity: 0.6;
 }
 .pubstats-window .pubstats-curve-names b {
   font-weight: inherit;
+}
+/* Each has the room of its words as the one in front has them: the others keep their places when it comes to be that. */
+.pubstats-curve-names [data-word]::after {
+  content: attr(data-word);
+  display: block;
+  height: 0;
+  overflow: hidden;
+  font-weight: var(--mx-weight-semibold);
+  visibility: hidden;
 }
 .pubstats-window .pubstats-curve-names > [data-front] > button {
   color: var(--mx-text);
   font-weight: var(--mx-weight-semibold);
 }
-.pubstats-curve-names > [data-front] i:not([class]) {
-  opacity: 1;
-}
 
-/* ── dashboard: fields on four columns; the gaps stand on the quarters, so the lines within a frame meet them ── */
+/* ── dashboard: fields on four columns; the gaps stand on the quarters, so the lines within a frame meet them. The two
+   upper rows have room for a name on two lines, whether there is one or not: another period moves nothing ── */
 .pubstats-board {
   height: 100%;
   display: grid;
   grid-template:
-    minmax(114px, auto) minmax(130px, auto) minmax(163px, 183fr) minmax(178px, 199fr) /
+    minmax(132px, auto) minmax(150px, auto) minmax(163px, 183fr) minmax(178px, 199fr) /
     repeat(4, minmax(0, 1fr));
   gap: 12px;
 }
@@ -1270,7 +1580,7 @@ html[data-mx-input="keyboard"] .pubstats-rungs > :focus-visible > i::after {
 .pubstats-tilefield:not([data-empty]):hover {
   background: color-mix(in srgb, var(--mx-text) 3%, transparent);
 }
-.pubstats-strip > * + *::before {
+.pubstats-strip > .pubstats-tilefield:not(:first-child)::before {
   content: "";
   position: absolute;
   inset-block: 16px;
@@ -1284,7 +1594,7 @@ html[data-mx-input="keyboard"] .pubstats-rungs > :focus-visible > i::after {
   font-size: var(--mx-font-meta);
   font-weight: var(--mx-weight-medium);
 }
-.pubstats-window .pubstats-tilefield:hover > h3 {
+.pubstats-window .pubstats-tilefield:is(.is-picks, :hover) > h3 {
   color: var(--mx-text);
 }
 /* The whole field is what one is at. */
@@ -1323,16 +1633,19 @@ html[data-mx-input="keyboard"] .pubstats-rungs > :focus-visible > i::after {
   padding-bottom: 18px;
 }
 .pubstats-window .is-picks > ol {
+  flex: 1;
   display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
+  grid-template: 62px / repeat(3, minmax(0, 1fr));
   gap: 16px;
   margin-top: 18px;
 }
+/* In the middle with a name on one line: with one on two it reaches farther down, and nothing else moves. */
 .is-picks li {
   min-width: 0;
   display: flex;
-  align-items: center;
+  align-items: flex-start;
   gap: 12px;
+  padding-top: 9px;
 }
 .pubstats-window .is-picks .pubstats-tile {
   color: var(--mx-text);
@@ -1342,9 +1655,11 @@ html[data-mx-input="keyboard"] .pubstats-rungs > :focus-visible > i::after {
   color: inherit;
 }
 .is-picks li > :last-child {
+  flex: 1;
   min-width: 0;
   display: grid;
   gap: 2px;
+  margin-top: 2px;
 }
 .is-picks small {
   display: flex;
@@ -1358,25 +1673,36 @@ html[data-mx-input="keyboard"] .pubstats-rungs > :focus-visible > i::after {
   line-height: 22px;
   text-wrap: balance;
 }
+.is-picks li b,
+.is-fact > b {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  overflow: hidden;
+}
 .pubstats-window .is-fact strong {
   margin: 6px 0 6px -3px;
 }
 .pubstats-window .is-fact strong small {
   font-size: calc(16px * var(--mx-content-scale, 1));
 }
-.pubstats-window .is-fact strong[data-none] {
-  margin-inline-start: 0;
+.pubstats-window .is-fact > p {
+  margin-top: 14px;
   color: var(--mx-text-muted);
-  font-size: calc(28px * var(--mx-content-scale, 1));
+  text-wrap: balance;
 }
 .pubstats-window .is-fact > b {
+  min-height: 2lh;
   font-weight: var(--mx-weight-medium);
-  text-wrap: balance;
+}
+.is-fact > b > small {
+  white-space: nowrap;
 }
 .pubstats-window .is-share > ol {
   flex: 1;
+  min-height: 0;
   display: grid;
-  grid-template: repeat(5, minmax(0, 25px)) / 16px minmax(0, max-content) minmax(24px, 1fr) 44px;
+  grid-template: repeat(5, minmax(0, 25px)) / 16px minmax(0, 1fr) minmax(24px, 1fr) 44px;
   column-gap: 8px;
   margin-top: 8px;
 }
@@ -1438,12 +1764,12 @@ html[data-mx-input="keyboard"] .pubstats-rungs > :focus-visible > i::after {
 }
 .pubstats-window .is-plans strong small {
   font-size: var(--mx-font-meta);
+  line-height: var(--mx-line-meta);
 }
+/* From the top of the ring down: with another provider the others stay where they are. */
 .is-plans ol {
-  align-self: stretch;
   display: grid;
-  align-content: center;
-  grid-auto-rows: minmax(0, 22px);
+  grid-template: repeat(6, minmax(0, 22px)) / minmax(0, 1fr);
 }
 .is-plans li {
   display: flex;
@@ -1467,14 +1793,11 @@ html[data-mx-input="keyboard"] .pubstats-rungs > :focus-visible > i::after {
 .pubstats-window .is-value > ol {
   flex: 1;
   min-height: 0;
-  display: flex;
-  justify-content: center;
-  gap: 6px;
-  margin-top: 8px;
+  display: grid;
+  grid-template-columns: repeat(var(--n), minmax(0, 1fr));
+  margin: 8px -8px 0;
 }
 .is-value li {
-  min-width: 0;
-  flex: 0 0 calc((100% - 30px) / 6);
   display: flex;
   flex-direction: column;
   justify-content: flex-end;
@@ -1495,10 +1818,8 @@ html[data-mx-input="keyboard"] .pubstats-rungs > :focus-visible > i::after {
   opacity: 0.35;
 }
 .is-value li > span:not(.sr-only) {
-  /* Into the gaps beside it: the next one's words are rarely as long. */
-  width: max-content;
-  max-width: calc(100% + 16px);
   flex: none;
+  align-self: stretch;
   height: 32px;
   display: grid;
   align-content: start;
@@ -1507,10 +1828,7 @@ html[data-mx-input="keyboard"] .pubstats-rungs > :focus-visible > i::after {
   font-size: var(--mx-font-micro);
   line-height: var(--mx-line-micro);
   text-align: center;
-}
-/* A plan without a brand has both lines for its name. */
-.is-value li > span:not(.sr-only) > span:only-child {
-  white-space: normal;
+  white-space: nowrap;
 }
 .pubstats-window .is-value > p:not(.pubstats-wait) {
   position: absolute;
@@ -1539,6 +1857,7 @@ html[data-mx-input="keyboard"] .pubstats-rungs > :focus-visible > i::after {
   gap: 8px;
 }
 .is-addons li > span:last-child {
+  flex: 1;
   min-width: 0;
   display: grid;
 }
@@ -1548,8 +1867,17 @@ html[data-mx-input="keyboard"] .pubstats-rungs > :focus-visible > i::after {
 }
 
 /* ── a window of about 990 px ── */
-.pubstats-window [data-slim] .is-fact strong:not([data-none]) {
+.pubstats-window [data-slim] .is-fact strong {
   font-size: calc(40px * var(--mx-content-scale, 1));
+}
+.pubstats-window [data-slim] .is-share > ol {
+  grid-template-columns: 16px minmax(0, 120px) minmax(24px, 1fr) 44px;
+}
+[data-slim] .is-plans > div {
+  gap: 12px;
+}
+[data-slim] .is-plans ol {
+  font-size: var(--mx-font-meta);
 }
 [data-slim] .is-addons li {
   gap: 6px;
@@ -1576,7 +1904,6 @@ html[data-mx-input="keyboard"] .pubstats-rungs > :focus-visible > i::after {
 }
 [data-phone] .pubstats-act {
   min-width: 72px;
-  height: 32px;
 }
 [data-phone] .pubstats-act > .mx-button.is-set:not(#_) {
   min-width: 72px;
@@ -1588,11 +1915,79 @@ html[data-mx-input="keyboard"] .pubstats-rungs > :focus-visible > i::after {
   position: static;
   line-height: 32px;
 }
-[data-phone] .pubstats-picks li {
-  grid-template-columns: 20px 40px minmax(0, 1fr) 48px 82px;
+[data-phone] .pubstats-picks[data-own] li {
+  grid-template-columns: 20px 40px minmax(0, 1fr) 56px clamp(82px, calc(var(--act) + 8px), min(120px, 34%));
+}
+/* The smallest phones: a long "In use" has its two lines without its mark, and keeps off the figure. */
+@media (max-width: 359px) {
+  [data-phone] .pubstats-picks[data-own] li {
+    grid-template-columns: 18px 36px minmax(0, 1fr) 54px 84px;
+  }
+  .pubstats-window [data-phone] .pubstats-picks .pubstats-big {
+    font-size: calc(16px * var(--mx-content-scale, 1));
+  }
+  [data-phone] .pubstats-act > svg {
+    display: none;
+  }
+}
+/* A long name takes two lines (`--name-lines`) within its row, which is as high with one. */
+:is(
+    .pubstats-sweet,
+    [data-tight] :is(.pubstats-picks, .pubstats-shares, .pubstats-addons),
+    :is([data-slim], [data-tight]) .pubstats-speed:not(.is-lined)
+  )
+  .pubstats-name
+  > b {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: var(--name-lines, 2);
+  max-height: calc(var(--name-lines, 2) * var(--name-line, 16px));
+  hyphens: auto;
+  line-height: var(--name-line, 16px);
+  white-space: normal;
+}
+:is([data-tight] .pubstats-picks, :is([data-slim], [data-tight]) .pubstats-speed:not(.is-lined))
+  .pubstats-name
+  > small {
+  line-height: 15px;
+}
+/* How far it moved stands under the rank. */
+[data-phone] .pubstats-rank {
+  position: relative;
+}
+[data-phone] .pubstats-rank > .pubstats-moved {
+  position: absolute;
+  top: calc(100% - 2px);
+  left: 0;
+}
+[data-phone] .pubstats-rank > [data-none] {
+  display: none;
 }
 [data-phone] .pubstats-many {
   margin: 0 8px;
+}
+/* "Business Standard" on one line. */
+[data-tight]:not([data-phone]) .pubstats-worth > section {
+  padding-inline: 6px;
+}
+[data-tight] .pubstats-flow {
+  font-size: var(--mx-font-meta);
+}
+[data-tight] .pubstats-flow ul > li {
+  padding: 10px;
+}
+.pubstats-window [data-tight] .pubstats-flow ul > li:not([data-low]) > b {
+  font-size: calc(22px * var(--mx-content-scale, 1));
+  line-height: calc(24px * var(--mx-content-scale, 1));
+}
+[data-tight] .pubstats-flow ul > [data-low] {
+  padding: 0 8px;
+}
+[data-tight] .pubstats-flow ol > li {
+  padding: 0 10px;
+}
+.pubstats-flow[data-narrow] :is(ol, ul > [data-low]) {
+  font-size: var(--mx-font-micro);
 }
 [data-phone] .pubstats-worth {
   gap: 8px;
@@ -1627,8 +2022,12 @@ html[data-mx-input="keyboard"] .pubstats-rungs > :focus-visible > i::after {
   background: var(--stats-line);
 }
 .pubstats-window [data-tight] .is-picks > ol {
-  grid-template-columns: 1fr;
-  gap: 14px;
+  grid-template: repeat(3, 60px) / 1fr;
+  gap: 0;
+  margin: 9px 0 -9px;
+}
+[data-tight] .is-picks li b {
+  line-height: 19px;
 }
 .pubstats-window [data-tight] .is-value > ol {
   flex: none;
@@ -1655,6 +2054,23 @@ html[data-mx-input="keyboard"] .pubstats-rungs > :focus-visible > i::after {
 .pubstats-bone > span {
   visibility: hidden;
 }
+/* A name on two lines keeps both, with a bar on each. */
+:is(.is-picks, .is-fact) b > .pubstats-bone {
+  display: inline;
+  overflow: visible;
+  background: none;
+  vertical-align: baseline;
+}
+:is(.is-picks, .is-fact) b > .pubstats-bone > span {
+  --end: var(--mx-pressed) 5px, transparent 5.5px;
+  color: transparent;
+  background:
+    radial-gradient(circle at 100% 50%, var(--end)) left / 5px 10px no-repeat,
+    linear-gradient(var(--mx-pressed) 0 0) center / calc(100% - 10px) 10px no-repeat,
+    radial-gradient(circle at 0 50%, var(--end)) right / 5px 10px no-repeat;
+  box-decoration-break: clone;
+  visibility: visible;
+}
 @keyframes pubstats-breathe {
   to {
     opacity: 0.5;
@@ -1668,23 +2084,26 @@ html[data-mx-input="keyboard"] .pubstats-rungs > :focus-visible > i::after {
 [data-loading]
   :is(
     .pubstats-page svg,
+    .pubstats-chart > p,
     .pubstats-moved,
     .pubstats-tile > *,
     .pubstats-dot,
     .pubstats-tie,
-    .pubstats-swatch,
-    .pubstats-rungs > button
+    .pubstats-swatch
   ) {
   visibility: hidden;
 }
-[data-loading] .pubstats-page .pubstats-flow > div > svg {
+[data-loading] .pubstats-page .pubstats-flow > svg {
   visibility: visible;
 }
-[data-loading] .pubstats-flow g {
-  fill: color-mix(in srgb, var(--mx-text) 34%, var(--mx-popup-bg));
+[data-loading] .pubstats-flow path {
+  --ink: color-mix(in srgb, var(--mx-text) 34%, var(--mx-popup-bg));
 }
 [data-loading] :is(.pubstats-whole, .pubstats-tile) {
   background: var(--mx-hover);
+}
+[data-loading] .pubstats-rungs {
+  --ink: var(--mx-pressed);
 }
 [data-loading] :is(.pubstats-rod > i, .pubstats-curve-names i:not([class])) {
   background: var(--mx-hover);
@@ -1698,7 +2117,7 @@ html[data-mx-input="keyboard"] .pubstats-rungs > :focus-visible > i::after {
 [data-loading] .pubstats-chart::before {
   content: "";
   position: absolute;
-  inset: 8px var(--side) 24px 38px;
+  inset: 8px 12px 24px 38px;
   border-radius: 4px;
   background: var(--mx-hover);
 }

@@ -39,6 +39,8 @@ export interface LateFile {
   version?: string;
   part?: number;
   mime?: string;
+  /** The page asks for it as soon as it is there. */
+  soon?: boolean;
 }
 
 /** A page with what it was built from: shown again while the host names the same content for all of it. */
@@ -58,6 +60,9 @@ interface KeptRemotePage extends Omit<CachedRemotePage, 'srcdoc'> {
 interface KeptRemoteFile {
   bytes: Uint8Array;
   mime: string;
+  /** Of a picture as this screen fits it (remote-fitted-picture.ts): the version and drawn size of its original, and whether it is
+   *  smaller than that. */
+  picture?: { version: string; width?: number; height?: number; fitted: boolean };
 }
 
 const pageChars = (page: KeptRemotePage): number => (page.srcdoc?.length ?? 0) + (page.page?.text.length ?? 0);

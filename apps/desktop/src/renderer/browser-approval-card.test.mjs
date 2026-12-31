@@ -32,6 +32,7 @@ const { default: React, act } = await import('react');
 const { createRoot } = await import('react-dom/client');
 const { BrowserApprovalHost, BrowserApprovalCard, useBrowserApprovals } = await import('./BrowserApprovalHost.tsx');
 const { useConversationApprovals } = await import('./use-conversation-approvals.tsx');
+const { onBrowserPageRevealRequested } = await import('./browser-page-request.ts');
 const { browserApprovalSessionIds } = await import('./browser-approval-marks.ts');
 const { sessionAttentionIndex, sessionAttentionOf } = await import('./session-attention-index.ts');
 
@@ -65,8 +66,8 @@ function desktop() {
       listener = next;
       return () => {};
     },
-    browserApprovalDecide: async (...args) => {
-      decisions.push(args);
+    browserApprovalDecide: async (id, decision, reason, sendText) => {
+      decisions.push([id, decision, reason, ...(sendText === undefined ? [] : [sendText])]);
     },
   };
   return { send: (prompt) => act(async () => listener(prompt)), decisions };
@@ -724,6 +725,39 @@ test('a browser card offers 거부 · 항상 허용 · 이번만 허용; one ask
   }
 });
 
+test('a control is named without the marks that only keep its name in order; the address and the picture open the asking page', async () => {
+  const api = desktop();
+  const opened = [];
+  const stop = onBrowserPageRevealRequested((request) => opened.push(request.sessionId));
+  const host = createRoot(doc.getElementById('host'));
+  const chat = createRoot(doc.getElementById('chat'));
+  await act(async () => host.render(React.createElement(BrowserApprovalHost)));
+  await act(async () => chat.render(React.createElement(Dock, { sessionId: 'sess_home_marketer' })));
+  try {
+    const docked = doc.getElementById('chat');
+    const clicks = (label) => ({ verb: 'click', label, fallback: 'button' });
+    const steps = [clicks('Send \u202a(Ctrl-Enter)\u202c'), clicks('Pay \u202emoc.knab\u202c')];
+    const snapshot = { dataUrl: 'data:image/jpeg;base64,/9j/4AAQ', width: 640, height: 360 };
+    await api.send(prompt({ id: 'm1', steps, snapshot }));
+    assert.deepEqual(
+      [...docked.querySelectorAll('.approval-fields > div')].map((row) => row.textContent),
+      ['Click "Send (Ctrl-Enter)"', 'Click "Pay \\u{202E}moc.knab\\u{202C}"'],
+      'one that turns the words is spelled out'
+    );
+    assert.deepEqual(labels(docked), ['Deny', 'Always allow', 'Allow just once'], 'none of the answers');
+    await click(docked.querySelector('button.approval-where'));
+    await click(docked.querySelector('.approval-page-snapshot'));
+    assert.deepEqual(opened, ['sess_home_marketer', 'sess_home_marketer']);
+    assert.equal(doc.querySelector('dialog.image-lightbox'), null);
+    assert.deepEqual(api.decisions, [], 'and answers nothing');
+    await api.send({ id: 'm1', closed: true });
+  } finally {
+    stop();
+    await act(async () => chat.unmount());
+    await act(async () => host.unmount());
+  }
+});
+
 test('payment cards focus Deny first and never allow on Enter, while non-payment cards keep normal focus and Always allow', async () => {
   const api = desktop();
   const host = createRoot(doc.getElementById('host'));
@@ -776,6 +810,59 @@ test('approval card strips query string and fragment from long URLs and shows si
     assert.ok(!addr.textContent.includes('?'), 'query string must never render on card');
     assert.ok(!addr.textContent.includes('#'), 'fragment must never render on card');
     await api.send({ id: 'oauth-url', closed: true });
+  } finally {
+    await act(async () => chat.unmount());
+    await act(async () => host.unmount());
+  }
+});
+
+test('a card of a text that is sent shows it whole under its title and sends what the person made of it', async () => {
+  const api = desktop();
+  const host = createRoot(doc.getElementById('host'));
+  const chat = createRoot(doc.getElementById('chat'));
+  await act(async () => host.render(React.createElement(BrowserApprovalHost)));
+  await act(async () => chat.render(React.createElement(Dock, { sessionId: 'sess_home_marketer' })));
+  try {
+    const docked = doc.getElementById('chat');
+    const sendText = `first\n\n${'long '.repeat(400)}end`;
+    await api.send(
+      prompt({
+        id: 'draft',
+        remember: { kinds: ['post'], session: true },
+        formFields: [{ label: 'Title', value: 'Release' }],
+        steps: [{ verb: 'click', role: 'button', label: 'Publish', submit: true }],
+        snapshot: { dataUrl: 'data:image/jpeg;base64,/9j/4AAQ', width: 640, height: 360 },
+        details: 'click @e12',
+        sendText,
+      })
+    );
+    assert.equal(docked.querySelector('.approval-title').textContent, 'Send or post this?');
+    assert.equal(docked.querySelector('.approval-words .approval-text').textContent, sendText);
+    assert.match(docked.querySelector('.approval-top').textContent, /TitleRelease$/);
+    assert.equal(docked.querySelector('.approval-page-snapshot'), null);
+    assert.equal(docked.querySelector('.approval-more'), null, 'nothing under the text looks like more of it');
+    assert.equal(docked.querySelector('.approval-edit'), null, 'a text the core cannot take back changed is only read');
+    await api.send({ id: 'draft', closed: true });
+
+    const editable = (id) =>
+      api.send(prompt({ id, remember: { kinds: ['post'], session: true }, sendText: 'draft', sendTextEditable: true }));
+    const type = (value) =>
+      act(async () => {
+        const area = docked.querySelector('.approval-edit textarea');
+        Object.getOwnPropertyDescriptor(dom.window.HTMLTextAreaElement.prototype, 'value').set.call(area, value);
+        area.dispatchEvent(new dom.window.Event('input', { bubbles: true }));
+      });
+    await editable('kept');
+    await settle();
+    await click(button(docked, 'Allow just once'));
+    await editable('changed');
+    await type('final');
+    await settle();
+    await click(button(docked, 'Allow just once'));
+    assert.deepEqual(api.decisions, [
+      ['kept', 'once', undefined],
+      ['changed', 'once', undefined, 'final'],
+    ]);
   } finally {
     await act(async () => chat.unmount());
     await act(async () => host.unmount());

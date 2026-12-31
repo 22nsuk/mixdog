@@ -167,6 +167,13 @@ test('project memory opens from one catalog, survives tabs and refreshes all sco
       });
     }
   });
+  // The button just added pushes the other down.
+  await page.waitForFunction(() => {
+    const [added, pushed] = ['workflows', 'projects'].map((id) =>
+      document.querySelector(`.activity-rail-navigation > [data-side-view="${id}"]`)?.getBoundingClientRect()
+    );
+    return added && pushed && pushed.top >= added.bottom - 0.5;
+  });
   const source = await page.$eval('[data-side-view="projects"]', (button) => {
     const rect = button.getBoundingClientRect();
     return { x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 };
@@ -342,7 +349,7 @@ test('project memory opens from one catalog, survives tabs and refreshes all sco
   assert.equal(await page.evaluate(() => window.fixture.reads.length), 3);
   await page.click(DELETE);
   assert.equal(await page.evaluate(() => window.fixture.writes.length), 1);
-  await page.click(DELETE);
+  await page.click('.projects-memory-actions .is-danger');
   await page.waitForFunction(() => window.fixture.writes.length === 2);
   assert.deepEqual(
     await page.evaluate(() => ({

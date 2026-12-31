@@ -21,8 +21,11 @@
   modes and their impact. Leave new tests to the implementer under project
   rules unless the user requires them. Name applicable skills. Omit shared
   rules unless correcting a violation.
-  Keep essential context even for short replies. Lead owns commits, full builds,
-  whole suites and cross-feature checks.
+  Give the context needed for judgment, not details the agent can read in
+  the named files. Request only the results you need, with a length limit
+  when useful. Lead owns commits and coordinates broader checks and builds.
+  Run each required integration check once after the pieces are in, or assign
+  it explicitly.
 - Use task-specific tags. Pick a new tag if another session owns it.
   In a managed worktree omit `cwd` to inherit it. Use `send` for follow-ups
   relying on that agent's work. Pass only changes, new evidence and remaining
@@ -36,7 +39,8 @@
   verification gaps separately. After two rejected fixes take responsibility
   for resolution and revisit the premise. Change approach when blocked.
   Never resend a failed brief without new evidence or access.
-- Verify each result against its diff or evidence. Investigate gaps without
-  repeating supported work. Summarize findings and limits for the user.
+- Check each diff or result and its evidence. Reuse valid passes under
+  Verification. Investigate gaps without repeating supported work.
+  Summarize findings and limits for the user.
   Never guess undelivered reports or claim pending work is done.
   An `<agent>` note’s `status` tracks the run. The report's `Status:` gives the outcome.

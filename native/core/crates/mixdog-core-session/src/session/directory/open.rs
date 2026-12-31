@@ -10,6 +10,14 @@ impl DirInner {
         }
     }
 
+    /// The loaded thread `id`, kept loaded until its actor took the report the hold goes with.
+    pub(super) fn loaded_for_notice(&self, id: &ThreadId) -> Option<(Arc<SessionHandle>, NoticeHold)> {
+        match self.lock_shard(id).get(id) {
+            Some(Slot_::Loaded(handle)) => Some((handle.clone(), NoticeHold::enter(&handle.cell))),
+            _ => None,
+        }
+    }
+
     pub(super) fn open(&self, id: &ThreadId, ctx: &CallContext) -> impl Future<Output = Result<Arc<SessionHandle>, CoreError>> + Send {
         self.open_with(id, ctx, true)
     }
@@ -61,10 +69,13 @@ impl DirInner {
                                 super::super::close::owner_named(&header),
                                 if for_use { "use" } else { "record" },
                             );
+                            // The context reader reports damage through the directory. A scan before publication
+                            // can finish while the slot is still Loading and lose the only notification.
+                            if loading_for_use.load(std::sync::atomic::Ordering::SeqCst) {
+                                me.ensure_resumed_for_use(handle);
+                            }
                             if for_use {
                                 me.spawn_resumed_tools(handle.clone());
-                            } else if loading_for_use.load(std::sync::atomic::Ordering::SeqCst) {
-                                me.ensure_resumed_for_use(handle);
                             }
                         }
                         tx.send_replace(Some(result));
@@ -133,10 +144,12 @@ impl DirInner {
     /// when it is opened for use. An open a person waits for: one that took long says which step did.
     pub(super) async fn load_for_open(&self, thread: &ThreadId, for_use: bool) -> Loaded {
         let began = self.deps.clock.now_ms();
-        self.settle_teardowns(thread).await;
+        wait_closing(&self.held_closed, thread).await;
+        wait_closing(&self.teardowns, thread).await;
         if let Some(there) = self.arriving.get().and_then(|arriving| arriving.arriving(thread)) {
             there.await;
         }
+        self.admitting(thread)?;
         let waited = self.deps.clock.now_ms();
         let result = self.load(thread, for_use).await;
         let loaded = self.deps.clock.now_ms();
@@ -335,8 +348,8 @@ impl DirInner {
             }
         };
         let seed_tail = has_window_ends && log.tail.is_empty();
-        let fold_deps = deps.clone();
-        let opened = on_lane_wait(deps.lanes.cpu, &token, move |lane| fold_opened(lane, &fold_deps, log, &ends, seed_tail)).await?;
+        let (fold_deps, thread) = (deps.clone(), id.clone());
+        let opened = on_lane_wait(deps.lanes.cpu, &token, move |lane| fold_opened(lane, &fold_deps, thread, log, &ends, seed_tail)).await?;
         let folded = std::time::Instant::now();
         deps.store.unheld(id).await;
         let (store, thread) = (deps.store.clone(), id.clone());
@@ -358,13 +371,8 @@ impl DirInner {
             if for_use { ResumedToolsMode::Armed } else { ResumedToolsMode::PendingOpen },
             for_use,
         );
-        // The gate shuts before the actor can take a send; for a use open, the history's images are imported in the
-        // background and it opens when each has a verdict. A non-use open defers the scan until first use.
-        if for_use {
-            handle.image_gate.begin();
-        } else {
-            handle.image_gate.mark_pending();
-        }
+        // Block sends before launch. First use claims the scan once, after recovery and publication.
+        handle.image_gate.mark_pending();
         launch();
         // Node recovers an interrupted turn before the session is returned (`turn-checkpoint-recovery.mjs:131`):
         // the first read sees the recovered conversation. A dropped actor ends the wait too.
@@ -381,10 +389,6 @@ impl DirInner {
                 recover_ms = ms(fenced_at, recovered_at),
                 "slow session load"
             );
-        }
-        // The history is read for its images once the recovery has settled it, never beside the recovery's own read.
-        if for_use {
-            drop(mixdog_rt::spawn("image-gate", mixdog_rt::TaskClass::Work, image_gate_run(deps.clone(), id.clone(), handle.image_gate.clone())));
         }
         Ok(handle)
     }
@@ -588,10 +592,10 @@ impl DirInner {
             #[cfg(any(test, feature = "test-support"))]
             start_fences: Default::default(),
             compaction_cancel: Default::default(),
-            pending_compact: Default::default(),
             gated: Default::default(),
             deferring: Default::default(),
             starting_turns: Default::default(),
+            notices: Default::default(),
             opened_for_use: std::sync::atomic::AtomicBool::new(opened_for_use),
             retention: Default::default(),
             stepped: Default::default(),

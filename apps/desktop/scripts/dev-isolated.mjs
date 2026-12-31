@@ -3,6 +3,12 @@
 //   npm run dev:isolated:ensure -- [--name <tag>] [--phone-relay] [--hmr] [--copy-auth] [--require-fresh-core]
 //   npm run dev:isolated:capture -- --out <file-or-dir> [--phone] [--eval <file> ...] [--require-fresh-core]
 //
+// Every start is hidden: the app runs on a Windows desktop of its own (dev-isolated-desktop.mjs), so no window, dialog,
+// toast, tray icon or sound of it reaches the user, while its pages paint and take the focus as on a screen. A system
+// dialog there is answered as cancelled, and the app opens no browser or file window; launcher.log tells of each. Only
+// --show puts it on the user's screen, for when the user wants to watch; a hidden instance is never reused as a shown
+// one, nor the reverse.
+//
 // Build modes:
 //   default (capture): runs an unminified static `electron-vite build --mode development` served from disk.
 //     Note: this static build runs production React and bundled CSS, so it is close to the shipped app but
@@ -26,6 +32,7 @@
 //                                 only a dev core: a packaged app strips them (src/main/protocol/local-core.ts)
 //   --inspect-main=<port>         V8 inspector of the Electron main process
 //   --hmr                         run electron-vite dev for live renderer HMR (default: static dev build with production React & bundled CSS)
+//   --show                        put the app's windows on the user's screen (default: hidden, see above)
 //   --phone-relay                 run a loopback phone relay inside the instance supervisor
 //   --reuse                       reuse this session's compatible fresh live instance instead of starting another
 //   --require-fresh-core          refuse to start if the dev core binary is older than its Rust sources (default: warn)
@@ -58,6 +65,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
 
 import { refreshStaleLocalBinaries } from '../../../scripts/native-release-status.mjs';
+import { CdpClient } from './cdp-client.mjs';
 import {
   JS_RUNTIME_MANIFEST,
   OFFICE_TEMPLATES_DIR,
@@ -133,15 +141,22 @@ const CDP_PORT_RANGE = Object.freeze([9400, 9899]);
 const RESERVED_PORTS = new Set([DEV_DEBUG_PORT, devRendererPortFor(DEV_DEBUG_PORT)]);
 
 const HELP_TEXT = `Usage (from apps/desktop):
-  npm run dev:isolated -- --name <tag> [--hmr] [--phone-relay] [--reuse] [--copy-auth] [--onboarding]
+  npm run dev:isolated -- --name <tag> [--show] [--hmr] [--phone-relay] [--reuse] [--copy-auth] [--onboarding]
     [--ttl-minutes=120] [--idle-minutes=${DEFAULT_IDLE_MS / 60_000}] [--require-fresh-core]
     [--owner-pid=<pid|none>] [--foreground]
     [--config-overlay=<json>] [--pass-env=NAME,...] [--inspect-main=<port>]
-  npm run dev:isolated:ensure -- [--name <tag>] [--phone-relay] [--hmr] [--copy-auth] [--require-fresh-core]
-  npm run dev:isolated:capture -- --out <file-or-dir> [--phone] [--eval <file> ...] [--require-fresh-core]
+  npm run dev:isolated:ensure -- [--name <tag>] [--show] [--phone-relay] [--hmr] [--copy-auth] [--require-fresh-core]
+  npm run dev:isolated:capture -- --out <file.png> [--eval <file> ...] [--url <page-url>] [--require-fresh-core]
+  npm run dev:isolated:capture -- --phone --out <dir> [--eval <file> ...] [--width=412[,...]] [--height] [--scale]
   npm run dev:isolated:list
   npm run dev:isolated:stop -- --name <tag> | --all [--all-sessions]
   npm run dev:isolated:sweep [-- --all] [--all-sessions]
+
+Hidden by default:
+  start, ensure and capture put nothing on the user's screen, taskbar or speakers; captures look the same.
+    A system dialog (open, save, message box) is answered as cancelled and named in launcher.log (logPath).
+  --show: puts the app's windows on the screen, only for when the user wants to watch or sign in through the browser.
+    A hidden instance is never reused as a shown one, nor the reverse.
 
 Build modes:
   default (capture): static unminified dev build served from disk. Runs production React and bundled CSS,
@@ -1822,6 +1837,21 @@ export function assertCoreBinary(
   );
 }
 
+/** Runs in the page: waits until the start's cover has gone, or stands there to say why the app could not start. */
+function startCoverGone() {
+  return new Promise((done) => {
+    const look = () => {
+      if (!document.querySelector('.desktop-boot-gate[data-ready="true"], .desktop-boot-failure')) return;
+      watch.disconnect();
+      done(true);
+    };
+    const watch = new MutationObserver(look);
+    watch.observe(document, { subtree: true, childList: true, attributes: true, attributeFilter: ['data-ready'] });
+    look();
+  });
+}
+
+/** The page target of the app, once its window shows the app and not the start's cover. */
 async function waitForRenderer({ cdpPort, rendererPort, launcher, timeoutMs, logPath }) {
   const deadline = Date.now() + timeoutMs;
   const rendererOrigin = `http://127.0.0.1:${rendererPort}/`;
@@ -1836,9 +1866,18 @@ async function waitForRenderer({ cdpPort, rendererPort, launcher, timeoutMs, log
         (response) => response.json()
       );
       const page = targets.find((target) => target.type === 'page' && target.url.startsWith(rendererOrigin));
-      if (page) return page;
+      if (page) {
+        const client = new CdpClient(page.webSocketDebuggerUrl);
+        try {
+          await client.connect();
+          await client.evaluate(`(${startCoverGone})()`, Math.max(1, deadline - Date.now()));
+          return page;
+        } finally {
+          client.close();
+        }
+      }
     } catch {
-      // CDP is not listening yet.
+      // CDP is not listening yet, or the page loaded anew.
     }
     await sleep(500);
   }
@@ -1980,6 +2019,7 @@ function formatLeaseInfo(
     ...(pageUrl ? { pageUrl } : {}),
     relayUrl: status?.relayUrl ?? lease.relayUrl ?? 'off',
     mode: lease.mode ?? 'hmr',
+    shown: lease.instanceConfig?.show ?? true,
     profile: lease.profile,
     dataDir: lease.profile ? join(lease.profile, 'data') : null,
     instanceDir: lease.instanceDir,
@@ -2012,10 +2052,11 @@ function normalizePassEnvSignature(passEnv = [], env = process.env) {
     .join('\0');
 }
 
-function configMatches(lease, want) {
+export function configMatches(lease, want) {
   const cfg = lease.instanceConfig;
   if (!cfg) return false;
   if (cfg.mode !== want.mode) return false;
+  if (cfg.show !== want.show) return false;
   if (want.phoneRelay && !LOOPBACK_RELAY.test(lease.relayUrl || '')) return false;
   if (want.relay !== 'off' && lease.relayUrl !== want.relay) return false;
   if (want.relay === 'off' && !want.phoneRelay && cfg.relay !== 'off' && !cfg.phoneRelay) return false;
@@ -2398,6 +2439,7 @@ export async function ensureInstance({
   relay = 'off',
   phoneRelay = false,
   hmr = false,
+  show = false,
   requireFreshCore = false,
   devProfileDir = persistentDevProfileDir('default'),
   configOverlay = null,
@@ -2416,7 +2458,17 @@ export async function ensureInstance({
   assertName(targetName);
   const mode = hmr ? 'hmr' : 'capture';
   const passEnvSig = normalizePassEnvSignature(passEnv);
-  const wantConfig = { mode, phoneRelay, relay, copyAuth, skipOnboarding, configOverlay, passEnvSig, inspectMain };
+  const wantConfig = {
+    mode,
+    show,
+    phoneRelay,
+    relay,
+    copyAuth,
+    skipOnboarding,
+    configOverlay,
+    passEnvSig,
+    inspectMain,
+  };
 
   return withEnsureLock(root, targetName, async () => {
     await sweep(root, { devProfileDir });
@@ -2478,6 +2530,7 @@ export async function ensureInstance({
       relay,
       phoneRelay,
       hmr,
+      show,
       requireFreshCore,
       devProfileDir,
       configOverlay,
@@ -2502,6 +2555,7 @@ export async function startInstance({
   relay = 'off',
   phoneRelay = false,
   hmr = false,
+  show = false,
   requireFreshCore = false,
   devProfileDir = persistentDevProfileDir('default'),
   configOverlay = null,
@@ -2530,6 +2584,7 @@ export async function startInstance({
     const passEnvSig = normalizePassEnvSignature(passEnv);
     const instanceConfig = {
       mode,
+      show,
       phoneRelay,
       relay,
       copyAuth,
@@ -2621,6 +2676,7 @@ export async function startInstance({
           cdpPort,
           rendererPort,
           mode,
+          show,
           relayMode: phoneRelay ? 'builtin' : 'off',
           relayUrl: relay,
           idleMs,
@@ -2765,6 +2821,7 @@ async function main() {
       relay: { type: 'string', default: 'off' },
       'phone-relay': { type: 'boolean', default: false },
       hmr: { type: 'boolean', default: false },
+      show: { type: 'boolean', default: false },
       reuse: { type: 'boolean', default: false },
       'require-fresh-core': { type: 'boolean', default: false },
       foreground: { type: 'boolean', default: false },
@@ -2823,6 +2880,7 @@ async function main() {
       relay: values.relay,
       phoneRelay: values['phone-relay'],
       hmr: values.hmr,
+      show: values.show,
       requireFreshCore: values['require-fresh-core'],
       configOverlay: values['config-overlay'] ?? null,
       passEnv: parsePassEnv(values['pass-env']),
@@ -2836,6 +2894,8 @@ async function main() {
   }
   if (command === 'capture') {
     if (!values.out) throw new Error('capture requires --out <png-file-or-dir>.');
+    const misplaced = (values.phone ? ['url'] : ['width', 'height', 'scale', 'chrome']).find((name) => values[name]);
+    if (misplaced) throw new Error(`--${misplaced} works only ${values.phone ? 'without' : 'with'} --phone.`);
     const { ttlMs, idleMs, inspectMain, ownerPid } = parseTimingAndOwner();
     const info = await ensureInstance({
       ...(values.name ? { name: values.name } : {}),
@@ -2848,36 +2908,26 @@ async function main() {
       relay: values.relay,
       phoneRelay: values.phone || values['phone-relay'],
       hmr: values.hmr,
+      show: values.show,
       requireFreshCore: values['require-fresh-core'],
       configOverlay: values['config-overlay'] ?? null,
       passEnv: parsePassEnv(values['pass-env']),
       inspectMain,
       ownerPid,
     });
-    const warningField = info.coreStaleWarning ? { coreStaleWarning: info.coreStaleWarning } : {};
-    if (values.phone) {
-      const args = [
-        `--port=${info.cdpPort}`,
-        `--out=${resolve(values.out)}`,
-        ...values.eval.map((file) => `--eval=${file}`),
-        ...(values.width ? [`--width=${values.width}`] : []),
-        ...(values.height ? [`--height=${values.height}`] : []),
-        ...(values.scale ? [`--scale=${values.scale}`] : []),
-        ...(values.chrome ? [`--chrome=${values.chrome}`] : []),
-      ];
-      const { stdout } = await runProbeScript(join(desktopDir, 'scripts', 'probes', 'phone-shot.mjs'), args);
-      const result = JSON.parse(
-        stdout
-          .split(/\r?\n/)
-          .reverse()
-          .find((line) => line.startsWith('{')) || '{}'
-      );
-      console.log(JSON.stringify({ reused: info.reused, ...warningField, instance: info, capture: result }));
-    } else {
-      const args = [String(info.cdpPort), resolve(values.out), ...(values.url ? [`--url=${values.url}`] : [])];
-      await runProbeScript(join(desktopDir, 'scripts', 'probes', 'dev-window-shot.mjs'), args);
-      console.log(JSON.stringify({ reused: info.reused, ...warningField, instance: info, out: resolve(values.out) }));
-    }
+    const args = [
+      ...(values.phone
+        ? [`--port=${info.cdpPort}`, `--out=${resolve(values.out)}`]
+        : [String(info.cdpPort), resolve(values.out)]),
+      ...values.eval.map((file) => `--eval=${resolve(file)}`),
+      ...['url', 'width', 'height', 'scale', 'chrome']
+        .filter((name) => values[name])
+        .map((name) => `--${name}=${values[name]}`),
+    ];
+    const script = values.phone ? 'phone-shot.mjs' : 'dev-window-shot.mjs';
+    const { stdout } = await runProbeScript(join(desktopDir, 'scripts', 'probes', script), args);
+    const capture = JSON.parse(stdout.split(/\r?\n/).findLast((line) => line.startsWith('{')));
+    console.log(JSON.stringify({ reused: info.reused, instance: info, capture }));
     process.exit(0);
   }
   if (command === 'stop') {

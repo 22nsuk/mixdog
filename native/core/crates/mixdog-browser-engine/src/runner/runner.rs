@@ -905,6 +905,7 @@ impl RunError {
         match self {
             Self::Cancelled(reason) => ActionError::Cancelled(Cancelled { reason }),
             Self::ConnectionLost => ActionError::Host(HostCallError::ConnectionLost),
+            Self::Tool(error) => ActionError::Tool(Box::new(error)),
             other => ActionError::Failed(other.message()),
         }
     }
@@ -913,6 +914,7 @@ impl RunError {
         match self {
             Self::Cancelled(_) => RefError::Host(HostCallError::Cancelled),
             Self::ConnectionLost => RefError::Host(HostCallError::ConnectionLost),
+            Self::Tool(error) => RefError::Tool(Box::new(error)),
             other => RefError::Failed(other.message()),
         }
     }
@@ -923,13 +925,7 @@ fn action_to_ref(error: ActionError) -> RefError {
         ActionError::Cancelled(_) => RefError::Host(HostCallError::Cancelled),
         ActionError::Host(error) => RefError::Host(error),
         ActionError::Failed(message) => RefError::Failed(message),
-    }
-}
-
-fn ref_to_host(error: RefError) -> HostCallError {
-    match error {
-        RefError::Host(error) => error,
-        RefError::Refused { message, .. } | RefError::Failed(message) => HostCallError::Failed { message },
+        ActionError::Tool(error) => RefError::Tool(error),
     }
 }
 

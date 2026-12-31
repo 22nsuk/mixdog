@@ -256,7 +256,6 @@ html[data-mixdog-mobile-tabs] .dock-scm-branch-button,
 html[data-mixdog-mobile-tabs] .dock-scm-remote-button,
 html[data-mixdog-mobile-tabs] .schedules-dialog input:not([type="checkbox"]):not([type="radio"]),
 html[data-mixdog-mobile-tabs] .stats-grains > button,
-html[data-mixdog-mobile-tabs] .doctor-surface-actions > button,
 html[data-mixdog-mobile-tabs] .doctor-check-fix,
 html[data-mixdog-mobile-tabs] .settings-changelog-list button[aria-expanded],
 html[data-mixdog-mobile-tabs] .mx-routine-older button,
@@ -311,11 +310,8 @@ html[data-mixdog-mobile-tabs]
     .transcript-visualize-page,
     .server-transfer-cancel,
     .visualize-media-bar > button,
-    .visualize-region-note-delete,
-    .visualize-region-note-row button,
     .visualize-tweaks-hide,
     .visualize-tweak-reset,
-    .visualize-tweaks-actions button,
     .visualize-problem-badge,
     .visualize-source-copy,
     .visualize-elements-head button
@@ -333,17 +329,14 @@ html[data-mixdog-mobile-tabs]
     .transcript-visualize-page,
     .server-transfer-cancel,
     .visualize-media-bar > button,
-    .visualize-region-note-delete,
-    .visualize-region-note-row button,
     .visualize-tweaks-hide,
     .visualize-tweak-reset,
-    .visualize-tweaks-actions button,
     .visualize-problem-badge,
     .visualize-source-copy,
     .visualize-elements-head button
   )::after,
-/* Controls placed absolutely keep their own position; only the frame hangs past them. */
-html[data-mixdog-mobile-tabs] :is(.visualize-media-pin, .session-outputs-close)::after {
+/* A control placed absolutely keeps its own position; only the frame hangs past it. */
+html[data-mixdog-mobile-tabs] .visualize-media-pin::after {
   content: "";
   position: absolute;
   inset: min(0px, calc((100% - var(--mx-touch-min)) / 2));

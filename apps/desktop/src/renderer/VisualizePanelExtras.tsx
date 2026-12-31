@@ -1,10 +1,10 @@
 import { Code, Download, ExternalLink, History, Loader, Save, Undo2 } from 'lucide-react';
 import { useCallback, useEffect, useRef, useState } from 'react';
 
-import type { VisualizePaneView, VisualizeSessionState } from '../shared/visualize';
+import type { VisualizeExportFormat, VisualizePaneView, VisualizeSessionState } from '../shared/visualize';
 import { dismissDesktopToast, showDesktopToast, showNoticeToast } from './desktop-toasts';
 import { type ScreenNotice, WordedError } from './ErrorNotice';
-import { fileDownloadFailureNotice } from './file-download-transfer';
+import { blobFromUrl, fileDownloadFailureNotice } from './file-download-transfer';
 import { confirmAction } from './app-confirm';
 import { isSshConnectionWindow } from './desktop-connection';
 import { openConfirmedFile } from './file-launch-confirmation';
@@ -12,6 +12,7 @@ import { t } from './i18n';
 import type { DockAction, DockExternalOpen } from './pane-dock-chrome';
 import { downloadBlob, visualizePaneHasSource, visualizeSourceFileName } from './visualize-source';
 import { readVisualizeInlineBody } from './visualize-inline-body';
+import { startPaneDownload } from './visualize-pane-download';
 import { downloadVisualizeExport, visualizeRemoteExportAvailable } from './visualize-remote-export';
 import {
   exportVisualizeTab,
@@ -46,9 +47,15 @@ const visualizeFailureNotice = (reason: unknown, failed: string): Notice => ({
   notice: missingTargetMessage(reason) || fileDownloadFailureNotice(reason, failed),
 });
 
+/** The name a pane's file is saved under: its own (the label of an index file is its folder's). An Office document comes as
+ *  its PDF conversion from an older PC, and where this device has to be handed it whole. */
+const paneFileName = (pane: VisualizePaneView, mime: string): string => {
+  const name = pane.target.split('/').pop() || pane.label;
+  return pane.kind === 'document' && mime === 'application/pdf' ? `${name}.pdf` : name;
+};
+
 /** Download pane `index` to this device (paired remote clients): inline
- *  content and HTML pages as text, everything else as the bytes the pane
- *  loads. */
+ *  content and HTML pages as text, everything else as the file it shows. */
 async function downloadPane(
   sessionId: string,
   tabId: string,
@@ -62,7 +69,18 @@ async function downloadPane(
     await downloadBlob(new Blob([inline.source], { type: 'text/plain' }), visualizeSourceFileName(pane));
     return;
   }
-  const source = await api?.visualizePaneSource?.(sessionId, tabId, index);
+  const open = () => api?.visualizePaneSource?.(sessionId, tabId, index, { asFile: true });
+  let source = await open();
+  if (source?.file) {
+    const again = async () => {
+      const file = (await open())?.file;
+      if (!file) throw new WordedError(t('Source unavailable'));
+      return file;
+    };
+    const name = paneFileName(pane, source.file.mime);
+    if (await startPaneDownload({ sessionId, key: `${tabId}:${index}`, name }, source.file, again)) return;
+    source = await api?.visualizePaneSource?.(sessionId, tabId, index);
+  }
   if (source?.srcdoc !== undefined) {
     try {
       // `srcdoc` may be the page's start alone, and without its large pictures.
@@ -75,9 +93,8 @@ async function downloadPane(
   }
   if (!source?.url) throw new WordedError(t('Source unavailable'));
   try {
-    const blob = await (await fetch(source.url)).blob();
-    // An Office document is served as its PDF conversion.
-    await downloadBlob(blob, pane.kind === 'document' ? `${pane.label}.pdf` : pane.label);
+    const blob = await blobFromUrl(source.url);
+    await downloadBlob(blob, paneFileName(pane, blob.type));
   } finally {
     URL.revokeObjectURL(source.url);
   }
@@ -244,17 +261,23 @@ export function useVisualizePanelExtras(
 
   const index = tab ? visualizeExportPane(tab) : 0;
   const pane = tab?.panes[index];
-  // ↗ and Download / Share act on the file on screen: the pane shown alone, else the exported one.
-  const shownIndex = useVisualizeSoloPane(sessionId, tabId, tab?.panes.length ?? 0) ?? index;
+  // ↗, Save file as… and Download / Share act on the file on screen: the pane shown alone, else the exported one.
+  const solo = useVisualizeSoloPane(sessionId, tabId, tab?.panes.length ?? 0);
+  const shownIndex = solo ?? index;
   const shownPane = tab?.panes[shownIndex];
+  const splitShown = solo === null && (tab?.panes.length ?? 0) > 1;
+  const paneIsFile = shownPane !== undefined && !shownPane.inline && shownPane.kind !== 'html';
+  // A picture of the view is for what has no picture or file of its own to save: a page, a drawing, panes side by side.
+  const pictureOffered = splitShown || !paneIsFile;
   const run = (task: Promise<unknown>, failed: string) =>
     task.catch((reason: unknown) => setNotice(visualizeFailureNotice(reason, failed)));
-  const exportTo = (format: 'png' | 'pdf' | 'project') => {
-    // The render after the save dialog takes a moment: say so, and never
+  const exportTo = (format: VisualizeExportFormat) => {
+    // What follows the save dialog takes a moment: say so, and never
     // leave an earlier notice standing for a finished or canceled export.
-    setNotice(format === 'project' ? null : { error: false, text: t('Exporting…') });
+    const file = format === 'file';
+    setNotice(format === 'project' ? null : { error: false, text: file ? t('Saving…') : t('Exporting…') });
     return run(
-      exportVisualizeTab(sessionId, tabId, format, index).then((result) => {
+      exportVisualizeTab(sessionId, tabId, format, file ? shownIndex : index).then((result) => {
         if (result?.canceled) {
           setNotice(null);
           return;
@@ -264,7 +287,7 @@ export function useVisualizePanelExtras(
         setNotice({ error: false, text: t('Saved to {{path}}', { path }) });
         if (format === 'project' && result.openable) setSaved(result.path);
       }),
-      t("Couldn't export this view.")
+      file ? t("Couldn't save this file.") : t("Couldn't export this view.")
     );
   };
   let external: DockExternalOpen = remote
@@ -289,12 +312,14 @@ export function useVisualizePanelExtras(
             t("Couldn't export this view.")
           );
         };
-        actions.push({
-          id: 'export-png',
-          label: t('Save as PNG'),
-          icon: Download,
-          onSelect: () => void exportRemote('png'),
-        });
+        if (pictureOffered) {
+          actions.push({
+            id: 'export-png',
+            label: t('Save as PNG'),
+            icon: Download,
+            onSelect: () => void exportRemote('png'),
+          });
+        }
         if (pane.kind === 'html' || pane.kind === 'pdf') {
           actions.push({
             id: 'export-pdf',
@@ -320,7 +345,23 @@ export function useVisualizePanelExtras(
             ),
         };
       }
-      actions.push({ id: 'export-png', label: t('Save as PNG'), icon: Download, onSelect: () => void exportTo('png') });
+      if (shownPane && paneIsFile && !isSshConnectionWindow()) {
+        actions.push({
+          id: 'save-file',
+          label: shownPane.kind === 'image' ? t('Save image as…') : t('Save file as…'),
+          ...(splitShown ? { detail: shownPane.label } : {}),
+          icon: Download,
+          onSelect: () => void exportTo('file'),
+        });
+      }
+      if (pictureOffered) {
+        actions.push({
+          id: 'export-png',
+          label: t('Save as PNG'),
+          icon: Download,
+          onSelect: () => void exportTo('png'),
+        });
+      }
       if (pane.kind === 'html') {
         actions.push({
           id: 'export-pdf',

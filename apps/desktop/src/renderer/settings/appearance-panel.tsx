@@ -32,6 +32,12 @@ import {
   setChatTextSize,
   subscribeChatTextSize,
 } from '../chat-text-size-preference';
+import {
+  type ConversationWidth,
+  getConversationWidth,
+  setConversationWidth,
+  subscribeConversationWidth,
+} from '../conversation-width-preference';
 import { t } from '../i18n';
 import { isNativeDesktopWindow } from '../remote-ui-projection';
 import { SelectRow } from './capability-controls';
@@ -144,10 +150,14 @@ export function ThemeFilesGroup() {
         }}
       />
       <Row title={t('Theme files')} layout="auto">
-        <Button onClick={() => fileInput.current?.click()}>{t('Import theme file')}</Button>
-        <Button onClick={exportFile}>{t('Export theme file')}</Button>
+        <Button size="sm" onClick={() => fileInput.current?.click()}>
+          {t('Import theme file')}
+        </Button>
+        <Button size="sm" onClick={exportFile}>
+          {t('Export theme file')}
+        </Button>
         {active && !isPresetThemeId(active) && (
-          <Button variant="quiet-danger" onClick={() => removeUserTheme(active)}>
+          <Button variant="quiet-danger" size="sm" onClick={() => removeUserTheme(active)}>
             {t('Remove theme')}
           </Button>
         )}
@@ -230,6 +240,23 @@ function ChatTextSizeRow() {
   );
 }
 
+/** Per-device width of the conversation's column; applies live. */
+function ConversationWidthRow() {
+  const width = useSyncExternalStore(subscribeConversationWidth, getConversationWidth, () => 'default');
+  return (
+    <SelectRow
+      title={t('Conversation width')}
+      value={width}
+      options={[
+        { value: 'default', label: t('Default') },
+        { value: 'wide', label: t('Wide') },
+        { value: 'full', label: t('Full width') },
+      ]}
+      onChange={(next) => setConversationWidth(next as ConversationWidth)}
+    />
+  );
+}
+
 function FontField({ value, fonts, onCommit }: { value: string; fonts: string[]; onCommit(name: string): void }) {
   const options = useMemo(
     () => [
@@ -301,6 +328,7 @@ export function FontsGroup() {
         <Switch checked={fonts.ligatures} optimistic={false} onChange={(ligatures) => setFontSettings({ ligatures })} />
       </Row>
       <ChatTextSizeRow />
+      <ConversationWidthRow />
       <div className="appearance-sample">
         <p>{t('The quick brown fox jumps over the lazy dog.')}</p>
         <code>{CODE_SAMPLE}</code>

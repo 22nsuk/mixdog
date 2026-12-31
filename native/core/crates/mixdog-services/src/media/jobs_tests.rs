@@ -99,13 +99,16 @@ async fn a_registered_job_is_returned_without_waiting_for_storage() {
 
 #[tokio::test]
 async fn a_job_progresses_monotonically_and_stores_its_asset() {
+    mixdog_rt::uses::listen(true);
     let (_d, store, jobs, fake) = jobs(false, 4);
     let start = jobs.start(&request()).await.unwrap();
     assert_eq!(start["status"], "running");
     let id = start["id"].as_str().unwrap().to_owned();
+    assert!(mixdog_rt::uses::take().is_empty(), "nothing is made yet");
     fake.gate.add_permits(1);
     let done = settled(&jobs, &id).await;
     assert_eq!(done["status"], "done");
+    assert_eq!(mixdog_rt::uses::take(), ["media"], "the studio's picture counts like the tool's");
     assert_eq!(done["progress"], 100);
     assert_eq!(store.list_assets(None, None, None, "").unwrap()["assets"][0]["id"], done["assetId"]);
     assert_eq!(store.get_default(Some(&json!("image"))), json!({ "kind": "image", "lane": "gemini", "model": "m" }));
@@ -1454,7 +1457,7 @@ async fn a_cancel_closes_a_held_record_without_holding_the_job_table() {
         let (jobs, id) = (jobs.clone(), id.clone());
         move || read.send((jobs.get(&id), jobs.list().len())).unwrap()
     });
-    let (snapshot, listed) = reads.recv_timeout(Duration::from_secs(5)).expect("reading the jobs waits for the record's write");
+    let (snapshot, listed) = reads.recv_timeout(mixdog_testkit::HANG_LIMIT).expect("reading the jobs waits for the record's write");
     assert_eq!((snapshot.unwrap()["waitingFor"].as_str(), listed), (Some("providerLimit"), 1));
     assert!(record.exists() && !canceling.is_finished(), "the cancel answers only once the record is gone");
 
@@ -2081,6 +2084,7 @@ fn charged_before(store: &MediaStore, id: &str, ago: Duration) {
         options: json!({}),
         board_id: String::new(),
         account: String::new(),
+        payer: String::new(),
         session_id: String::new(),
         source_type: String::new(),
         edit_meta: Map::new(),

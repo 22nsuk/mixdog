@@ -1,0 +1,27 @@
+{
+  "about": "What the efforts of a model come to over some days, by the server and by the pages alike. days: its efforts on each of them (null: a day without the model); efforts: their figures, each the median of the days that have it.",
+  "span": {
+    "days": [
+      [
+        { "effort": "low", "kept": 78, "limit": 0.4, "ms": 240000, "tokens": 50000 },
+        { "effort": "medium", "kept": 86, "limit": 0.7, "ms": 400000, "tokens": 80000 },
+        { "effort": "high", "kept": 88, "limit": 0.76, "ms": 380000, "tokens": 90000 }
+      ],
+      [
+        { "effort": "low", "kept": 80, "limit": 0.5, "ms": 260000, "tokens": 52000 },
+        { "effort": "medium", "kept": 84, "limit": 0.8, "ms": 420000, "tokens": 84000 },
+        { "effort": "high", "kept": 87, "ms": 350000, "tokens": 95000 }
+      ],
+      null,
+      [
+        { "effort": "medium", "kept": 88, "limit": 0.6, "ms": 300000, "tokens": 70000 },
+        { "effort": "high", "kept": 90, "limit": 0.72, "ms": 340000, "tokens": 99000 }
+      ]
+    ],
+    "efforts": [
+      { "effort": "low", "kept": 79, "limit": 0.45, "ms": 250000, "tokens": 51000 },
+      { "effort": "medium", "kept": 86, "limit": 0.7, "ms": 400000, "tokens": 80000 },
+      { "effort": "high", "kept": 88, "limit": 0.74, "ms": 350000, "tokens": 95000 }
+    ]
+  }
+}

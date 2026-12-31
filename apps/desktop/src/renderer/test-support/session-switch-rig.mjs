@@ -93,7 +93,8 @@ export function launchSwitchBrowser({ virtualTime = false, dpr = 0 } = {}) {
  *  reads composited frames, a running motion's state, or input typed while frames go by. `phoneApp`, with `phone`: the
  *  page as the phone app draws it (its runtime sheet and viewport variables), at the browser's own pixel ratio.
  *  `harness`: another entry, which loads the rig's own and adds to it. `terminal`: with the terminal's library, for a page
- *  that opens one. `replyStyle`: how much of a turn's work its conversations show. */
+ *  that opens one. `replyStyle`: how much of a turn's work its conversations show. `serve`: takes a request of the page to
+ *  answer itself, and returns whether it did. */
 export async function openSwitchPage(
   browser,
   {
@@ -105,6 +106,7 @@ export async function openSwitchPage(
     harness = HARNESS,
     terminal = false,
     replyStyle = 'full',
+    serve = () => false,
   } = {}
 ) {
   // What the app keeps across windows (the chat text size a case set) is not what an earlier case left.
@@ -139,7 +141,7 @@ export async function openSwitchPage(
   });
   // A real origin: stores that persist (font settings, panel state) refuse an opaque one.
   await page.setRequestInterception(true);
-  page.on('request', (request) => request.respond({ contentType: 'text/html', body: PAGE }));
+  page.on('request', (request) => serve(request) || request.respond({ contentType: 'text/html', body: PAGE }));
   await page.goto(ORIGIN);
   if (phone) await page.evaluate(() => document.documentElement.setAttribute('data-mixdog-mobile-tabs', ''));
   if (virtualTime) await installVirtualClock(page);
@@ -322,13 +324,14 @@ export async function openSwitchPage(
 /** One pane's view in every frame of `frames`. */
 export const paneFrames = (frames, pane = 'pane-1') => frames.map((frame) => frame.find((view) => view.pane === pane));
 
-/** The row keys a session of `turns` finished turns shows, oldest first (session-switch-harness.jsx `core.seed`). */
+/** The row keys a session of `turns` finished turns shows, oldest first (session-switch-harness.jsx `core.seed`): each
+ *  turn's calls behind the line of its work. */
 export function seededKeys(id, turns, { tools = 0 } = {}) {
   const keys = [];
   for (let n = 1; n <= turns; n += 1) {
     if (n > 1) keys.push(`${id}:gap:${id}-u${n}`);
     keys.push(`${id}:${id}-u${n}`);
-    if (tools > 0) keys.push(`${id}:${id}-t${n}.0:tool-activity`);
+    if (tools > 0) keys.push(`${id}:${id}-t${n}.0:tool-activity:work`);
     keys.push(`${id}:${id}-r${n}`);
   }
   return keys;

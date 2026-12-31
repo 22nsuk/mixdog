@@ -37,10 +37,16 @@ struct World {
     in_use: Mutex<HashSet<String>>,
     /// The next delete tells that it is there and waits.
     held: Mutex<Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>>,
+    /// The next question which conversations there are tells that it is there and gets no answer.
+    unanswered: Mutex<Option<oneshot::Sender<()>>>,
     deleted: Mutex<Vec<String>>,
     worktrees: Mutex<Vec<Value>>,
     /// Each worktree deleted, with the stamp of the work that was agreed to.
     lost: Mutex<Vec<(String, Option<String>)>>,
+    /// What keeps the files of the worktrees deleted from now on.
+    blocker: Mutex<Option<String>>,
+    /// The lane takes none of the jobs that ask what is left of a deleted worktree.
+    full: AtomicBool,
     not_ready: AtomicBool,
     /// Another core owns the data folder.
     fenced: AtomicBool,
@@ -76,6 +82,9 @@ impl UnusedTemp for Watch {
         work();
         true
     }
+    fn while_closed(&self, look: &mut dyn FnMut() -> bool, work: &mut dyn FnMut()) -> bool {
+        look() && self.while_unused(work)
+    }
 }
 
 #[async_trait]
@@ -85,6 +94,18 @@ impl TempSessions for World {
     }
     async fn standing(&self, _: &str) -> Result<Standing, String> {
         Ok(Standing::Conversation)
+    }
+    async fn last_worked(&self, _: &str) -> Result<std::time::SystemTime, String> {
+        Err("no sub-agent".into())
+    }
+    async fn above(&self, _: &str) -> Result<(Vec<String>, std::time::SystemTime), String> {
+        Err("no sub-agent".into())
+    }
+    async fn began(&self, _: &str, _: std::time::SystemTime) -> Result<u64, String> {
+        Err("no sub-agent".into())
+    }
+    async fn said(&self, _: &str, _: u64) -> Result<crate::temp_sweep::Said, String> {
+        Err("no sub-agent".into())
     }
     async fn in_use(&self, id: &str) -> bool {
         lock(&self.in_use).contains(id)
@@ -110,6 +131,11 @@ impl Conversations for World {
         lock(&self.in_use).iter().cloned().collect()
     }
     async fn sessions(&self) -> Result<Vec<Session>, String> {
+        let unanswered = lock(&self.unanswered).take();
+        if let Some(arrived) = unanswered {
+            arrived.send(()).unwrap();
+            std::future::pending::<()>().await;
+        }
         Ok(lock(&self.sessions).clone())
     }
     fn held(&self) -> Vec<String> {
@@ -162,9 +188,30 @@ impl keepers::Checkouts for World {
     async fn delete(&self, id: &str, agreed: Option<String>, _: &Ours, _: &CancellationToken) -> Result<Option<String>, ScmFailure> {
         let mut rows = lock(&self.worktrees);
         let at = rows.iter().position(|row| row["id"] == id).unwrap();
-        std::fs::remove_dir_all(rows.remove(at)["path"].as_str().unwrap()).unwrap();
+        std::fs::create_dir_all(self.trash(id).parent().unwrap()).unwrap();
+        std::fs::rename(rows.remove(at)["path"].as_str().unwrap(), self.trash(id)).unwrap();
         lock(&self.lost).push((id.to_owned(), agreed));
         Ok(None)
+    }
+    async fn files_gone(&self, id: &str, cancel: &CancellationToken) -> Result<Option<String>, ScmFailure> {
+        self.left_of(id, cancel).await?;
+        let blocker = lock(&self.blocker).clone();
+        if blocker.is_none() && self.trash(id).exists() {
+            std::fs::remove_dir_all(self.trash(id)).unwrap();
+        }
+        Ok(blocker)
+    }
+    async fn left_of(&self, id: &str, cancel: &CancellationToken) -> Result<Vec<PathBuf>, ScmFailure> {
+        let left = self.trash(id);
+        let _full = self.full.load(SeqCst).then(mixdog_rt::testing::refuse_jobs_on_this_thread);
+        mixdog_scm::repo::on_lane(tokens().maintenance_io, cancel, move || Some(left).filter(|left| left.exists()).into_iter().collect()).await
+    }
+}
+
+impl World {
+    /// Where worktree `id` waits once it was taken away.
+    fn trash(&self, id: &str) -> PathBuf {
+        self.data.join("worktrees-v1/repo/.trash").join(id)
     }
 }
 
@@ -536,6 +583,34 @@ async fn a_run_is_cancelled_midway_and_never_doubled() {
     assert!(!house.cancel(&run.run_id), "nothing is at work any more");
 }
 
+/// A run does not wait for the measurement it stops, nor a cancel for what the run reads before the first item goes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_reading_under_way_holds_up_neither_a_run_nor_its_cancel() {
+    let rig = Rig::new();
+    rig.conversation("sess_a", &[]);
+    let house = rig.measured().await;
+    let items = listed(&house, StorageKind::Conversations).await;
+    let stuck = || {
+        let (arrived, there) = oneshot::channel();
+        *lock(&rig.world.unanswered) = Some(arrived);
+        mixdog_rt::time::timeout(Duration::from_secs(30), there)
+    };
+    let there = stuck();
+    house.lock().surveyed = None;
+    house.refresh();
+    there.await.unwrap().unwrap();
+
+    let there = stuck();
+    let run = house.choose(vec![items[0].id.clone()], None, Vec::new()).unwrap().run;
+    there.await.expect("the run began").unwrap();
+    assert!(house.cancel(&run.run_id));
+    let run = ended(&house).await;
+    assert_eq!((run.state, run.done), (StorageCleanState::Cancelled, 0));
+    assert!(lock(&rig.world.deleted).is_empty());
+    until("measured after all", || house.lock().surveyed.is_some()).await;
+    assert_eq!(cleaned(&house, &items).await.state, StorageCleanState::Completed);
+}
+
 /// What a link in a scratch folder leads to is neither counted nor deleted, and a folder something was written to since it was
 /// listed stays.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -566,6 +641,8 @@ async fn a_link_is_not_followed_and_a_changed_folder_stays() {
 async fn what_a_session_not_stored_yet_holds_is_no_orphans() {
     let rig = Rig::new();
     write(&rig.data.join("tool-results/sess_new/1.txt"), 100);
+    // An empty folder is nothing to choose either.
+    std::fs::create_dir(rig.data.join("tool-results/sess_left")).unwrap();
     rig.agent_work(1, Some("sess_new"));
     let shown = async |house: &House| {
         let mut shown = Vec::new();
@@ -694,6 +771,51 @@ async fn a_worktree_is_safe_only_merged_clean_and_unused() {
     );
     assert_eq!(reasons(&ended(&house).await), [("live", StorageRefusal::Running)]);
     assert_eq!(lock(&rig.world.worktrees).len(), 1);
+}
+
+/// The files of a worktree that was taken away are told as freed once they are gone, and as taken until then: when something keeps
+/// them, and when the app ended before they went.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn files_of_a_worktree_that_still_wait_are_not_told_as_freed() {
+    let rig = Rig::new();
+    let row = |id: &str| {
+        let path = write(&rig.data.join("worktrees-v1/repo").join(id).join("file"), 200_000);
+        json!({ "id": id, "branch": id, "path": path.parent().unwrap(), "state": "ready", "removable": true, "ownerLive": false,
+            "dirty": 0, "unmerged": 0, "ignored": 0 })
+    };
+    *lock(&rig.world.worktrees) = ["held", "unasked", "cut", "stays"].map(row).to_vec();
+    let house = rig.measured().await;
+    let taken = |house: &House| house.summary().kinds.iter().find(|kind| kind.kind == StorageKind::Worktrees).unwrap().bytes;
+    let (items, before) = (listed(&house, StorageKind::Worktrees).await, taken(&house));
+    *lock(&rig.world.blocker) = Some("file: in use".into());
+    let run = cleaned(&house, [named(&items, "held")]).await;
+    assert_eq!((reasons(&run), run.freed_bytes), (vec![("held", StorageRefusal::Locked)], 0));
+    assert_eq!(run.failures[0].message.as_deref(), Some("file: in use"));
+    measure(&house).await;
+    assert_eq!((listed(&house, StorageKind::Worktrees).await.len(), taken(&house)), (3, before));
+
+    rig.world.full.store(true, SeqCst);
+    let run = cleaned(&house, [named(&items, "unasked")]).await;
+    assert_eq!((run.failed, run.freed_bytes), (1, 0), "a lane that takes no job does not say that nothing is left");
+    rig.world.full.store(false, SeqCst);
+    measure(&house).await;
+    assert_eq!(taken(&house), before);
+
+    lock(&rig.world.worktrees).retain(|row| row["id"] != "cut");
+    std::fs::rename(rig.data.join("worktrees-v1/repo/cut"), rig.world.trash("cut")).unwrap();
+    let cut = named(&items, "cut");
+    let item = Chosen { id: cut.id.clone(), subject: Some("cut".into()), kind: Some(StorageKind::Worktrees), name: "cut".into(), loss: Loss::default() };
+    for (blocker, freed) in [(Some("file: in use".to_owned()), 0), (None, cut.bytes)] {
+        lock(&rig.world.blocker).clone_from(&blocker);
+        let measured = std::fs::read(rig.data.join("storage/measured.json")).unwrap();
+        rig.record([Line::Run { run: "r1".into(), kind: None, at: 1, items: vec![item.clone()], left: 0 }, Line::Begin(0)]);
+        let next = rig.open().await;
+        let run = ended(&next).await;
+        assert_eq!((run.freed_bytes, run.failed, rig.world.trash("cut").exists()), (freed, u32::from(blocker.is_some()), blocker.is_some()), "{run:?}");
+        until("measured after it", || next.lock().surveyed.is_some()).await;
+        // The next start knows what the one before the run knew.
+        std::fs::write(rig.data.join("storage/measured.json"), measured).unwrap();
+    }
 }
 
 /// Only the worktree whose loss was agreed to goes with work in it, and only with what was told: the others of the run stay, one that
@@ -856,6 +978,71 @@ async fn an_attachment_a_fork_at_work_goes_on_with_stays() {
         assert_eq!(reasons(&cleaned(&house, [handed_item]).await), [("handed.pdf", StorageRefusal::Unknown)]);
     }
     assert!(log.exists() && handed.exists() && later.exists());
+}
+
+/// Conversations moved elsewhere behind links are read like any others; where a link is not gone through, who names something
+/// is not told for certain.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn conversations_behind_a_link_are_read() {
+    let rig = Rig::new();
+    let held = ["sess_a", "sess_b"].map(|id| {
+        let (copy, said) = rig.attachment(&format!("{id}.pdf"), 100);
+        rig.log(id, None, &[(0, said)]);
+        (id, copy.parent().unwrap().file_name().unwrap().to_str().unwrap().to_owned())
+    });
+    let (sessions, outside) = (rig.data.join("sessions"), rig.data.parent().unwrap().join("outside"));
+    let (moved, moved_b, away) = (outside.join("sessions"), outside.join("sess_b"), outside.join("away"));
+    std::fs::create_dir(&outside).unwrap();
+    std::fs::rename(&sessions, &moved).unwrap();
+    link_dir(&moved, &sessions);
+    std::fs::rename(moved.join("sess_b"), &moved_b).unwrap();
+    link_dir(&moved_b, &moved.join("sess_b"));
+
+    let (mut logs, stop) = (crate::storage::refs::Logs::unread(), CancellationToken::new());
+    let mut read = async |only: Option<&str>| {
+        logs.refresh(tokens().maintenance_io, &rig.data, only.map(|id| vec![id.to_owned()]), &stop).await.unwrap();
+        let refs = logs.together();
+        let named = held.iter().all(|(id, reference)| refs.attachment_holders(reference).eq([*id]));
+        (refs.is_whole(), named)
+    };
+    assert_eq!(read(None).await, (true, true));
+
+    for (target, only) in [(&moved_b, None), (&moved, None), (&moved, Some("sess_a"))] {
+        std::fs::rename(target, &away).unwrap();
+        assert!(!read(only).await.0, "{target:?} {only:?}");
+        std::fs::rename(&away, target).unwrap();
+        assert_eq!(read(None).await, (true, true));
+    }
+
+    // A log that is a link itself, where this Windows account may make one.
+    let (log, elsewhere) = (moved.join("sess_a").join(mixdog_store::log::log_name(0)), outside.join("log"));
+    std::fs::rename(&log, &elsewhere).unwrap();
+    #[cfg(windows)]
+    let linked = match std::os::windows::fs::symlink_file(&elsewhere, &log) {
+        Err(error) if error.raw_os_error() == Some(1314) => false,
+        made => made.map(|()| true).unwrap(),
+    };
+    #[cfg(unix)]
+    let linked = std::os::unix::fs::symlink(&elsewhere, &log).map(|()| true).unwrap();
+    if linked {
+        assert_eq!(read(None).await, (true, true));
+        std::fs::rename(&elsewhere, &away).unwrap();
+        assert!(!read(None).await.0, "a log that leads nowhere");
+        std::fs::rename(&away, &elsewhere).unwrap();
+    } else {
+        eprintln!("SKIPPED: creating a file symlink is not permitted on this host");
+        std::fs::rename(&elsewhere, &log).unwrap();
+    }
+    assert_eq!(read(None).await, (true, true));
+
+    // Beside `sessions`, a link where no conversation is laid out is passed over.
+    std::fs::create_dir_all(rig.data.join("quarantine")).unwrap();
+    link_dir(&outside, &rig.data.join("quarantine").join("kept"));
+    assert_eq!(read(None).await, (true, true));
+
+    // Below `sessions` it is not gone through either, and that is told.
+    link_dir(&outside, &moved.join("sess_a").join("elsewhere"));
+    assert_eq!(read(None).await, (false, true));
 }
 
 /// Another core took the data folder over in the middle of a run: the item at work ends, and nothing after it goes or is written.

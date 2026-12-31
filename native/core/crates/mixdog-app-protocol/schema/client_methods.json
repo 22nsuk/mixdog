@@ -4047,6 +4047,45 @@
         }
       ]
     },
+    "CreditedNames": {
+      "description": "The GitHub logins of the published list, in its order.",
+      "properties": {
+        "contributors": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "sponsors": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "contributors",
+        "sponsors"
+      ],
+      "type": "object"
+    },
+    "CreditedPeople": {
+      "description": "Result of `stats/getCreditedPeople`.",
+      "properties": {
+        "people": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/CreditedNames"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Absent while the list was never read."
+        }
+      },
+      "type": "object"
+    },
     "DefaultsSeparation": {
       "description": "How this core start's one-time `desktop` defaults separation ended (Node's app-ready `separateDefaults`). A failure never stops the core; the desktop records it in its own diagnostics log as `defaults-separation-failed` with `{ message }`, and the next start tries again.",
       "properties": {
@@ -12604,6 +12643,9 @@
             "null"
           ]
         },
+        "fit": {
+          "description": "A picture made for the phone's screen, with what the file is: `{width, height, known?}` in pixels, `known` the version the phone holds (`fitted::FitAsk`)."
+        },
         "page": {
           "description": "An HTML page as a paired phone builds it, instead of what the file is: `{known?, first?}` answers its text, `{ranges}` pieces of its file, `{assets, room}` many of the files it names (`visualize_pane::project_page`, `project_assets`)."
         },
@@ -17512,12 +17554,19 @@
     "SharedStatsQuery": {
       "additionalProperties": false,
       "properties": {
+        "day": {
+          "description": "The day before today the figures are about, `YYYY-MM-DD`, in place of a period.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "held": {
           "description": "Answers with the figures kept and asks the server nothing; otherwise it is asked for the newest each time.",
           "type": "boolean"
         },
         "period": {
-          "description": "Days the figures cover: 1, 7 or 30. Without it only `sharing` is answered and nothing is fetched.",
+          "description": "Days the figures cover up to today: 1, 7 or 30. Without it and `day` only `sharing` is answered and nothing is fetched.",
           "format": "uint32",
           "minimum": 0.0,
           "type": [
@@ -19703,6 +19752,19 @@
       ],
       "type": "string"
     },
+    "StatsGetCreditedPeopleParams": {
+      "additionalProperties": false,
+      "description": "Params of `stats/getCreditedPeople`.",
+      "properties": {
+        "threadId": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
     "StatsGetSharedStatsParams": {
       "additionalProperties": false,
       "description": "Params of `stats/getSharedStats`.",
@@ -21696,6 +21758,28 @@
       ],
       "type": "object"
     },
+    "ThreadDamage": {
+      "description": "What a client says of a thread whose stored log takes no write (`ThreadState.damage`).",
+      "properties": {
+        "keptUntil": {
+          "default": null,
+          "description": "When the newest message that stays was written (epoch ms); `null` when none tells its time.",
+          "format": "int64",
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "repairable": {
+          "description": "`thread/repair` can make the thread take writes again. `false`: contents the thread's state needs are missing, which a cut brings none of back; the thread can still be read, forked and deleted.",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "repairable"
+      ],
+      "type": "object"
+    },
     "ThreadDeleteParams": {
       "properties": {
         "ifIdle": {
@@ -22973,6 +23057,40 @@
       ],
       "type": "object"
     },
+    "ThreadRepairParams": {
+      "additionalProperties": false,
+      "description": "Params of `thread/repair`.",
+      "properties": {
+        "threadId": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "threadId"
+      ],
+      "type": "object"
+    },
+    "ThreadRepairResponse": {
+      "properties": {
+        "keptUntil": {
+          "default": null,
+          "description": "When the newest message the thread holds before the cut was written (epoch ms); `null` when none tells its time.",
+          "format": "int64",
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "repaired": {
+          "description": "Always `true`: the thread takes writes, repaired now or found with nothing to repair. Any other end is an error.",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "repaired"
+      ],
+      "type": "object"
+    },
     "ThreadRequestWorktreeParams": {
       "description": "Params of `thread/requestWorktree`.",
       "properties": {
@@ -23924,6 +24042,17 @@
               "type": "null"
             }
           ]
+        },
+        "damage": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/ThreadDamage"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The thread's stored log is damaged: it takes no write, or the model context cannot be read whole (`thread/damage/updated`); absent on a thread whose damage keeps nothing from it."
         },
         "goal": true,
         "pendingUndo": {
@@ -27232,6 +27361,20 @@
         },
         "fromAgent": {
           "description": "The bot that sent the message (a bot's `session send`).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "fromName": {
+          "description": "That session's title as it was then, or the sending bot's name; absent without one.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "fromSession": {
+          "description": "The session that sent the message, when another one did.",
           "type": [
             "string",
             "null"
@@ -31383,6 +31526,14 @@
       },
       "result": true
     },
+    "stats/getCreditedPeople": {
+      "params": {
+        "$ref": "#/definitions/StatsGetCreditedPeopleParams"
+      },
+      "result": {
+        "$ref": "#/definitions/CreditedPeople"
+      }
+    },
     "stats/getSharedStats": {
       "params": {
         "$ref": "#/definitions/StatsGetSharedStatsParams"
@@ -31828,6 +31979,14 @@
         "$ref": "#/definitions/ThreadRememberPromptHistoryParams"
       },
       "result": true
+    },
+    "thread/repair": {
+      "params": {
+        "$ref": "#/definitions/ThreadRepairParams"
+      },
+      "result": {
+        "$ref": "#/definitions/ThreadRepairResponse"
+      }
     },
     "thread/requestWorktree": {
       "params": {

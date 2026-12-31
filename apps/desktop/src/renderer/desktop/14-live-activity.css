@@ -28,10 +28,11 @@
   /* Same contract as the settled footer: verb and readout run at one size, so
      centring the boxes centres the text too. */
   align-items: center;
-  gap: 8px;
+  gap: 7px;
   /* Muted like the tool rows: in full ink the verb read as transcript body
-     text. */
+     text. Half a pixel below the reply, as every line between its parts is. */
   color: var(--mx-text-muted);
+  font-size: var(--mx-font-line);
 }
 /* Only ongoing work has an entrance: completed statuses remain static.
    The fade belongs to work that STARTS on screen, never to a band
@@ -126,12 +127,11 @@
     rotate: 360deg;
   }
 }
-/* The verb's sweep is the shared comet in 22-markdown.css. The line is one size and one weight wherever it stands: a row
-   of its own, a group's header, over a turn's folded work. */
+/* The verb's sweep is the shared comet in 22-markdown.css. */
 .live-activity [data-component="text-shimmer"] {
   min-width: 0;
   max-width: 100%;
-  font-weight: var(--mx-weight-regular);
+  font-weight: var(--mx-weight-medium);
 }
 .live-activity [data-slot="text-shimmer-char"] {
   font-variant-numeric: tabular-nums;
@@ -145,7 +145,7 @@
   /* Same size as the verb beside it (and as the settled row's clock): a
      smaller face centred in the same row cannot share the verb's baseline,
      and the leftover fraction snapped visibly at 125%/150%. */
-  font-size: var(--mx-font-ui);
+  font-size: var(--mx-font-line);
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
 }
@@ -163,52 +163,18 @@
   margin-right: 7px;
   color: var(--mx-text-faint);
 }
-/* Under a text being written the mark stands with its time alone. */
-.live-activity-icon + .sr-only + :is(.live-activity-meta, .live-activity-quiet)::before {
-  content: none;
-}
-/* In the header of the group the turn is at work in, the line gives the chevron its room. */
-.tool-activity-header > .live-activity {
-  min-width: 0;
-}
-/* What the turn does now: a thought's title one step brighter than a call's verb, which has its subject beside it. */
 .live-activity-words {
   min-width: 0;
   display: flex;
   align-items: center;
-  gap: 6px;
-  color: var(--mx-text-soft);
-}
-.live-activity-words[data-tool] {
   color: var(--mx-text-muted);
-}
-.live-activity-words > small {
-  flex: 0 999 auto;
-  min-width: 0;
-  overflow: hidden;
-  color: var(--mx-text-soft);
-  font-size: var(--mx-font-ui);
-  font-weight: var(--mx-weight-regular);
-  line-height: var(--mx-line-ui);
-  text-overflow: ellipsis;
-  white-space: nowrap;
 }
 /* The one line of a turn's work: its words and the arrow. */
 .live-activity-slot > .turn-work[data-surface="desktop"] {
-  --tool-line-over: 0px;
   height: 100%;
   display: flex;
   align-items: center;
   padding: 0;
-}
-.turn-work[data-surface="desktop"] > .tool-activity-header {
-  gap: 8px;
-}
-html[data-mixdog-mobile-tabs] .live-activity-slot[data-busy="true"] .turn-work .live-activity-status {
-  margin-top: 0;
-}
-.turn-work :is(.live-activity-words, .live-activity-words > small) {
-  color: inherit;
 }
 .turn-work .tool-chevron {
   color: var(--mx-text-faint);
@@ -271,10 +237,10 @@ html[data-pet-over-transcript] .live-activity-tokens,
   position: relative;
   align-items: center;
   justify-content: flex-start;
-  gap: 8px;
+  gap: 7px;
   padding: 0;
   line-height: var(--mx-line-ui);
-  font-size: var(--mx-font-ui);
+  font-size: var(--mx-font-line);
   font-weight: var(--mx-weight-medium);
 }
 .turn-status.complete {
@@ -284,13 +250,47 @@ html[data-pet-over-transcript] .live-activity-tokens,
   font-weight: var(--mx-weight-regular);
   /* The phrase keeps the live band's size, so the band settling into it changes no size; only the end time beside it
      (.response-time) is the smaller metadata face. */
-  font-size: var(--mx-font-ui);
+  font-size: var(--mx-font-line);
   line-height: var(--mx-line-ui);
   font-variant-numeric: tabular-nums;
 }
 .turn-status.complete .turn-status-icon {
   color: currentColor;
   transform: none;
+}
+/* The commands that still run after a finished answer: the status's own text, behind the quiet middot, never cut. Its box is
+   one line high and starts with a strut: in a box too narrow for them the words wrap below the strut, out of sight. */
+.running-commands {
+  min-width: 0;
+  height: var(--mx-line-ui);
+  display: flex;
+  flex-wrap: wrap;
+  overflow: hidden;
+  color: var(--mx-text-muted);
+  font-size: var(--mx-font-line);
+  line-height: var(--mx-line-ui);
+  font-variant-numeric: tabular-nums;
+}
+.running-commands:empty {
+  display: none;
+}
+.running-commands::before {
+  content: "";
+  height: 100%;
+}
+.running-commands > span {
+  flex: none;
+  white-space: nowrap;
+}
+.running-commands > span::before {
+  content: "\00B7";
+  display: inline-block;
+  width: 12px;
+  text-align: center;
+  color: var(--mx-text-faint);
+}
+.turn-status > .running-commands {
+  margin-left: -7px;
 }
 /* Waiting on background work reuses .turn-status.complete's 24px row; three
    accent dots hop in turn ahead of the label, so finishing swaps content in
@@ -390,6 +390,10 @@ html[data-pet-over-transcript] .live-activity-tokens,
     opacity: 1;
   }
 }
+/* The live band standing still: its words keep the band's weight as the turn hands over to the wait. */
+.turn-status.complete.waiting > span:not(.turn-status-dots) {
+  font-weight: var(--mx-weight-medium);
+}
 .turn-status.failed {
   width: 100%;
   display: grid;
@@ -442,9 +446,9 @@ html[data-pet-over-transcript] .live-activity-tokens,
   gap: 12px;
   padding: 12px 0;
   color: var(--mx-text-muted);
-  font-size: var(--mx-font-micro);
+  font-size: var(--mx-font-ui);
   font-weight: var(--mx-weight-regular);
-  line-height: var(--mx-line-meta);
+  line-height: var(--mx-line-ui);
 }
 :is(.compaction-divider, .transcript-day-divider)::before,
 :is(.compaction-divider, .transcript-day-divider)::after {
@@ -500,7 +504,9 @@ html[data-pet-over-transcript] .live-activity-tokens,
    title under an opaque full-screen layer (conversation-cover.ts). They are taken away, not paused: with a
    paused loop out of sight, Chromium runs a main-thread frame for each step of any other unseen loop that
    steps as often as the screen refreshes. Shown again they start on the shared beat
-   (decorative-motion-sync.ts). The session rail's agent dots are pseudo-elements, which :is() cannot hold. */
+   (decorative-motion-sync.ts). The session rail's agent dots are pseudo-elements, which :is() cannot hold.
+   Loops are named by class: by tag, each row that comes into sight or leaves it would restyle every element of
+   that tag in it. */
 :is(
     .transcript-virtual-row[data-offscreen="true"],
     [data-conversation-parked="true"],
@@ -515,9 +521,7 @@ html[data-pet-over-transcript] .live-activity-tokens,
     .live-activity-arc-strip,
     .persistent-glyph-trace,
     .spin,
-    .turn-status-dots > span,
-    .mx-chat-dots > i,
-    .agent-room-dots > i,
+    .hop-dot,
     .composer-island-pulse,
     .mx-bot-sent-dot
   ),
@@ -534,15 +538,7 @@ html[data-pet-over-transcript] .live-activity-tokens,
   animation: none;
 }
 /* With a hidden document the spinners, dots and pulses hold their pose (the mark drops to its static pose above). */
-:root[data-mixdog-motion="paused"]
-  :is(
-    .spin,
-    .turn-status-dots > span,
-    .mx-chat-dots > i,
-    .agent-room-dots > i,
-    .composer-island-pulse,
-    .mx-bot-sent-dot
-  ),
+:root[data-mixdog-motion="paused"] :is(.spin, .hop-dot, .composer-island-pulse, .mx-bot-sent-dot),
 :root[data-mixdog-motion="paused"] .session-rail ul.composer-island-jobs .sidebar-resource-icon::before {
   animation-play-state: paused;
 }

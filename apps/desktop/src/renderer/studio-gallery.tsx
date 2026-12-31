@@ -60,11 +60,13 @@ import {
   mediaJobCount,
   mediaKindLabel,
   studioClock,
+  studioQueueText,
   type MediaAsset,
   type MediaKind,
 } from './studio-support';
 import type { StudioSharpPicture } from './studio-sharp-pictures';
 import { StudioThumbnail } from './studio-thumbnail';
+import { byFinger } from './touch-gestures';
 import { Slider } from './ui/slider';
 
 function tileStyle(tile: JustifiedTile, lastRow: boolean, gridWidth: number): CSSProperties {
@@ -123,11 +125,12 @@ function PendingTile({
   const determinate = progress > 0;
   // A run waiting for its provider's free slot has no clock and no rail yet.
   const waiting = pending.status === 'queued';
-  const timing = waiting ? t('Queued') : jobElapsed(pending);
+  const queue = waiting ? studioQueueText(pending) : null;
+  const timing = queue ? queue.state : jobElapsed(pending);
   const queuedReference = pending.request?.references[0];
   const queuedPrompt = pending.request?.prompt || pending.prompt || '';
   const count = mediaJobCount(pending);
-  const stateLabel = waiting ? t('Queued') : t('Generating');
+  const stateLabel = queue ? [queue.state, queue.reason].filter(Boolean).join('. ') : t('Generating');
   const timedOut = pending.errorCode === 'MEDIA_TIMEOUT';
   return (
     <figure
@@ -175,7 +178,9 @@ function PendingTile({
                 ))}
               </span>
             ) : null}
-            {queuedPrompt ? <p className="studio-pending-prompt">{queuedPrompt}</p> : null}
+            {queue?.reason || queuedPrompt ? (
+              <p className="studio-pending-prompt">{queue?.reason || queuedPrompt}</p>
+            ) : null}
             {/* A lane-reported percentage gets a determinate rail;
               everything else remains honestly indeterminate. */}
             <div className="studio-pending-foot">
@@ -529,7 +534,7 @@ function StudioAssetTile({
                 onOpenMenu(asset, elementMenuPoint(event.currentTarget));
               }
         }
-        onMouseEnter={hoverPreview ? () => onHoverStart(asset) : undefined}
+        onMouseEnter={hoverPreview ? (event) => !byFinger(event) && onHoverStart(asset) : undefined}
         onMouseLeave={hoverPreview ? onHoverEnd : undefined}
       >
         {mediaForeground && hoverPreview && hovering && assetUrl(asset.id, 'original') ? (

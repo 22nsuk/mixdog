@@ -198,6 +198,7 @@ mod step_publication_tests;
 mod turn_end_amend;
 mod turn_ops;
 mod turn_start;
+pub use turn_start::continues_work;
 mod undo_ops;
 mod units;
 mod work_stop;
@@ -478,11 +479,13 @@ fn left_queue_refusal() -> CoreError {
     coded("session", TURN_STOPPED, "The queued entry left the queue before the turn started.")
 }
 
-/// The header a fork of a thread starts from. It is a conversation of its own: the external agent's session, any pending undo
-/// and the open turn loop stay the source's.
+/// The header a fork of a thread starts from. It is a conversation of its own: the external agent's session, any pending undo,
+/// the open turn loop and the compaction asked for stay the source's.
 pub(super) fn fork_header(source: &Header) -> Header {
     let mut header = source.clone();
-    for key in [super::turn_ops::AGENT_SESSION, super::undo::PENDING_UNDO_KEY, super::undo::RETAINED_UNDO_KEY, super::turn_loop::HEADER_KEY] {
+    for key in
+        [super::turn_ops::AGENT_SESSION, super::undo::PENDING_UNDO_KEY, super::undo::RETAINED_UNDO_KEY, super::turn_loop::HEADER_KEY, turn_ops::COMPACTION_OWED]
+    {
         header.shift_remove(key);
     }
     header
@@ -583,7 +586,7 @@ struct Submissions {
 /// The input row's `meta.transcript` as Node persists it (`persistedUserTranscriptMetadata`): its fields in that order, then
 /// what the core adds (`clientSubmissionId`); `completionVerb` is the turn's (`beginTurn`) and is not persisted.
 fn persisted_user_order(meta: &mut serde_json::Map<String, Value>) {
-    const ORDER: [&str; 18] = [
+    const ORDER: [&str; 20] = [
         "messageId",
         "attemptId",
         "at",
@@ -594,6 +597,8 @@ fn persisted_user_order(meta: &mut serde_json::Map<String, Value>) {
         "sender",
         "device",
         "fromAgent",
+        "fromSession",
+        "fromName",
         "hop",
         "botChain",
         "roomRow",
@@ -672,6 +677,8 @@ struct RunSlot {
     input_item: mixdog_core_api::ids::ItemId,
     /// An automatic Goal turn (`promptSource === 'goal-continuation'`).
     automatic: bool,
+    /// Only check-ins on commands that still run started it.
+    check_in: bool,
     /// A completion wake. Node wakes only the session it has current, so a wake of any other
     /// thread has no Node counterpart holding the ask lock (see [`Actor::ask_lock_held`]).
     wake: bool,
@@ -1197,6 +1204,8 @@ pub(crate) enum Inbox {
         durable: Option<oneshot::Sender<Result<(), RunError>>>,
         /// The report's hold on the turn loops waiting on its job: the entry it queues keeps it while it runs unasked.
         hold: Option<mixdog_core_api::work_provenance::WorkLease>,
+        /// Keeps the thread loaded until this is taken.
+        loaded: super::control::NoticeHold,
     },
     /// An agent status signal (`agent_activity.rs`): `named`, the job board's, a job of this thread was added or finished;
     /// otherwise one from a source that names no session.
@@ -1211,6 +1220,13 @@ pub(crate) enum Inbox {
     /// published and may have missed such a release while it loaded ([`super::turn_loop`]).
     LoopWorkReleased {
         at: Option<i64>,
+    },
+    /// Generations of this thread ended that queued completions may have waited for ([`mixdog_tools::exec::WakeHub::gather`]).
+    /// `restart`: they were an earlier run's, cut with it; it is answered once no completion waits in the stored queue for a
+    /// wake, and dropped where one still does as the thread unloads.
+    GenerationsEnded {
+        restart: Option<oneshot::Sender<()>>,
+        loaded: Option<super::control::NoticeHold>,
     },
     /// The receipts of the executions a producer still holds for this session ([`SessionActor::receipts_due`]). It
     /// arrives here, behind every [`Inbox::TaskNotification`] sent before the producers were asked: a completion a
@@ -1634,6 +1650,11 @@ pub(in crate::session) enum JobDone {
     /// The context status the load's status pass read (`read_context_display`), `null` for none.
     /// `pass` numbers the status pass that read it ([`SessionActor::next_status_pass`]).
     ContextStatus(u64, Value),
+    /// Whether the context of a thread held to be damaged there reads whole now ([`SessionActor::check_context`]).
+    ContextChecked {
+        check: u64,
+        reads: bool,
+    },
     /// The new route's context status a pending route move `seq` read ([`SessionActor::start_route_move`]); `None` when the
     /// read failed or missed its deadline.
     RouteStatus {
@@ -1992,6 +2013,10 @@ pub(crate) struct SessionActor {
     outbox: Outbox,
     /// Records released unsaved (a failed barrier) are handed again with the next records (`retry_due`).
     retry_due: bool,
+    /// The callers of the repair under way ([`Ctl::Repair`]); empty while none is.
+    repairs: Vec<Waiter>,
+    /// The checks of a damaged context started so far: only the newest one's answer counts.
+    context_checks: u64,
     /// [`Inbox::WritesLanded`] waiters, each with the last entry accepted before it: answered once every record up to that
     /// entry is stored, or with the next failed barrier.
     writes_landed: Vec<(u64, oneshot::Sender<Result<(), RunError>>)>,
@@ -2165,6 +2190,8 @@ pub(crate) struct SessionActor {
     /// The holds the queue keeps, by entry: the reports it took in ([`Inbox::TaskNotification`]) and the sends an earlier
     /// runtime queued on this worker, each kept while its entry runs unasked ([`SessionActor::keep_queue_holds`]).
     queue_holds: std::collections::HashMap<String, Vec<mixdog_core_api::work_provenance::WorkLease>>,
+    /// Who waits to hear that the wake a restart owed this thread was taken ([`Inbox::GenerationsEnded`]).
+    restart_wakes: Vec<oneshot::Sender<()>>,
     /// state.stats (usage totals), folded from each model call's usage event.
     stats: super::stats::SessionStats,
     steer_marked: Vec<QueuedId>,
@@ -2190,6 +2217,8 @@ pub(crate) struct SessionActor {
     detached_failures: std::collections::HashMap<String, (ItemRecord, Value)>,
     /// Opened from the store, not yet resumed: the first resume drains the restored queue.
     restored_queue: bool,
+    /// A client resumed it in this process.
+    resumed: bool,
     /// The context display fields a running turn published, held for the turn's end ([`Self::on_context_section`]).
     held_display: Option<ThreadContext>,
     /// What a route move read for the header it is about to write ([`Self::route_status_read`]), taken by the step that accepts the
@@ -2234,6 +2263,8 @@ pub(crate) struct SessionActor {
     goal_suppressed: String,
     /// A continuation decision is on its way.
     goal_scheduled: bool,
+    /// The Goal's last decision found work it waits for: the end of that work decides it again, so it keeps the thread loaded.
+    goal_waiting: bool,
     /// A person's Retry revived the Goal with no retry turn of its own: the continuation it decides next is theirs.
     goal_retried_by_user: bool,
     /// The Goal the lane last saw and the deadline warning it last delivered.
@@ -2304,7 +2335,8 @@ pub(crate) struct SessionActor {
     unload_stopped: Option<oneshot::Sender<()>>,
     /// What an archive preparation of this thread must not cross, as the last step left it ([`super::archive_trees::RetentionMark`]).
     retention_seen: Option<super::archive_trees::RetentionFacts>,
-    /// A continuation was asked for while that check ran; it is decided once the check is back.
+    /// A continuation was asked for while that check or a decision ran: it is decided once the check is back, or again when the
+    /// decision found work to wait for.
     goal_deferred: bool,
     /// The last Goal runtime call: each waits for the one before.
     goal_tail: Option<tokio::task::JoinHandle<()>>,
@@ -2601,6 +2633,8 @@ impl SessionActor {
             projected: state.clone(),
             acked: state,
             retry_due: false,
+            repairs: Vec::new(),
+            context_checks: 0,
             writes_landed: Vec::new(),
             unit_jobs: std::collections::VecDeque::from([units::UnitJob::Tail]),
             unit_reading: false,
@@ -2675,6 +2709,7 @@ impl SessionActor {
             loop_withdrawn: false,
             loop_removed: None,
             queue_holds: std::collections::HashMap::new(),
+            restart_wakes: Vec::new(),
             stats,
             steer_marked: Vec::new(),
             sending_steers: Default::default(),
@@ -2685,6 +2720,7 @@ impl SessionActor {
             handover: None,
             detached_failures: Default::default(),
             restored_queue: false,
+            resumed: false,
             held_display: None,
             route_status: None,
             status_passes: 0,
@@ -2704,6 +2740,7 @@ impl SessionActor {
             closed_acks: Vec::new(),
             goal_suppressed: String::new(),
             goal_scheduled: false,
+            goal_waiting: false,
             goal_retried_by_user: false,
             settling: false,
             settling_wake: false,
@@ -2919,6 +2956,7 @@ impl SessionActor {
                 self.end_owed_post();
             }
             self.hold_core_while_busy();
+            self.answer_restart_wakes();
             self.publish_flags();
             self.stepped();
             if self.cell.closed.load(SeqCst)
@@ -2954,6 +2992,7 @@ impl SessionActor {
                 }
                 self.opened = Some(ready);
                 self.normalize_stale_compacting();
+                self.manual_compact_due = self.projected.header.contains_key(turn_ops::COMPACTION_OWED);
                 self.let_go_of_closed_loop();
                 self.recover();
                 if !self.recovering {
@@ -3120,6 +3159,7 @@ impl SessionActor {
         self.receipts_due();
         if rows_leave {
             self.calls_left(class);
+            self.deps.wakes.forget_given(&self.id);
         }
         entry
     }
@@ -3747,6 +3787,7 @@ impl SessionActor {
                 }
                 if !self.compacting() {
                     self.end_command_status();
+                    self.compaction_paid();
                     // What queued behind the command goes on (`drain.mjs`: the commandBusy release re-kicks the queue).
                     self.start_next_queued();
                 }
@@ -3821,6 +3862,7 @@ impl SessionActor {
                 );
             }
             JobDone::AgentStatus { agents, listener } => self.agent_status(agents, listener),
+            JobDone::ContextChecked { check, reads } => self.context_checked(check, reads),
             JobDone::ContextStatus(pass, status) => self.context_display(pass, &status),
             JobDone::RouteStatus { seq, status } => self.route_status_read(seq, status),
             JobDone::LiveWorkspace(read, workspace) => {
@@ -3949,7 +3991,7 @@ impl SessionActor {
             && !self.tombstoned
             && self.acked.header.get("closed") != Some(&Value::Bool(true))
             && !self.compaction_refused()
-            && (std::mem::take(&mut self.compact_scheduled) | self.cell.pending_compact.swap(false, SeqCst))
+            && std::mem::take(&mut self.compact_scheduled)
         {
             self.run_scheduled_compaction(active);
             self.flush_settling_retries();
@@ -4153,7 +4195,7 @@ impl SessionActor {
             }
             // What an earlier process left queued runs at the first resume: the restore alone starts no turn
             // (`restoreLeadSteeringFromDisk`, `steering.mjs:291`), the resume's release drains it once (`resume.mjs:72`).
-            // A resume also drains the rows the thread holds queued now.
+            // A resume also drains what the thread holds queued now, a completion it was opened for among it.
             Ctl::Resumed => {
                 // The view coming restarts the idle clock (`addSubscriber`'s `onViewersChange`, `idleClock.refresh`): an unload the
                 // deadline decided before the client's attach is counted is void ([`Self::idle_checked`]).
@@ -4161,8 +4203,9 @@ impl SessionActor {
                 self.arm_rest();
                 self.arm_agent_idle();
                 let refresh_cancelled = self.sync_resumed_tools();
+                self.resumed = true;
                 let restored = std::mem::take(&mut self.restored_queue);
-                if !refresh_cancelled && (restored || !self.projected.queued_rows().is_empty()) {
+                if !refresh_cancelled && (restored || self.manual_compact_due || self.queue_holds_work()) {
                     self.start_next_queued();
                 }
                 // The session boundary of the resume (`rearmGoalContinuationOnSessionBoundaries`): the continuation queued before it
@@ -4184,6 +4227,8 @@ impl SessionActor {
             }
             Ctl::Decide(decision, arbitrated) => self.decided(decision, arbitrated),
             Ctl::RunEnded { turn, outcome, changes } => self.run_ended(turn, outcome, changes),
+            Ctl::ContextUnreadable => self.context_unreadable(),
+            Ctl::Repair(tx) => self.repair_requested(tx),
             Ctl::RetryStorage => {
                 let _ = self.ch.dur_tx.try_send(ToDurability::Retry);
             }
@@ -5078,8 +5123,9 @@ impl SessionActor {
             Inbox::SetupUiRequest { id, window } => self.setup_ui_request(id, window),
             Inbox::SetupUiSettled { id } => self.setup_ui_settled(&id),
             Inbox::WorktreeSetup(event) => self.worktree_setup(&event),
-            Inbox::TaskNotification { surface, task_id, status, text, card, origin, hop, live, durable, hold } => {
-                self.task_notification(&surface, task_id, status, text, card, origin, hop, live, durable, hold)
+            Inbox::TaskNotification { surface, task_id, status, text, card, origin, hop, live, durable, hold, loaded } => {
+                self.task_notification(&surface, task_id, status, text, card, origin, hop, live, durable, hold);
+                drop(loaded);
             }
             Inbox::AgentActivity { named } => {
                 // What holds the open loop is shown by kind: an agent of it may have moved on.
@@ -5099,8 +5145,22 @@ impl SessionActor {
                     }
                     self.loop_check = true;
                 }
+                self.goal_work_released();
             }
             Inbox::CompletionsHeld(held) => self.receipts_listed(held),
+            Inbox::GenerationsEnded { restart, loaded } => {
+                // An archived thread is not woken for what an earlier run left.
+                let archived = restart.is_some() && self.deps.archive.resolve(self.id.as_str(), self.acked.header.get("archivedAt")).archived();
+                if !archived && self.run.is_none() && !self.impending_wake_batch().is_empty() {
+                    self.start_next_queued();
+                }
+                match restart {
+                    // Nothing of an archived thread is to be tried again.
+                    Some(taken) if archived => drop(taken.send(())),
+                    taken => self.restart_wakes.extend(taken),
+                }
+                drop(loaded);
+            }
             Inbox::SensitiveCarried => {
                 self.redact_prompts();
                 // The log now (a queued batch rewrites it before it appends anyway); the search rows once what is
@@ -5293,16 +5353,13 @@ impl SessionActor {
         // A closing or closed owner never queues a completion (`notification-bus.mjs` `notifySessionCompletion`: `if
         // (!open) return handled`): the close cancels the session's shells, and their completions must not enqueue
         // model work for it. Nor does the owner in a core that stops, which ends its agents and shells: its queue is the next
-        // start's.
-        if origin.is_none()
-            && (self.deleting
-                || self.tombstoned
-                || self.core_stops()
-                || self.cell.closed.load(SeqCst)
-                || self.acked.header.get("closed") == Some(&Value::Bool(true)))
-        {
+        // start's. A tool call's end whose card already showed is taken all the same: the next start would show a second.
+        let closed = self.acked.header.get("closed") == Some(&Value::Bool(true));
+        let stops = self.core_stops() && !(surface == "tool" && listened.is_some());
+        if origin.is_none() && (self.deleting || self.tombstoned || stops || self.cell.closed.load(SeqCst) || closed) {
             if let Some(durable) = durable {
-                let _ = durable.send(Err(RunError::NotApplied));
+                // Only the stored tombstone is for good: another close can be undone, and the session opened again.
+                let _ = durable.send(Err(if closed { RunError::Closed } else { RunError::NotApplied }));
             }
             return;
         }
@@ -5313,7 +5370,7 @@ impl SessionActor {
         };
         let Some((qid, mut entry)) = built else {
             if let Some(durable) = durable {
-                let _ = durable.send(Err(RunError::NotApplied));
+                let _ = durable.send(Err(RunError::Closed));
             }
             return;
         };
@@ -5321,8 +5378,16 @@ impl SessionActor {
         // The lead ended the command and has its answer: an agent that has reported owes no second report for it. One whose turn runs
         // learns of it as of any other end.
         let unwoken = card.as_ref().is_some_and(mixdog_tools::exec::ended_by_lead) && !self.turn_busy();
-        if unwoken {
+        // The end of an earlier run's command that wakes nobody now wakes nobody when the thread is opened again either. It never wakes a
+        // thread the person archived meanwhile.
+        let earlier = self.deps.wakes.of_earlier_run(&task_id);
+        // A client resumed the thread while it was opened for this: the resume's drain found the queue without it.
+        let live = live || (!earlier && origin.is_none() && self.resumed);
+        let live = live && !(earlier && self.deps.archive.resolve(self.id.as_str(), self.acked.header.get("archivedAt")).archived());
+        if unwoken || (!live && earlier) {
             completions::keep_unwoken(&mut entry);
+        }
+        if unwoken {
             // No turn follows to have the agents' list read again without the command.
             self.deps.agent_signals.session_record(self.id.as_str());
         }
@@ -5330,6 +5395,11 @@ impl SessionActor {
             && let Some(execution) = entry.get_mut("execution").and_then(Value::as_object_mut)
         {
             execution.insert("card".into(), card);
+        }
+        if origin.is_none()
+            && let Some(whole) = self.deps.wakes.take_whole(&self.id, mixdog_js::js_trim(&task_id))
+        {
+            completions::keep_whole(&mut entry, whole);
         }
         // Queued by the listener that showed it (`execution-delivery.mjs` `suppressDisplay`).
         if let Some(card) = listened {
@@ -5354,7 +5424,7 @@ impl SessionActor {
             || (origin.is_none() && self.completion_suppressed_by_provenance((!task_id.is_empty()).then_some(task_id.as_str()), Some(&qid)))
         {
             if let Some(durable) = durable {
-                let _ = durable.send(Err(RunError::NotApplied));
+                let _ = durable.send(Err(RunError::Closed));
             }
             return;
         }
@@ -5362,6 +5432,14 @@ impl SessionActor {
         if let Some(hold) = hold {
             self.queue_holds.entry(qid.clone()).or_default().push(hold);
             self.loop_check = true;
+        }
+        // A generation's end is in the thread now: it keeps its place in its set, and no longer holds the others back.
+        if origin.is_none() {
+            let task = mixdog_js::js_trim(&task_id);
+            if let Some(order) = self.deps.wakes.gathered_order(task) {
+                entry[completions::START_ORDER] = Value::from(order);
+            }
+            self.deps.wakes.gather_closed(task);
         }
         // The same completion queued twice is one entry; its waiter follows that enqueue. Delivered live again (a re-attached
         // report waking the completion a thread opened for it kept), the entry still starts its turn.

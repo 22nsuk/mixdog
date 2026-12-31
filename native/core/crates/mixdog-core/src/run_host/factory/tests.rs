@@ -1043,6 +1043,13 @@ impl mixdog_ai::registry::accounting::UsagePricing for Pricing {
 
 #[async_trait]
 impl RunParts for Parts {
+    /// Every picture with an original has one copy of its own.
+    async fn size_pictures(&self, _: &ThreadId, _: &str, _: &str, content: &mut Value) {
+        for part in content.as_array_mut().into_iter().flatten().filter(|part| part.get("originalRef").is_some()) {
+            part["modelRef"] = json!("f".repeat(64));
+        }
+    }
+
     async fn reconcile_turn(
         &self,
         _: &ThreadId,
@@ -1512,6 +1519,42 @@ impl HeldTurn {
             })
             .collect()
     }
+}
+
+struct NoRelease;
+
+impl mixdog_core_session::session::agent_registry::RuntimeRelease for NoRelease {
+    fn release(&self, _: &ThreadId, _: &str) {}
+}
+
+/// A turn of "go" no person attends (a sub-agent's), which the progress watchdog judges, to its end.
+fn unattended_turn(
+    directory: Arc<SessionDirectory>,
+    id: &ThreadId,
+) -> impl Future<Output = Result<mixdog_agent::agent_tool::flow::seams::TurnResult, mixdog_agent::agent_tool::flow::seams::TurnError>> + Send + 'static {
+    use mixdog_agent::agent_tool::flow::seams::{ToolResultMessage, TurnHooks, TurnKind, TurnRequest, TurnSessions};
+    let turns = mixdog_core_session::session::agent_registry::SessionTurns::new(directory, Arc::new(NoRelease));
+    let request = TurnRequest {
+        kind: TurnKind::Spawn,
+        session_id: id.as_str().to_owned(),
+        prompt: "go".to_owned(),
+        attachments: Vec::new(),
+        context: None,
+        cwd: String::new(),
+        skill_selection: None,
+        hooks: TurnHooks {
+            submission_id: "sub-1".into(),
+            notify: Arc::new(|_, _| true),
+            on_tool_result: Arc::new(|_: &ToolResultMessage| {}),
+            on_terminal_result: None,
+            on_submitted: None,
+            on_stage: None,
+            parent_task_id: None,
+        },
+        slot: None,
+        cancel: None,
+    };
+    async move { turns.run_turn(request).await }
 }
 
 /// A clock the test moves.
@@ -2237,7 +2280,7 @@ async fn turn_world_routed(
         search_usage: mixdog_tools::web::NativeSearchUsageSinks::new(),
         reuses: Arc::default(),
         outside: outside_tests::OUTSIDE.with(|slot| slot.borrow_mut().take()),
-        background: None,
+        background: outside_tests::BACKGROUND.with(|slot| slot.borrow_mut().take()),
         deps: Box::new({
             move |runs| {
                 let mut deps = rig_deps;

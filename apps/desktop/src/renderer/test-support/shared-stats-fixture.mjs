@@ -38,15 +38,11 @@ export function sharedFigures(period = 7, over = {}) {
     period,
     from: '2026-12-18',
     to: '2026-12-24',
-    picks: {
-      lead: { rows: ranked(MODELS.map((row, index) => ({ ...row, share: 40 - index * 10 }))) },
-      worker: { rows: ranked([{ ...MODELS[1], share: 55 }]) },
-    },
+    ...(period === 1 && { days: ['2026-12-24', '2026-12-23', '2026-12-21'] }),
     share: {
-      all: { rows: ranked(MODELS.map((row, index) => ({ ...row, share: 50 - index * 10, gain: 0, ...curves }))) },
-      lead: {
-        rows: ranked(MODELS.map((row, index) => ({ ...row, share: 50 - index * 10, gain: index * 1.2, ...curves }))),
-      },
+      all: { rows: ranked(MODELS.map((row, index) => ({ ...row, share: 50 - index * 10, ...curves }))) },
+      lead: { rows: ranked(MODELS.map((row, index) => ({ ...row, share: 50 - index * 10, ...curves }))) },
+      worker: { rows: ranked([{ ...MODELS[1], share: 100, ...curves }]) },
     },
     speed: {
       all: MODELS.map((row, index) => ({
@@ -56,13 +52,9 @@ export function sharedFigures(period = 7, over = {}) {
         taskMs: 400_000,
         taskTokens: 210_000,
         tokS: 78,
-        ttftMs: 2400,
       })),
       lead: MODELS.map((row, index) => ({ ...row, kept: 84 - index, taskLimit: 2 + index, taskMs: 400_000 })),
     },
-    languages: [
-      { lang: 'csharp', rows: MODELS.map(({ model, maker }, index) => ({ model, maker, kept: 90 - index })) },
-    ],
     plans: {
       rows: PROVIDERS.slice(0, 6).map(([provider, , tiers], index) => ({
         provider,
@@ -84,6 +76,7 @@ export function sharedFigures(period = 7, over = {}) {
       { id: 'gmail', on: 41, used: 30 },
       { id: 'notion', on: 20, used: 12 },
     ]),
+    value: valueRows(6, period),
     ...(period === 1
       ? {}
       : {
@@ -98,7 +91,6 @@ export function sharedFigures(period = 7, over = {}) {
             { ...MODELS[2], sweet: null, efforts: efforts([80, 0.5], [80.4, 0.51]) },
             { ...MODELS[0], sweet: 'medium', efforts: efforts([77, 0.45], [84, 0.5], [85, 1]) },
           ],
-          value: valueRows(6, period),
         }),
     ...over,
   };
@@ -111,9 +103,9 @@ export const valueRows = (count, period = 7) =>
       provider,
       tier,
       usd: 20,
+      worth: 20 * (factor - index),
       factor: factor - index,
-      move: 0,
-      course: days(period, factor - index),
+      ...(period > 1 && { move: 0, course: days(period, factor - index) }),
     }))
   );
 
@@ -146,15 +138,20 @@ const MODULES = {
   autoEffort: { installed: true, enabled: true },
 };
 
-/** The app's host as the statistics use it. `answers` has what the server says for a period, `kept` what the core holds of it; `calls` keeps what is written,
- *  which its sections then hold. `modules`, `mcpStatus` and `settings`: null is what the host never says. */
+/** The figures of one day before today. */
+export const figuresOfDay = (day, over) => sharedFigures(1, { from: day, to: day, days: undefined, ...over });
+
+/** The app's host as the statistics use it. `answers` has what the server says for a period or a day, `kept` what the core
+ *  holds of it; `calls` keeps what is written, which its sections then hold. `modules`, `mcpStatus` and `settings`: null is what the host never says. */
 export function sharedStatsHost({
   connected = ['anthropic', 'openai'],
   answers = {},
   kept = {},
   lead = LEAD,
-  agents = [{ id: 'worker', label: 'Worker', routeConfigured: true, route: LEAD }],
+  agents = [{ id: 'worker', label: 'Worker', custom: true, kind: null, routeConfigured: true, route: LEAD }],
   webSearch = FOLLOWS_MAIN,
+  models: options = modelsOf(connected),
+  searchModels = options,
   modules = MODULES,
   settings = {},
   mcpStatus = { servers: [] },
@@ -162,7 +159,6 @@ export function sharedStatsHost({
   awaits,
 } = {}) {
   const calls = [];
-  const options = modelsOf(connected);
   const source = toolModulesSource();
   let main = lead;
   if (modules) source.publish(modules);
@@ -177,7 +173,7 @@ export function sharedStatsHost({
   const never = new Promise(() => {});
   const replies = {
     listProviderModels: options,
-    listWebSearchModels: options,
+    listWebSearchModels: searchModels,
     getToolModuleSettings: modules ?? never,
     mcpStatus: mcpStatus ?? never,
     setAgentRoute(id, route) {
@@ -205,11 +201,12 @@ export function sharedStatsHost({
     readCapabilities(requests) {
       return Promise.all(
         requests.map(async ({ capability, args }) => {
-          const { period, held } = args[0];
+          const { period, day, held } = args[0];
+          const span = day ?? period;
           const sharing = { offered: true, joined: true, awaits: this.awaits };
-          if (held) return { ok: true, value: { sharing, figures: kept[period] } };
-          this.asked.push([capability, period]);
-          const answer = (await answers[period]) ?? { figures: sharedFigures(period) };
+          if (held) return { ok: true, value: { sharing, figures: kept[span] } };
+          this.asked.push([capability, span]);
+          const answer = (await answers[span]) ?? { figures: sharedFigures(day ? 1 : period) };
           return { ok: true, value: { sharing, unreachable: false, ...answer } };
         })
       );

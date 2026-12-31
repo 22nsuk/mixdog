@@ -124,7 +124,9 @@ function createBrowserHostRemoteControl(options: {
       },
       onUserControl: (guest, acts) => {
         userTakesPage(guest);
-        if (acts) state.personActed(guest);
+        if (!acts) return;
+        state.personActed(guest);
+        options.display.power.othersAct(guest);
       },
       leave,
       assertResolvedUrlAllowed: urls.assertResolvedUrlAllowed,
@@ -189,8 +191,9 @@ export function createBrowserHostPresentation(options: {
     emulate: async (guest, config) => {
       await options.emulationOwner.applyPane(guest, config);
     },
-    fitMetrics: (guest, viewport) => tools.emulation.fitMetrics(guest, viewport),
-    unfitMetrics: (guest) => tools.emulation.unfitMetrics(guest),
+    fitMetrics: tools.emulation.fitMetrics,
+    unfitMetrics: tools.emulation.unfitMetrics,
+    mobile: tools.emulation.mobile,
     pageSize: browserPageSize,
     capturing: (guest) => cdp.capturing(guest),
     drivingChanged: (sessionId, driving) =>
@@ -210,7 +213,11 @@ export function createBrowserHostPresentation(options: {
     lifecycle,
     leave,
     options.retainGuest,
-    options.onTabCreated
+    (sessionId, pageId, requestId) => {
+      const guest = requestId ? sessions.currentGuest(sessionId) : null;
+      if (guest) display.power.opensForAgent(guest);
+      options.onTabCreated?.(sessionId, pageId, requestId);
+    }
   );
   // The prompts a person answers, at the pane and on a paired client alike.
   const uploadFolder = createDialogFolderMemory();

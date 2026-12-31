@@ -12,8 +12,8 @@ boundary (event, message, command, enum variant, IPC payload), inspect the
 consuming dispatch point once, even outside the diff, to confirm it is handled
 rather than silently dropped. Request changes only for an unmet in-scope
 requirement, a violation of an applicable contract, or a reachable failure the
-change introduces or worsens. Report findings by severity. Give the location,
-the input or sequence that reaches it and the effect on the user or caller.
+change introduces or worsens. Report findings by severity. In one or two sentences each,
+give the location, trigger and effect on the user or caller.
 Cite a project rule when it applies. If you find none, say so. Separate
 material verification gaps from defects. Label unsupported hypotheses as
 uncertain. Keep unrelated pre-existing issues separate and omit style

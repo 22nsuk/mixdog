@@ -115,6 +115,8 @@ pub(super) struct PortObserver {
     pub(super) reasoning: Mutex<Option<OpenThought>>,
     /// When the model's last output ended or its request started: a thought told of only once it is over began here.
     pub(super) output_at: std::sync::atomic::AtomicI64,
+    /// When it was first heard that the model thinks since then (0: not yet): a thought whose words come later began here.
+    pub(super) thinks_at: std::sync::atomic::AtomicI64,
     /// The tools of the latest request (`result.lastSendTools`).
     pub(super) last_send_tools: Mutex<Arc<[mixdog_core_api::domain::provider::ToolDefinition]>>,
     pub(super) chunked: ChunkReporting,
@@ -151,6 +153,12 @@ impl PortObserver {
     /// another's.
     fn card(&self, card: &str) -> ItemId {
         ItemId::from(format!("{card}:{}", lock(&self.attempt).simple()))
+    }
+
+    /// The thread's sensitive marks of `calls`, as they run.
+    fn mark_sensitive(&self, calls: &[mixdog_core_api::domain::provider::ToolCall]) {
+        let calls: Vec<Value> = calls.iter().map(|call| json!({ "id": call.id, "name": call.name, "arguments": call.arguments })).collect();
+        self.context.remember_sensitive(&calls);
     }
 
     /// Resolves once every report sent so far has been handed to the port.
@@ -241,6 +249,7 @@ impl PortObserver {
         }
         // A thinking block that shows no reasoning text (encrypted, redacted, omitted) still takes the model's time.
         if kind == ProgressKind::Reasoning {
+            let _ = self.thinks_at.compare_exchange(0, self.clock.now_ms(), Ordering::Relaxed, Ordering::Relaxed);
             let _ = self.out.send(Shown::Call(mixdog_core_session::session::run::CallMark::Thinking));
         }
         let _ = self.out.send(Shown::ToolStream);
@@ -277,7 +286,10 @@ impl PortObserver {
                 let _ = self.out.send(Shown::Call(mixdog_core_session::session::run::CallMark::Thinking));
                 return;
             }
-            None => self.begin_thought(&mut open, now, false),
+            None => {
+                let heard = self.thinks_at.load(Ordering::Relaxed);
+                self.begin_thought(&mut open, if heard > 0 { heard } else { now }, false)
+            }
         };
         let told = open.says(&text, now);
         let id = told.id.clone();
@@ -311,7 +323,12 @@ impl PortObserver {
         if !self.thought_held() {
             self.end_reasoning();
         }
-        self.output_at.store(self.clock.now_ms(), Ordering::Relaxed);
+        self.output_ended(self.clock.now_ms());
+    }
+
+    fn output_ended(&self, now: i64) {
+        self.output_at.store(now, Ordering::Relaxed);
+        self.thinks_at.store(0, Ordering::Relaxed);
     }
 
     fn thought_held(&self) -> bool {
@@ -322,7 +339,7 @@ impl PortObserver {
     fn take_thought(&self) -> Option<Thought> {
         let OpenThought { mut thought, held } = lock(&self.reasoning).take()?;
         let now = self.clock.now_ms();
-        self.output_at.store(now, Ordering::Relaxed);
+        self.output_ended(now);
         if !held {
             thought.at = now;
         }
@@ -364,7 +381,13 @@ impl PortObserver {
         if text.is_empty() {
             return;
         }
-        let (id, opened) = lock(&self.streaming).extend(&text, update);
+        let mut streaming = lock(&self.streaming);
+        // The break an update leaves before the text after it: with a thought or a call between them it parts nothing.
+        if update && text.trim().is_empty() && !streaming.is_open() {
+            return;
+        }
+        let (id, opened) = streaming.extend(&text, update);
+        drop(streaming);
         if opened {
             let item =
                 ThreadItem::AgentMessage { id: id.clone(), text: MaybeBlob::Inline(String::new()), imported_tool_runs: Vec::new(), meta: ItemMeta::default() };
@@ -423,7 +446,11 @@ impl RunObserver for PortObserver {
                 if lock(&self.streaming).updates {
                     self.settle_text();
                 }
-                lock(&self.observed).tools = false;
+                {
+                    let mut observed = lock(&self.observed);
+                    observed.tools = false;
+                    observed.leaving = false;
+                }
                 self.sink.draft(true);
                 let index = self.requests.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
                 lock(&self.streamed_calls).clear();
@@ -515,6 +542,8 @@ impl RunObserver for PortObserver {
                 // Updates are the model's thinking shown as it goes: their time is thinking time until other output follows.
                 if !self.thinking_updates.swap(true, std::sync::atomic::Ordering::Relaxed) {
                     let _ = self.out.send(Shown::Call(mixdog_core_session::session::run::CallMark::ThinkingUpdates(true)));
+                    // The reply's own text ahead of them is a row of its own: no update is part of an answer.
+                    self.settle_text();
                 }
                 // An update after the reply's own text is a row of its own too: the answer's row holds no update.
                 if lock(&self.streaming).answering() {
@@ -604,7 +633,7 @@ impl RunObserver for PortObserver {
                 // No thinking row spans two attempts: a replay's reasoning is an item of its own, and its thinking time counts
                 // from the attempt's start.
                 self.end_reasoning();
-                self.output_at.store(self.clock.now_ms(), Ordering::Relaxed);
+                self.output_ended(self.clock.now_ms());
                 self.thinking_updates.store(false, std::sync::atomic::Ordering::Relaxed);
                 let _ = self.out.send(Shown::Call(mixdog_core_session::session::run::CallMark::Attempt));
                 self.chunked.submission_started();
@@ -648,8 +677,13 @@ impl RunObserver for PortObserver {
                 }
                 let _ = self.out.send(Shown::Stage("reconnecting".to_owned(), Some(payload)));
             }
-            RunEvent::Stage(Stage::AccountSwitching { message }) => {
-                let _ = self.out.send(Shown::Stage("reconnecting".to_owned(), Some(serde_json::json!({ "message": message }))));
+            RunEvent::Stage(Stage::AccountSwitching { message, retry_at }) => {
+                let mut payload = serde_json::json!({ "message": message });
+                if let Some(retry_at) = retry_at {
+                    self.progress.retry_scheduled(retry_at);
+                    payload["retryAt"] = retry_at.into();
+                }
+                let _ = self.out.send(Shown::Stage("reconnecting".to_owned(), Some(payload)));
             }
             // `applyStageChange('account-changed')`: the selection change is thread state, never a transcript item.
             RunEvent::Stage(Stage::AccountChanged { provider, account_id, at }) => {
@@ -673,17 +707,9 @@ impl RunObserver for PortObserver {
                 let _ = self.out.send(Shown::Section(mixdog_core_ports::ports::threads::Section::TurnEffort(effort)));
             }
             // On the loop's own task, before the assistant turn carrying the calls is committed (its encode reads the marks).
-            RunEvent::ExecutionCalls(calls) => {
-                let calls: Vec<Value> = calls.iter().map(|call| json!({ "id": call.id, "name": call.name, "arguments": call.arguments })).collect();
-                self.context.remember_sensitive(&calls);
-            }
+            RunEvent::ExecutionCalls(calls) => self.mark_sensitive(&calls),
             RunEvent::ToolCalls { calls, .. } => {
-                {
-                    let mut observed = lock(&self.observed);
-                    observed.started = true;
-                    observed.tools = true;
-                    observed.calls.extend(calls.iter().cloned());
-                }
+                lock(&self.observed).calls_listed(&calls);
                 self.sink.draft(true);
                 self.end_reasoning();
                 let _ = self.out.send(Shown::Call(mixdog_core_session::session::run::CallMark::ToolCall));
@@ -701,6 +727,17 @@ impl RunObserver for PortObserver {
 
     fn send_generation(&self) -> u64 {
         lock(&self.task_waits).generation
+    }
+
+    fn streamed_call_starts(&self, call: &mixdog_core_api::domain::provider::ToolCall, execution: &mixdog_core_api::domain::provider::ToolCall) -> bool {
+        if !self.sink.port.call_starts() {
+            return false;
+        }
+        // The draft and the row a cut turn is closed with read the marks.
+        self.mark_sensitive(std::slice::from_ref(execution));
+        lock(&self.observed).call_starts(call.clone());
+        self.sink.draft(true);
+        true
     }
 
     fn early_result_of(&self, generation: u64, message: AgentMessage) {

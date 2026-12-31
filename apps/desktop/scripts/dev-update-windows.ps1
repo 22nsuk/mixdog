@@ -265,8 +265,11 @@ function Start-DetachedDeployWorker {
     # WMI owns the deployment worker, not Mixdog's shell process tree. Stopping
     # the app/daemon therefore cannot kill the worker before the swap it runs --
     # the installed directory for FastDirect.
+    # Hidden from its start: -WindowStyle hides a console only after it is there, and by then Windows may have given it to
+    # Windows Terminal, whose empty window stays and ends the app the worker started when somebody closes it.
     $created = Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{
-        CommandLine = $commandLine
+        CommandLine               = $commandLine
+        ProcessStartupInformation = New-CimInstance -ClassName Win32_ProcessStartup -ClientOnly -Property @{ ShowWindow = [uint16]0 }
     }
     if ([int]$created.ReturnValue -ne 0 -or [int]$created.ProcessId -le 0) {
         throw "Failed to start detached $WorkerLabel worker (WMI return $($created.ReturnValue))."
@@ -1033,11 +1036,13 @@ function Start-LocalCoreBuild {
                 -ArgumentList (@('-NoLogo', '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $cargoGate) + $cargoArguments)
         }
         else {
+            $env:__CARGO_TEMPORARY_BUILD_DIR_NEW_LAYOUT_OPT_OUT = '1'
             $process = Start-Process -FilePath (Get-Command cargo -ErrorAction Stop).Source -WorkingDirectory $workingDirectory `
                 -NoNewWindow -PassThru -ArgumentList $cargoArguments
         }
     }
     finally {
+        Remove-Item Env:__CARGO_TEMPORARY_BUILD_DIR_NEW_LAYOUT_OPT_OUT -ErrorAction SilentlyContinue
         foreach ($variable in $buildEnv) { Remove-Item "Env:$($variable.Name)" -ErrorAction SilentlyContinue }
     }
     $null = $process.Handle
@@ -2172,22 +2177,11 @@ if ($ViaUpdater) { Assert-InstalledUpdaterNamesBuild }
 if (-not $FastDirectWorker -and -not $SkipUpstreamCheck) {
     $upstreamSw = [Diagnostics.Stopwatch]::StartNew()
     $upstreamCheckRoot = if ($env:MIXDOG_FASTDIRECT_SOURCE_ROOT) { $env:MIXDOG_FASTDIRECT_SOURCE_ROOT } else { $repoRoot }
-    # Work branches are never pushed, so one has no upstream and no release commits to be behind.
-    # --quiet: no stderr text, which a native command under ErrorActionPreference=Stop would raise as an error.
-    & git -C $upstreamCheckRoot rev-parse --verify --quiet '@{upstream}' | Out-Null
-    $hasUpstream = $LASTEXITCODE -eq 0
-    if (-not $hasUpstream) {
-        Write-Host 'the current branch has no upstream; skipping the check for newer release commits'
-    }
-    else {
-        Write-Step 'checking the working tree includes the latest upstream commits'
-        & git -C $upstreamCheckRoot fetch --quiet
-        if ($LASTEXITCODE -ne 0) { throw 'git fetch failed; cannot confirm the working tree includes the latest release commits.' }
-        $behind = & git -C $upstreamCheckRoot rev-list --count 'HEAD..@{upstream}'
-    }
-    if ($hasUpstream -and [int]$behind -gt 0) {
-        throw "The working tree is $behind commit(s) behind its upstream. Pull them first: release commits carry the version and runtime manifest updates."
-    }
+    Write-Step 'checking the deploy includes the latest upstream commits'
+    # A snapshot's HEAD is its frozen commit: a pull during the deploy does not pass for it.
+    $frozenCommit = & git -C $repoRoot rev-parse HEAD
+    if ($LASTEXITCODE -ne 0) { throw "git rev-parse failed (exit $LASTEXITCODE) in $repoRoot" }
+    Assert-UpstreamIncluded -Root $upstreamCheckRoot -Commit $frozenCommit
     Save-LocalStepTiming 'upstreamCheckMs' $upstreamSw
 }
 

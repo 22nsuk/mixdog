@@ -96,6 +96,20 @@ impl ModelContext {
         Ok(rows)
     }
 
+    /// [`read`](Self::read) for a copy of the conversation: a row the log's damage took reads as the stand-in for a message
+    /// whose content is gone, where a turn's read fails.
+    pub(crate) async fn read_past_damage(&self) -> Result<Vec<(ItemId, Value)>, CoreError> {
+        let mut rows = fold_context_at(&self.store, &self.lanes, &self.thread, ContextFrom::PastDamage, |out: &mut Vec<_>, rows| {
+            out.extend(rows);
+            false
+        })
+        .await?;
+        pair_lost_bodies(&mut rows);
+        rows.retain(|(iid, _)| *iid != self.input);
+        self.sensitive.held(&self.thread, &mut rows);
+        Ok(rows)
+    }
+
     /// The bodies of the context's newest rows, widened until one satisfies `wanted` or the whole context is held: what a
     /// caller that looks for the newest such row reads, as the whole context holds no newer one.
     pub async fn read_tail_until(&self, wanted: impl Fn(&Value) -> bool) -> Result<Vec<Value>, CoreError> {
@@ -178,7 +192,47 @@ pub(crate) async fn read_context(store: &Arc<dyn ThreadStore>, lanes: &SessionLa
 
 /// [`read_context`] without the first `skip` rows.
 async fn read_context_from(store: &Arc<dyn ThreadStore>, lanes: &SessionLanes, thread: &ThreadId, skip: usize) -> Result<Vec<(ItemId, Value)>, CoreError> {
-    fold_context(store, lanes, thread, skip, |out: &mut Vec<_>, rows| out.extend(rows)).await
+    let mut rows = fold_context(store, lanes, thread, skip, |out: &mut Vec<_>, rows| out.extend(rows)).await?;
+    pair_lost_bodies(&mut rows);
+    Ok(rows)
+}
+
+/// The calls and results around a message whose stored content is gone, paired again: a lost result is told as the result of
+/// the call before it that has none, and a result whose call was in a lost message goes with it. Rows with no such message
+/// are left as they are.
+fn pair_lost_bodies(rows: &mut Vec<(ItemId, Value)>) {
+    use std::collections::HashSet;
+
+    use mixdog_store::context::is_lost_body;
+    if !rows.iter().any(|(_, body)| is_lost_body(body)) {
+        return;
+    }
+    let role = |body: &Value| body.get("role").and_then(Value::as_str).unwrap_or_default().to_owned();
+    let answers = |body: &Value| body.get("toolCallId").and_then(Value::as_str).map(str::to_owned);
+    let answered: HashSet<String> = rows.iter().filter(|(_, body)| role(body) == "tool").filter_map(|(_, body)| answers(body)).collect();
+    let mut called: HashSet<String> = HashSet::new();
+    let mut open: std::collections::VecDeque<String> = Default::default();
+    rows.retain_mut(|(_, body)| {
+        match role(body).as_str() {
+            "assistant" => {
+                for call in body.get("toolCalls").and_then(Value::as_array).into_iter().flatten() {
+                    if let Some(id) = call.get("id").and_then(Value::as_str) {
+                        called.insert(id.to_owned());
+                        if !answered.contains(id) {
+                            open.push_back(id.to_owned());
+                        }
+                    }
+                }
+            }
+            "tool" if is_lost_body(body) => {
+                let Some(call) = open.pop_front() else { return false };
+                body["toolCallId"] = Value::String(call);
+            }
+            "tool" => return answers(body).is_none_or(|call| called.contains(&call)),
+            _ => {}
+        }
+        true
+    });
 }
 
 /// A consumer that needs only part of each row can discard the rest before the next page is read.
@@ -204,6 +258,25 @@ pub(super) async fn fold_context_until<T: Default + Send + 'static>(
     skip: usize,
     visit: impl Fn(&mut T, Vec<(ItemId, Value)>) -> bool + Send + 'static,
 ) -> Result<T, CoreError> {
+    fold_context_at(store, lanes, thread, ContextFrom::Row(skip), visit).await
+}
+
+/// How a context read begins.
+#[derive(Clone, Copy)]
+enum ContextFrom {
+    /// At this row; damage fails it.
+    Row(usize),
+    /// At the first row, going on past damage.
+    PastDamage,
+}
+
+async fn fold_context_at<T: Default + Send + 'static>(
+    store: &Arc<dyn ThreadStore>,
+    lanes: &SessionLanes,
+    thread: &ThreadId,
+    from: ContextFrom,
+    visit: impl Fn(&mut T, Vec<(ItemId, Value)>) -> bool + Send + 'static,
+) -> Result<T, CoreError> {
     let token = CancellationToken::new();
     let mut read = None;
     let (mut acc, mut visit) = (T::default(), visit);
@@ -212,9 +285,10 @@ pub(super) async fn fold_context_until<T: Default + Send + 'static>(
         let (store_io, thread) = (store.clone(), thread.clone());
         let page = lanes
             .io
-            .submit_wait(&token, move |lane| match read {
-                None if skip > 0 => store_io.context_from_io(lane, &thread, skip),
-                read => store_io.context_io(lane, &thread, read),
+            .submit_wait(&token, move |lane| match (read, from) {
+                (None, ContextFrom::Row(skip)) if skip > 0 => store_io.context_from_io(lane, &thread, skip),
+                (None, ContextFrom::PastDamage) => store_io.context_past_damage_io(lane, &thread),
+                (read, _) => store_io.context_io(lane, &thread, read),
             })
             .await
             .map_err(context_refused)?
@@ -261,7 +335,7 @@ pub(crate) enum InputState {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RunError {
-    /// The actor is gone (thread closing).
+    /// The actor is gone (thread closing), or the thread will never take what it was handed.
     Closed,
     /// The record failed its barrier and was not applied.
     NotApplied,
@@ -288,7 +362,7 @@ pub struct SteerInput {
     pub mode: SteerMode,
     /// A completion's execution provenance (`SteerEntry.execution`).
     pub execution: Option<Value>,
-    /// A steered entry's `submittedAt` and `messageId`; a merged group carries neither.
+    /// When a steered prompt was sent, and its `messageId`, which a merged group carries none of.
     pub submitted_at: Option<i64>,
     pub message_id: Option<String>,
     /// How many of the entry's images go without their original: the core's own count, taken from the entry as the input
@@ -532,7 +606,6 @@ mod cancel_tests {
         let port = RunPort {
             thread: ThreadId::from("t"),
             turn: TurnId::from("r"),
-            prompt: Arc::new(super::super::stop::PromptState::new(Default::default())),
             tx,
             input: watch::channel(InputState::Pending).1,
             cancel: cancel.clone(),
@@ -545,6 +618,7 @@ mod cancel_tests {
             shown: Arc::new(watch::channel(false).0),
             titles: None,
             signals: Arc::default(),
+            prompt: Arc::new(crate::session::stop::PromptState::new(Default::default())),
             #[cfg(feature = "replay-settled")]
             replay_run: Default::default(),
         };
@@ -1340,7 +1414,6 @@ impl UsageReport {
 pub struct RunPort {
     pub(crate) thread: ThreadId,
     pub(crate) turn: TurnId,
-    pub(crate) prompt: Arc<super::stop::PromptState>,
     pub(crate) tx: mpsc::Sender<ProducerMsg>,
     pub(crate) input: watch::Receiver<InputState>,
     /// The run's token: it ends every wait of the port except the commits, whose rows an abort
@@ -1365,6 +1438,8 @@ pub struct RunPort {
     pub(crate) titles: Option<Arc<super::session_title::TitleHooks>>,
     /// Event signals for active-turn prioritize (`turn/steer`) and durable queue enqueue.
     pub(crate) signals: Arc<super::control::RunSignals>,
+    /// The prompt that started the run, which a Stop may take back.
+    pub(crate) prompt: Arc<super::stop::PromptState>,
     /// The run a replay's settled signal counts this port's waits on (a tool's approval waits on the tool's task).
     #[cfg(feature = "replay-settled")]
     pub(crate) replay_run: mixdog_ai::transport::replay_bytes::Run,
@@ -1402,6 +1477,13 @@ impl RunPort {
     pub fn queue_durable_notified(&self) -> tokio::sync::futures::Notified<'_> {
         self.signals.queue_durable_notified()
     }
+
+    /// A tool call starts ahead of the commit of the message that names it: from here on no Stop takes the prompt back, as
+    /// after that commit. `false`: a Stop already took it, the turn leaves the conversation whole and the call must not start.
+    pub fn call_starts(&self) -> bool {
+        self.prompt.commit_unless_taken()
+    }
+
     fn mark_shown(&self) {
         self.shown.send_if_modified(|shown| !std::mem::replace(shown, true));
     }

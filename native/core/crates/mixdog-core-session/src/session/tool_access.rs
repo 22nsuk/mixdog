@@ -1,4 +1,4 @@
-//! Whether a thread's gates let its model call `todo` and `agent`, which its prompt and reminders name only then.
+//! Whether a thread's gates let its model call `todo`, `task` and `agent`, which its prompt and reminders name only then.
 
 use mixdog_store::schema::record::Header;
 use mixdog_tools::policy::surface::SessionSurface;
@@ -28,16 +28,23 @@ pub fn readonly_session(header: &Header) -> bool {
 
 /// A stored list can outlive access to the tool. Both catalogs can supply it on demand.
 pub fn has_todo_tool(header: &Header) -> bool {
-    let lists_todo = |key: &str| {
+    !readonly_session(header) && header.get("deferredSurfaceMode").and_then(Value::as_str) != Some("readonly") && has_tool(header, "todo")
+}
+
+/// The command list can survive a workflow switch that took task away.
+pub fn has_task_tool(header: &Header) -> bool {
+    has_tool(header, "task")
+}
+
+fn has_tool(header: &Header, tool: &str) -> bool {
+    let lists = |key: &str| {
         header.get(key).and_then(Value::as_array).is_some_and(|items| {
-            items.iter().any(|item| item.as_str().or_else(|| item.get("name").and_then(Value::as_str)).is_some_and(|name| name.eq_ignore_ascii_case("todo")))
+            items.iter().any(|item| item.as_str().or_else(|| item.get("name").and_then(Value::as_str)).is_some_and(|name| name.eq_ignore_ascii_case(tool)))
         })
     };
-    ["tools", "deferredToolCatalog", "deferredLateToolCatalog"].into_iter().any(lists_todo)
-        && !readonly_session(header)
-        && header.get("deferredSurfaceMode").and_then(Value::as_str) != Some("readonly")
-        && header_profile_allowlist(header).is_none_or(|names| names.contains(&"todo"))
-        && SessionSurface::from_header(header, Vec::new()).refusal_for_call("todo", None, &Value::Null).is_none()
+    ["tools", "deferredToolCatalog", "deferredLateToolCatalog"].into_iter().any(lists)
+        && header_profile_allowlist(header).is_none_or(|names| names.contains(&tool))
+        && SessionSurface::from_header(header, Vec::new()).refusal(tool, None).is_none()
 }
 
 fn names_agent(list: Option<&Value>) -> Option<bool> {
@@ -64,6 +71,17 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    #[test]
+    fn task_and_todo_have_independent_workflow_gates() {
+        let mut header = Header::new();
+        header.insert("tools".into(), json!(["goal", "shell", "todo", {"name":"task"}]));
+        for denied in ["task", "todo"] {
+            header.insert("workflowOverlay".into(), json!({"deniedTools":[denied]}));
+            assert_eq!(has_task_tool(&header), denied != "task");
+            assert_eq!(has_todo_tool(&header), denied != "todo");
+        }
+    }
 
     #[test]
     fn a_stored_todo_or_frozen_tool_definition_does_not_grant_access() {

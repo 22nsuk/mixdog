@@ -857,91 +857,20 @@ html[data-mixdog-mobile-tabs]
   font-family: inherit;
 }
 .tool-activity[data-surface="desktop"] {
-  padding: 2px 0 4px;
+  padding: 0;
 }
-/* The turn's working line in the header of the group the turn is at work in: the header stands where it stays once the
-   turn goes on from it, and what the group takes is what the band took on its own (16px under a part, right under a
-   prompt; 12-transcript.css data-band-lead), so the end of the rows keeps its place as the line comes to it. */
-.transcript-virtual-row-content[data-tag="ToolActivity"] {
-  --tool-line-lead: 0px;
-  --tool-line-room: 0px;
-}
-.transcript-virtual-row-content[data-step-before="true"] {
-  --tool-line-lead: 8px;
-}
-.transcript-virtual-row-content[data-after-changes="true"] {
-  --tool-line-lead: -4px;
-}
-.transcript-virtual-row-content[data-divider-step="true"] {
-  --tool-line-lead: -8px;
-}
-html[data-mixdog-mobile-tabs] .transcript-virtual-row-content[data-tag="ToolActivity"] {
-  /* What the band's taller phone slot leaves over and under its line (07-mobile-chrome.css). */
-  --tool-line-room: calc((var(--mx-touch-fixed-main) - 24px) / 2);
-}
-.tool-activity[data-surface="desktop"] {
-  /* What a group takes over its header, and in all, beyond the band's own. */
-  --tool-line-over: 2px;
-  --tool-line-more: 6px;
-}
-.tool-activity[data-surface="desktop"][data-line="now"] {
-  margin-bottom: max(
-    -1 *
-    var(--tool-line-more),
-    calc(var(--tool-line-lead, 0px) + 2 * var(--tool-line-room, 0px) - var(--tool-line-more))
-  );
-}
-.tool-activity[data-surface="desktop"][data-line="now"] > .tool-activity-header {
-  gap: 8px;
-}
-@media (prefers-reduced-motion: no-preference) {
-  .tool-activity-header > .live-activity[data-moved] {
-    animation: tool-line-from-band 200ms cubic-bezier(0.2, 0, 0, 1);
-  }
-}
-@keyframes tool-line-from-band {
-  from {
-    transform: translateY(calc(var(--tool-line-lead, 0px) + var(--tool-line-room, 0px) - var(--tool-line-over, 2px)));
-  }
-}
-/* What the group holds, opened over the line while the turn is at work in it: the steps bare, a thought's words along a
-   quiet rule with their end in view. */
-.tool-activity-work {
-  overflow: hidden;
-}
-.tool-activity-work-steps {
-  padding-bottom: 6px;
-}
-:is(.tool-activity-work, .transcript-virtual-row-content[data-inside]) .tool-activity-details > .tool-activity-item {
+.transcript-virtual-row-content[data-inside] .tool-activity-details > .tool-activity-item {
   border-top: 0;
   background: none;
 }
-:is(.tool-activity-work, .transcript-virtual-row-content[data-inside])
+.transcript-virtual-row-content[data-inside]
   .tool-activity-details
   > .tool-activity-item
   > .tool-header.tool-activity-item-header {
   min-height: 28px;
-  padding-inline: 0;
   background: none;
 }
-:is(.tool-activity-work, .transcript-virtual-row-content[data-inside]) .thought-item > .height-seat {
-  padding: 0;
-}
-.tool-activity-work .thought-words {
-  margin: 2px 0 8px 2px;
-  padding-left: 12px;
-  border-left: 1px solid var(--mx-border-muted);
-}
-.tool-activity-work .thought-item > :first-child .thought-words {
-  margin-top: 4px;
-}
-.tool-activity-work .thought-words[data-short] {
-  max-height: calc(8 * var(--mx-line-ui));
-}
-.tool-activity-work .thought-more {
-  padding-inline: 14px 0;
-}
-/* Under a turn's line the rail is the only frame (12-transcript.css), and what was worked on reads in one ink and weight. */
+/* Under a turn's line the rail is the only frame (12-transcript.css). */
 .transcript-virtual-row-content[data-inside] {
   --tool-content-fill: transparent;
 }
@@ -953,10 +882,9 @@ html[data-mixdog-mobile-tabs] .transcript-virtual-row-content[data-tag="ToolActi
 .transcript-virtual-row-content[data-inside] .tool-activity > .tool-activity-reveal {
   margin-inline: -10px;
 }
-.transcript-virtual-row-content[data-inside] .tool-activity-details > .thought-item,
 .transcript-virtual-row-content[data-inside]
   .tool-activity-details
-  > .tool-activity-item:not(.thought-item)
+  > .tool-activity-item
   > .tool-header.tool-activity-item-header {
   padding-inline: 10px;
 }
@@ -968,26 +896,6 @@ html[data-mixdog-mobile-tabs] .transcript-virtual-row-content[data-tag="ToolActi
   border: 0;
   border-radius: 0;
 }
-.transcript-virtual-row-content[data-inside] .tool-title.tool-activity-item-title small {
-  color: var(--mx-text-soft);
-  font-weight: var(--mx-weight-regular);
-}
-.transcript-virtual-row-content[data-inside] .tool-title.tool-activity-item-title small[data-kind="code"] {
-  font-size: var(--mx-font-code);
-}
-.transcript-virtual-row-content[data-inside] .thought-item {
-  background: none;
-}
-.transcript-virtual-row-content[data-inside] .thought-item > .tool-header.tool-activity-item-header {
-  min-height: var(--mx-line-ui);
-}
-.transcript-virtual-row-content[data-inside] .thought-item .thought-words {
-  margin: 0;
-}
-.transcript-virtual-row-content[data-inside] .thought-more {
-  margin: 0;
-  padding-inline: 0;
-}
 /* Level 1 is one quiet line of words, no glyph in front: "파일 2개 수정,
    커맨드 2회 실행", the lines it changed as a pill, then the chevron. */
 .tool-activity[data-surface="desktop"] > .tool-activity-header {
@@ -995,12 +903,16 @@ html[data-mixdog-mobile-tabs] .transcript-virtual-row-content[data-tag="ToolActi
   gap: 6px;
   color: var(--mx-text-muted);
 }
+/* As tall as the line of a turn's folded work is there (07-mobile-chrome.css). */
+html[data-mixdog-mobile-tabs] .tool-activity[data-surface="desktop"] > .tool-activity-header {
+  min-height: var(--mx-touch-fixed-main);
+}
 .tool-activity[data-surface="desktop"] .tool-activity-title {
   gap: 6px;
 }
-/* Words that change and what stands beside them (transcript-word-change.tsx). At rest a place holds its parts on the line
-   itself, so they shrink and stand as the line's own; while it changes it is a box of the width it has come to. What goes
-   and what comes share one cell, which is as tall as either where the other is nothing. */
+/* What comes and goes beside the words (transcript-changing-slot.tsx). At rest a place holds its parts on the line itself, so
+   they shrink and stand as the line's own; while it changes it is a box of the width it has come to. What goes and what
+   comes share one cell, which is as tall as either where the other is nothing. */
 .changing-slot,
 .changing-slot > .changing-now {
   display: contents;
@@ -1017,61 +929,15 @@ html[data-mixdog-mobile-tabs] .transcript-virtual-row-content[data-tag="ToolActi
   align-items: center;
   gap: 6px;
 }
-/* The words themselves stand unseen under the ones drawn while they change, for whoever reads the page. */
-[data-changing] > .changing-words ~ :not(.changing-light) {
-  position: absolute;
-  opacity: 0;
-}
-[data-changing] {
-  position: relative;
-}
-.changing-words {
-  min-width: 0;
-  display: block;
-  overflow: hidden;
-  white-space: pre;
-}
-.changing-words i {
-  width: 6px;
-  display: inline-block;
-}
-.changing-words small {
-  color: var(--mx-text-soft);
-  font-size: inherit;
-}
-.changing-part {
-  display: inline-grid;
-  overflow: hidden;
-  vertical-align: top;
-}
-.changing-part > span {
-  grid-area: 1 / 1;
-  width: max-content;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-[data-component="text-shimmer"].changing-light {
-  --text-shimmer-base: transparent;
-  position: absolute;
-  color: transparent;
-  pointer-events: none;
-}
-.turn-work .changing-words small {
-  color: inherit;
-}
-/* The words over a turn's work stand as they do once it is over: the lines changed right after them, whole. */
-.turn-work .live-activity-status {
-  gap: 6px;
-}
-.turn-work > .tool-activity-header .tool-activity-title b {
+.tool-activity[data-surface="desktop"] > .tool-activity-header .tool-activity-title b {
   flex: 0 1 auto;
 }
-/* Level 1 of three (summary → call rows → call detail), in the weight and ink the working line has in its place. Its ink
-   is muted: in full ink it read as transcript body text. */
+/* Level 1 of three (summary → call rows → call detail), half a pixel below the reply as all lines between its parts are. Its
+   ink is muted: in full ink it read as transcript body text. */
 .tool-activity[data-surface="desktop"] .tool-activity-title b {
   color: var(--mx-text-muted);
   font-family: var(--mx-font-sans);
-  font-size: var(--mx-font-ui);
+  font-size: var(--mx-font-line);
   font-weight: var(--mx-weight-regular);
   font-variant-numeric: tabular-nums;
   line-height: var(--mx-line-ui);
@@ -1122,11 +988,10 @@ html[data-mixdog-mobile-tabs] .transcript-virtual-row-content[data-tag="ToolActi
      proportional figures made the whole row twitch. */
   font-variant-numeric: tabular-nums;
 }
-.tool-header.tool-activity-item-header[data-disclosure="false"],
-.tool-header.tool-activity-header[data-disclosure="false"] {
+.tool-header.tool-activity-item-header[data-disclosure="false"] {
   cursor: default;
 }
-.tool-activity-item-header > :not(.tool-activity-item-toggle),
+.tool-activity-item-header > :not(.tool-activity-item-toggle, .sr-only),
 .tool-activity-item-header > .changing-slot > .changing-now > * {
   position: relative;
 }
@@ -1164,17 +1029,19 @@ html[data-mixdog-mobile-tabs] .transcript-virtual-row-content[data-tag="ToolActi
 .tool-title.tool-activity-item-title {
   display: contents;
 }
-.tool-activity-item-title b,
-.tool-activity-item-title small {
+/* The rows read as one list: whatever a call names (a file, a pattern, a command or what it does, a count), its verb and
+   its subject have one face, size and weight, and part by their ink. */
+.tool-title.tool-activity-item-title :is(b, small) {
   min-width: 0;
   overflow: hidden;
-  font-family: var(--mx-font-mono);
-  font-size: var(--mx-font-code);
+  font-family: var(--mx-font-sans);
+  font-size: var(--mx-font-line);
+  font-weight: var(--mx-weight-regular);
   line-height: var(--mx-line-ui);
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-/* The verb is the quiet half of the row and the target the loud half: the
+/* The verb is the quiet half of the row and the subject the loud half: the
    eye lands on WHAT was read or edited, not on the tool that did it. It never
    gives way to the subject or the outcome; only a verb wider than the row
    ellipsizes. A share below 100% would resolve against this fit-content
@@ -1182,17 +1049,11 @@ html[data-mixdog-mobile-tabs] .transcript-virtual-row-content[data-tag="ToolActi
    alone. */
 .tool-title.tool-activity-item-title b {
   flex: 0 0 auto;
-  min-width: 0;
   max-width: 100%;
   display: block;
-  overflow: hidden;
-  text-overflow: ellipsis;
   color: var(--mx-text-muted);
-  font-weight: var(--mx-weight-regular);
   letter-spacing: var(--mx-tracking-tight);
 }
-/* The subject is set by what it IS. A command or a pattern is code: mono, one
-   step quieter. */
 .tool-title.tool-activity-item-title b [data-component="text-shimmer"],
 .tool-title.tool-activity-item-title b [data-slot="text-shimmer-char"] {
   min-width: 0;
@@ -1207,22 +1068,6 @@ html[data-mixdog-mobile-tabs] .transcript-virtual-row-content[data-tag="ToolActi
   flex: 0 999999 auto;
   min-width: 4ch;
   color: var(--mx-text-soft);
-  font-size: var(--mx-font-meta);
-  font-weight: var(--mx-weight-regular);
-}
-/* A description, a query or an agent's task is plain words. */
-.tool-title.tool-activity-item-title small[data-kind="text"] {
-  font-family: var(--mx-font-sans);
-  font-size: var(--mx-font-ui);
-}
-/* A file (or a count of them) is a name: UI face, full ink, medium weight. */
-.tool-title.tool-activity-item-title small[data-kind="target"] {
-  color: var(--mx-text);
-  font-family: var(--mx-font-sans);
-  font-size: var(--mx-font-ui);
-  /* The app's row-title tier (14/500, as a Settings row or a resource name):
-     semibold is the group-heading tier and outweighed the summary above. */
-  font-weight: var(--mx-weight-medium);
 }
 /* On the row the link is just the name; the underline arrives with hover. */
 .tool-activity-item-title .tool-path-link,
@@ -1289,7 +1134,7 @@ html[data-mixdog-mobile-tabs] .transcript-virtual-row-content[data-tag="ToolActi
   color: var(--mx-danger);
 }
 /* Lines added and removed as one split pill: two tinted halves sharing a
-   rounded edge, small figures in the UI face. */
+   rounded edge, figures in the UI face. */
 .tool-diff-counts {
   position: relative;
   flex: 0 0 auto;
@@ -1298,10 +1143,10 @@ html[data-mixdog-mobile-tabs] .transcript-virtual-row-content[data-tag="ToolActi
   overflow: hidden;
   border-radius: 4px;
   font-family: var(--mx-font-sans);
-  font-size: calc(11px * var(--mx-content-scale, 1));
+  font-size: var(--mx-font-meta);
   font-weight: var(--mx-weight-medium);
   font-variant-numeric: tabular-nums lining-nums;
-  line-height: calc(16px * var(--mx-content-scale, 1));
+  line-height: var(--mx-line-meta);
   white-space: nowrap;
 }
 .tool-diff-counts > i,
@@ -1355,11 +1200,14 @@ html[data-mixdog-mobile-tabs] .transcript-virtual-row-content[data-tag="ToolActi
   user-select: none;
 }
 /* The disclosure arrow sits right after the text, so it stays visible: a
-   small 14px caret in the line's own quiet ink. */
+   small 14px caret in the line's own quiet ink. Its stroke stands 8px from the
+   words, as a section heading's does (10-rail-pages.css): the header's 6px gap
+   and the 5.75px its box leaves before the stroke, less this margin. */
 .tool-activity-item-header .tool-chevron,
 .tool-activity[data-surface="desktop"] > .tool-activity-header .tool-chevron {
   width: 16px;
   flex-basis: 16px;
+  margin-left: -3.75px;
   opacity: 1;
 }
 .tool-activity-item-header .tool-chevron svg,
@@ -1771,23 +1619,25 @@ html[data-mixdog-mobile-tabs] .transcript-virtual-row-content[data-tag="ToolActi
   white-space: pre-wrap;
   overflow-wrap: anywhere;
 }
-/* A thought stands open among the calls: its heading as a call's row, one step brighter, over its words. */
-.thought-item {
-  background: var(--mx-card-header-surface);
+/* A thought's words, under its row as a call's payload is. */
+.tool-activity-item-body:first-child > .tool-activity-item-body-inner {
+  border-top: 0;
 }
-.thought-item > .tool-header.tool-activity-item-header {
-  background: none;
+.thought-part + .thought-part {
+  margin-top: 8px;
 }
-.thought-item .tool-title.tool-activity-item-title b {
-  flex: 0 1 auto;
+.thought-title {
+  margin: 0 10px;
+  padding-block: 4px;
   color: var(--mx-text);
+  font-size: var(--mx-font-ui);
   font-weight: var(--mx-weight-medium);
+  letter-spacing: var(--mx-tracking-tight);
+  line-height: var(--mx-line-ui);
+  overflow-wrap: anywhere;
 }
 .thought-words {
-  margin: 0 10px 10px;
-}
-.thought-item > :first-child .thought-words {
-  margin-top: 8px;
+  margin: 0 10px;
 }
 .thought-words > p {
   margin: 0 0 8px;
@@ -1795,11 +1645,17 @@ html[data-mixdog-mobile-tabs] .transcript-virtual-row-content[data-tag="ToolActi
 .thought-words > p:last-child {
   margin-bottom: 0;
 }
-.thought-words[data-short] {
-  max-height: calc(8 * var(--mx-line-ui) + 24px);
-  overflow: hidden;
+/* The one the turn is at shows as it comes, in a few lines. No bar: it would come with the ninth line and wrap the eight
+   anew. */
+.thought-live {
+  background: var(--mx-card-header-surface);
 }
-html[data-mixdog-mobile-tabs] .thought-words[data-short] {
+.thought-live .thought-words {
+  max-height: calc(8 * var(--mx-line-ui) + 24px);
+  overflow: hidden auto;
+  scrollbar-width: none;
+}
+html[data-mixdog-mobile-tabs] .tool-activity .thought-live .thought-words {
   max-height: calc(6 * var(--mx-line-ui));
 }
 .thought-words[data-cut="end"] {
@@ -1810,41 +1666,6 @@ html[data-mixdog-mobile-tabs] .thought-words[data-short] {
 }
 .thought-words[data-cut="both"] {
   mask-image: linear-gradient(to bottom, transparent, #000 20px, #000 calc(100% - 20px), transparent);
-}
-/* Words that came in here scroll in their lines. No bar: it would come with the ninth line and wrap the eight anew. */
-.thought-words[data-short][data-came] {
-  overflow-y: auto;
-  scrollbar-width: none;
-}
-.thought-more {
-  display: none;
-  margin: -4px 0 8px;
-  padding: 0 10px;
-  border: 0;
-  background: none;
-  color: var(--mx-text-faint);
-  font-family: inherit;
-  font-size: var(--mx-font-meta);
-  font-weight: var(--mx-weight-regular);
-  line-height: var(--mx-line-ui);
-  text-align: left;
-  cursor: pointer;
-}
-.thought-words[data-cut] + .thought-more,
-.thought-more[data-rest] {
-  display: block;
-}
-.thought-more:hover,
-.thought-more:focus-visible {
-  color: var(--mx-text-soft);
-}
-html[data-mixdog-mobile-tabs] .thought-more {
-  position: relative;
-}
-html[data-mixdog-mobile-tabs] .thought-more::after {
-  content: "";
-  position: absolute;
-  inset: -12px 0;
 }
 /* Code rows. Each line is its own grid row so a wrapped line keeps its number
    on the first visual row; the number column is not selectable, so dragging
@@ -2151,25 +1972,6 @@ html[data-mixdog-mobile-tabs] .thought-more::after {
   gap: 6px;
   overflow: hidden;
 }
-/* Operational rows sit one rung below 14px content. Mono keeps their terminal
-   voice while the 13/20 metrics stop them overpowering prose. */
-.tool-title b,
-.tool-title small {
-  font-family: var(--mx-font-mono);
-  font-size: var(--mx-font-code);
-  font-weight: var(--mx-weight-regular);
-  line-height: var(--mx-line-ui);
-}
-/* Weight, not size, separates the primary tool label from its subtitle. */
-.tool-title b {
-  font-weight: var(--mx-weight-medium);
-}
-/* The transcript tool NAME stays in the sans face; this rule follows the mono
-   pair above so Korean labels do not spread out in the code face. */
-.tool-title.tool-activity-item-title b {
-  font-family: var(--mx-font-sans);
-  font-size: var(--mx-font-ui);
-}
 /* Narrow windows: the title must ellipsize instead of shoving the elapsed
    readout/chevron sideways.
    The subtitle gives way entirely; the label never shrinks while it fits.
@@ -2200,10 +2002,6 @@ html[data-mixdog-mobile-tabs] .thought-more::after {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-}
-/* Tool-card subtitles read as muted, not faint. */
-.tool-title small {
-  color: var(--mx-text-muted);
 }
 .tool-chevron {
   width: 20px;
@@ -2338,8 +2136,8 @@ button[data-copied="true"] > svg {
   gap: 8px;
   font-size: var(--mx-font-ui);
   line-height: var(--mx-line-ui);
-  /* Matches the settled status row exactly — 13px phrase, 12px meta — so
-     the line does not change weight the moment the turn finishes. The moving phrase and settled twin share the 500
+  /* Matches the settled status row exactly, so the line does not change
+     weight the moment the turn finishes. The moving phrase and settled twin share the 500
      operational-label step; only color and motion distinguish their state. */
   font-weight: var(--mx-weight-medium);
 }

@@ -1,14 +1,15 @@
 //! Goal lane: goal calls, entries, warnings, closeout, continuation and quota settlement.
 
+use super::super::goal_lane::GoalTools;
 use super::*;
 
 /// `shouldRunGoalContinuation`'s read for a Goal entry: a closeout reads the runtime's Goal, a continuation the runtime's
 /// decision (`None`: the call failed).
-async fn read_goal_check(deps: &SessionDeps, thread: &ThreadId, closeout: bool, todo_available: bool) -> Option<GoalCheck> {
+async fn read_goal_check(deps: &SessionDeps, thread: &ThreadId, closeout: bool, tools: GoalTools) -> Option<GoalCheck> {
     if closeout {
         deps.goals.goal_status(thread).await.ok().map(GoalCheck::Status)
     } else {
-        let input = super::super::goal_lane::continuation_input(&*deps.todos, &*deps.work, thread, todo_available).await;
+        let input = super::super::goal_lane::continuation_input(&*deps.todos, &*deps.work, thread, tools).await;
         deps.goals.continuation(thread, input).await.ok().map(GoalCheck::Decision)
     }
 }
@@ -164,28 +165,51 @@ impl SessionActor {
     /// `scheduleGoalContinuation`: once the thread is idle with nothing queued, the runtime
     /// decides whether its Goal continues.
     pub(super) fn schedule_goal_continuation(&mut self) {
-        // Node's `setImmediate` runs after the drain's synchronous check of a dequeued Goal entry.
-        if self.goal_checking {
+        // Node's `setImmediate` runs after the drain's synchronous check of a dequeued Goal entry. A decision on its way may have
+        // read work as running that has ended since.
+        if self.goal_checking || self.goal_scheduled {
             self.goal_deferred = true;
             return;
         }
-        if self.goal_scheduled || !self.goal_idle() {
+        if !self.goal_idle() {
             return;
         }
         self.goal_scheduled = true;
         self.goal_decision_cut_epoch = self.undo_cut_epoch;
-        let todo_available = super::super::tool_access::has_todo_tool(&self.projected.header);
+        let tools = GoalTools::from_header(&self.projected.header);
         let (deps, thread) = (self.deps.clone(), self.id.clone());
         let end = DecisionEnd(Some(self.jobs_tx.clone()));
         self.goal_call(Box::pin(async move {
             let mut end = end;
             #[cfg(any(test, feature = "test-support"))]
             super::super::goal_lane::decision_hold(thread.as_str()).await;
-            let input = super::super::goal_lane::continuation_input(&*deps.todos, &*deps.work, &thread, todo_available).await;
+            let input = super::super::goal_lane::continuation_input(&*deps.todos, &*deps.work, &thread, tools).await;
             let decision = deps.goals.continuation(&thread, input).await.ok();
             end.0 = None;
             JobDone::GoalDecision(decision)
         }));
+    }
+
+    /// Work the Goal may wait for let go of this thread: it ended, or nobody awaits it any more. That may be told to nobody here (an
+    /// agent's command the agent has nothing to say about), so no turn of this thread follows it that would decide the Goal.
+    pub(super) fn goal_work_released(&mut self) {
+        if self.goal_waits() || self.goal_scheduled || self.goal_checking {
+            self.schedule_goal_continuation();
+        }
+    }
+
+    /// An active Goal waits for work whose end decides it again.
+    pub(super) fn goal_waits(&self) -> bool {
+        self.goal_waiting && self.goal_active()
+    }
+
+    /// An undo cut the history: the Goal waits on only for work the undo left running.
+    pub(super) fn cut_goal_wait(&mut self) {
+        self.goal_waiting &= !self.loop_work().is_empty();
+    }
+
+    fn note_goal_wait(&mut self, decision: &mixdog_core_goal::goal::Continuation) {
+        self.goal_waiting = !decision.run && decision.reason == mixdog_core_goal::goal::AWAITING_WORK;
     }
 
     /// The Goal the lane shows is active.
@@ -209,12 +233,19 @@ impl SessionActor {
     /// change (Node decides inside `scheduleGoalContinuation`'s `setImmediate`): the idle clock is left as it is.
     pub(super) fn goal_decision(&mut self, decision: Option<mixdog_core_goal::goal::Continuation>) {
         self.goal_scheduled = false;
+        let deferred = !self.goal_checking && std::mem::take(&mut self.goal_deferred);
+        if let Some(decision) = &decision {
+            self.note_goal_wait(decision);
+        }
         let retried_by_user = std::mem::take(&mut self.goal_retried_by_user);
         if self.goal_decision_cut_epoch != self.undo_cut_epoch {
-            return;
+            return self.cut_goal_wait();
         }
         let Some(decision) = decision else { return };
         self.publish_goal(decision.goal.clone());
+        if deferred && self.goal_waits() {
+            return self.schedule_goal_continuation();
+        }
         let prompt = decision.prompt.as_deref().map(mixdog_js::js_trim).unwrap_or_default();
         if !decision.run || prompt.is_empty() || !self.goal_idle() {
             return;
@@ -257,7 +288,7 @@ impl SessionActor {
             return;
         }
         self.goal_checking = true;
-        let todo_available = super::super::tool_access::has_todo_tool(&self.projected.header);
+        let tools = GoalTools::from_header(&self.projected.header);
         let (deps, thread) = (self.deps.clone(), self.id.clone());
         let closeout = super::super::goal_lane::is_closeout(&entry);
         // The check is the busy session's running work, which a confirmed stop's abort cancels (Node's forced `shutdown` aborts every
@@ -268,7 +299,7 @@ impl SessionActor {
             let _core_abort = core_abort;
             let seen = tokio::select! {
                 () = token.cancelled() => None,
-                seen = read_goal_check(&deps, &thread, closeout, todo_available) => seen,
+                seen = read_goal_check(&deps, &thread, closeout, tools) => seen,
             };
             JobDone::GoalEntryChecked { entry, seen }
         }));
@@ -323,12 +354,12 @@ impl SessionActor {
         checked: std::collections::HashMap<String, bool>,
         entries: Vec<(String, Value)>,
     ) {
-        let todo_available = super::super::tool_access::has_todo_tool(&self.projected.header);
+        let tools = GoalTools::from_header(&self.projected.header);
         let (deps, thread) = (self.deps.clone(), self.id.clone());
         self.goal_call(Box::pin(async move {
             let mut seen = Vec::new();
             for (qid, entry) in entries {
-                let read = read_goal_check(&deps, &thread, super::super::goal_lane::is_closeout(&entry), todo_available).await;
+                let read = read_goal_check(&deps, &thread, super::super::goal_lane::is_closeout(&entry), tools).await;
                 seen.push((qid, entry, read));
             }
             JobDone::SteerGoalsChecked { turn, request, reply, checked, seen }
@@ -345,6 +376,7 @@ impl SessionActor {
                 super::super::goal_lane::closeout_still_due(entry, goal.as_ref())
             }
             Some(GoalCheck::Decision(decision)) => {
+                self.note_goal_wait(&decision);
                 self.publish_goal(decision.goal.clone());
                 super::super::goal_lane::continuation_still_due(entry, &decision)
             }

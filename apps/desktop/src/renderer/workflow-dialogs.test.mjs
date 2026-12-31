@@ -52,8 +52,7 @@ async function renderWorkerFallbackEditor(t) {
 }
 
 const UNIQUE = /Each combination of provider and model can appear only once/;
-const addFallback = (dialog) =>
-  [...dialog.querySelectorAll('button')].find((button) => button.textContent === 'Add fallback model');
+const addFallback = (dialog) => dialog.querySelector('[aria-label="Add fallback model"]');
 const modelField = (dialog, row = 1) =>
   dialog.querySelectorAll('.route-chain-row')[row - 1]?.querySelector('[aria-haspopup="menu"]');
 
@@ -132,7 +131,6 @@ test('Lead has the agents fallback section: it renders and saves an edited effor
   const { dialog, saved, secondary } = await renderLeadEditor(t);
   assert.ok(addFallback(dialog));
   assert.ok(dialog.querySelector('[aria-label="Reorder model 1"]'));
-  assert.match(dialog.textContent, /first model is used first/);
   assert.equal(dialog.querySelectorAll('.route-chain-row').length, 2);
 
   const rowByLabel = (label) =>

@@ -316,6 +316,7 @@ fn options_in(o: w::ProxyOptions) -> Result<p::RequestOptions, Invalid> {
         // The connection scope and the model's output ceiling are this PC's to derive.
         transport_scope: None,
         effort: o.effort,
+        effort_auto: false,
         model_max_output_tokens: None,
         // The proxy wire does not carry the session's wire pin (Node's `options.session.wireRoute`): this PC's
         // gateway routes the model afresh.
@@ -381,6 +382,7 @@ fn options_in(o: w::ProxyOptions) -> Result<p::RequestOptions, Invalid> {
         send_group: None,
         usage_session_id: None,
         usage_owner_session_id: None,
+        usage_task_id: None,
         source_type: None,
         // The remote adapter's exclusions are the remote PC's to record.
         on_tool_excluded: None,
@@ -480,7 +482,9 @@ pub fn event_out(e: &p::StreamEvent) -> w::ProxyEvent {
         E::AccountRouting(r) => {
             w::ProxyEvent::AccountRouting { provider: r.provider.clone(), account_id: r.account_id.clone(), session_account_id: r.session_account_id.clone() }
         }
-        E::AccountStage(p::AccountStage::Switching { message }) => w::ProxyEvent::AccountSwitching { message: redacted_text(message, MAX_DETAIL_TEXT) },
+        E::AccountStage(p::AccountStage::Switching { message, retry_at }) => {
+            w::ProxyEvent::AccountSwitching { message: redacted_text(message, MAX_DETAIL_TEXT), retry_at: *retry_at }
+        }
         E::AccountStage(p::AccountStage::Changed { provider, at, .. }) => w::ProxyEvent::AccountChanged { provider: provider.clone(), at: *at },
         E::WireRerouted(route) => w::ProxyEvent::WireRerouted { route: route.clone() },
         E::OutputStarted => w::ProxyEvent::OutputStarted,
@@ -550,7 +554,7 @@ pub fn event_in(e: w::ProxyEvent) -> Result<Incoming, String> {
         w::ProxyEvent::AccountRouting { provider, account_id, session_account_id } => {
             E::AccountRouting(p::AccountRouting { provider, account_id, session_account_id })
         }
-        w::ProxyEvent::AccountSwitching { message } => E::AccountStage(p::AccountStage::Switching { message }),
+        w::ProxyEvent::AccountSwitching { message, retry_at } => E::AccountStage(p::AccountStage::Switching { message, retry_at }),
         // The PC keeps its account id: the server learns the provider and the time.
         w::ProxyEvent::AccountChanged { provider, at } => E::AccountStage(p::AccountStage::Changed { provider, account_id: String::new(), at }),
         w::ProxyEvent::ToolExcluded { name, index, pointer, reason, message } => {
@@ -729,6 +733,7 @@ pub fn failure_in(f: w::ProxyFailure) -> Result<(p::ProviderError, w::ProxyOutco
     e.quota_limit_scope = f.quota_limit_scope.and_then(|scope| serde_json::from_value(scope).ok());
     e.quota_hold = f.quota_hold.and_then(|hold| serde_json::from_value(hold).ok());
     e.notices = f.notices.into_iter().map(|n| p::ProviderNotice { message: n.message, warn: n.warn, notice: n.notice.map(notice_payload_in) }).collect();
+    mixdog_ai::retry::classify::state_scope(&mut e);
     Ok((e, f.outcome))
 }
 

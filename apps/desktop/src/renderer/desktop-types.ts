@@ -2,6 +2,7 @@ import type {
   DesktopPendingUndoState,
   DesktopQuotaResume,
   DesktopSessionWorkspace,
+  DesktopThreadDamage,
   ToolApprovalResult,
 } from '../shared/contract';
 
@@ -44,6 +45,9 @@ export type TranscriptItem = RecordValue & {
   device?: string;
   /** The bot that sent this user-kind row into this chat (a bot's `session send`). */
   fromAgent?: string;
+  /** The other session that sent this user-kind row, and its title then (a bot's: its name). */
+  fromSession?: string;
+  fromName?: string;
   /** A message the model read inside its running turn (user rows only). */
   steered?: boolean;
   /** A person typed it, as the core recorded or this client submitted it: shown whatever its text (user rows only). */
@@ -113,6 +117,10 @@ export type TranscriptRoomRow = {
   kind: 'user' | 'speech' | 'pass' | 'cap' | 'stopped' | 'interrupted' | 'notice' | 'typing';
   speaker?: string;
   name?: string;
+  /** A user line another session sent: that session, the bot whose it is, and the name to show. */
+  fromSession?: string;
+  fromAgent?: string;
+  fromName?: string;
   /** A typing row: nobody types, the room is choosing the next speaker (the core's hand-off band). */
   deciding?: boolean;
   /** The members a user message or a member's @mention addresses, in order. */
@@ -248,6 +256,8 @@ export type Snapshot = RecordValue & {
   pendingUndo?: DesktopPendingUndoState | null;
   /** What an undo preview's token covers on the thread (`thread/undoScope/updated`). */
   undoScope?: string;
+  /** The stored conversation is damaged and takes no message (`thread/damage/updated`); absent on a healthy one. */
+  damage?: DesktopThreadDamage | null;
   cwd?: string;
   /** The Lead's live workspace (execution root, worktree binding, revision). */
   workspace?: DesktopSessionWorkspace | null;

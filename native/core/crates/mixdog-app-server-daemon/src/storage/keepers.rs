@@ -215,8 +215,13 @@ pub trait Keeper: Send + Sync {
     async fn loss(&self, _subject: &str, _around: &Around, _cancel: &CancellationToken) -> Option<(String, StorageLoss)> {
         None
     }
-    /// Deletes the item, if it is the one that was listed and nothing uses it. One that is gone already is deleted.
+    /// Deletes the item, if it is the one that was listed and nothing uses it, and answers once its files are gone. One that is gone
+    /// already is deleted.
     async fn remove(&self, removal: &Removal<'_>) -> Result<(), Refused>;
+    /// Where the files of an item lie that was taken away and is not all deleted; `None` when that cannot be told.
+    async fn left_of(&self, _subject: &str, _cancel: &CancellationToken) -> Option<Vec<PathBuf>> {
+        Some(Vec::new())
+    }
 }
 
 pub fn millis(at: SystemTime) -> i64 {
@@ -233,6 +238,10 @@ pub trait Checkouts: Send + Sync {
     async fn inspected_one(&self, id: &str, chosen: bool, cancel: &CancellationToken) -> Result<Option<Value>, ScmFailure>;
     /// Deletes it with no work in it but the one whose stamp is `agreed`; answers what is left when not all of it went.
     async fn delete(&self, id: &str, agreed: Option<String>, ours: &Ours, cancel: &CancellationToken) -> Result<Option<String>, ScmFailure>;
+    /// Waits until the files of one that was deleted are gone; what keeps those that stay.
+    async fn files_gone(&self, id: &str, cancel: &CancellationToken) -> Result<Option<String>, ScmFailure>;
+    /// Where files of one that was deleted still wait to go.
+    async fn left_of(&self, id: &str, cancel: &CancellationToken) -> Result<Vec<PathBuf>, ScmFailure>;
 }
 
 #[async_trait]
@@ -248,6 +257,12 @@ impl Checkouts for mixdog_core_session::project::service::ProjectService {
         let left = removed["remaining"].as_array().and_then(|left| left.first());
         let why = left.map(|left| left["error"].as_str().or(left["path"].as_str()).unwrap_or_default().to_owned());
         Ok((removed["removed"] != Value::Bool(true)).then(|| why.unwrap_or_default()))
+    }
+    async fn files_gone(&self, id: &str, cancel: &CancellationToken) -> Result<Option<String>, ScmFailure> {
+        self.deleted_worktree_gone(id, cancel).await
+    }
+    async fn left_of(&self, id: &str, cancel: &CancellationToken) -> Result<Vec<PathBuf>, ScmFailure> {
+        self.left_of_deleted_worktree(id, cancel).await
     }
 }
 
@@ -309,6 +324,13 @@ impl Worktrees {
         };
         Refused(reason, Some(failure.to_string()))
     }
+
+    async fn files_gone(&self, removal: &Removal<'_>) -> Result<(), Refused> {
+        match self.0.files_gone(removal.subject, removal.cancel).await.map_err(Self::refused)? {
+            None => Ok(()),
+            Some(blocker) => Err(Refused(StorageRefusal::Locked, Some(blocker))),
+        }
+    }
 }
 
 #[async_trait]
@@ -347,7 +369,7 @@ impl Keeper for Worktrees {
 
     async fn remove(&self, removal: &Removal<'_>) -> Result<(), Refused> {
         let row = self.0.inspected_one(removal.subject, false, removal.cancel).await.map_err(Self::refused)?;
-        let Some(found) = row.as_ref().and_then(|row| Self::found(row, removal.around)) else { return Ok(()) };
+        let Some(found) = row.as_ref().and_then(|row| Self::found(row, removal.around)) else { return self.files_gone(removal).await };
         if let Some(reason) = found.in_use {
             return Err(reason.into());
         }
@@ -364,9 +386,9 @@ impl Keeper for Worktrees {
             return Err(StorageRefusal::Unmerged.into());
         }
         match self.0.delete(removal.subject, removal.loss.stamp.clone(), removal.ours, removal.cancel).await {
-            Ok(None) => Ok(()),
+            Ok(None) => self.files_gone(removal).await,
             Ok(Some(left)) => Err(Refused(StorageRefusal::Locked, Some(left))),
-            Err(failure) if failure.code() == Some(errors::WORKTREE_MISSING) => Ok(()),
+            Err(failure) if failure.code() == Some(errors::WORKTREE_MISSING) => self.files_gone(removal).await,
             Err(failure) => {
                 let mut refused = Self::refused(failure);
                 // What was agreed to is not what keeps it (a repository of its own in it, a merge under way): to be asked again would
@@ -377,6 +399,10 @@ impl Keeper for Worktrees {
                 Err(refused)
             }
         }
+    }
+
+    async fn left_of(&self, subject: &str, cancel: &CancellationToken) -> Option<Vec<PathBuf>> {
+        self.0.left_of(subject, cancel).await.ok()
     }
 }
 
@@ -564,7 +590,7 @@ impl Keeper for Media {
             let file = path.as_ref().and_then(|path| path.file_name()).map(|name| name.to_string_lossy().into_owned());
             found.name = if prompt.is_empty() { file.unwrap_or_default() } else { prompt.chars().take(NAME_CHARS).collect() };
             found.detail = StorageItemDetail {
-                conversations: around.refs.as_ref().map(|refs| around.count(refs.asset_holders(id))),
+                conversations: around.refs.as_ref().filter(|refs| refs.is_whole()).map(|refs| around.count(refs.asset_holders(id))),
                 last_used_at: entry["createdAt"].as_i64(),
                 ..StorageItemDetail::default()
             };
@@ -652,7 +678,7 @@ impl Keeper for Attachments {
             found.detail = StorageItemDetail {
                 owner: last.map(|session| session.owner()),
                 owner_title: last.and_then(|session| around.title(&session.id)),
-                conversations: around.refs.as_ref().map(|_| count(holders.len())),
+                conversations: around.refs.as_ref().filter(|refs| refs.is_whole()).map(|_| count(holders.len())),
                 last_used_at: last.map(|session| session.activity).max(copies.files.iter().map(|(.., changed)| millis(*changed)).max()),
                 ..StorageItemDetail::default()
             };

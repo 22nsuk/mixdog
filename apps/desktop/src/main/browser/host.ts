@@ -430,8 +430,13 @@ export function createHostHandedOverPages(parts: {
         takeoverRevealDetail(guest, (page) => state.pageId(page))
       ),
     reload: async (guest) => {
-      if (await reloadPageAfterSignIn(guest, state.peek(guest))) {
-        await settle.waitForLoadSettle(guest, AFTER_SIGN_IN_LOAD_MS);
+      const release = display.power.hold(guest);
+      try {
+        if (await reloadPageAfterSignIn(guest, state.peek(guest))) {
+          await settle.waitForLoadSettle(guest, AFTER_SIGN_IN_LOAD_MS);
+        }
+      } finally {
+        release();
       }
     },
     pages: () =>
@@ -580,6 +585,9 @@ export function createBrowserHost(
     urlPolicy: base.urlPolicy,
     sendToRenderer,
     beginViewportChange: (guest) => shown.pageSurface.beginViewportChange(guest),
+    onOwnMetrics: (guest) => shown.remoteDrive.emulated(guest),
+    onMetricsCleared: (guest) => shown.remoteDrive.cleared(guest),
+    whilePictured: base.display.power.picture,
   });
   const newTabs = createNewTabWaiters();
   const emulationOwner = createBrowserEmulationOwner({
@@ -625,8 +633,7 @@ export function createBrowserHost(
       sessions,
       power: display.power,
       isBackgroundBusy: base.isBackgroundBusy,
-      holdsPage: (guest, sessionId) =>
-        state.holdsUnfinishedWork(guest, sessions.turnLive(sessionId)) || guest.isCurrentlyAudible(),
+      holdsPage: (guest, sessionId) => state.holdsUnfinishedWork(guest, sessions.turnLive(sessionId)),
       downloading: (sessionId) => base.partition.downloadLedger.hasActiveDownload(sessionId),
       unload: (sessionId) => browserHost.releaseSession(sessionId, { restore: true }),
     });
@@ -695,6 +702,7 @@ export function createBrowserHost(
       sessionOf: views.sessionOf,
       state,
       retainGuest,
+      personActs: display.power.personActs,
       queue: {
         executeLocal: agent.executeLocal,
         interruptForLocal: agent.interruptForLocal,

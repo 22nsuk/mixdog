@@ -15,8 +15,7 @@ fn content() -> ContentOperations {
 }
 
 fn three_pages(name: &str) -> PathBuf {
-    let directory = std::env::temp_dir().join(format!("mixdog-office-pdf-ops-{}-{name}", std::process::id()));
-    mixdog_testkit::create_dir_all(&directory);
+    let directory = tempfile::Builder::new().prefix(&format!("mixdog-office-pdf-ops-{name}-")).tempdir().expect("a folder of its own").keep();
     let path = directory.join("doc.pdf");
     let blocks = json!([
         { "type": "paragraph", "text": "Section 1 opens the report." },
@@ -96,6 +95,21 @@ fn a_file_written_beside_the_document_replaces_nothing_unless_asked() {
     assert_eq!(mixdog_testkit::read(&kept), b"mine");
     run(&path, &[json!({ "op": "split_pages", "overwrite": true })]).expect("replaced when asked");
     assert!(words(&kept).contains("Section 2"));
+    mixdog_testkit::remove_dir_all(path.parent().expect("folder"));
+}
+
+#[test]
+fn a_page_named_twice_is_changed_once() {
+    let path = three_pages("repeat");
+    let rows = run(&path, &[json!({ "op": "crop_pages", "pages": [1, 1], "left": 10 })]).expect("cropped");
+    assert_eq!(rows[0]["pages"].as_array().expect("pages").len(), 1);
+    let rows = run(&path, &[json!({ "op": "delete_pages", "pages": [2, 2] })]).expect("deleted");
+    assert_eq!((&rows[0]["count"], &rows[0]["pageCount"]), (&json!(1), &json!(2)));
+    let left = words(&path);
+    assert!(!left.contains("Section 2") && left.contains("Section 3"), "{left}");
+    // Named as often as there are pages left, one page is still not every page.
+    let rows = run(&path, &[json!({ "op": "delete_pages", "pages": [1, 1] })]).expect("not every page");
+    assert_eq!(rows[0]["pageCount"], json!(1));
     mixdog_testkit::remove_dir_all(path.parent().expect("folder"));
 }
 

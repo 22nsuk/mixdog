@@ -6,6 +6,9 @@ use std::fmt;
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 
+/// What the task ids of tool calls that went on in the background start with.
+pub const TOOL_CALL_PREFIX: &str = "task_call_";
+
 /// Category of background or delegated work tracked by launch provenance.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -83,7 +86,7 @@ impl fmt::Debug for WorkLease {
     }
 }
 
-/// Work that holds a thread's turn loop ([`WorkProvenance::holding`]).
+/// Work of a thread with a live lease ([`WorkProvenance::holding`]).
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct Holding {
     pub work: LaunchProvenance,
@@ -91,6 +94,13 @@ pub struct Holding {
     pub running: bool,
     /// A report of it holds a lease: its completion is on its way or queued.
     pub reporting: bool,
+}
+
+impl Holding {
+    /// Whether it holds its threads' turn loops: an awaited command does until its end was taken in, whatever processes it left.
+    pub fn holds_loops(&self) -> bool {
+        self.work.may_hold_loops() && (self.work.kind != WorkKind::ShellJob || self.reporting || !self.work.has_survivors)
+    }
 }
 
 /// Durable launch provenance persisted at admission before execution starts.
@@ -137,6 +147,9 @@ pub struct LaunchProvenance {
     /// True when an exited shell job transitioned to tracking surviving descendants.
     #[serde(default)]
     pub has_survivors: bool,
+    /// True when the model that started this shell job waits for its result ([`WorkProvenance::set_awaited`]).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub awaited: bool,
     /// OS process id of the runtime that admitted this work.
     #[serde(default)]
     pub host_pid: u32,
@@ -153,6 +166,23 @@ pub struct LaunchProvenance {
     /// Deterministic `completion_<sha256>` queue id associated with this work's completion delivery.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub completion_qid: Option<String>,
+}
+
+impl LaunchProvenance {
+    /// Whether such work holds turn loops while its leases live: a shell job, which may be a server, only when awaited.
+    pub fn may_hold_loops(&self) -> bool {
+        self.kind != WorkKind::ShellJob || self.awaited
+    }
+
+    /// Whether this is a background tool call that ends with the core's process. A media job does not: its own store goes on with it.
+    pub fn ends_with_core(&self) -> bool {
+        self.kind == WorkKind::AgentTask && self.task_id.starts_with(TOOL_CALL_PREFIX) && !self.is_generation()
+    }
+
+    /// Whether this is a media generation that went on in the background.
+    pub fn is_generation(&self) -> bool {
+        self.kind == WorkKind::AgentTask && self.task_id.starts_with(TOOL_CALL_PREFIX) && self.operation.as_deref() == Some("media")
+    }
 }
 
 /// Refusal at admission before execution starts.
@@ -288,6 +318,11 @@ pub trait WorkProvenance: Send + Sync {
     /// Record that an exited shell job transitioned to tracking surviving descendants.
     async fn mark_shell_survivors(&self, task_id: &str) -> Result<(), AdmitError>;
 
+    /// Record that the model waits for the results of the shell jobs among `task_ids`, or (`awaited` false) no longer does. The
+    /// mark stands at once and goes with the job. One that ended takes it while its notice is on its way; one whose notice its
+    /// owner has, and work of another kind, takes none.
+    async fn set_awaited(&self, _task_ids: &[String], _awaited: bool) {}
+
     /// Record the worker session bound to an agent task (e.g. after deferred spawn preparation).
     async fn bind_worker_session(&self, task_id: &str, worker_session_id: &str, owns_worker_session: bool);
 
@@ -342,8 +377,8 @@ pub trait WorkProvenance: Send + Sync {
         Vec::new()
     }
 
-    /// The work holding the turn loop of `thread`: every record with a live lease launched by `thread`, or descended from work
-    /// it launched (a pooled worker's calls on its assignment included).
+    /// The work of `thread` with a live lease, launched by it or descended from work it launched (a pooled worker's calls on its
+    /// assignment included). Which of it holds the thread's turn loop, [`Holding::holds_loops`] tells.
     fn holding(&self, _thread: &str) -> Vec<Holding> {
         Vec::new()
     }
@@ -353,7 +388,14 @@ pub trait WorkProvenance: Send + Sync {
         self.get(task_id).and_then(|record| record.settled_at_ms)
     }
 
-    /// Calls `listener` with the threads whose loops work stopped holding, and when ([`Self::released_at`]).
+    /// When a runtime between `runtime_id` and this one was first at work, as far as known: work `runtime_id` still had at `since_ms`
+    /// ended before. `runtime_id` is empty for a runtime from before there was a provenance. `None` when none is known.
+    fn succeeded_at(&self, _runtime_id: &str, _since_ms: u64) -> Option<u64> {
+        None
+    }
+
+    /// Calls `listener` with the threads of work that let go of the loops it may have held, the work as it was then, and when,
+    /// where that is known ([`Self::released_at`]).
     fn on_release(&self, _listener: ReleaseListener) {}
 
     /// Read a single provenance record by task id.
@@ -384,4 +426,4 @@ pub trait WorkProvenance: Send + Sync {
 }
 
 /// What [`WorkProvenance::on_release`] calls.
-pub type ReleaseListener = std::sync::Arc<dyn Fn(&[String], u64) + Send + Sync>;
+pub type ReleaseListener = std::sync::Arc<dyn Fn(&[String], &LaunchProvenance, Option<u64>) + Send + Sync>;

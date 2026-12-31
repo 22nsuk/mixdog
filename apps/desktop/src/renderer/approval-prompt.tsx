@@ -1,7 +1,8 @@
-import { ChevronDown } from 'lucide-react';
+import { ChevronDown, ExternalLink, X } from 'lucide-react';
 import {
   Children,
   type KeyboardEvent,
+  type MouseEvent,
   type ReactNode,
   type RefObject,
   createContext,
@@ -33,6 +34,8 @@ import { ErrorNotice, type ScreenNotice, screenNoticeProps } from './ErrorNotice
 import { t } from './i18n';
 import { formatCompactElapsed, formatElapsedOrZero } from './text-format';
 import { ImageLightbox, type LightboxItem } from './image-lightbox';
+import { usePhoneSurfaceMarked } from './mobile-surface';
+import { type OwnWords, OwnWordsField } from './own-words';
 import { bindCardKeys, isTypingTarget } from './question-card-keys';
 import { useSurfaceActive, useSurfaceInteractive } from './surface-activity';
 
@@ -43,11 +46,9 @@ export interface ApprovalButton {
   label: string;
   /** primary: the blue allow. */
   tone?: 'primary';
-  /** deny: Esc's button; with `onDeny` a press denies at once, with no reason. */
+  /** The refusal: Esc's button, and the one that stays beside "Send" once the person writes. */
   deny?: boolean;
   disabled?: boolean;
-  /** Stands quietly at the row's left end, away from the answers. */
-  aside?: boolean;
   /** "Always allow": never the initial focus and never the card's own Enter;
    *  pressed only by a click, or Enter / Space on it once focused on purpose. */
   always?: boolean;
@@ -76,14 +77,26 @@ export function addressOf(url: string): string {
     .replace(/\/$/, '');
 }
 
+/** The longest address a sentence takes whole. */
+const SENTENCE_ADDRESS = 44;
+
+/** An address inside a sentence: a long one loses its middle, never any of its host. */
+export function shortAddress(address: string): string {
+  const [host] = address.split('/', 1);
+  if (address.length <= SENTENCE_ADDRESS || address === host) return address;
+  const room = SENTENCE_ADDRESS - host.length - 2;
+  return `${host}/…${room > 0 ? address.slice(-room) : ''}`;
+}
+
 export { type ApprovalPageBox, type ApprovalPageSnapshotData, parseApprovalPageSnapshot, safeApprovalImageUrl };
-/** A picture on the card, enlarged by a press in the image lightbox. */
+/** A picture on the card. A press opens what it shows (`onOpen`), or enlarges it in the image lightbox. */
 export function ApprovalPicture({
   src,
   alt = '',
   label,
   name,
   highlight,
+  onOpen,
 }: {
   src: string;
   alt?: string;
@@ -92,6 +105,7 @@ export function ApprovalPicture({
   name: string;
   /** The part the request is about, in fractions of the picture. */
   highlight?: LightboxItem['highlight'];
+  onOpen?: () => void;
 }) {
   const [open, setOpen] = useState(false);
   const at = (part: number) => `${part * 100}%`;
@@ -100,11 +114,13 @@ export function ApprovalPicture({
       <button
         type="button"
         className="approval-page-snapshot"
+        data-opens={onOpen ? '' : undefined}
         aria-label={label}
         data-tooltip={label}
         onClick={(event) => {
           event.stopPropagation();
-          setOpen(true);
+          if (onOpen) onOpen();
+          else setOpen(true);
         }}
       >
         <img src={src || undefined} alt={alt} />
@@ -120,6 +136,11 @@ export function ApprovalPicture({
             }}
           />
         )}
+        {onOpen && (
+          <span className="approval-picture-open" aria-hidden="true">
+            <ExternalLink />
+          </span>
+        )}
       </button>
       {open && (
         <ImageLightbox
@@ -133,12 +154,22 @@ export function ApprovalPicture({
 }
 
 /** The page as it was asked about, its target boxed. */
-export function ApprovalPageSnapshot({ snapshot, label }: { snapshot: ApprovalPageSnapshotData; label?: string }) {
+export function ApprovalPageSnapshot({
+  snapshot,
+  label,
+  onOpen,
+}: {
+  snapshot: ApprovalPageSnapshotData;
+  label?: string;
+  /** Shows the page itself; without it the picture is enlarged. */
+  onOpen?: () => void;
+}) {
   const { targetBox: box, width, height } = snapshot;
   return (
     <ApprovalPicture
       src={snapshot.dataUrl}
-      label={t('Open image')}
+      onOpen={onOpen}
+      label={onOpen ? t('Open page') : t('Open image')}
       name={label?.trim() || t('Open image')}
       highlight={
         box && {
@@ -174,29 +205,31 @@ export interface ApprovalPromptProps {
   /** A sub-agent's own session: the "세션 열기" link. `handoff`: a session
    *  this chat handed work to, opened as any session is (not as a sub-agent). */
   sessionLink?: { sessionId: string; label: string; handoff?: boolean } | null;
+  /** The card can be closed unanswered: ✕ at the head's end, and Esc. */
+  onClose?: () => void;
   /** "1/2" when more requests wait (the dock: "1/N" for another session's too). */
   queue?: string;
-  /** The timer's end ("0:28 남음"), or a fixed corner text. */
-  expiresAt?: number;
   /** When the request lapses: "15분 안에" (in place of the queue). */
   deadline?: number;
+  /** A fixed corner text. */
   corner?: string;
   /** Left to right, the primary last. */
   buttons: ApprovalButton[];
   /** Which button takes focus: the allow, or deny for anything risky. `card`: none; only its own fields and buttons
-   *  answer Enter, and Esc answers from its fields too. */
+   *  answer Enter. */
   focus: 'deny' | 'primary' | 'card';
   /** Enter allows (the primary); false for payment, delete, an Office rollback or
    *  recovery discard (shared/approval-enter-rule.ts) and unconfirmed targets. */
   enterAllows: boolean;
-  /** Deny the request; the card always passes '' (no reason). */
-  onDeny?: (reason: string) => void;
+  /** The person's own words (own-words.tsx) and where they go: written, "Send" stands in the place of every answer but
+   *  the refusal. The card draws their field itself (`ApprovalOwnWords`). */
+  own?: OwnWords;
+  onSend?: (words: string) => void;
   /** Replaces the buttons: how it ended ("Allowed from Pixel"). */
   status?: string;
   error?: ScreenNotice;
   busy?: boolean;
   kind?: string;
-  agentMode?: boolean;
   data?: Record<`data-${string}`, string | undefined>;
   /** The body: what the request is about and the exact words of it. */
   children?: ReactNode;
@@ -211,30 +244,66 @@ export function deadlineText(ms: number): string {
   return t('Within {{time}}', { time: formatElapsedOrZero(shown * 1000) });
 }
 
-function useNow(enabled: boolean): number {
+export function useNow(enabled: boolean, until?: number): number {
   const [now, setNow] = useState(() => Date.now());
   // An off-screen card does not tick; shown again, it catches up at once.
   const surfaceActive = useSurfaceActive();
+  const running = enabled && !(until && now >= until);
   useEffect(() => {
-    if (!enabled || !surfaceActive) return;
+    if (!running || !surfaceActive) return;
     setNow(Date.now());
     const timer = window.setInterval(() => setNow(Date.now()), 1_000);
     return () => window.clearInterval(timer);
-  }, [enabled, surfaceActive]);
+  }, [running, surfaceActive]);
   return now;
 }
 
 interface ApprovalLiveState {
   press(button: ApprovalButton): void;
-  buttons: ApprovalButton[];
-  primaryIndex: number;
-  denyIndex: number;
-  enterAllows: boolean | undefined;
-  /** Enter and Esc in the card's own fields answer it. */
+  /** Esc: closes the card, or refuses. In one of its fields it first leaves the field. */
+  leave: ApprovalButton | undefined;
+  /** Enter where nothing of its own has the focus. */
+  enterAnswer: ApprovalButton | undefined;
+  /** Enter in a field that takes a value. */
+  fieldAnswer: ApprovalButton | undefined;
   fieldKeys: boolean;
 }
 
-/** Enter / Esc answer the card while it owns the keyboard. */
+const OwnWordsContext = createContext<{ own: OwnWords; send(): void; busy: boolean } | null>(null);
+
+const PressGuardContext = createContext<{ down(): void; early: { current: boolean } } | null>(null);
+
+/** The press of what stands in the card's text: one that began while the card settles is meant for the card before it. */
+function useGuardedPress(onPress: (() => void) | undefined) {
+  const guard = useContext(PressGuardContext);
+  return {
+    onPointerDown: guard?.down,
+    onClick: (event: MouseEvent) => {
+      if (!(guard?.early.current && event.detail > 0)) onPress?.();
+    },
+  };
+}
+
+/** The box for the person's own words (own-words.tsx), where the card wants it: last, or beside the page's picture. */
+export function ApprovalOwnWords({ besideValue }: { besideValue?: boolean }) {
+  const card = useContext(OwnWordsContext);
+  if (!card) return null;
+  const { own, send, busy } = card;
+  return (
+    <div className="approval-own">
+      <OwnWordsField
+        value={own.text}
+        onChange={own.set}
+        onEnter={send}
+        onWriting={own.setWriting}
+        besideValue={besideValue}
+        disabled={busy}
+      />
+    </div>
+  );
+}
+
+/** Enter / Esc answer the card while it owns the keyboard; in its fields Esc only leaves the field. */
 function useApprovalKeys(
   ref: RefObject<HTMLElement | null>,
   decided: boolean,
@@ -252,19 +321,23 @@ function useApprovalKeys(
       const target = event.target instanceof Node ? event.target : null;
       const inside = Boolean(target && node.contains(target));
       const inField = isTypingTarget(event.target);
-      const ownField = inField && inside && live.current.fieldKeys;
-      if (!ownField && (!hold.armed || inField || !keysOpen(node, document.activeElement))) return;
-      if (!document.hasFocus()) return;
       const state = live.current;
       const handled = () => {
         event.preventDefault();
         event.stopPropagation();
       };
+      if (inField && inside && event.key === 'Escape') {
+        handled();
+        return node.focus({ preventScroll: true });
+      }
+      const ownField = inside && event.target instanceof HTMLInputElement && state.fieldKeys;
+      if (!ownField && (!hold.armed || inField || !keysOpen(node, document.activeElement))) return;
+      if (!document.hasFocus()) return;
       if (event.key === 'Escape') {
         // Like Enter, a key meant for the previous card never lands here.
         if (settling.current()) return handled();
         handled();
-        if (state.denyIndex >= 0) state.press(state.buttons[state.denyIndex]);
+        if (state.leave) state.press(state.leave);
         return;
       }
       if (event.key !== 'Enter') return;
@@ -273,9 +346,10 @@ function useApprovalKeys(
       const control = event.target instanceof Element && event.target.closest('button, a');
       if (settling.current()) return handled();
       if (control && inside) return;
-      if (!(state.enterAllows || ownField) || state.primaryIndex < 0) return;
+      const answer = ownField ? state.fieldAnswer : state.enterAnswer;
+      if (!answer) return;
       handled();
-      state.press(state.buttons[state.primaryIndex]);
+      state.press(answer);
     });
     const unwatch = watchApprovalKeys(node, hold);
     return () => {
@@ -297,19 +371,19 @@ export function ApprovalPrompt(props: ApprovalPromptProps) {
     requester,
     target,
     sessionLink,
+    onClose,
     queue,
-    expiresAt,
     deadline,
     corner,
-    buttons,
+    buttons: answers,
     focus,
     enterAllows,
-    onDeny,
+    own,
+    onSend,
     status,
     error,
     busy = false,
     kind,
-    agentMode = false,
     data,
     children,
   } = props;
@@ -321,9 +395,18 @@ export function ApprovalPrompt(props: ApprovalPromptProps) {
   useLayoutEffect(() => {
     if (interactive) mountedAt.current = Date.now();
   }, [interactive]);
-  const now = useNow(Boolean(expiresAt || deadline) && !status);
+  const now = useNow(Boolean(deadline) && !status);
   const openSession = useOpenSession();
   const decided = Boolean(status);
+  const phone = usePhoneSurfaceMarked();
+  const typed = Boolean(own?.typed && onSend);
+  const sendButton: ApprovalButton = {
+    label: t('Send'),
+    tone: 'primary',
+    onClick: () => onSend?.(own?.text.trim() ?? ''),
+  };
+  const closeButton: ApprovalButton | undefined = onClose && { label: t('Close'), onClick: onClose };
+  const buttons = typed ? [...answers.filter((button) => button.deny), sendButton] : answers;
   const primaryIndex = buttons.findIndex((button) => button.tone);
   const denyIndex = buttons.findIndex((button) => button.deny);
   const primaryIsAlways = Boolean(buttons[primaryIndex]?.always);
@@ -337,7 +420,6 @@ export function ApprovalPrompt(props: ApprovalPromptProps) {
     if (button.disabled || busy) return;
     noteApprovalDecision();
     ownDecision.current = lastDecisionAt;
-    if (button.deny && onDeny) return onDeny('');
     button.onClick?.();
   };
   // Read during render: by the effects the commit may already have hidden the composer and dropped its focus.
@@ -360,13 +442,17 @@ export function ApprovalPrompt(props: ApprovalPromptProps) {
     if (event.type === 'keyup') hold.space = false;
   };
   const enterPresses = enterAllows && !primaryIsAlways && focus !== 'card';
-  const state = { press, buttons, primaryIndex, denyIndex, enterAllows: enterPresses, fieldKeys: focus === 'card' };
+  const state: ApprovalLiveState = {
+    press,
+    leave: closeButton ?? buttons[denyIndex],
+    enterAnswer: enterPresses ? buttons[primaryIndex] : undefined,
+    fieldAnswer: answers.find((button) => button.tone),
+    fieldKeys: focus === 'card',
+  };
   const live = useRef(state);
   live.current = state;
   useApprovalKeys(ref, decided, interactive, settling, live, hold);
 
-  const left = expiresAt && !status ? t('{{left}} left', { left: clock(expiresAt - now) }) : '';
-  const cornerText = corner ?? left;
   const pageIcon = safeApprovalImageUrl(favicon, MAX_FAVICON_URL_CHARS);
   return (
     <section
@@ -378,7 +464,6 @@ export function ApprovalPrompt(props: ApprovalPromptProps) {
       aria-describedby={describedBy}
       data-tone={decided ? 'done' : 'need'}
       data-approval={kind}
-      data-agent-mode={agentMode || undefined}
       data-settled={decided || undefined}
       aria-busy={busy || undefined}
       {...data}
@@ -417,9 +502,25 @@ export function ApprovalPrompt(props: ApprovalPromptProps) {
               {sessionLink.label}
             </button>
           )}
-          {cornerText && <span className="approval-corner">{cornerText}</span>}
+          {corner && <span className="approval-corner">{corner}</span>}
           <b className="approval-queue">{queue || (deadline && !status ? deadlineText(deadline - now) : '')}</b>
         </span>
+        {closeButton && !status && (
+          <button
+            type="button"
+            className="approval-close"
+            aria-label={closeButton.label}
+            aria-keyshortcuts="Escape"
+            title={closeButton.label}
+            disabled={busy}
+            onPointerDown={notePointer}
+            onClick={(event) => {
+              if (!(earlyPointer.current && event.detail > 0)) press(closeButton);
+            }}
+          >
+            <X aria-hidden="true" />
+          </button>
+        )}
       </header>
       {announce !== undefined && (
         <span className="sr-only" role="status">
@@ -427,68 +528,76 @@ export function ApprovalPrompt(props: ApprovalPromptProps) {
         </span>
       )}
       <ApprovalScroll className="approval-body">
-        {children}
+        <OwnWordsContext
+          value={own && onSend && !status ? { own, send: () => typed && press(sendButton), busy } : null}
+        >
+          <PressGuardContext value={{ down: notePointer, early: earlyPointer }}>{children}</PressGuardContext>
+        </OwnWordsContext>
         {error && <ErrorNotice {...screenNoticeProps(error)} />}
       </ApprovalScroll>
-      <footer className="composer-island-panel-foot">
-        {status ? (
-          <p className="approval-status" role="status">
-            {status}
-          </p>
-        ) : (
-          buttons.length > 0 && (
-            <div className="composer-island-panel-foot-end approval-buttons" data-count={buttons.length}>
-              {buttons.map((button, index) => {
-                let shortcut = '';
-                if (button.deny) shortcut = 'Esc';
-                else if (index === primaryIndex && enterPresses) shortcut = 'Enter';
-                const pointerOnly = !enterAllows && !button.deny;
-                const filled = button.tone && !pointerOnly && buttons.length > 1;
-                const blockKey = (event: KeyboardEvent<HTMLButtonElement>) => {
-                  if (pointerOnly && (event.key === 'Enter' || event.key === ' ')) event.preventDefault();
-                  else guardKeys(event);
-                };
-                return (
-                  <button
-                    // biome-ignore lint/suspicious/noArrayIndexKey: buttons are positional and never reorder
-                    key={index}
-                    type="button"
-                    className={`composer-island-button approval-button${filled ? ' composer-island-button-primary' : ''}`}
-                    data-tone={button.tone}
-                    data-deny={button.deny || undefined}
-                    data-aside={button.aside || undefined}
-                    data-initial={index === initialIndex || undefined}
-                    disabled={busy || button.disabled}
-                    title={button.hint || button.label}
-                    aria-describedby={button.hint ? `${titleId}-hint-${index}` : undefined}
-                    aria-keyshortcuts={shortcut === 'Esc' ? 'Escape' : shortcut || undefined}
-                    data-pointer-only={pointerOnly || undefined}
-                    onKeyDown={blockKey}
-                    // Space clicks as its keyup's default action.
-                    onKeyUp={blockKey}
-                    onPointerDown={notePointer}
-                    // A click no pointer made (a key's, assistive technology's) has detail 0.
-                    onClick={(event) => {
-                      if (!(earlyPointer.current && event.detail > 0)) press(button);
-                    }}
-                  >
-                    <span className="approval-button-label">{button.label}</span>
-                  </button>
-                );
-              })}
-              {/* The hints as accessible descriptions only; never drawn. */}
-              {buttons.map((button, index) =>
-                button.hint ? (
-                  // biome-ignore lint/suspicious/noArrayIndexKey: buttons are positional and never reorder
-                  <span key={index} id={`${titleId}-hint-${index}`} hidden>
-                    {button.hint}
-                  </span>
-                ) : null
+      {(status || buttons.length > 0) && (
+        <footer className="composer-island-panel-foot">
+          {status ? (
+            <p className="approval-status" role="status">
+              {status}
+            </p>
+          ) : (
+            <>
+              {own?.writing && !phone && (
+                <span className="approval-keys">{t('Enter to send · Shift+Enter for a new line')}</span>
               )}
-            </div>
-          )
-        )}
-      </footer>
+              <div className="composer-island-panel-foot-end approval-buttons" data-count={buttons.length}>
+                {buttons.map((button, index) => {
+                  let shortcut = '';
+                  if (button.deny) shortcut = 'Esc';
+                  else if (index === primaryIndex && enterPresses) shortcut = 'Enter';
+                  const pointerOnly = !enterAllows && !button.deny && button !== sendButton;
+                  const filled = button.tone && !pointerOnly;
+                  const blockKey = (event: KeyboardEvent<HTMLButtonElement>) => {
+                    if (pointerOnly && (event.key === 'Enter' || event.key === ' ')) event.preventDefault();
+                    else guardKeys(event);
+                  };
+                  return (
+                    <button
+                      // biome-ignore lint/suspicious/noArrayIndexKey: buttons are positional and never reorder
+                      key={index}
+                      type="button"
+                      className={`composer-island-button approval-button${filled ? ' composer-island-button-primary' : ''}`}
+                      data-tone={button.tone}
+                      data-deny={button.deny || undefined}
+                      data-initial={index === initialIndex || undefined}
+                      disabled={busy || button.disabled}
+                      title={button.hint || button.label}
+                      aria-describedby={button.hint ? `${titleId}-hint-${index}` : undefined}
+                      aria-keyshortcuts={shortcut === 'Esc' ? 'Escape' : shortcut || undefined}
+                      data-pointer-only={pointerOnly || undefined}
+                      onKeyDown={blockKey}
+                      // Space clicks as its keyup's default action.
+                      onKeyUp={blockKey}
+                      onPointerDown={notePointer}
+                      // A click no pointer made (a key's, assistive technology's) has detail 0.
+                      onClick={(event) => {
+                        if (!(earlyPointer.current && event.detail > 0)) press(button);
+                      }}
+                    >
+                      <span className="approval-button-label">{button.label}</span>
+                    </button>
+                  );
+                })}
+                {/* The hints as accessible descriptions only; never drawn. */}
+                {buttons.map((button, index) =>
+                  button.hint ? (
+                    // biome-ignore lint/suspicious/noArrayIndexKey: buttons are positional and never reorder
+                    <span key={index} id={`${titleId}-hint-${index}`} hidden>
+                      {button.hint}
+                    </span>
+                  ) : null
+                )}
+              </div>
+            </>
+          )}
+        </footer>
+      )}
     </section>
   );
 }
@@ -650,8 +759,8 @@ export function ApprovalWords({
   );
 }
 
-/** The request as it was sent, behind "Show more" or `label`. */
-export function ApprovalRaw({ text, label }: { text: string; label?: string }) {
+/** The request as it was sent, behind "Show more" or `label`; `beside`: a way that stands on the same line. */
+export function ApprovalRaw({ text, label, beside }: { text: string; label?: string; beside?: ReactNode }) {
   const [open, setOpen] = useState(false);
   return (
     <>
@@ -660,7 +769,14 @@ export function ApprovalRaw({ text, label }: { text: string; label?: string }) {
           <pre className="approval-detail">{spelled(text)}</pre>
         </ApprovalWords>
       )}
-      <MoreButton open={open} label={label} onToggle={() => setOpen(!open)} />
+      {beside ? (
+        <div className="approval-ways">
+          <MoreButton open={open} label={label} onToggle={() => setOpen(!open)} />
+          {beside}
+        </div>
+      ) : (
+        <MoreButton open={open} label={label} onToggle={() => setOpen(!open)} />
+      )}
     </>
   );
 }
@@ -669,31 +785,135 @@ export function ApprovalRaw({ text, label }: { text: string; label?: string }) {
 export const spelled = (text: string): string =>
   text.replace(/[\u202a-\u202e\u2066-\u2069]/g, (mark) => `\\u{${mark.charCodeAt(0).toString(16).toUpperCase()}}`);
 
-/** What the request is about, with its picture beside it while there is width. */
-export function ApprovalTop({ visual, children }: { visual?: ReactNode; children?: ReactNode }) {
+/** What the request is about, with its picture beside it while there is width; `below`: what ends the left column there. */
+export function ApprovalTop({
+  visual,
+  below,
+  children,
+}: {
+  visual?: ReactNode;
+  below?: ReactNode;
+  children?: ReactNode;
+}) {
   const about = Children.toArray(children);
-  if (!visual && !about.length) return null;
+  if (!visual && !below && !about.length) return null;
   return (
-    <div className="approval-top">
+    // Marked rather than asked of `:has()`: that restyles all of it at every key typed in the box within.
+    <div className="approval-top" data-visual={visual ? '' : undefined}>
       {about.length > 0 && <div className="approval-about">{about}</div>}
       {visual && <div className="approval-visual">{visual}</div>}
+      {below}
     </div>
   );
 }
 
-/** Where it happens: the page's or the window's name, one line of it, and its whole address. */
-export function ApprovalWhere({ name, address }: { name: string; address?: string }) {
+/** What the agent wrote; a line it numbered hangs under its own number. */
+export function ApprovalText({ children }: { children: string }) {
   return (
-    <p className="approval-where">
-      <span className="approval-where-name" title={spelled(name)}>
-        {spelled(name)}
-      </span>
-      {address && (
-        <>
-          {' '}
-          <span className="approval-where-address">{spelled(address)}</span>
-        </>
+    <p className="approval-text">
+      {spelled(children)
+        .split(/^/m)
+        .map((line, index) => {
+          const [, number, words] = /^\s*(\d+[.)])\s+(.*\S)\s*$/.exec(line) ?? [];
+          if (!number) return line;
+          return (
+            // biome-ignore lint/suspicious/noArrayIndexKey: lines are positional and never reorder
+            <span key={index} className="approval-step">
+              <span>{number}</span> <span>{words}</span>
+            </span>
+          );
+        })}
+    </p>
+  );
+}
+
+/** The end of an address that stays on one line with the mark after it. */
+const ADDRESS_END = 6;
+
+/** Where it happens: the page's or the window's name, one line of it, and its whole address. A press opens the page: on a
+ *  phone the whole row, with a small picture of it. */
+export function ApprovalWhere({
+  name = '',
+  address = '',
+  picture,
+  onOpen,
+  disabled,
+}: {
+  name?: string;
+  address?: string;
+  picture?: string;
+  onOpen?: () => void;
+  disabled?: boolean;
+}) {
+  const phone = usePhoneSurfaceMarked();
+  const pressed = useGuardedPress(onOpen);
+  const said = spelled(address);
+  const end = onOpen && !phone ? said.length - ADDRESS_END : said.length;
+  const words = (
+    <>
+      {name && (
+        <span className="approval-where-name" title={spelled(name)}>
+          {spelled(name)}
+        </span>
       )}
+      {name && address && ' '}
+      {address && (
+        <span className="approval-where-address">
+          {said.slice(0, end)}
+          {onOpen && !phone && (
+            <span className="approval-where-end">
+              {said.slice(end)}
+              <ExternalLink aria-hidden="true" />
+            </span>
+          )}
+        </span>
+      )}
+    </>
+  );
+  if (!onOpen) return <p className="approval-where">{words}</p>;
+  return (
+    <button
+      type="button"
+      className={phone ? 'approval-page-row' : 'approval-where'}
+      aria-label={`${t('Open page')}: ${name || address}`}
+      disabled={disabled}
+      {...pressed}
+    >
+      {phone ? (
+        <>
+          {picture && <img src={picture} alt="" />}
+          <span>{words}</span>
+          <ExternalLink aria-hidden="true" />
+        </>
+      ) : (
+        words
+      )}
+    </button>
+  );
+}
+
+interface Way {
+  label: string;
+  disabled?: boolean;
+  onClick(): void;
+}
+
+/** A way that answers nothing: underlined words in the text of a card. */
+export function ApprovalWayButton({ label, disabled, onClick }: Way) {
+  const pressed = useGuardedPress(onClick);
+  return (
+    <button type="button" className="approval-way" disabled={disabled} {...pressed}>
+      {label}
+    </button>
+  );
+}
+
+/** One on a line of its own, after the question it follows (`lead`). */
+export function ApprovalWay({ lead, ...way }: Way & { lead?: string }) {
+  return (
+    <p className="approval-way-line">
+      {lead && <span>{lead} </span>}
+      <ApprovalWayButton {...way} />
     </p>
   );
 }

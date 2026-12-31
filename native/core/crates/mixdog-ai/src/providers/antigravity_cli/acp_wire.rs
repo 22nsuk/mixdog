@@ -23,8 +23,8 @@ use std::time::SystemTime;
 use mixdog_core_api::domain::media_input::MediaWire;
 use mixdog_core_api::domain::provider::DeliveryState;
 use mixdog_core_api::domain::provider::ErrorKind;
+use mixdog_core_api::domain::provider::ErrorScope;
 use mixdog_core_api::domain::provider::ProviderError;
-use mixdog_core_api::domain::provider::QuotaScope;
 use mixdog_core_api::domain::provider::Usage;
 use regex::Regex;
 use serde::Deserialize;
@@ -46,6 +46,7 @@ use crate::catalog::guess_context_window;
 use crate::client_versions::compare_semver;
 use crate::client_versions::is_semver;
 use crate::oauth::CredentialIo;
+use crate::providers::google::error as google;
 use crate::retry::classify::wording_kind;
 
 use super::credentials::PROVIDER_ID;
@@ -93,12 +94,6 @@ static RE_INBAND_QUOTA_DIAGNOSTIC: LazyLock<Regex> = LazyLock::new(|| {
     ))
     .expect("valid regex")
 });
-static RE_PLAN_QUOTA: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"\b(?:(?:individual|model|third-party|weekly)\s+quota\s+(?:reached|exhausted)|(?:5-hour|weekly)\s+(?:third-party\s+)?(?:(?:usage|quota)\s+)?limit\s+reached|quota\s+limit\s+reached|you have exhausted your quota on this model)\b")
-        .expect("valid regex")
-});
-static RE_RESET_IN: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\bresets?\s+in\s+([^.\n]+)").expect("valid regex"));
-static RE_RESET_PART: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"([0-9]+)\s*(days?|hours?|minutes?|seconds?|d|h|m|s)").expect("valid regex"));
 static RE_INBAND_CONTEXT_OVERFLOW_DIAGNOSTIC: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(concat!(
         r"(?i)^(?:(?:(?:(?:http|api|provider|upstream)\s+)?error|invalid_argument|invalid_request_error|bad_request|failed_precondition|request failed)(?:\s*\([^)\n]*\))?\s*:\s*)*",
@@ -245,6 +240,7 @@ pub(super) struct ParsedSessionConfig {
     pub(super) config: AgySessionConfig,
     pub(super) explicit_windows: HashSet<String>,
     pub(super) disabled_models: HashSet<String>,
+    pub(super) tier_id: Option<String>,
 }
 
 impl AgySessionConfig {
@@ -398,8 +394,11 @@ pub(super) fn parse_session_config_detailed(response: &Value) -> Result<ParsedSe
     }
     let mut active_model = raw_active.filter(|id| !is_excluded_model_id(id)).map(str::to_owned);
 
-    let plan_name =
-        response.pointer("/_meta/antigravity/tier/name").or_else(|| response.pointer("/antigravity/tier/name")).and_then(Value::as_str).map(str::to_owned);
+    let of_tier = |key: &str| {
+        let tier = |at: &str| response.pointer(at)?.get(key);
+        tier("/_meta/antigravity/tier").or_else(|| tier("/antigravity/tier")).and_then(Value::as_str).map(str::to_owned)
+    };
+    let (plan_name, tier_id) = (of_tier("name"), of_tier("id"));
 
     let mut models: Vec<AgyModelInfo> = Vec::new();
     let mut seen_indices: HashMap<String, usize> = HashMap::new();
@@ -472,7 +471,7 @@ pub(super) fn parse_session_config_detailed(response: &Value) -> Result<ParsedSe
         }
     }
 
-    Ok(ParsedSessionConfig { config: AgySessionConfig { models, active_model, plan_name, ..config }, explicit_windows, disabled_models: disabled_ids })
+    Ok(ParsedSessionConfig { config: AgySessionConfig { models, active_model, plan_name, ..config }, explicit_windows, disabled_models: disabled_ids, tier_id })
 }
 
 fn initialize_supports_session_capability(init_result: &Value, capability: &str) -> bool {
@@ -495,6 +494,11 @@ pub fn initialize_supports_close(init_result: &Value) -> bool {
 
 /// The first `agy` that takes a video, as an embedded resource (its release notes). The protocol has no flag for video.
 const VIDEO_SINCE: &str = "1.5.27";
+
+/// Whether `agy` of this version forks a conversation after a message (its release notes). `initialize` does not tell.
+pub(super) fn forks_at_message(version: &str) -> bool {
+    is_semver(version) && compare_semver(version, "1.5.28").is_ge()
+}
 
 /// The audio and video the program takes in a prompt, by its ACP `initialize` result.
 pub fn initialize_media_wire(init_result: &Value) -> MediaWire {
@@ -763,16 +767,59 @@ pub fn add_usage(a: &AcpUsage, b: &AcpUsage) -> AcpUsage {
 /// Parsed payload of an ACP `session/update` notification.
 #[derive(Clone, Debug, PartialEq)]
 pub enum AcpNotification {
+    /// The id of the message the next chunk is of, which `session/fork` takes as a point.
+    Message(String),
     ThoughtChunk(String),
     TextChunk(String),
     ResourceChunk(Value),
     RestrictedTool(String),
-    ToolCall { tool_call_id: String, name: String, mcp_server: Option<String>, mcp_tool: Option<String>, raw_input: Value, status: Option<String> },
-    ToolCallUpdate { tool_call_id: String, status: Option<String>, content: Vec<Value>, raw_output: Option<Value> },
-    UsageUpdate { used: u64, size: u64, cost: Option<mixdog_core_api::domain::provider::UsdTicks> },
+    ToolCall {
+        tool_call_id: String,
+        name: String,
+        mcp_server: Option<String>,
+        mcp_tool: Option<String>,
+        raw_input: Value,
+        status: Option<String>,
+    },
+    ToolCallUpdate {
+        tool_call_id: String,
+        status: Option<String>,
+        content: Vec<Value>,
+        raw_output: Option<Value>,
+    },
+    UsageUpdate {
+        used: u64,
+        size: u64,
+        cost: Option<mixdog_core_api::domain::provider::UsdTicks>,
+    },
     TurnUsage,
     PromptSettled,
+    /// Something of a turn nothing here reads: what the user said, or a kind of a later version.
+    Turn,
+    /// Something of the session, or nothing at all.
     Other,
+}
+
+/// The message a replayed conversation ends with: none once anything else of a turn came after it, or a message without an id.
+#[derive(Default)]
+pub(super) struct ReplayedEnd {
+    message: Option<String>,
+    is_named: bool,
+}
+
+impl ReplayedEnd {
+    pub(super) fn see(&mut self, update: AcpNotification) {
+        match update {
+            AcpNotification::Message(id) => (self.message, self.is_named) = (Some(id), true),
+            AcpNotification::ThoughtChunk(_) | AcpNotification::TextChunk(_) | AcpNotification::ResourceChunk(_) if self.is_named => self.is_named = false,
+            AcpNotification::UsageUpdate { .. } | AcpNotification::TurnUsage | AcpNotification::PromptSettled | AcpNotification::Other => {}
+            _ => self.message = None,
+        }
+    }
+
+    pub(super) fn message(&self) -> Option<&str> {
+        self.message.as_deref()
+    }
 }
 
 /// Extracts `(mcp_server, mcp_tool)` from an ACP tool call or permission payload.
@@ -861,7 +908,8 @@ pub fn parse_session_update(params: &Value) -> Option<(String, AcpNotification)>
                 .and_then(mixdog_core_api::domain::provider::UsdTicks::from_usd);
             AcpNotification::UsageUpdate { used, size, cost }
         }
-        _ => AcpNotification::Other,
+        "available_commands_update" | "current_mode_update" | "config_option_update" | "session_info_update" => AcpNotification::Other,
+        _ => AcpNotification::Turn,
     };
 
     Some((session_id, parsed))
@@ -923,6 +971,11 @@ pub(super) fn dispatch_update(params: &Value, mut send: impl FnMut(AcpIncoming))
         && ["name", "tool", "title", "rawInput", "kind", "locations", "_meta"].iter().any(|k| update.get(*k).is_some())
     {
         emit(tool_header(update));
+    }
+    if matches!(update["sessionUpdate"].as_str(), Some("agent_message_chunk" | "agent_thought_chunk"))
+        && let Some(id) = update["messageId"].as_str().filter(|id| !id.is_empty())
+    {
+        emit(AcpNotification::Message(id.to_owned()));
     }
     let has_output = matches!(notification, AcpNotification::ToolCall { .. })
         && (update.get("rawOutput").is_some() || update.get("content").is_some() || update.get("status").is_some());
@@ -1476,8 +1529,19 @@ impl AcpClient {
     }
 
     /// Forks an existing ACP session via `session/fork` and returns the new `sessionId`.
-    pub async fn fork_session(&self, session_id: &str, cwd: &Path, mcp_servers: Vec<Value>, timeout: Duration) -> Result<String, AcpRpcError> {
-        let params = build_fork_session_params(session_id, cwd, mcp_servers);
+    pub async fn fork_session(&self, session_id: &str, cwd: &Path, timeout: Duration) -> Result<String, AcpRpcError> {
+        self.fork(build_fork_session_params(session_id, cwd), timeout).await
+    }
+
+    /// Forks an existing ACP session after the turn of message `message`. A version before 1.5.28 ignores the message and forks at
+    /// the end: the caller asks the fork what it ends with.
+    pub async fn fork_session_at(&self, session_id: &str, message: &str, cwd: &Path, timeout: Duration) -> Result<String, AcpRpcError> {
+        let mut params = build_fork_session_params(session_id, cwd);
+        params["_meta"] = json!({ "jetbrains": { "air": { "fork": { "messageId": message } } } });
+        self.fork(params, timeout).await
+    }
+
+    async fn fork(&self, params: Value, timeout: Duration) -> Result<String, AcpRpcError> {
         let response = self.request_with_abandon("session/fork", params, timeout, true).await?;
         parse_fork_session_id(&response)
     }
@@ -1609,11 +1673,11 @@ fn build_new_session_params(cwd: &Path, mcp_servers: Vec<Value>, meta: Option<Va
     params
 }
 
-fn build_fork_session_params(session_id: &str, cwd: &Path, mcp_servers: Vec<Value>) -> Value {
+fn build_fork_session_params(session_id: &str, cwd: &Path) -> Value {
     json!({
         "sessionId": session_id,
         "cwd": cwd.to_string_lossy(),
-        "mcpServers": mcp_servers,
+        "mcpServers": [],
     })
 }
 
@@ -2144,76 +2208,75 @@ pub enum AcpSessionError {
 }
 
 /// Classifies an ACP error message (and optional JSON-RPC error code) into [`AcpSessionError`].
+pub fn classify_acp_error(message: &str, rpc_code: Option<i64>) -> AcpSessionError {
+    classify_rpc_error(message, rpc_code, &Value::Null)
+}
+
+/// [`classify_acp_error`] with the `data` of the RPC error. A limit is read from both, by the verdict the gateway's own
+/// answers get; of the rest the message decides, and the data only where it says nothing. What is told is the message, or
+/// the words of a `data` that says more than an unknown one, never JSON.
 ///
 /// Classification runs on the full internal text before sanitizing the surfaced diagnostic message.
-pub fn classify_acp_error(message: &str, rpc_code: Option<i64>) -> AcpSessionError {
-    let lower = message.to_ascii_lowercase();
-    let safe_message = sanitize_diagnostic(message);
-
-    if rpc_code == Some(-32002) || is_lost_session_text(&lower) {
-        return AcpSessionError::LostSession(safe_message);
+pub(crate) fn classify_rpc_error(message: &str, rpc_code: Option<i64>, data: &Value) -> AcpSessionError {
+    let text = if data.is_null() { String::new() } else { data.as_str().map_or_else(|| data.to_string(), str::to_owned) };
+    if rpc_code == Some(-32002) || is_lost_session_text(&message.to_ascii_lowercase()) || is_lost_session_text(&text.to_ascii_lowercase()) {
+        return AcpSessionError::LostSession(sanitize_diagnostic(message));
     }
+    let refused = |mut err: ProviderError, told: &str| {
+        err.message = sanitize_diagnostic(told);
+        crate::retry::classify::state_scope(&mut err);
+        AcpSessionError::Provider(err)
+    };
+    let limited = states_limit(message);
+    if !limited && let Some(err) = other_refusal(message) {
+        return refused(err, message);
+    }
+    let told = google::data_words(data).filter(|_| !limited).unwrap_or_else(|| message.to_owned());
+    let beside = other_refusal(&text);
+    if limited || states_limit(&text) || google::states_429(data) {
+        let limit = google::cli_limit(message, data, sanitize_diagnostic(&told), SystemTime::now());
+        // The data beside a bare sentence can name another cause.
+        return match beside.filter(|_| limit.scope == Some(ErrorScope::Request)) {
+            Some(err) => refused(err, &told),
+            None => AcpSessionError::Provider(limit),
+        };
+    }
+    match beside {
+        Some(err) => refused(err, &told),
+        None => refused(ProviderError::new(ErrorKind::Unknown, DeliveryState::Accepted), message),
+    }
+}
 
+/// What `text` refuses other than by a limit.
+fn other_refusal(text: &str) -> Option<ProviderError> {
+    let lower = text.to_ascii_lowercase();
+    let refusal = |kind, status, code: Option<&str>, retry| {
+        let mut err = ProviderError::new(kind, DeliveryState::Accepted);
+        err.status = Some(status);
+        err.code = code.map(str::to_owned);
+        err.should_retry = Some(retry);
+        err
+    };
     if is_disabled_reply(&lower) {
-        let mut err = ProviderError::new(ErrorKind::Permission, DeliveryState::Accepted);
-        err.status = Some(403);
-        err.code = Some("account_disabled".into());
+        let mut err = refusal(ErrorKind::Permission, 403, Some("account_disabled"), false);
         err.account_blocked = true;
-        err.should_retry = Some(false);
-        err.message = safe_message;
-        return AcpSessionError::Provider(err);
-    }
-
-    if is_plan_quota_text(message) {
-        let mut err = ProviderError::new(ErrorKind::QuotaExhausted, DeliveryState::Accepted);
-        err.status = Some(429);
-        err.code = Some("QUOTA_EXHAUSTED".to_owned());
-        err.quota_scope = Some(QuotaScope::Plan);
-        err.reset_at = quota_reset_in(message).map(|wait| SystemTime::now() + wait);
-        err.should_retry = Some(false);
-        err.message = safe_message;
-        return AcpSessionError::Provider(err);
-    }
-
-    if is_rate_limit_text(message) {
-        let mut err = ProviderError::new(ErrorKind::RateLimited, DeliveryState::Accepted);
-        err.status = Some(429);
-        err.code = Some("RESOURCE_EXHAUSTED".to_owned());
-        err.should_retry = Some(true);
-        err.message = safe_message;
-        return AcpSessionError::Provider(err);
-    }
-
-    if is_auth_error_text(message) {
-        let mut err = ProviderError::new(ErrorKind::Auth, DeliveryState::Accepted);
-        err.status = Some(401);
-        err.code = Some("UNAUTHENTICATED".to_owned());
+        Some(err)
+    } else if is_auth_error_text(text) {
+        let mut err = refusal(ErrorKind::Auth, 401, Some("UNAUTHENTICATED"), false);
         err.reauth_required = true;
-        err.should_retry = Some(false);
-        err.message = safe_message;
-        return AcpSessionError::Provider(err);
+        Some(err)
+    } else if is_context_overflow_text(text) {
+        Some(refusal(ErrorKind::ContextOverflow, 400, Some("context_length_exceeded"), false))
+    } else if lower.contains("overloaded") || lower.contains("code 503") || lower.contains("code 529") || lower.contains("unavailable") {
+        Some(refusal(ErrorKind::Overloaded, 503, None, true))
+    } else {
+        None
     }
+}
 
-    if is_context_overflow_text(message) {
-        let mut err = ProviderError::new(ErrorKind::ContextOverflow, DeliveryState::Accepted);
-        err.status = Some(400);
-        err.code = Some("context_length_exceeded".to_owned());
-        err.should_retry = Some(false);
-        err.message = safe_message;
-        return AcpSessionError::Provider(err);
-    }
-
-    if lower.contains("overloaded") || lower.contains("code 503") || lower.contains("code 529") || lower.contains("unavailable") {
-        let mut err = ProviderError::new(ErrorKind::Overloaded, DeliveryState::Accepted);
-        err.status = Some(503);
-        err.should_retry = Some(true);
-        err.message = safe_message;
-        return AcpSessionError::Provider(err);
-    }
-
-    let mut err = ProviderError::new(ErrorKind::Unknown, DeliveryState::Accepted);
-    err.message = safe_message;
-    AcpSessionError::Provider(err)
+/// Whether `text` is a limit's: the CLI hands on Google's message alone, so its wording has to tell.
+fn states_limit(text: &str) -> bool {
+    google::is_plan_quota(text) || google::is_bare_refusal(text) || is_rate_limit_text(text)
 }
 
 fn is_context_overflow_text(text: &str) -> bool {
@@ -2223,30 +2286,6 @@ fn is_context_overflow_text(text: &str) -> bool {
 fn is_rate_limit_text(text: &str) -> bool {
     let lower = text.to_ascii_lowercase();
     is_inband_quota_diagnostic(text) || lower.contains("resource_exhausted") || lower.contains("code 429") || lower.contains("too many requests")
-}
-
-/// The plan's own allowance ran out (`Individual quota reached`, `Third-party quota reached`, `Usage Limit Reached`), as
-/// opposed to a per-minute throttle: retrying on the same sign-in cannot help before its reset.
-fn is_plan_quota_text(text: &str) -> bool {
-    let lower = text.to_ascii_lowercase();
-    RE_PLAN_QUOTA.is_match(&lower) || lower.contains("usage limit reached")
-}
-
-/// The countdown a plan-quota notice names: `Resets in 4h10m37s`, `Your limit will reset in 3 days`.
-fn quota_reset_in(text: &str) -> Option<Duration> {
-    let lower = text.to_ascii_lowercase();
-    let span = RE_RESET_IN.captures(&lower)?.get(1)?.as_str();
-    let mut seconds = 0u64;
-    for part in RE_RESET_PART.captures_iter(span) {
-        let n: u64 = part[1].parse().ok()?;
-        seconds += n * match &part[2] {
-            unit if unit.starts_with('d') => 86_400,
-            unit if unit.starts_with('h') => 3_600,
-            unit if unit.starts_with('m') => 60,
-            _ => 1,
-        };
-    }
-    (seconds > 0).then(|| Duration::from_secs(seconds))
 }
 
 fn is_auth_error_text(text: &str) -> bool {
@@ -2434,7 +2473,7 @@ mod tests {
     fn session_config_parses_models_filters_orchestrator_caps_windows_and_resolves_effort() {
         let response = json!({
             "sessionId": "sess-42",
-            "_meta": { "antigravity": { "tier": { "name": "Google AI Ultra" } } },
+            "_meta": { "antigravity": { "tier": { "name": "Google AI Ultra", "id": "g1-ultra-lite-tier" } } },
             "models": {
                 "currentModelId": "claude-opus-4-6",
                 "availableModels": [
@@ -2472,6 +2511,7 @@ mod tests {
         let cfg = parse_session_config(&response).expect("parse session config");
         assert_eq!(cfg.session_id, "sess-42");
         assert_eq!(cfg.plan_name.as_deref(), Some("Google AI Ultra"));
+        assert_eq!(parse_session_config_detailed(&response).unwrap().tier_id.as_deref(), Some("g1-ultra-lite-tier"));
         assert_eq!(cfg.active_model.as_deref(), Some("claude-opus-4-6"));
         assert_eq!(cfg.thought_level_option_id.as_deref(), Some("thought_level"));
         assert_eq!(cfg.thought_levels, vec!["low", "medium", "high", "xhigh"]);
@@ -2835,6 +2875,23 @@ mod tests {
     }
 
     #[test]
+    fn a_chunk_comes_after_the_id_of_its_message() {
+        for (kind, id, told) in [
+            ("agent_message_chunk", json!("step-3"), true),
+            ("agent_thought_chunk", json!("step-3"), true),
+            ("agent_message_chunk", json!(null), false),
+            ("user_message_chunk", json!("step-2"), false),
+        ] {
+            let mut events = Vec::new();
+            dispatch_update(&json!({"sessionId":"s","update":{ "sessionUpdate":kind, "messageId":id, "content":{"type":"text","text":"x"} }}), |event| {
+                events.push(event)
+            });
+            let first = matches!(&events[0], AcpIncoming::Update { update: AcpNotification::Message(id), .. } if id == "step-3");
+            assert_eq!((events.len(), first), (1 + usize::from(told), told), "{kind} {id}");
+        }
+    }
+
+    #[test]
     fn extract_mcp_tool_handles_prefixed_name_meta_and_raw_input() {
         let by_name = json!({ "name": "mcp_mixdog_read_file", "toolCallId": "tc1" });
         assert_eq!(extract_mcp_tool(&by_name), (Some("mixdog".to_owned()), Some("read_file".to_owned())));
@@ -2925,47 +2982,7 @@ mod tests {
     }
 
     #[test]
-    fn classify_acp_error_maps_rate_limit_auth_and_lost_session() {
-        for msg in ["RESOURCE_EXHAUSTED: rate limit exceeded", "HTTP error (code 429) from upstream", "429 Too Many Requests"] {
-            match classify_acp_error(msg, None) {
-                AcpSessionError::Provider(err) => {
-                    assert_eq!(err.kind, ErrorKind::RateLimited, "msg={msg}");
-                    assert_eq!(err.status, Some(429), "msg={msg}");
-                    assert_eq!(err.should_retry, Some(true), "msg={msg}");
-                }
-                other => panic!("expected RateLimited for {msg}, got {other:?}"),
-            }
-        }
-
-        let before = SystemTime::now();
-        for (msg, reset) in [
-            ("Individual quota reached. Resets in 4h10m37s.", Some(Duration::from_secs(4 * 3600 + 10 * 60 + 37))),
-            (
-                "Third-party quota reached. Please switch to Gemini models or upgrade your subscription to increase your limits. Resets in 158h37m19s.",
-                Some(Duration::from_secs(158 * 3600 + 37 * 60 + 19)),
-            ),
-            ("Individual quota reached. Resets in 10m.", Some(Duration::from_secs(600))),
-            (
-                "Usage Limit Reached\n\nYou have reached your current quota for this period. Your limit will reset in 3 days.",
-                Some(Duration::from_secs(3 * 86_400)),
-            ),
-            ("Usage Limit Reached\n\nYou have reached your current quota for this period.", None),
-        ] {
-            match classify_acp_error(msg, None) {
-                AcpSessionError::Provider(err) => {
-                    assert_eq!((err.kind, err.quota_scope, err.should_retry), (ErrorKind::QuotaExhausted, Some(QuotaScope::Plan), Some(false)), "msg={msg}");
-                    let named = err.reset_at.map(|at| at.duration_since(before).unwrap());
-                    match reset {
-                        Some(reset) => {
-                            assert!(named.is_some_and(|named| named >= reset && named < reset + Duration::from_secs(5)), "msg={msg} named={named:?}")
-                        }
-                        None => assert_eq!(named, None, "msg={msg}"),
-                    }
-                }
-                other => panic!("expected QuotaExhausted for {msg}, got {other:?}"),
-            }
-        }
-
+    fn classify_acp_error_maps_auth_and_lost_session() {
         for msg in ["UNAUTHENTICATED: token expired", "Request failed (code 401)", "Authentication required", "OAuth error: invalid_grant"] {
             match classify_acp_error(msg, None) {
                 AcpSessionError::Provider(err) => {
@@ -3168,7 +3185,7 @@ mod tests {
 
         // 1. Successful session/fork.
         let c1 = Arc::clone(&client);
-        let fork_task = tokio::spawn(async move { c1.fork_session("sess-main", Path::new("/tmp/work"), Vec::new(), Duration::from_secs(2)).await });
+        let fork_task = tokio::spawn(async move { c1.fork_session("sess-main", Path::new("/tmp/work"), Duration::from_secs(2)).await });
         let raw = stdin_rx.recv().await.expect("fork request frame");
         let parsed: Value = serde_json::from_str(raw.trim()).expect("valid json");
         assert_eq!(parsed["method"], "session/fork");
@@ -3184,9 +3201,15 @@ mod tests {
         );
         assert_eq!(fork_task.await.expect("join").expect("fork ok"), "sess-fork-1");
 
+        // 1b. A fork after a message names it where `agy` looks for it.
+        let at = client.fork_session_at("sess-main", "step-3", Path::new("/tmp/work"), Duration::from_millis(1));
+        assert!(matches!(at.await, Err(AcpRpcError::Timeout { .. })));
+        let parsed: Value = serde_json::from_str(stdin_rx.recv().await.expect("fork request frame 1b").trim()).expect("valid json");
+        assert_eq!(parsed["params"]["_meta"], json!({ "jetbrains": { "air": { "fork": { "messageId": "step-3" } } } }));
+
         // 2. Empty sessionId returns Protocol error.
         let c2 = Arc::clone(&client);
-        let empty_task = tokio::spawn(async move { c2.fork_session("sess-main", Path::new("/tmp/work"), Vec::new(), Duration::from_secs(2)).await });
+        let empty_task = tokio::spawn(async move { c2.fork_session("sess-main", Path::new("/tmp/work"), Duration::from_secs(2)).await });
         let raw2 = stdin_rx.recv().await.expect("fork request frame 2");
         let parsed2: Value = serde_json::from_str(raw2.trim()).expect("valid json");
         let id2 = parsed2["id"].as_u64().expect("rpc id");
@@ -3202,7 +3225,7 @@ mod tests {
 
         // 3. -32601 method-not-found surfaces as AcpRpcError::Rpc.
         let c3 = Arc::clone(&client);
-        let err_task = tokio::spawn(async move { c3.fork_session("sess-main", Path::new("/tmp/work"), Vec::new(), Duration::from_secs(2)).await });
+        let err_task = tokio::spawn(async move { c3.fork_session("sess-main", Path::new("/tmp/work"), Duration::from_secs(2)).await });
         let raw3 = stdin_rx.recv().await.expect("fork request frame 3");
         let parsed3: Value = serde_json::from_str(raw3.trim()).expect("valid json");
         let id3 = parsed3["id"].as_u64().expect("rpc id");
@@ -3292,8 +3315,7 @@ mod tests {
 
         // 4. Timing out fork_session atomically moves the rpc id to abandoned_forks, auto-closes late
         //    responses, and propagates -32601 on the auto-close reply to `is_close_unsupported`.
-        let fork_err =
-            client.fork_session("sess-main", Path::new("/tmp/work"), Vec::new(), Duration::from_millis(20)).await.expect_err("expected fork timeout");
+        let fork_err = client.fork_session("sess-main", Path::new("/tmp/work"), Duration::from_millis(20)).await.expect_err("expected fork timeout");
         assert!(matches!(fork_err, AcpRpcError::Timeout { ref method, .. } if method == "session/fork"));
         let raw_fork = stdin_rx.recv().await.expect("timed-out fork frame");
         let parsed_fork: Value = serde_json::from_str(raw_fork.trim()).expect("valid json");
@@ -3331,7 +3353,7 @@ mod tests {
         // 5. Dispatcher-first race (Case 1): response delivered to rx before fork_session future drops unpolled.
         close_unsupported.store(false, Ordering::Release);
         {
-            let mut fork_fut = Box::pin(client.fork_session("sess-main", Path::new("/tmp/work"), Vec::new(), Duration::from_secs(30)));
+            let mut fork_fut = Box::pin(client.fork_session("sess-main", Path::new("/tmp/work"), Duration::from_secs(30)));
             let waker = std::task::Waker::noop();
             let mut cx = Context::from_waker(waker);
             assert!(matches!(fork_fut.as_mut().poll(&mut cx), Poll::Pending));

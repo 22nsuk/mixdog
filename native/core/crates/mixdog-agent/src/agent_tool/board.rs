@@ -24,6 +24,7 @@ use mixdog_protocol::ThreadId;
 use mixdog_rt::TaskClass;
 use mixdog_rt::ticker::TimerHandle;
 use mixdog_tools::exec::TaskNotifier;
+use mixdog_tools::exec::Told;
 use mixdog_tools::orch::agent::ResponseActivityView;
 use mixdog_tools::orch::agent::TaskResult;
 use serde_json::Value;
@@ -45,6 +46,7 @@ use render::body_of;
 use render::has_cancel_output;
 use render::notification_of;
 pub use render::render_agent_completion;
+pub use render::render_failed_call;
 
 /// A job's report renderer.
 type RenderFn = Arc<dyn Fn(&Value) -> String + Send + Sync>;
@@ -80,7 +82,7 @@ impl JobKind {
     pub fn id_prefix(self) -> &'static str {
         match self {
             Self::Agent => "task_agent_",
-            Self::ToolCall => "task_call_",
+            Self::ToolCall => mixdog_core_api::work_provenance::TOOL_CALL_PREFIX,
         }
     }
 }
@@ -344,6 +346,8 @@ struct Outgoing {
     for_cancel: bool,
     owner_session: String,
     worker_session: Option<String>,
+    /// How the job's launch record settles once the report is stored.
+    settles: Option<(Arc<dyn mixdog_core_api::work_provenance::WorkProvenance>, mixdog_core_api::work_provenance::WorkState, u64)>,
     /// The report's own hold on the turn loops waiting on the job, released when the delivery drops after the notifier returns.
     _hold: Option<WorkLease>,
 }
@@ -359,6 +363,8 @@ struct State {
     /// The jobs whose run has not exited, with the execution's lease once admitted ([`JobBoard::lease_run`]): a row may
     /// leave the board (pruned, withdrawn) while its run still goes on.
     runs: std::collections::HashMap<String, Option<WorkLease>>,
+    /// What waits to hear that the board has nothing more to tell of a job ([`JobBoard::on_quiet`]).
+    quiet: std::collections::HashMap<String, Box<dyn FnOnce() + Send>>,
 }
 
 fn is_record_delivered(task: &Record) -> bool {
@@ -432,6 +438,12 @@ fn note_evicted(lost: &mut Lost, evicted_delivered: &mut std::collections::HashS
     }
 }
 
+/// `task` as [`ReportSettled`] names it; `None` before it has a worker.
+fn report_of(task: &Record) -> Option<(String, String)> {
+    let worker = task.meta.session_id.as_deref().map(js_trim).filter(|session| !session.is_empty())?;
+    Some((worker.to_owned(), task.task_id.clone()))
+}
+
 /// The job `task_id` is the newest of its owner's tag: the tag starts with no lost result, and the jobs before it no
 /// longer speak for it.
 fn claim_tag(state: &mut State, task_id: &str) {
@@ -454,6 +466,7 @@ struct Inner {
     command_settled: OnceLock<NameListener>,
     error_text: OnceLock<Arc<dyn ErrorText>>,
     workers: OnceLock<Weak<dyn Workers>>,
+    report_settled: OnceLock<ReportSettled>,
     provenance: Mutex<Option<Arc<dyn mixdog_core_api::work_provenance::WorkProvenance>>>,
     /// Woken after every row change, for [`JobBoard::wait_terminal`] and [`JobBoard::wait_settled`].
     changed: tokio::sync::Notify,
@@ -517,7 +530,13 @@ struct Effects {
     settled: Vec<String>,
     /// Durable launch provenance terminal settlements `(task_id, state, settled_at_ms)`.
     settled_provenance: Vec<(String, mixdog_core_api::work_provenance::WorkState, u64)>,
+    /// The jobs whose end nobody is to be told of any more, as `(worker session, task id)`.
+    reports: Vec<(String, String)>,
 }
+
+/// Hears that the end of a job needs no telling any more, as `(worker session, task id)`: its owner stored the report, read it, or
+/// is not to get one.
+pub type ReportSettled = Arc<dyn Fn(&str, &str) + Send + Sync>;
 
 #[derive(Clone)]
 pub struct JobBoard {
@@ -547,6 +566,7 @@ impl JobBoard {
                 command_settled: OnceLock::new(),
                 error_text: OnceLock::new(),
                 workers: OnceLock::new(),
+                report_settled: OnceLock::new(),
                 provenance: Mutex::new(None),
                 changed: tokio::sync::Notify::new(),
                 state: Mutex::new(State::default()),
@@ -596,6 +616,11 @@ impl JobBoard {
     /// any way (its files may have changed after its turn sealed). Set once, before jobs run.
     pub fn on_command_settled(&self, listener: NameListener) {
         let _ = self.inner.command_settled.set(listener);
+    }
+
+    /// Set once, before jobs run.
+    pub fn on_report_settled(&self, listener: ReportSettled) {
+        let _ = self.inner.report_settled.set(listener);
     }
 
     /// How a job's error reads on its row and in its notice (`presentErrorText`); the plain
@@ -651,7 +676,7 @@ impl JobBoard {
         }
     }
 
-    fn run(&self, effects: Effects) {
+    fn run(&self, mut effects: Effects) {
         self.inner.changed.notify_waiters();
         if let Some(on_change) = &self.inner.on_change {
             for owner in &effects.changed {
@@ -667,11 +692,21 @@ impl JobBoard {
             && let Some(prov) = self.provenance()
         {
             for (task_id, work_state, settled_ms) in effects.settled_provenance {
+                // A tool call whose end this process could not tell is the next one's to tell: its record stays open until then.
+                if self.inner.kind == JobKind::ToolCall
+                    && let Some(out) = effects.send.iter_mut().find(|out| out.task_id == task_id)
+                {
+                    out.settles = Some((prov.clone(), work_state, settled_ms));
+                    continue;
+                }
                 let prov = prov.clone();
                 drop(mixdog_rt::spawn("agent-job-provenance-settle", TaskClass::Work, async move {
                     prov.mark_settled(&task_id, work_state, settled_ms).await;
                 }));
             }
+        }
+        for (worker, task_id) in &effects.reports {
+            self.report_settled(worker, task_id);
         }
         let surface = self.inner.kind.surface();
         for out in effects.send {
@@ -679,8 +714,8 @@ impl JobBoard {
             let Some(notifier) = self.inner.notifier.clone() else { continue };
             // The report's hold lives until the notifier returns: the owner's queue entry has its own by then.
             drop(mixdog_rt::spawn("agent-job-notify", TaskClass::Work, async move {
-                let delivered = notifier
-                    .finished_at_hop(
+                let told = notifier
+                    .told_at_hop(
                         &ThreadId::from(delivering.out.session.as_str()),
                         surface,
                         &delivering.out.task_id,
@@ -689,8 +724,25 @@ impl JobBoard {
                         delivering.out.hop,
                     )
                     .await;
-                delivering.complete(delivered);
+                if let Some((provenance, work_state, settled_ms)) = delivering.out.settles.clone().filter(|_| told != Told::Owed) {
+                    provenance.mark_settled(&delivering.out.task_id, work_state, settled_ms).await;
+                }
+                delivering.complete(told == Told::Taken);
             }));
+        }
+    }
+
+    /// The owner of `task_id` has stored its report, or never will.
+    pub fn report_stored(&self, task_id: &str) {
+        let worker = self.lock().tasks.iter().find(|task| task.task_id == task_id).and_then(|task| task.meta.session_id.clone());
+        if let Some(worker) = worker {
+            self.report_settled(&worker, task_id);
+        }
+    }
+
+    fn report_settled(&self, worker: &str, task_id: &str) {
+        if let Some(listener) = self.inner.report_settled.get() {
+            listener(worker, task_id);
         }
     }
 
@@ -747,6 +799,7 @@ impl JobBoard {
                 (!worker_active && !out.owner_session.is_empty()).then(|| out.owner_session.clone())
             }
         };
+        self.fire_quiet(&out.task_id);
         if let Some(owner) = changed {
             self.inner.changed.notify_waiters();
             if let Some(on_change) = &self.inner.on_change {
@@ -774,6 +827,7 @@ impl JobBoard {
             state.runs.remove(task_id).flatten()
         };
         self.run(effects);
+        self.fire_quiet(task_id);
         // The run exited: whatever reports it sent hold on by their own leases.
         if let Some(lease) = lease {
             lease.end_at(now);
@@ -791,6 +845,24 @@ impl JobBoard {
             }
         };
         drop(late);
+    }
+
+    /// Calls `heard` once, when the run of `task_id` has exited and no report of it is on its way or still to be sent: the
+    /// owner was told of its end, or never will be.
+    pub fn on_quiet(&self, task_id: &str, heard: impl FnOnce() + Send + 'static) {
+        self.lock().quiet.insert(task_id.to_owned(), Box::new(heard));
+        self.fire_quiet(task_id);
+    }
+
+    fn fire_quiet(&self, task_id: &str) {
+        let heard = {
+            let mut state = self.lock();
+            let busy = state.tasks.iter().any(|t| t.task_id == task_id && (!is_terminal(&t.status) || t.delivering_count > 0 || report_pending(t)));
+            if busy || state.runs.contains_key(task_id) { None } else { state.quiet.remove(task_id) }
+        };
+        if let Some(heard) = heard {
+            heard();
+        }
     }
 
     /// `pruneTasks`: rows finished more than the TTL ago (all rows when `force`) inside `scope`,
@@ -1277,6 +1349,7 @@ impl JobBoard {
             for_cancel,
             owner_session,
             worker_session,
+            settles: None,
             _hold: hold,
         });
         task.notified = true;
@@ -1319,8 +1392,8 @@ impl JobBoard {
         if let Some(cwd) = task.cwd.clone() {
             effects.settled.push(cwd);
         }
-        if completion.notify {
-            self.notify_locked(task, effects);
+        if !(completion.notify && self.notify_locked(task, effects)) {
+            effects.reports.extend(report_of(task));
         }
         true
     }
@@ -1353,10 +1426,11 @@ impl JobBoard {
                     held.tag_superseded = false;
                 }
             }
-            task.session_id.unwrap_or_default()
+            (report_of(&task), task.session_id.unwrap_or_default())
         };
+        let (report, changed) = changed;
         let settled = (task_id.to_owned(), mixdog_core_api::work_provenance::WorkState::Completed, self.now().max(0) as u64);
-        self.run(Effects { changed: vec![changed], settled_provenance: vec![settled], ..Effects::default() });
+        self.run(Effects { changed: vec![changed], settled_provenance: vec![settled], reports: report.into_iter().collect(), ..Effects::default() });
     }
 
     /// `reconcileBackgroundTask`: a terminal state the run's own path missed; a terminal row
@@ -1404,11 +1478,11 @@ impl JobBoard {
                 task.notice_delivered = true;
                 task.unroutable = false;
                 task.delivery_declined = false;
-                (!was_delivered).then(|| task.session_id.clone().unwrap_or_default())
+                (!was_delivered).then(|| (task.session_id.clone().unwrap_or_default(), report_of(task)))
             })
         };
-        if let Some(owner) = changed {
-            self.run(Effects { changed: vec![owner], ..Effects::default() });
+        if let Some((owner, report)) = changed {
+            self.run(Effects { changed: vec![owner], reports: report.into_iter().collect(), ..Effects::default() });
         }
     }
 

@@ -89,6 +89,78 @@ impl FeedView for StateView {
     }
 }
 
+/// A terminal's output is kept in chunks of at least this many bytes: what an event may copy beside its own bytes.
+const SCREEN_CHUNK: usize = 4_096;
+
+#[cfg(test)]
+thread_local! {
+    /// The snapshot texts built on this thread.
+    static SCREEN_TEXTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// What Node's replay buffer holds after `parts`.
+fn replay_window<'a>(parts: impl IntoIterator<Item = &'a String>) -> String {
+    let mut window = ReplayBuffer::new(REPLAY_BUFFER_LIMIT, 0);
+    for part in parts {
+        window.append(part);
+    }
+    window.read()
+}
+
+/// The read model of a terminal's feed. A clone shares the text, which never changes once a chunk holds it, so every event can publish
+/// one; the snapshot's text is built only when a reader's snapshot is encoded.
+#[derive(Clone)]
+struct ScreenView {
+    id: FeedId,
+    /// Full chunks with their UTF-16 length, oldest first: no more of them than the window needs.
+    chunks: Arc<Vec<(Arc<String>, usize)>>,
+    /// The output after them, shorter than [`SCREEN_CHUNK`].
+    tail: Arc<String>,
+    exited: bool,
+}
+
+impl ScreenView {
+    fn new(id: FeedId) -> Self {
+        Self { id, chunks: Arc::default(), tail: Arc::default(), exited: false }
+    }
+
+    fn append(&mut self, bytes: &[u8]) {
+        let mut text = [self.tail.as_str(), &String::from_utf8_lossy(bytes)].concat();
+        if text.len() < SCREEN_CHUNK {
+            self.tail = Arc::new(text);
+            return;
+        }
+        let mut units = text.encode_utf16().count();
+        if units > REPLAY_BUFFER_LIMIT {
+            text = replay_window([&text]);
+            units = REPLAY_BUFFER_LIMIT;
+        }
+        self.tail = Arc::default();
+        let chunks = Arc::make_mut(&mut self.chunks);
+        chunks.push((Arc::new(text), units));
+        let mut held: usize = chunks.iter().map(|(_, units)| units).sum();
+        while held - chunks[0].1 >= REPLAY_BUFFER_LIMIT {
+            held -= chunks.remove(0).1;
+        }
+    }
+
+    fn text(&self) -> String {
+        #[cfg(test)]
+        SCREEN_TEXTS.set(SCREEN_TEXTS.get() + 1);
+        replay_window(self.chunks.iter().map(|(text, _)| text.as_ref()).chain([self.tail.as_ref()]))
+    }
+}
+
+impl FeedView for ScreenView {
+    fn encode_snapshot(&self, lane: &InLane<CpuInteractive>, at: FeedPosition, window: &Window) -> Bytes {
+        let mut state = json!({ "text": self.text() });
+        if self.exited {
+            state["exited"] = json!(true);
+        }
+        StateView { id: self.id.clone(), state }.encode_snapshot(lane, at, window)
+    }
+}
+
 /// The single producer of one scoped feed.
 pub(crate) struct FramePublisher {
     feed: Arc<dyn ScopedFeed>,
@@ -113,13 +185,18 @@ impl FramePublisher {
 
     /// Appends one notification and moves the read model to `state`.
     pub(crate) fn publish(&self, method: &str, params: Value, state: Value) {
+        let view = Arc::new(StateView { id: self.id.clone(), state });
+        self.publish_view(method, params, Some(view));
+    }
+
+    /// Appends one notification and moves the read model to `view`, or leaves it as it is.
+    fn publish_view(&self, method: &str, params: Value, view: Option<Arc<dyn FeedView>>) {
         let _one_producer = self.producer.lock().unwrap_or_else(|e| e.into_inner());
         let position = self.feed.position();
         let seq = position.seq + 1;
         let frame = FeedFrame::new(seq, encode(method, params, FeedStamp { id: self.id.clone(), epoch: position.epoch, seq, from: None }));
-        let view = Arc::new(StateView { id: self.id.clone(), state });
         // The only failure is a seq gap, impossible under the producer lock.
-        let _ = self.feed.publish(&[frame], Some(view));
+        let _ = self.feed.publish(&[frame], view);
     }
 
     pub(crate) fn close(&self) {
@@ -503,14 +580,14 @@ impl ProcessFeeds {
         };
         // The window a late subscriber is given: Node's replay buffer, the last 200,000 UTF-16 units (a cut may fall inside a non-BMP
         // character, which then reads as U+FFFD at the window's start).
-        let mut screen = ReplayBuffer::new(REPLAY_BUFFER_LIMIT, 0);
+        let mut screen = ScreenView::new(entry.publisher.id().clone());
         // The relay feed's framing (Node's relay lane), timed on the runtime's clock.
         let mut relay = RelayBuffer::default();
         // Each delta names where its bytes start in the process's output, as a relay frame does: a client sees the output a pump
         // the ring overtook lost as a gap in the offsets.
-        let output = |publisher: &FramePublisher, bytes: &[u8], offset: u64, state: Value| {
+        let output = |publisher: &FramePublisher, bytes: &[u8], offset: u64, view: Option<Arc<dyn FeedView>>| {
             let params = named(json!({ "processHandle": handle, "bytesB64": STANDARD.encode(bytes), "outputOffset": offset }));
-            publisher.publish("process/outputDelta", params, state);
+            publisher.publish_view("process/outputDelta", params, view);
         };
         let mut relay_start = taken;
         let mut relay_end = taken;
@@ -575,13 +652,11 @@ impl ProcessFeeds {
             };
             match event {
                 Some(ProcessEvent::Output { bytes, .. }) => {
-                    let state = if entry.text {
-                        screen.append(&String::from_utf8_lossy(&bytes));
-                        json!({ "text": screen.read() })
-                    } else {
-                        json!({})
-                    };
-                    output(&entry.publisher, &bytes, taken, state);
+                    let view = entry.text.then(|| {
+                        screen.append(&bytes);
+                        Arc::new(screen.clone()) as Arc<dyn FeedView>
+                    });
+                    output(&entry.publisher, &bytes, taken, view);
                     // Node's relay lane takes output into its buffer only while a phone reads the terminal lane
                     // (remote-relay-push-lanes.ts:98-101): output from before the first reader never reaches it, and with no reader
                     // nothing is buffered. What already waits goes out when due, to whoever reads then.
@@ -604,8 +679,13 @@ impl ProcessFeeds {
                     }
                 }
                 Some(ProcessEvent::Exited { exit, .. }) => {
-                    let state = if entry.text { json!({ "text": screen.read(), "exited": true }) } else { json!({ "exited": true }) };
-                    entry.publisher.publish("process/exited", named(exited_params(handle, &exit)), state);
+                    let params = named(exited_params(handle, &exit));
+                    if entry.text {
+                        screen.exited = true;
+                        entry.publisher.publish_view("process/exited", params, Some(Arc::new(screen)));
+                    } else {
+                        entry.publisher.publish("process/exited", params, json!({ "exited": true }));
+                    }
                     // Node's relay lane sends what waits when its 16 ms are up, exit or not; the tab's exit on the lane follows it.
                     if let Some(due) = relay.due() {
                         tokio::time::sleep_until(due).await;
@@ -1003,5 +1083,50 @@ mod tests {
             .await
             .expect("the later output goes once the hold ends");
         let _ = manager.kill(&handle);
+    }
+
+    #[test]
+    fn a_screen_view_reads_exactly_the_window_at_its_position() {
+        let mut replay = ReplayBuffer::new(REPLAY_BUFFER_LIMIT, 0);
+        let mut screen = ScreenView::new(FeedId::from("process:screen"));
+        let mut events: Vec<Vec<u8>> = vec![b"first".to_vec(), "a😀".repeat(REPLAY_BUFFER_LIMIT / 2).into_bytes()];
+        // One unit each: the window's start passes through a surrogate pair.
+        events.extend(std::iter::repeat_n(b"x".to_vec(), 5));
+        events.extend([vec![0xf0, 0x9f], vec![0x98, 0x80, b'z'], Vec::new(), "한😀".as_bytes().to_vec()]);
+        events.extend((0..40).map(|i| "b😀".repeat(i * 100).into_bytes()));
+        events.extend(std::iter::repeat_n(b"y".to_vec(), 5));
+        let mut views = Vec::new();
+        for bytes in events {
+            replay.append(&String::from_utf8_lossy(&bytes));
+            screen.append(&bytes);
+            views.push((screen.clone(), replay.read()));
+        }
+        assert!(views.iter().any(|(_, expected)| expected.starts_with('\u{FFFD}')), "no cut fell inside a pair");
+        // Read after everything was appended: a view holds nothing later than its position.
+        for (at, (view, expected)) in views.iter().enumerate() {
+            assert!(view.text() == *expected, "the view after event {at} differs from the replay window");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_hidden_terminal_builds_its_text_only_for_a_snapshot() {
+        use mixdog_core_api::domain::process::OutputStream;
+        use mixdog_core_api::mock::FeedTap;
+
+        let manager = LocalProcessManager::new(mixdog_rt::testing::tokens().spawn_io, crate::manager::ProcessConfig::default());
+        let feeds = ProcessFeeds::new(manager, Arc::new(mixdog_core_api::mock::MockScopedFeeds::new(mixdog_core_api::mock::MockLimits::default())));
+        let output = Feed::new(1 << 20);
+        for _ in 0..20 {
+            output.push_output(OutputStream::Stdout, "line\n".repeat(1_000).as_bytes());
+        }
+        output.push_exit(ProcessExit { status: ExitStatus::Code(0), killed: None });
+        feeds.terminal_opened("term_hidden", terminal(1), output, Box::new(|| None));
+        let entry = feeds.entries.lock().unwrap().get("term_hidden").cloned().unwrap();
+        feeds.pump(&entry).await;
+        assert_eq!(SCREEN_TEXTS.get(), 0, "output nobody reads built the text");
+
+        let frames = FeedTap::attach(&entry.publisher.feed).notifications_until(|frames| !frames.is_empty()).await;
+        assert_eq!(SCREEN_TEXTS.get(), 1);
+        assert_eq!(frames[0]["params"]["state"], json!({ "text": "line\n".repeat(20_000), "exited": true }));
     }
 }

@@ -25,6 +25,10 @@ function fixture(pages = ['one', 'two', 'three'], over = undefined) {
       isCrashed: () => false,
       isOffscreen: () => true,
       setBackgroundThrottling() {},
+      isLoading: () => false,
+      isAudioMuted: () => false,
+      isCurrentlyAudible: () => false,
+      setAudioMuted() {},
       startPainting: () => {
         painting = true;
       },

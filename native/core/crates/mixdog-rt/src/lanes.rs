@@ -59,6 +59,8 @@ pub enum ThreadKind {
     WebrtcMedia,
     /// The single write connection of one SQLite database (RL §8).
     SqliteWriter,
+    /// One of the threads that rebuild an index at open: not raised, as it has one per core.
+    SqliteRepair,
     /// The effort judge's own thread (one per judge model, as Node's judge worker) and the ONNX
     /// Runtime threads its session starts.
     EffortJudge,
@@ -237,9 +239,7 @@ impl From<&'static str> for ToolLabel {
 /// Runs `fut` as the body of a call of the tool `name` ([`tool_label`]): a lane job it submits
 /// that waits in its queue past the lanes' slow-wait threshold is logged with the tool's name.
 pub async fn in_tool_call<F: Future>(name: impl Into<ToolLabel>, fut: F) -> F::Output {
-    let name = name.into();
-    crate::uses::note_tool(name.as_str());
-    TOOL_CALL.scope(name, fut).await
+    TOOL_CALL.scope(name.into(), fut).await
 }
 
 /// `work` under the tool call of the task that calls this ([`crate::carry_task_locals`]).

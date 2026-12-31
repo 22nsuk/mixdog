@@ -3,6 +3,40 @@ import test from 'node:test';
 
 import { act, card, comment, createRoot, dom, mount, React, settle } from './test-support/approval-card-env.mjs';
 
+test('a shell approval shows the command and its file body without making either editable', async () => {
+  const command = 'gh pr review 7 --comment -Freview.md';
+  const payload = 'Review text\n<em>literal</em>';
+  const c = card({
+    ...comment,
+    id: 'shell-file',
+    name: 'shell',
+    args: { command },
+    outbound: { ...comment.outbound, category: 'review', payload, editable: [], details: { command } },
+  });
+  const ui = await mount(c.element);
+  try {
+    const dialog = ui.doc.querySelector('[role="alertdialog"]');
+    assert.ok(dialog.textContent.includes(command));
+    assert.ok(dialog.textContent.includes(payload));
+    assert.equal(dialog.querySelector('textarea[aria-label="Text to send, editable"]'), null);
+    const warning = 'Preview truncated. Review the full file before approving.';
+    assert.ok(!dialog.textContent.includes(warning));
+    const clipped = card({
+      ...comment,
+      id: 'shell-clipped',
+      name: 'shell',
+      outbound: { ...comment.outbound, payload, editable: [], details: { command, payloadTruncated: 'true' } },
+    });
+    await ui.show(clipped.element);
+    const preview = ui.doc.querySelector('[role="alertdialog"]');
+    assert.ok(preview.textContent.includes(warning));
+    assert.ok(preview.textContent.includes(payload));
+    assert.deepEqual(c.decisions, []);
+  } finally {
+    await ui.done();
+  }
+});
+
 test('keys: Enter allows once and Esc denies, never while typing, never a held or immediate key', async () => {
   const c = card({ ...comment, id: 'k1' });
   const ui = await mount(c.element);

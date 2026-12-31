@@ -520,7 +520,9 @@ export function PaneSurfaceCover({
   revealOnReady?: boolean;
 }) {
   const revealed = useStableSurfaceReveal(ready, transitionKey);
-  const signalled = useSyncExternalStore(holdSignal.subscribe, holdSignal.get, holdSignal.get);
+  // A cover that has not gone yet has nothing to come back for.
+  const heldAgain = () => (ready || revealed) && holdSignal.get();
+  const signalled = useSyncExternalStore(holdSignal.subscribe, heldAgain, heldAgain);
   const holding = useSurfaceHold(hold || signalled);
   const covers = holding || !(revealed || (revealOnReady && ready));
   useCoverHeld(covers);
@@ -653,6 +655,7 @@ export function PersistentPanePortal({
   retained = false,
   preparing = false,
   outgoing = false,
+  parked = false,
   onPointerDownCapture,
   owner = '',
   children,
@@ -671,6 +674,8 @@ export function PersistentPanePortal({
   preparing?: boolean;
   /** Shown while the incoming surface prepares; takes no input. */
   outgoing?: boolean;
+  /** Its slot is gone, and it stays where it is: the slot that takes it back renders this again. */
+  parked?: boolean;
   onPointerDownCapture?: (event: PointerEvent) => void;
   children: ReactNode;
 }) {
@@ -746,7 +751,7 @@ export function PersistentPanePortal({
       if (!attached && host.parentElement === target) setAttached(true);
       return host.parentElement === target;
     };
-    if (attachToTarget()) return undefined;
+    if (attachToTarget() || parked) return undefined;
     // A fresh utility can be registered before its empty pane commits the
     // matching slot. Without another React render the detached host would stay
     // unmounted forever, so attach as soon as that target enters the document.

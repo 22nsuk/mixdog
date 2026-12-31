@@ -44,19 +44,16 @@ function shimmerCells(text: string): number {
   return cells || 1;
 }
 
-/** `kind`: words that hold a number, whatever it is: the sweep goes on over them, at its pace, as that changes. */
-export function TextShimmer({ text, active = true, kind = text }: { text: string; active?: boolean; kind?: string }) {
-  const swept = useRef({ kind: '', cells: 0 });
-  if (swept.current.kind !== kind) swept.current = { kind, cells: shimmerCells(text) };
+export function TextShimmer({ text, active = true }: { text: string; active?: boolean }) {
   return (
     // biome-ignore lint/a11y/useAriaPropsSupportedByRole: aria-label carries the full text while the inner copy is aria-hidden; adding a role would change semantics
     <span
       data-component="text-shimmer"
       data-active={active ? 'true' : 'false'}
       aria-label={text}
-      style={{ '--text-shimmer-cells': swept.current.cells } as CSSProperties}
+      style={{ '--text-shimmer-cells': shimmerCells(text) } as CSSProperties}
     >
-      <span key={kind} data-slot="text-shimmer-char" data-run={active ? 'true' : 'false'} aria-hidden="true">
+      <span key={text} data-slot="text-shimmer-char" data-run={active ? 'true' : 'false'} aria-hidden="true">
         {text}
         {/* The glint's lit copy is CSS content, so the label's text is never doubled. */}
         {active && <span data-slot="text-shimmer-glint" data-text={text} ref={stepShimmerMask} />}
@@ -162,9 +159,10 @@ const SESSION_CHANGE_STATUSES = new Set([
   'orchestration-mode-switched',
 ]);
 
-/** A row that draws a divider across the thread: a compaction's, or a session-level change's (fork, model,
+/** A row that draws a divider across the thread: a compaction's, a repair's, or a session-level change's (fork, model,
  *  workflow or delegation switch). */
 export function isThreadDivider(item: TranscriptItem | undefined): boolean {
+  if (item?.kind === 'repaired') return true;
   if (item?.kind !== 'statusdone') return false;
   return SESSION_CHANGE_STATUSES.has(String(item.status || '')) || completionTone(item) === 'compaction';
 }

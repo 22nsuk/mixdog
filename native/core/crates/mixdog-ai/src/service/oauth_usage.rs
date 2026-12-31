@@ -8,6 +8,7 @@
 //! instead of after a 250 ms debounce, and a date-time without an offset reads
 //! as UTC.
 
+use std::collections::BTreeSet;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -44,6 +45,12 @@ const STALE_DISK_CACHE_TTL_MS: i64 = 7 * 24 * 60 * 60_000;
 const NEGATIVE_CACHE_TTL_MS: i64 = 5 * 60_000;
 const FETCH_TIMEOUT: Duration = Duration::from_millis(4500);
 const WARN_TTL_MS: i64 = 5 * 60_000;
+const ANTHROPIC_PROFILE_URL: &str = "https://api.anthropic.com/api/oauth/profile";
+const GROK_SETTINGS_URL: &str = "https://cli-chat-proxy.grok.com/v1/settings";
+/// A learned plan is asked for again after a day, and after an hour, or by the next process, when the provider named none or did
+/// not answer.
+const PLAN_TTL_MS: i64 = 24 * 60 * 60_000;
+const PLAN_RETRY_MS: i64 = 60 * 60_000;
 const CODEX_RESET_CREDITS_URL: &str = "https://chatgpt.com/backend-api/wham/rate-limit-reset-credits";
 const CODEX_RESET_CONSUME_URL: &str = "https://chatgpt.com/backend-api/wham/rate-limit-reset-credits/consume";
 /// Redeeming a reset credit is an explicit user action: it gets the generous
@@ -243,6 +250,10 @@ struct Caches {
     negative_stamps: HashMap<String, Option<String>>,
     cursor_key: Option<[u8; 32]>,
     cursor_generation: u64,
+    /// When the plan of a slot's sign-in was last asked for.
+    plans_asked: HashMap<(String, String), i64>,
+    /// The requests for plans under way.
+    plans_learning: Vec<tokio::task::JoinHandle<()>>,
 }
 
 pub struct OAuthUsage {
@@ -788,18 +799,82 @@ impl OAuthUsage {
         let Some(token) = auth.as_ref().and_then(|a| clean_token(or_truthy(a, &["accessToken", "access_token"]))) else {
             return Ok(None);
         };
-        let headers = vec![
-            header("Authorization", format!("Bearer {token}")),
-            header("anthropic-beta", "oauth-2025-04-20"),
-            header("User-Agent", "claude-code/2.0.0"),
-            header("Content-Type", "application/json"),
-            header("Accept", "application/json"),
-        ];
-        let res = self.deps.http.get("https://api.anthropic.com/api/oauth/usage", &headers, FETCH_TIMEOUT).await?;
+        let res = self.deps.http.get("https://api.anthropic.com/api/oauth/usage", &anthropic_headers(&token), FETCH_TIMEOUT).await?;
         if !res.ok() {
             return Err(status_error("anthropic oauth usage", res.status));
         }
         Ok(normalize_anthropic_usage(&res.json()?, "anthropic-oauth", now_ms()))
+    }
+
+    /// The name of the account's plan; none where the answer tells none.
+    async fn fetch_anthropic_plan(&self, token: &str) -> Result<Option<String>, UsageError> {
+        let res = self.deps.http.get(ANTHROPIC_PROFILE_URL, &anthropic_headers(token), FETCH_TIMEOUT).await?;
+        if !res.ok() {
+            return Err(status_error("anthropic oauth profile", res.status));
+        }
+        let answer = res.json()?;
+        let Some(organization) = answer.get("organization") else { return Ok(None) };
+        let name = anthropic_plan_name(organization);
+        if name.is_none() {
+            let told = ["organization_type", "rate_limit_tier"].map(|key| clean(organization.get(key)).unwrap_or_default());
+            log_unlisted_plan("anthropic", &told.join(" / "));
+        }
+        Ok(name)
+    }
+
+    /// The plan a Grok access token names, else the one the proxy does: the numbers of the plans on sale since October 2026 have no
+    /// name in the client.
+    async fn fetch_grok_plan(&self, token: &str, auth: &Value) -> Result<Option<String>, UsageError> {
+        if let Some((_, Some(name))) = crate::providers::grok::token_plan(token) {
+            return Ok(Some(name.to_owned()));
+        }
+        let headers = Self::grok_headers(token, &grok_user_id(auth), self.deps.grok.headers());
+        let res = self.deps.http.get(GROK_SETTINGS_URL, &headers, FETCH_TIMEOUT).await?;
+        if !res.ok() {
+            return Err(status_error("grok settings", res.status));
+        }
+        Ok(clean(res.json()?.get("subscription_tier_display")))
+    }
+
+    /// Asks for the plan of the sign-in a reading was just taken with, where the reading has none and it is due, and keeps it with
+    /// the slot's readings. A task of its own: a turn may be waiting for the reading. A failure changes nothing.
+    fn learn_plan(self: &Arc<Self>, provider: &str, ticket: &cache::Ticket, slot: &str, auth: &UsageAuth, stamp: String) {
+        let grok = match provider {
+            "anthropic-oauth" => false,
+            "grok-oauth" => true,
+            _ => return,
+        };
+        let Some(token) = clean_token(or_truthy(&auth.doc, &["accessToken", "access_token", "key"])) else { return };
+        let now = now_ms();
+        if self.cache.plan_known_since(slot, &stamp, now - PLAN_TTL_MS) {
+            return;
+        }
+        {
+            let mut caches = self.caches();
+            caches.plans_asked.retain(|_, at| now - *at < PLAN_RETRY_MS);
+            match caches.plans_asked.entry((slot.to_owned(), stamp.clone())) {
+                std::collections::hash_map::Entry::Occupied(_) => return,
+                std::collections::hash_map::Entry::Vacant(entry) => entry.insert(now),
+            };
+        }
+        let (this, ticket, auth) = (Arc::clone(self), ticket.clone(), auth.clone());
+        let learning = tokio::spawn(async move {
+            let told = if grok { this.fetch_grok_plan(&token, &auth.doc).await } else { this.fetch_anthropic_plan(&token).await };
+            if let Ok(plan) = told {
+                this.cache.note_plan(&ticket, &stamp, plan.as_deref(), now_ms());
+            }
+        });
+        let learning_now = &mut self.caches().plans_learning;
+        learning_now.retain(|other| !other.is_finished());
+        learning_now.push(learning);
+    }
+
+    /// The reading of a route with the plan its provider tells beside it, waited for: for work in the background.
+    pub async fn reading_with_plan(self: &Arc<Self>, route: &RouteInfo) -> Option<Value> {
+        self.fetch_snapshot(route, false).await;
+        let learning = std::mem::take(&mut self.caches().plans_learning);
+        futures::future::join_all(learning).await;
+        self.read_cached(route, true).await
     }
 
     // Grok
@@ -880,7 +955,7 @@ impl OAuthUsage {
         let Some(token) = clean_token(or_truthy(&auth, &["access_token", "accessToken", "key"])) else {
             return Ok(None);
         };
-        let user_id = or_truthy(&auth, &["user_id", "userId", "principal_id", "principalId"]).and_then(Value::as_str).unwrap_or("").to_owned();
+        let user_id = grok_user_id(&auth);
         self.deps.grok.warm().await;
         let cli = Self::grok_headers(&token, &user_id, self.deps.grok.headers());
         let mut refused = None;
@@ -1058,7 +1133,7 @@ impl OAuthUsage {
         self.belongs(route, answer).await
     }
 
-    async fn measure_and_cache(&self, route: &RouteInfo, provider: &str, provider_only: &str, ticket: &cache::Ticket) -> Option<Value> {
+    async fn measure_and_cache(self: &Arc<Self>, route: &RouteInfo, provider: &str, provider_only: &str, ticket: &cache::Ticket) -> Option<Value> {
         let key = route_key(route);
         let mut sent = None;
         let measured = self.measure_with_auth_retry(route, &mut sent).await;
@@ -1117,8 +1192,54 @@ impl OAuthUsage {
             return None;
         }
         self.record_quota_history(provider, &route.account_id, &snapshot).await;
-        Some(self.cache_snapshot(ticket, &snapshot, route, provider, provider_only))
+        let shown = self.cache_snapshot(ticket, &snapshot, route, provider, provider_only);
+        if let (Some(auth), Some(stamp)) = (&sent, stamp) {
+            self.learn_plan(provider, ticket, provider_only, auth, stamp);
+        }
+        Some(shown)
     }
+}
+
+/// Says in the PC's log, once while the app runs, that a provider told a plan the app's lists have no name for. Whether it was said now.
+pub fn log_unlisted_plan(subscription: &str, told: &str) -> bool {
+    static SAID: Mutex<BTreeSet<(String, String)>> = Mutex::new(BTreeSet::new());
+    let new = SAID.lock().unwrap_or_else(PoisonError::into_inner).insert((subscription.to_owned(), told.to_owned()));
+    if new {
+        tracing::warn!(subscription, ?told, "[usage] a plan that is in no list");
+    }
+    new
+}
+
+fn grok_user_id(auth: &Value) -> String {
+    or_truthy(auth, &["user_id", "userId", "principal_id", "principalId"]).and_then(Value::as_str).unwrap_or_default().to_owned()
+}
+
+/// The plan of an `organization` by its display name, which many accounts have none of, else by its kind. The kind `claude_max` is
+/// of both the $100 and the $200 plan, which only the limits tell apart.
+fn anthropic_plan_name(organization: &Value) -> Option<String> {
+    let told = |key: &str| clean(organization.get(key));
+    told("plan_display_name").or_else(|| {
+        let name = match (told("organization_type")?.as_str(), told("rate_limit_tier").as_deref()) {
+            ("claude_free", _) => "Free",
+            ("claude_pro", _) => "Pro",
+            ("claude_max", Some("default_claude_max_5x")) => "Max",
+            ("claude_max", Some("default_claude_max_20x")) => "Ultra",
+            ("claude_team", _) => "Team",
+            ("claude_enterprise", _) => "Enterprise",
+            _ => return None,
+        };
+        Some(name.to_owned())
+    })
+}
+
+fn anthropic_headers(token: &str) -> Vec<(String, String)> {
+    vec![
+        header("Authorization", format!("Bearer {token}")),
+        header("anthropic-beta", "oauth-2025-04-20"),
+        header("User-Agent", "claude-code/2.0.0"),
+        header("Content-Type", "application/json"),
+        header("Accept", "application/json"),
+    ]
 }
 
 fn cursor_route_view(mut reading: Value, route: &RouteInfo) -> Value {

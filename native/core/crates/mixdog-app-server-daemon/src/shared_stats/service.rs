@@ -3,7 +3,10 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use mixdog_app_protocol::v2::stats::CreditedPeople;
 use mixdog_app_protocol::v2::stats::SharedStats;
+use mixdog_app_protocol::v2::stats::SharedStatsQuery;
+use mixdog_app_protocol::v2::stats::StatsGetCreditedPeopleParams;
 use mixdog_app_protocol::v2::stats::StatsGetSharedStatsParams;
 use mixdog_app_protocol::v2::stats::StatsLookInParams;
 use mixdog_app_protocol::v2::stats::StatsNextReport;
@@ -32,9 +35,12 @@ use super::DOMAIN;
 use super::house::Figures;
 use super::house::House;
 use super::house::Standing;
+use super::people::People;
+use super::published::Page;
 
 pub struct StatsService {
     house: Arc<House>,
+    people: People,
     config: Config,
     ops: OpScopes,
 }
@@ -44,8 +50,8 @@ fn told(value: impl Serialize) -> Result<Value, CoreError> {
 }
 
 impl StatsService {
-    pub fn new(house: Arc<House>, config: Config, ops: OpScopes) -> Self {
-        Self { house, config, ops }
+    pub fn new(house: Arc<House>, people: People, config: Config, ops: OpScopes) -> Self {
+        Self { house, people, config, ops }
     }
 
     fn sharing(&self, standing: Standing) -> StatsSharing {
@@ -61,10 +67,16 @@ impl StatsService {
     async fn shared(&self, req: &CoreRequest) -> Result<Value, CoreError> {
         let params: StatsGetSharedStatsParams = decode(req)?;
         let sharing = self.standing().await?;
-        let figures = match params.input.period {
+        let refused = |path: &str, expected: &str| CoreError::InvalidParams { path: path.into(), expected: expected.into() };
+        let SharedStatsQuery { period, day, held } = params.input;
+        let page = match (period, day) {
+            (_, Some(day)) => Some(Page::day(&day).ok_or_else(|| refused("input.day", "YYYY-MM-DD"))?),
+            (Some(period), None) => Some(Page::of_period(period).ok_or_else(|| refused("input.period", "1, 7 or 30"))?),
+            (None, None) => None,
+        };
+        let figures = match page {
+            Some(page) => self.house.figures(&page, held).await.map_err(|error| failed(DOMAIN, error))?,
             None => Figures::default(),
-            Some(period @ (1 | 7 | 30)) => self.house.figures(period, params.input.held).await.map_err(|error| failed(DOMAIN, error))?,
-            Some(_) => return Err(CoreError::InvalidParams { path: "input.period".into(), expected: "1, 7 or 30".into() }),
         };
         told(SharedStats { sharing, figures: figures.figures, checked_at: figures.checked_at, unreachable: figures.unreachable })
     }
@@ -89,11 +101,15 @@ impl StatsService {
 #[async_trait]
 impl DomainService for StatsService {
     fn methods(&self) -> &'static [&'static str] {
-        &["stats/getSharedStats", "stats/lookIn", "stats/previewStatsReport", "stats/setStatsSharing"]
+        &["stats/getCreditedPeople", "stats/getSharedStats", "stats/lookIn", "stats/previewStatsReport", "stats/setStatsSharing"]
     }
 
     async fn call(&self, req: CoreRequest) -> Result<Reply, CoreError> {
         match req.method.as_str() {
+            "stats/getCreditedPeople" => {
+                decode::<StatsGetCreditedPeopleParams>(&req)?;
+                told(CreditedPeople { people: self.people.names().await }).map(Reply::Value)
+            }
             "stats/getSharedStats" => self.shared(&req).await.map(Reply::Value),
             "stats/lookIn" => {
                 decode::<StatsLookInParams>(&req)?;

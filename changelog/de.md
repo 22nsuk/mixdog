@@ -4,6 +4,50 @@ Wichtige Änderungen, die neuesten zuerst. Die Deploy-Pipeline verweigert einen 
 
 ## Unreleased
 
+Mit diesem Update beantworten Sie jede Abfragekarte in eigenen Worten, behalten beim Öffnen und Aktualisieren von Chats Ihre Leseposition und öffnen große Dateien sowie `localhost`-Seiten auf dem Smartphone.
+
+### Neue Funktionen
+
+- **Direkt auf Karten antworten** — Auf Frage-, Freigabe-, Shell- und Zugangsdaten-Karten können Sie jetzt eine eigene Antwort eingeben; Token und Passwörter bleiben auch auf dem Smartphone in der Karte statt im Chat.
+- **Breite der Unterhaltung** — Unter Einstellungen → Design können Sie für Unterhaltungen jetzt zwischen Standard, Breit und Volle Breite wählen (#711).
+- **`localhost` auf dem Smartphone** — `localhost`-Links Ihres PCs öffnen sich jetzt im Browser-Bereich des Smartphones. Seiten, die das Smartphone nicht darstellen kann, öffnen sich als Ansicht des PC-Browsers.
+- **Formeln in Sätzen und Tabellen** — `$...$` wird jetzt in Sätzen und Tabellen als Formel dargestellt. Preise wie `$10` und Variablen wie `$PATH` bleiben normaler Text (#712).
+
+### Änderungen
+
+- Bots zeigen Beiträge, Kommentare und E-Mails vor dem Senden jetzt vollständig auf der Karte an, sodass Sie sie dort bearbeiten können; Dateianhänge, Anmeldungen und einfache Formulare fragen nicht mehr nach.
+- Dateien auf dem Smartphone öffnen sich jetzt unabhängig von ihrer Größe, Videos werden gestreamt und lassen sich an jede Stelle spulen, und Office-Dateien werden als Original heruntergeladen.
+- Im Seitenbereich werden Dateien jetzt als Original gespeichert, vergrößerte Bilder lassen sich per Ziehen verschieben und hohe Bilder öffnen in Bereichsbreite.
+- Die Ansicht des PC-Browsers auf dem Smartphone wirkt jetzt schärfer und bewegt sich flüssiger.
+- Statistiken unterstützt jetzt 7 Tage, 30 Tage und eigene Zeiträume, und Leistung listet Modelle nach Reasoning-Aufwand auf.
+- Der empfohlene Aufwand unter Statistiken nutzt jetzt immer die letzten 30 Tage und erscheint nur, wenn er das Limit deutlich schont.
+- Die Seite „Sponsoren“ in den Einstellungen lädt bei jedem Öffnen aktuelle Sponsoren und Mitwirkende und zeigt offline die zuletzt geladene Liste an.
+- Hintergrundbefehle wie Server markieren eine Unterhaltung nicht mehr als aktiv arbeitend, es sei denn, der Agent wartet auf sie.
+- Unter Windows wird die App jetzt weniger langsam, wenn Builds oder Tests den gesamten Prozessor auslasten.
+- Sehr lange Antworten und Unterhaltungen öffnen sich jetzt schneller, beginnend am Ende (#709).
+- Nicht sichtbare Seiten, Videos und Visualisieren ruhen jetzt und verbrauchen weniger Arbeitsspeicher; Anrufe, Aufnahmen, laufendes Audio und Bild-in-Bild laufen weiter.
+- Das App-Symbol kommt jetzt ohne silbernen Rand aus und wirkt in kleinen Größen klarer.
+- Schaltflächen wurden angepasst: Unten auf dem Smartphone teilen sie sich die Breite, Hinzufügen-Schaltflächen in Listen zeigen ein Plus-Symbol, und Löschen/Entfernen bestätigt in vollflächigem Rot.
+- Auf Tablets und PCs mit Touchscreen erscheinen Schaltflächen, die sonst nur per Maus sichtbar sind, nun bei Berührung – etwa zum Entfernen von Anhängen oder Öffnen und Verwerfen geänderter Dateien; Branches erhalten ein `⋯`-Menü.
+- Nachrichten aus einer anderen Sitzung oder von einem Bot zeigen Absender und Uhrzeit jetzt in einer umrandeten Blase; ein Tippen auf den Namen öffnet diese Sitzung.
+
+### Fehlerbehebungen
+
+- Projekte auf einem verbundenen Netzlaufwerk wie `P:` wurden mit ihrem `\\server`-Pfad gespeichert, ließen sich dadurch nicht mehr finden und brachten Builds zum Scheitern (#713).
+- Bei Neustarts oder Abstürzen mitten in der Arbeit gingen Teilantworten, Berichte von Agenten oder Hintergrundaufgaben sowie wartende Befehle verloren; Unterhaltungen markieren jetzt die Unterbrechung und liefern Berichte nach dem Neustart nach.
+- Die Leseposition sprang beim Öffnen eines Chats, beim Einklappen von Tool-Aufrufen, beim Laden von Bildern oder während einer laufenden Antwort.
+- Ablehnungen wegen Ratenlimits führten zu wiederholten oder falschen Fehlern und blockierten andere Modelle; das betroffene Konto oder Modell pausiert jetzt bis zur angegebenen Zeit.
+- Antworten von Antigravity schlugen fehl, wenn während seiner Arbeit eine Nachricht gesendet wurde.
+- Das Terminal einer Unterhaltung öffnete sich in einem anderen Ordner als ihrem Arbeitsordner.
+- Die Ansicht des PC-Browsers auf dem Smartphone wechselte von Video zu Standbildern oder zeigte die vorherige Seite an.
+- Auf dem Smartphone öffneten sich Dropdown- und Menüschaltflächen, sobald man auf ihnen zu scrollen begann; jetzt öffnen sie sich nur noch per Tippen (#717).
+- Versehentliches Tippen auf Smartphones, Tablets und PCs mit Touchscreen löste ausgeblendete Schaltflächen aus oder brach eine laufende Studio-Aufgabe ab.
+- Einige Pläne fehlten in den Statistiken und manche Arbeiten wurden doppelt gezählt.
+- In „Sitzung abzweigen“ zeigte die Modellauswahl keine Modelle an und ließ keine Auswahl zu, und beim Wählen eines Agenten-Modells dehnte sie sich über das gesamte Fenster aus.
+- Von Dreamina abgelehnte Bilder blieben laufend und blockierten weitere; sie enden jetzt mit dem Grund von Dreamina als fehlgeschlagen, und neue Anfragen pausieren kurz.
+
+## v1.5.10 - 2026-12-28
+
 <!-- release banner
 title: Ihr eigenes Eingabefeld
 text: Zeigen Sie nur die Schaltflächen und Infos an, die Sie am häufigsten brauchen.
@@ -28,10 +72,10 @@ Mit dieser Version passen Sie das Eingabefeld und das linke Menü auf PC und Sma
 
 ### Neue Funktionen
 
-- **Antwortansicht** — Unter Einstellungen → Allgemein → Antwortansicht können Sie jetzt zwischen „Kompakt“ (Standard) und „Vollständig“ wählen. Eingeklappt zeigt eine einzige Zeile über der Antwort nur die Tool-Aktivität – das laufende Tool oder nach Abschluss die erledigten Schritte wie bearbeitete Dateien, ausgeführte Befehle und gelesene Dateien samt Summe der hinzugefügten und entfernten Zeilen – und ein Klick klappt alle Arbeitsschritte samt Reasoning entlang einer Verbindungslinie aus; Fortschrittsstatus, wartende Agenten und Abschlusszeit stehen unter der Antwort.
-- **Reasoning-Anzeige** — Die Überlegungen eines Modells lassen sich jetzt anzeigen. Im eingeklappten Zustand bleiben sie verborgen und erscheinen zusammen mit den übrigen Schritten, sobald Sie die Arbeitszeile über der Antwort aufklappen.
+- **Antwortansicht** — Unter Einstellungen → Allgemein → Antwortansicht können Sie jetzt zwischen „Vollständig“ (Standard) und „Kompakt“ wählen. Bei „Vollständig“ steht über jedem Textabschnitt eine Arbeitszeile; „Kompakt“ zeigt eine einzige Zeile über dem neuesten Text für das, was gerade passiert. Ein Klick auf eine Zeile öffnet die Arbeitsschritte darunter.
+- **Reasoning-Anzeige** — Sie können jetzt das Reasoning eines Modells lesen, sofern der Anbieter es teilt. Während das Modell nachdenkt, zeigt die Zeile dies samt benötigter Zeit an; ein Klick darauf öffnet das Reasoning.
 - **Speicher** — Unter Einstellungen → Speicher sehen Sie, was Speicherplatz belegt, prüfen vorab die zu löschenden Einträge und entfernen sie einzeln oder über „Alles aufräumen“. Bei knappem freiem Speicherplatz pausieren außerdem neue Downloads sowie die Bild- und Videoerstellung.
-- **Statistiken** — Im neuen Fenster „Statistiken“ vergleichen Sie beliebte Modelle, alle verbundenen Abonnement-Konten und Leistungswerte, einschließlich eines Liniendiagramms zur Leistung im Zeitverlauf mit wählbarer Kennzahl für 1, 7 oder 30 Tage; ein einmaliges Pop-up fragt nach der Teilnahme, rechnet bei Zustimmung Ihre letzten 7 Tage sofort mit ein und zeigt Werte ab dem ersten Teilnehmer an. Erfasst werden nur Nutzungszahlen – niemals persönliche Daten oder Inhalte von Chats, Code oder Dateien –, und die Teilnahme lässt sich jederzeit unter Einstellungen → Allgemein ausschalten, während Verbindungszahlen und App-Version unabhängig von einer Teilnahme gezählt werden.
+- **Statistiken** — Das neue Fenster „Statistiken“ vergleicht die von Nutzern verwendeten Modelle, Abonnements und Erweiterungen sowie die Modellleistung an einem einzelnen Tag oder im Zeitverlauf. Es öffnet sich für Teilnehmer, was ein Pop-up einmalig abfragt; bei Zustimmung werden Ihre letzten 30 Tage einbezogen. Erfasst werden nur Nutzungszahlen – niemals persönliche Daten oder Inhalte von Chats, Code oder Dateien – und die Werte aller Teilnehmer werden für die App und eine öffentliche Webseite zusammengefasst. Sie können die Teilnahme jederzeit unter Einstellungen → Allgemein ausschalten; Verbindungszahlen und App-Version werden unabhängig davon gezählt.
 - **Eingabefeld-Layout** — Für PC und Smartphone sowie für „Neue Aufgabe“ und laufende Chats gibt es jetzt getrennte Layouts für das Eingabefeld. Wählen Sie unter Einstellungen → Eingabefeld aus Nutzung, Kontext, Uhrzeit, Projekt, Andere Unterhaltungen, PR, Ergebnisse, Zeitpläne und Studio; jedes Element öffnet sich direkt über dem Eingabefeld.
 - **Modus für separate Fenster** — Unterhaltungen, Terminal, Browser, Visualisieren, Studio und Einstellungen lassen sich jetzt in eigenen Fenstern öffnen – auch auf einem anderen Monitor. Ziehen Sie einen Tab oder Bereichstitel zum Öffnen heraus und zum Zurückholen wieder hinein; das Schließen eines abgelösten Terminal-Fensters beendet das Terminal (#420).
 - **Flexible Bereiche** — Bereiche wie „Dateien“ und „Nutzung“ lassen sich durch Ziehen ihrer Symbole oder Titel in Seitenleisten und geteilten Ansichten stapeln, neu anordnen und ablösen.
@@ -57,6 +101,7 @@ Mit dieser Version passen Sie das Eingabefeld und das linke Menü auf PC und Sma
 - Bei lang laufenden Befehlen schaut der Agent ab und zu nach dem Stand und bleibt still, solange es nichts zu berichten gibt. Die Hintergrundliste zeigt Befehle erst nach 5 Sekunden an. Ist ein Hintergrundbefehl oder Agent fertig, wird das Ergebnis einmal kurz in der Unterhaltung gemeldet, um weniger Ihres Kontingents zu verbrauchen.
 - Lange Befehlsausgaben, umfangreiche Suchergebnisse und ältere Bilder verbrauchen weniger Ihres Kontingents, behalten aber Fehler und Endergebnisse bei.
 - Nach dem Komprimieren einer Unterhaltung werden zuletzt bearbeitete Dateien und Skills jetzt automatisch neu geladen, sodass die Arbeit ohne erneutes Einlesen weitergeht. Zudem wurde die Wartezeit für lange Zusammenfassungen auf bis zu 10 Minuten verlängert, damit das Komprimieren seltener abbricht.
+- Lange Unterhaltungen laufen jetzt weiter, während ihre Zusammenfassung erstellt wird, statt dafür anzuhalten und zu warten. Ist eine Unterhaltung nahe an der eigenen Grenze des Modells, kann sie weiterhin kurz warten.
 - Im Bereich „Kontext“ entsprechen die Token-Werte je Abschnitt – sofern unterstützt – näher dem tatsächlichen Verbrauch und zeigen kein Näherungszeichen mehr vor den Zahlen; zudem wurden Abstände und Fußzeile des Kontext-Fensters aufgeräumt.
 - Die Bezeichnung für zu Listenpreisen berechnete Beträge wurde in der gesamten App einheitlich auf „API-Wert“ umgestellt.
 - Die Liste „Nutzung“ und Einstellungen → Anbieter teilen sich jetzt eine eigene Anbieterreihenfolge; ziehen Sie Anbieternamen zum Umsortieren.
@@ -65,6 +110,7 @@ Mit dieser Version passen Sie das Eingabefeld und das linke Menü auf PC und Sma
 - Im Branch-Menü von „Neue Aufgabe“ gibt es jetzt das Kontrollkästchen „Neuer Worktree“, sodass nur bei Auswahl oder auf Wunsch ein von der Unterhaltung und ihren Agenten gemeinsam genutzter Worktree mit lesbarem Zwei-Wort-Namen angelegt wird, während ungenutzte Worktrees eingeklappt bleiben.
 - Die Worktree-Bereinigung richtet sich jetzt danach, wann ein Ordner zuletzt genutzt wurde, löscht unter Einstellungen → Worktrees mehrere Worktrees auf einmal und überspringt laufende Worktrees.
 - Streamende Antworten gleiten jetzt sanft nach oben, während neue Wörter weich eingeblendet werden, wiederkehrende Animationen wie Ladekreise laufen flüssig und Tool-Zeilen öffnen und schließen sich in einem Zug.
+- Nachrichten zeigen die Sendezeit jetzt beim Überfahren mit der Maus neben ihren Schaltflächen und auf Smartphones dauerhaft an.
 
 ### Fehlerbehebungen
 
@@ -99,6 +145,11 @@ Mit dieser Version passen Sie das Eingabefeld und das linke Menü auf PC und Sma
 - Aus HTML erstellte Word-Dokumente hinterließen eine Prüf-PDF im selben Ordner, und unter anderem Namen gespeicherte bearbeitete Dokumente ließen dort eine Arbeitskopie zurück (#338).
 - Agenten, die in einer eigenen Arbeitskopie des Projekts arbeiten, starteten nicht, wenn sich dessen Abhängigkeiten nicht installieren ließen.
 - Bereits beendete Agenten blockierten das Entfernen von Worktrees.
+- Bei aktivem Computer Use und voll ausgelastetem Prozessor ruckelte der Mauszeiger.
+- Die Cache-Trefferquote zeigte 100 % an, obwohl ein Teil des Prompts nicht aus dem Cache stammte.
+- Nach dem Eintreffen eines Hintergrundergebnisses wurde eine fertige Antwort erneut angefordert oder endete mit einem einzelnen Punkt.
+- In der Modellverwaltung ausgeblendete Modelle erschienen weiterhin in den Modellauswahlen des Bereichs Workflows (#710, thanks @Clyde0909).
+- Nach der Behebung eines Speicherfehlers wurde die nächste Freigabe weiterhin mit dem alten Speicherfehler abgebrochen (#707, thanks @22nsuk).
 
 ## v1.5.9 - 2026-12-24
 

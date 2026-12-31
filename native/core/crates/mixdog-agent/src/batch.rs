@@ -95,6 +95,10 @@ pub(crate) struct Settle {
     standing: Standing,
     /// The result this run told while its standing was undecided, held for the batch's decision.
     held: Option<AgentMessage>,
+    /// The run ended and told what it had to.
+    settled: bool,
+    /// Ends this run alone ([`Run::cut_started`]).
+    cancel: tokio_util::sync::CancellationToken,
 }
 
 /// Whether a streamed run's result is the one a host keeps for its call until the call's row commits (it recovers the
@@ -111,6 +115,8 @@ enum Standing {
     Undecided,
     /// The batch runs the call again or answers it without a run: told as settled, and nothing more.
     Superseded,
+    /// The turn failed without it: the host closes the call, and nothing this run tells is heard.
+    Cut,
 }
 
 pub(crate) type SettleSlot = Arc<Mutex<Settle>>;
@@ -773,11 +779,7 @@ impl Run {
         if self.config.limits.is_some_and(|l| l.max_tool_calls.is_some() || l.wrap_up_at_ms.is_some()) {
             return false;
         }
-        let changes = !step.read_like[k];
-        if changes && !(0..k).all(|i| self.clears_the_way(step, decided, i)) {
-            return false;
-        }
-        true
+        step.read_like[k] || (0..k).all(|i| self.clears_the_way(step, decided, i))
     }
 
     /// The call `k` of `step` as it will run (a `call_tool` as its target) when nothing in the batch could answer it
@@ -862,12 +864,18 @@ impl Run {
         if bypass_reuse {
             Arc::get_mut(&mut env).expect("a call's own environment").bypass_reuse = true;
         }
+        // The batch's own starts come after the commit of the message that names them.
+        let streaming = dispatch_started_at.is_none();
+        if streaming && !self.env.observer.streamed_call_starts(call, &exec) {
+            return;
+        }
         let waits = !preceding.ids().is_empty();
         let (finished, done) = tokio::sync::watch::channel(false);
         let key = crate::barriers::is_edit(&name).then(|| crate::barriers::edit_path_key(&exec.arguments, &cwd)).flatten();
         let locks = self.barriers.locks.clone();
         // Begun here, not where its tool starts, so the batch can end it for a run it does not take.
         let execution = crate::execution::Execution::start(&env.tool_env.progress, &id);
+        let cancel = self.cancel.child_token();
         let slot: SettleSlot = Arc::new(Mutex::new(Settle {
             key: key.clone(),
             locks: locks.clone(),
@@ -876,7 +884,10 @@ impl Run {
             turn: None,
             standing: if behind.is_empty() { Standing::Kept } else { Standing::Undecided },
             held: None,
+            settled: false,
+            cancel: cancel.clone(),
         }));
+        Arc::get_mut(&mut env).expect("a call's own environment").cancel = cancel;
         self.eager_settles.insert(id.clone(), Arc::clone(&slot));
         let failed = Arc::new(std::sync::atomic::AtomicBool::new(false));
         self.barriers.register(&id, &name, &exec.arguments, &cwd, done, failed.clone());
@@ -915,18 +926,22 @@ impl Run {
             failed.store(executed.failed, std::sync::atomic::Ordering::Release);
             // The instant this streamed call settles, whatever consumes it later (call order) or nothing does.
             mixdog_rt::turn_trace!("[turn] {identity} phase=tool-finished call={early_id} failed={} tool_ms={}", executed.failed, executed.tool_ms);
-            if executed.cache_hit.is_none() {
+            {
                 // Held across the notice: the batch decides the run's standing, and acts on what this run told, in one
                 // step, so a notice is told under the standing it has.
                 let mut slot = settler.slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-                let result = early_result(&early_id, &executed);
-                match slot.standing {
-                    Standing::Kept => observer.early_result_of(generation, result),
-                    Standing::Undecided => {
-                        slot.held = Some(result.clone());
-                        observer.early_result_superseded(generation, result);
+                slot.settled = true;
+                if executed.cache_hit.is_none() {
+                    let result = early_result(&early_id, &executed);
+                    match slot.standing {
+                        Standing::Kept => observer.early_result_of(generation, result),
+                        Standing::Undecided => {
+                            slot.held = Some(result.clone());
+                            observer.early_result_superseded(generation, result);
+                        }
+                        Standing::Superseded => observer.early_result_superseded(generation, result),
+                        Standing::Cut => {}
                     }
-                    Standing::Superseded => observer.early_result_superseded(generation, result),
                 }
             }
             settler.ambiguous = executed.conflict;
@@ -946,6 +961,21 @@ impl Run {
             && let Some(reuse) = &self.env.reuse
         {
             reuse.results_cut(self.response_number, &cut);
+        }
+    }
+
+    /// The send failed for good, and the turn with it: the calls it streamed that still run are cancelled, as a stop of the
+    /// turn cancels them. One that settled keeps what it told, and one handed on to the background goes on there.
+    pub(crate) fn cut_started(&self) {
+        if self.cancel.is_cancelled() {
+            return;
+        }
+        for slot in self.eager.keys().filter_map(|id| self.eager_settles.get(id)) {
+            let mut slot = slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            if !slot.settled {
+                slot.standing = Standing::Cut;
+                slot.cancel.cancel();
+            }
         }
     }
 
@@ -1571,10 +1601,20 @@ impl Run {
             for i in indices {
                 if let Some(m) = staged[*i].as_mut() {
                     let body = std::mem::replace(&mut m.message.content, Content::Text(String::new().into()));
-                    m.message.content = crate::offload::compact_owned_images(images.as_ref(), body).await;
+                    let largest = self.largest_capture(&calls[*i]);
+                    m.message.content = crate::offload::compact_owned_images(images.as_ref(), body, largest).await;
                 }
             }
         }
+    }
+
+    /// The size the picture `call` captured of a page is kept at: the largest the run's model reads, the box every model takes where
+    /// nobody states one. Any other tool's picture is no capture: `read` holds its own to that box, and one of the computer tool
+    /// keeps its size, so that a point in it stays where it is.
+    fn largest_capture(&self, call: &ToolCall) -> Option<mixdog_imaging::Profile> {
+        let captures = matches!(crate::limits::unwrap_tool_call(&call.name, &call.arguments).0, "browser" | "browser_devtools" | "visualize");
+        let largest = mixdog_core_api::domain::ext::ImageProfile::largest(self.provider.id().as_str(), &self.model);
+        captures.then(|| largest.map_or(mixdog_imaging::Profile::Anthropic, |largest| mixdog_imaging::Profile::from_name(largest.name())))
     }
 
     /// Per call in call order: the call's trace rows (and, for an error call, its failure row) on the
@@ -1687,7 +1727,7 @@ fn trace_result(content: &Content) -> serde_json::Value {
     }
 }
 
-/// What a call that settled before the stop tells the host: the model-visible text; `error` only when
+/// What a call that settled before the stop tells the host: the model-visible text and the diff of its card; `error` only when
 /// the call threw (the executor's `Err`). A thrown call's text is its `message_for_model`, which already
 /// reads `Error: <message>`, so nothing is prefixed here. A tool that returned an error outcome, or a
 /// gate denial the executor returns as text (`Executed.returned`), is not a thrown call.
@@ -1701,6 +1741,7 @@ pub(crate) fn early_result(call_id: &str, result: &Executed) -> AgentMessage {
     early.tool_kind = None;
     early.message.native_tool_search.clone_from(&result.message.message.native_tool_search);
     early.tool_timing = result.message.tool_timing;
+    early.ui_diff.clone_from(&result.message.ui_diff);
     early
 }
 

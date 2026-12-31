@@ -424,7 +424,7 @@ function ProviderStep({
                     </span>
                   )}
                   {!checking && Boolean(provider.authenticated || provider.reauthRequired) && (
-                    <Button variant="quiet" disabled={Boolean(pending)} onClick={() => forget(provider)}>
+                    <Button variant="quiet-danger" disabled={Boolean(pending)} onClick={() => forget(provider)}>
                       {t('Forget')}
                     </Button>
                   )}
@@ -476,7 +476,7 @@ function ProviderStep({
                     {provider.authenticated ? t('Replace') : t('Connect')}
                   </Button>
                   {Boolean(provider.stored || (!provider.env && provider.authenticated)) && (
-                    <Button variant="quiet" disabled={Boolean(pending)} onClick={() => forget(provider)}>
+                    <Button variant="quiet-danger" disabled={Boolean(pending)} onClick={() => forget(provider)}>
                       {t('Forget')}
                     </Button>
                   )}
@@ -734,11 +734,6 @@ function GitStep({ api, gitReady }: { api: DesktopApi; gitReady: boolean }) {
               {t('Sign in with GitHub')}
             </Button>
           )}
-          {flowLive && deviceCode.active && (
-            <Button disabled={busyAny} onClick={deviceCode.opened ? deviceCode.reopen : deviceCode.openGithub}>
-              {deviceCode.opened ? t('Open GitHub again ↗') : t('Copy & open GitHub ↗')}
-            </Button>
-          )}
           {flowLive && (
             <Button
               variant="quiet"
@@ -750,6 +745,11 @@ function GitStep({ api, gitReady }: { api: DesktopApi; gitReady: boolean }) {
               }}
             >
               {t('Cancel')}
+            </Button>
+          )}
+          {flowLive && deviceCode.active && (
+            <Button disabled={busyAny} onClick={deviceCode.opened ? deviceCode.reopen : deviceCode.openGithub}>
+              {deviceCode.opened ? t('Open GitHub again ↗') : t('Copy & open GitHub ↗')}
             </Button>
           )}
         </div>

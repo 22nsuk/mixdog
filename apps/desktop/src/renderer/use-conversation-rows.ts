@@ -40,10 +40,10 @@ import {
 import type { TurnChangesRef } from './turn-changes-model';
 import { streamingTextPaints } from './use-transcript-text-reveal';
 import { useSessionLaneSelector } from './session-lane-store';
-import { useToolActivityView } from './tool-activity-expansion';
 import { createTurnFolder } from './turn-fold';
 import { useReplyStyle } from './reply-style-store';
-import { hostsWorkingLine, useChosenWork } from './working-line';
+import { useToolActivityView } from './tool-activity-expansion';
+import { useChosenWork } from './chosen-work';
 import { visualizeCardCalls, withWorkerOpens } from './visualize-card-model';
 import { callRowsOf, mergeToolRows } from '../../../../packages/protocol-client/src/rows.ts';
 
@@ -273,9 +273,9 @@ export function useTranscriptRows({
 }) {
   const chat = useAgentChatSession(sessionKey);
   const { mode } = useToolActivityView();
-  const style = useReplyStyle();
+  const each = useReplyStyle() === 'full' ? mode : undefined;
   const chosen = useChosenWork();
-  const folds = !chat && !room && style !== 'full';
+  const folds = !chat && !room;
   const compacting = useSessionLaneSelector(sessionKey, laneCompacts);
   const failedTurns = useMemo(() => new Set(failedTurnKeys || []), [failedTurnKeys]);
   const turnKeys = Array.isArray(precomputedTurnKeys) ? (precomputedTurnKeys as string[]) : null;
@@ -403,7 +403,7 @@ export function useTranscriptRows({
     Boolean(busy || commandBusy || liveItem) &&
     !liveOfEndedTurn &&
     (tentativeIdleEnd === endId || (timed && !activityOfEndedTurn) || Boolean(liveItem));
-  // Keep the 40px band slot mounted and hold turn-end cards while any assistant row in the trailing turn
+  // Keep the band's slot mounted and hold turn-end cards while any assistant row in the trailing turn
   // (including before a standalone tool-ending `turndone`) is still visually draining paced text or
   // awaiting its final off-thread parse.
   const closingAssistantKeysSig =
@@ -544,7 +544,6 @@ export function useTranscriptRows({
       closing: closingRowStreaming,
       written: closingRowStreaming || endFooterHeld,
       turnRunning: Boolean(busy),
-      hostsLine: chat || compacting || folds ? undefined : (group) => hostsWorkingLine(group, mode),
       bandTaken: chat ? agentReplyStands : undefined,
       prior: shownRows.current,
     });
@@ -564,14 +563,11 @@ export function useTranscriptRows({
     opening,
     closingRowStreaming,
     endFooterHeld,
-    folds,
     liveRowItem,
     thoughtRow,
     callsAfterLive,
     afterLiveTurnKeys,
     chat,
-    mode,
-    compacting,
     trailingTurnRunning,
     trailingCheckpointShown,
   ]);
@@ -581,6 +577,7 @@ export function useTranscriptRows({
   const transcriptRows = useMemo(() => {
     const rows = fold(allRows, {
       folds,
+      each,
       chosen,
       waits: !following,
       compacting,
@@ -588,7 +585,18 @@ export function useTranscriptRows({
     });
     if (rows !== allRows) noteTurnRowsReveal(rows, { trailingTurnRunning, trailingCheckpointShown });
     return rows;
-  }, [allRows, bandRest, chosen, compacting, fold, folds, following, trailingTurnRunning, trailingCheckpointShown]);
+  }, [
+    allRows,
+    bandRest,
+    chosen,
+    compacting,
+    each,
+    fold,
+    folds,
+    following,
+    trailingTurnRunning,
+    trailingCheckpointShown,
+  ]);
   const nextLifecycle: SessionTranscriptLifecycle =
     preLifecycle.idleEnd === nextIdleEnd &&
     preLifecycle.ranPast === nextRanPast &&

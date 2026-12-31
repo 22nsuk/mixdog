@@ -1258,8 +1258,16 @@ impl<P: Sink<Error = io::Error>, M: Matcher> Sink for Collect<'_, P, M> {
                 .collect()
         };
         let mut count = match_count(searcher, self.matcher, found, || Ok(()))?;
+        let (mut at, mut offset) = (found.line_number().unwrap_or(0), found.absolute_byte_offset());
+        let mut passed = found.bytes().split_inclusive(|byte| *byte == b'\n');
         for (line, column, text) in printed {
-            if !self.turn.emit(SearchMatch { path: self.path.clone(), line, column, text, count }) {
+            while at < line
+                && let Some(row) = passed.next()
+            {
+                at += 1;
+                offset += row.len() as u64;
+            }
+            if !self.turn.emit(SearchMatch { path: self.path.clone(), line, offset, column, text, count }) {
                 self.closed = true;
                 return Ok(false);
             }
@@ -3587,7 +3595,7 @@ mod tests {
     }
 
     /// Opens through [`as_is`], the open of [`first_parallel`] held until two files after it are opened on other threads
-    /// (at most 2 s, well within [`within`]'s wait): `overlapped` tells whether they were.
+    /// (at most `HANG_LIMIT`, as [`within`]): `overlapped` tells whether they were.
     fn overlapping(overlapped: Arc<AtomicBool>) -> SharedOpener {
         let opened = Arc::new((Mutex::new(Vec::<String>::new()), Condvar::new()));
         let held = first_parallel();
@@ -3600,7 +3608,7 @@ mod tests {
             if name == held {
                 let names = names.lock().unwrap();
                 let later = |names: &mut Vec<String>| names.iter().filter(|n| **n > held).count() < 2;
-                let (_names, waited) = changed.wait_timeout_while(names, Duration::from_secs(2), later).unwrap();
+                let (_names, waited) = changed.wait_timeout_while(names, mixdog_testkit::HANG_LIMIT, later).unwrap();
                 overlapped.store(!waited.timed_out(), Ordering::SeqCst);
             }
             open(path)
@@ -4185,9 +4193,9 @@ mod tests {
             panic!("{what} within 10 s: {:?}", producers.counts());
         }
     }
-    /// `wait`'s outcome, at most 10 s.
+    /// `wait`'s outcome, at most `HANG_LIMIT`.
     async fn within<T>(what: &str, wait: impl Future<Output = T>) -> T {
-        tokio::time::timeout(Duration::from_secs(10), wait).await.unwrap_or_else(|_| panic!("{what} within 10 s"))
+        tokio::time::timeout(mixdog_testkit::HANG_LIMIT, wait).await.unwrap_or_else(|_| panic!("waited in vain for {what}"))
     }
     /// A grace no test lives to see the end of: a close that waits it out never returns.
     const ENDLESS_GRACE: Duration = Duration::from_secs(86_400);
@@ -4853,7 +4861,11 @@ fn read_at(file: &mut File, offset: u64, max_len: Option<u64>, total_len: u64) -
     }
     let mut bytes = Vec::new();
     match max_len {
-        Some(n) => file.take(n).read_to_end(&mut bytes)?,
+        Some(n) => {
+            // One byte more, so that the read that finds the end does not make the buffer grow.
+            bytes.reserve_exact(usize::try_from(n.min(total_len.saturating_sub(offset))).unwrap_or(0).saturating_add(1));
+            file.take(n).read_to_end(&mut bytes)?
+        }
         None => file.read_to_end(&mut bytes)?,
     };
     Ok(FileBytes { offset, bytes, total_len })
@@ -5260,6 +5272,10 @@ impl VersionedReader for LocalVersionedReader {
         let expected = self.version;
         on_read(lane, move || {
             let mut guard = locked(&file);
+            if offset == 0 {
+                // An earlier chunk left the handle where it ended, and `read_at` takes it to be at the start.
+                guard.rewind().map_err(|e| io_error(&e, path.as_path()))?;
+            }
             let bytes = read_at(&mut guard, offset, Some(max_len), stat.len).map_err(|e| io_error(&e, path.as_path()))?;
             let (_, after) = handle_stat_with_version(&guard).map_err(|e| io_error(&e, path.as_path()))?;
             if after != expected {
@@ -6681,11 +6697,11 @@ fn search_file<M: Matcher, R: Read>(
         if let Some(count) = sink.count {
             turn.wait()?;
             ctl.check()?;
-            if !turn.emit(SearchMatch { path: path.clone(), line: 1, column: 1, text: String::new(), count }) {
+            if !turn.emit(SearchMatch { path: path.clone(), line: 1, offset: 0, column: 1, text: String::new(), count }) {
                 return Ok(true);
             }
             *sent = 1;
-            if sink.binary && !turn.emit(SearchMatch { path: path.clone(), line: 0, column: 0, text: String::new(), count: 0 }) {
+            if sink.binary && !turn.emit(SearchMatch { path: path.clone(), line: 0, offset: 0, column: 0, text: String::new(), count: 0 }) {
                 return Ok(true);
             }
             return Ok(false);
@@ -6693,7 +6709,7 @@ fn search_file<M: Matcher, R: Read>(
         if sink.binary {
             turn.wait()?;
             ctl.check()?;
-            if !turn.emit(SearchMatch { path: path.clone(), line: 0, column: 0, text: String::new(), count: 0 }) {
+            if !turn.emit(SearchMatch { path: path.clone(), line: 0, offset: 0, column: 0, text: String::new(), count: 0 }) {
                 return Ok(true);
             }
             return Ok(false);
@@ -6709,7 +6725,7 @@ fn search_file<M: Matcher, R: Read>(
     *sent = sink.sent;
     if searched.is_ok() && sink.binary && !sink.closed {
         sink.turn.wait()?;
-        if *sink.turn.left() != Some(0) && !sink.turn.emit(SearchMatch { path: path.clone(), line: 0, column: 0, text: String::new(), count: 0 }) {
+        if *sink.turn.left() != Some(0) && !sink.turn.emit(SearchMatch { path: path.clone(), line: 0, offset: 0, column: 0, text: String::new(), count: 0 }) {
             return Ok(true);
         }
     }

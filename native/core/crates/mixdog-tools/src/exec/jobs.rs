@@ -59,15 +59,20 @@ use super::codepage::aligned_offset;
 use super::codepage::decode_shell_bytes;
 use super::delivery::Candidate;
 use super::delivery::Edges;
+use super::delivery::Gaps;
 use super::delivery::LineRest;
 use super::delivery::Piece;
 use super::delivery::collapse_line_ending_warnings;
+use super::delivery::delivery_full_chars;
 use super::delivery::earlier_output;
 use super::delivery::edges_piece;
-use super::delivery::fit_pieces;
+use super::delivery::fit_pieces_and_gaps;
+use super::delivery::line_range;
 use super::delivery::prepare_shell_text;
 use super::delivery::text_piece;
 use super::guard::without_data;
+use super::log_index::Known;
+use super::log_index::LogIndex;
 use super::outcome::OutcomeScan;
 use super::outcome::failures_in;
 use super::scan::JsRegex;
@@ -89,6 +94,7 @@ mod prompt;
 mod registry;
 mod state;
 mod stream;
+mod tidy;
 mod viewer;
 
 pub use activity::TreeUse;
@@ -153,6 +159,17 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// What became of the end a [`TaskNotifier`] was given.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Told {
+    /// The owner has it.
+    Taken,
+    /// Nobody is ever told: the owner is gone, or its work was undone.
+    Never,
+    /// The owner could not take it now: the next start tells it.
+    Owed,
+}
+
 /// Pushed to the owner when a detached job finishes. Awaited in the completing job's task, so a
 /// slow consumer pushes back on the job instead of queueing behind it. `surface` is the
 /// completion's execution surface (`"shell"`, `"agent"`, `"tool"`), given by the caller.
@@ -184,6 +201,12 @@ pub trait TaskNotifier: Send + Sync {
         self.finished(owner, surface, task_id, status, notification).await
     }
 
+    /// [`Self::finished_at_hop`] for a job whose end the next start tells when this one could not. A notifier that leaves nothing to
+    /// a next start (the default) never owes one.
+    async fn told_at_hop(&self, owner: &ThreadId, surface: &str, task_id: &str, status: &str, notification: String, hop: u32) -> Told {
+        if self.finished_at_hop(owner, surface, task_id, status, notification, hop).await { Told::Taken } else { Told::Never }
+    }
+
     /// [`Self::finished_tracked`] with the report's hold on the turn loops waiting on the job: a notifier that hands the report on
     /// asynchronously carries `hold` with it until the owner's queue has the report; one that delivers before it returns (the
     /// default) lets it go then. `card`: what the user's card shows beyond the notification (`completion_card_text`), never sent
@@ -204,6 +227,12 @@ pub trait TaskNotifier: Send + Sync {
         let delivered = self.finished_tracked(owner, surface, task_id, incarnation, status, notification).await;
         drop(hold);
         delivered
+    }
+
+    /// Whether whoever stores the end of a job for its owner says so ([`super::wake::EndNotices::end_stored`]), by which way the end
+    /// went to it; until then the end is owed.
+    fn stores_later(&self) -> bool {
+        false
     }
 
     /// Takes the notification of `execution_id` (a quiet check-in) back out of `owner`'s queue if a turn has not taken it yet.
@@ -647,6 +676,9 @@ pub(super) fn row_label(command: &str, powershell: bool) -> String {
 pub struct ReadOptions {
     /// `output: "tail"`: a replay that never moves the cursors.
     pub tail: bool,
+    /// The call whose result carries the read to the job's owner. The end repeats nothing of it, and takes it for lost when
+    /// that result is ([`ExecRuntime::results_cut`]).
+    pub call: Option<String>,
     pub terminal: bool,
     /// Prefix the progress digest of a job reported while still running.
     pub digest: bool,
@@ -806,6 +838,7 @@ impl ExecConfig {
 
 #[cfg(test)]
 mod tests {
+    use super::super::delivery::fit_pieces;
     use super::registry::*;
     use super::*;
 
@@ -1111,10 +1144,10 @@ mod tests {
         assert!(finished.contains(shown) && finished.contains(" in all; here lines 5003-"), "{finished}");
         assert!(finished.len() < 6_000);
 
-        let (tail, _) = read_stream("stdout", &mut stream, &log, &ReadOptions { tail: true, terminal: true, ..ReadOptions::default() });
+        let StreamRead { section: tail, .. } = read_stream("stdout", &mut stream, &log, &ReadOptions { tail: true, terminal: true, ..ReadOptions::default() });
         let earlier = tail.unwrap().0;
         assert!(earlier.starts_with("[stdout]\n[… lines 1-4999 omitted]\nerror: 한글\n  at 한글.c\ncompile unit-"), "{earlier}");
-        let (section, _) = read_stream("stdout", &mut stream, &log, &ReadOptions { terminal: true, ..ReadOptions::default() });
+        let StreamRead { section, .. } = read_stream("stdout", &mut stream, &log, &ReadOptions { terminal: true, ..ReadOptions::default() });
         assert_eq!(fit_pieces(&[section.unwrap().1], 1).remove(0), finished);
     }
 
@@ -1544,7 +1577,7 @@ mod tests {
                     let _ = runtime.is_delivered(&id);
                     let _ = done_tx.send(());
                 });
-                if done_rx.recv_timeout(Duration::from_secs(2)).is_err() {
+                if done_rx.recv_timeout(mixdog_testkit::HANG_LIMIT).is_err() {
                     self.blocked.store(true, std::sync::atomic::Ordering::SeqCst);
                     // Let the caller return and drop any held Job.state so the probe thread cannot hang the test process.
                     std::mem::drop(handle);
@@ -1846,18 +1879,19 @@ mod tests {
             );
             let _ = done_tx.send(());
         });
-        entered_rx.recv_timeout(Duration::from_secs(2)).expect("purge_expired reached j1.state()");
+        entered_rx.recv_timeout(mixdog_testkit::HANG_LIMIT).expect("purge_expired reached j1.state()");
         let rt_probe = runtime.clone();
         let (probe_tx, probe_rx) = std::sync::mpsc::channel();
         let probe = std::thread::spawn(move || {
             let found = rt_probe.get_by_id("j2");
             let _ = probe_tx.send(found.is_some());
         });
-        let found_j2 = probe_rx.recv_timeout(Duration::from_secs(2)).expect("ExecRuntime.jobs lookup must not block while purge_expired waits on Job.state");
+        let found_j2 =
+            probe_rx.recv_timeout(mixdog_testkit::HANG_LIMIT).expect("ExecRuntime.jobs lookup must not block while purge_expired waits on Job.state");
         assert!(found_j2);
         probe.join().unwrap();
         drop(held_state);
-        done_rx.recv_timeout(Duration::from_secs(2)).expect("purge_expired completed after Job.state release");
+        done_rx.recv_timeout(mixdog_testkit::HANG_LIMIT).expect("purge_expired completed after Job.state release");
         worker.join().unwrap();
     }
 

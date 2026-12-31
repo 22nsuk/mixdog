@@ -5,10 +5,14 @@ import { record, rows } from '../record-utils';
 import { subscriptionLabel } from '../subscription-providers';
 import { usageProviderLabel } from '../usage-format';
 
-export const STATS_PERIODS = [1, 7, 30] as const;
+/** The periods one can choose, in days up to today or yesterday, as their files end. */
+export const STATS_PERIODS = [7, 30] as const;
 export type StatsPeriod = (typeof STATS_PERIODS)[number];
+/** What published figures are asked for by: a period, the open day with the one before it, or a day that is over
+ *  (`YYYY-MM-DD`). */
+export type StatsSpan = StatsPeriod | 1 | string;
 
-/** Places or points won since the period before; null: it was not there then; undefined: there was no such period. */
+/** Places won since the period before; null: it was not there then; undefined: there was no such period. */
 export type Move = number | null | undefined;
 
 interface ModelRow {
@@ -16,52 +20,54 @@ interface ModelRow {
   maker: string;
   effort?: string;
 }
-interface RankedRow extends ModelRow {
+export interface ShareRow extends ModelRow {
   share: number;
   rank: number;
   move?: Move;
-}
-export type PickRow = RankedRow;
-interface ShareRow extends RankedRow {
-  /** The change of `share` in points. */
-  gain?: number;
   course?: Array<number | null>;
 }
-export interface SpeedRow extends ModelRow {
-  /** Code kept after seven days, %. */
+/** In how many days up to its own, that one among them, three people had a figure; 0: in no month. The file of a day says so
+ *  of those they did not have on the day itself. */
+type Within<K extends string> = { within?: Partial<Record<K, number>> };
+
+export interface SpeedFigures extends Within<SpeedFact> {
+  /** Of the lines written, those still there 24 hours after each was, %. */
   kept?: number;
   taskTokens?: number;
   /** Of the weekly limit of a $20 subscription, %. */
   taskLimit?: number;
   taskMs?: number;
   tokS?: number;
-  ttftMs?: number;
 }
-/** A language, and how much of the code written in it is kept, best model first. */
-interface LanguageRows {
-  lang: string;
-  rows: Array<{ model: string; maker: string; kept: number }>;
+export interface SpeedRow extends ModelRow, SpeedFigures {
+  /** The same of each effort by itself, the lowest first. */
+  efforts: Array<SpeedFigures & { effort: string }>;
 }
-/** The medians of a model's tasks as Lead, day by day; `kept` is about the code written `KEPT_LATER` days before. */
-interface TrendRow extends ModelRow {
+/** The medians of all agents' tasks with a model on each day; `kept` is about the lines whose 24 hours ended that day. */
+export interface TrendCourses {
   kept?: Array<number | null>;
   taskMs?: Array<number | null>;
   tokS?: Array<number | null>;
 }
+interface TrendRow extends ModelRow, TrendCourses {
+  /** The same of each effort by itself, the lowest first. */
+  efforts: Array<TrendCourses & { effort: string }>;
+}
 /** An effort of a model: the code kept with it, and what a hundred lines that were kept took. */
-export interface EffortRow {
+export interface EffortRow extends Within<EffortFact> {
   effort: string;
   kept: number;
   limit?: number;
   ms?: number;
   tokens?: number;
 }
+export type EffortFact = 'kept' | 'limit' | 'ms' | 'tokens';
 export interface SweetRow extends ModelRow {
-  /** The effort that is worth it; null: they are too much alike; undefined: the limit is not known. */
-  sweet?: string | null;
+  /** The effort the server recommends by its last 30 days, whatever days these are: `efforts` may lack it. */
+  sweet?: string;
   efforts: EffortRow[];
 }
-interface AddonRow {
+export interface AddonRow {
   id: string;
   on: number;
   used: number;
@@ -84,18 +90,24 @@ interface ValueRow {
   provider: string;
   tier: string;
   usd: number;
+  /** What a month of its full limit is worth at API prices, in dollars, and in times the price. */
+  worth: number;
   factor: number;
   course?: Array<number | null>;
 }
 
 export interface StatsFigures {
-  /** The last day they cover, `YYYY-MM-DD`. */
+  /** How many days they are of, */
+  period: number;
+  /** and the last of them, `YYYY-MM-DD`. */
   to: string;
-  picks: ReadonlyMap<string, PickRow[]>;
+  /** The first of them, where somebody chose the days. */
+  from?: string;
+  /** The first day that has figures of its own, where the file says it. */
+  firstDay?: string;
   /** By built-in agent, and `all` of them together. */
   share: ReadonlyMap<string, ShareRow[]>;
   speed: ReadonlyMap<string, SpeedRow[]>;
-  languages: LanguageRows[];
   trend: TrendRow[];
   sweet: SweetRow[];
   plans: PlanShareRow[];
@@ -103,6 +115,13 @@ export interface StatsFigures {
   extensions: AddonRow[];
   connectors: AddonRow[];
   value: ValueRow[];
+  /** Of a day: what a percent of the weekly limit of a $20 plan was worth on it, in USD, by maker. */
+  perPct: ReadonlyMap<string, number>;
+  /** Of a day: what fewer than three people had in the week up to it, for the days that somebody chooses. */
+  few: {
+    speed: ReadonlyMap<string, SpeedRow[]>;
+    sweet: Array<ModelRow & { efforts: Array<Partial<EffortRow> & { effort: string }> }>;
+  };
 }
 
 // ── the door: what comes in fits, or is left out ──
@@ -122,30 +141,36 @@ const amounts = {
   taskTokens: upTo(50_000_000),
   taskMs: upTo(86_400_000),
   tokS: upTo(20_000),
-  ttftMs: upTo(600_000),
   // $2,000, where one per cent of the week is worth a tenth of a cent.
   limit: upTo(2_000_000),
   // What a day's tasks at once can take.
   keptMs: upTo(8_640_000_000),
   keptTokens: upTo(50_000_000_000),
   usd: upTo(10_000),
-  // One per cent of the week worth $1,000, for a plan of $1 a month.
+  // One per cent of the week worth $1,000: in a month, and of a plan of $1.
+  worth: upTo(435_000),
   factor: upTo(435_000),
+  perPct: within(1e-9, 1000),
 };
-const MOST_ROWS = 100;
+export const MOST_ROWS = 100;
 /** Five subscriptions and more are told as one, without their names. */
 const MOST_MEMBERS = 4;
-/** Places, of a hundred, and points. */
-const change = within(-100, 100);
 const placeOf = (value: unknown) => (Number.isInteger(value) ? within(1, MOST_ROWS)(value) : undefined);
-const moveOf = (value: unknown): Move => (value === null ? null : change(value));
+const places = within(-MOST_ROWS, MOST_ROWS);
+const moveOf = (value: unknown): Move => (value === null ? null : places(value));
 /** An id of the server's; pages find their parts by it. */
 const idOf = (value: unknown) => (typeof value === 'string' && /^[a-z0-9][\w.-]*$/i.test(value) ? value : undefined);
-/** A figure for each day of the period, null for one that has none; a single day has no course. */
-const courseOf = (value: unknown, days: StatsPeriod, read: (one: unknown) => number | undefined) =>
-  Array.isArray(value) && days > 1
-    ? Array.from({ length: days }, (_, at) => read(value.at(at - days)) ?? null)
-    : undefined;
+/** A figure for each of the days, null for one that has none. */
+const courseOf = (value: unknown, days: number, read: (one: unknown) => number | undefined) =>
+  Array.isArray(value) ? Array.from({ length: days }, (_, at) => read(value.at(at - days)) ?? null) : undefined;
+
+/** What is no number of days says that there were never so many people. */
+function withinOf<K extends string>({ within: told }: RecordValue, keys: readonly K[]): Within<K> {
+  const days = Object.entries(record(told)).filter(([key]) => keys.some((one) => one === key));
+  const read = (value: unknown) => (Number.isInteger(value) ? within(0, MOST_ROWS)(value) : undefined) ?? 0;
+  if (!days.length) return {};
+  return { within: Object.fromEntries(days.map(([key, value]) => [key, read(value)])) as Partial<Record<K, number>> };
+}
 
 /** The rows that fit of a list, given as such or under `rows`, a hundred at the most; each stands in it once. */
 function listOf<T>(value: unknown, read: (row: RecordValue) => T | null, keyOf: (row: T) => string): T[] {
@@ -174,44 +199,65 @@ const byAgent = <T>(value: unknown, read: (list: unknown) => T[]): ReadonlyMap<s
       .map(([agent, list]) => [agent, read(list)])
   );
 
+const perPctIn = (value: unknown): StatsFigures['perPct'] =>
+  new Map(
+    Object.entries(record(value))
+      .slice(0, MOST_ROWS)
+      .flatMap(([maker, one]) => {
+        const worth = amounts.perPct(one);
+        return worth === undefined ? [] : [[maker, worth] as const];
+      })
+  );
+
 function rankedOf<T>(row: RecordValue, own: T): (T & { share: number; rank: number; move: Move }) | null {
   const share = portion(row.share);
   const rank = placeOf(row.rank);
   return share === undefined || rank === undefined ? null : { ...own, share, rank, move: moveOf(row.move) };
 }
 
-const picksIn = (list: unknown) => modelsOf<PickRow>(list, rankedOf);
-const sharesIn = (days: StatsPeriod) => (list: unknown) =>
-  modelsOf<ShareRow>(list, (row, own) =>
-    rankedOf(row, { ...own, gain: change(row.gain), course: courseOf(row.course, days, portion) })
+const sharesIn = (days: number) => (list: unknown) =>
+  modelsOf<ShareRow>(list, (row, own) => rankedOf(row, { ...own, course: courseOf(row.course, days, portion) }));
+
+/** What is told of each effort of a model by itself. */
+const effortsIn = <T>(value: unknown, read: (row: RecordValue) => T): Array<T & { effort: string }> =>
+  listOf(
+    value,
+    (row) => {
+      const effort = idOf(row.effort);
+      return effort ? { effort, ...read(row) } : null;
+    },
+    ({ effort }) => effort
   );
+const speedIn = (row: RecordValue): SpeedFigures => ({
+  kept: portion(row.kept),
+  taskTokens: amounts.taskTokens(row.taskTokens),
+  taskLimit: amounts.limit(row.taskLimit),
+  taskMs: amounts.taskMs(row.taskMs),
+  tokS: amounts.tokS(row.tokS),
+  ...withinOf(
+    row,
+    SPEED_FACTS.map(({ key }) => key)
+  ),
+});
 const speedsIn = (list: unknown) =>
-  modelsOf<SpeedRow>(list, (row, own) => ({
-    ...own,
-    kept: portion(row.kept),
-    taskTokens: amounts.taskTokens(row.taskTokens),
-    taskLimit: amounts.limit(row.taskLimit),
-    taskMs: amounts.taskMs(row.taskMs),
-    tokS: amounts.tokS(row.tokS),
-    ttftMs: amounts.ttftMs(row.ttftMs),
-  }));
-
-function languageIn(row: RecordValue): LanguageRows | null {
-  const lang = idOf(row.lang);
-  const known = modelsOf(row.rows, (one, own) => {
-    const kept = portion(one.kept);
-    return kept === undefined ? null : { ...own, kept };
+  modelsOf<SpeedRow>(list, (row, own) => ({ ...own, ...speedIn(row), efforts: effortsIn(row.efforts, speedIn) }));
+const coursesIn =
+  (days: number) =>
+  (row: RecordValue): TrendCourses => ({
+    kept: courseOf(row.kept, days, portion),
+    taskMs: courseOf(row.taskMs, days, amounts.taskMs),
+    tokS: courseOf(row.tokS, days, amounts.tokS),
   });
-  return lang && known.length ? { lang, rows: known } : null;
-}
 
-function effortIn(row: RecordValue): EffortRow | null {
-  const effort = idOf(row.effort);
-  const kept = portion(row.kept);
-  if (!effort || kept === undefined) return null;
-  const [limit, ms, tokens] = [amounts.limit(row.limit), amounts.keptMs(row.ms), amounts.keptTokens(row.tokens)];
-  return { effort, kept, limit, ms, tokens };
-}
+const tookIn = (row: RecordValue) => ({
+  kept: portion(row.kept),
+  limit: amounts.limit(row.limit),
+  ms: amounts.keptMs(row.ms),
+  tokens: amounts.keptTokens(row.tokens),
+  ...withinOf(row, ['kept', 'limit', 'ms', 'tokens']),
+});
+const keptEfforts = (value: unknown): EffortRow[] =>
+  effortsIn(value, tookIn).flatMap(({ kept, ...row }) => (kept === undefined ? [] : [{ ...row, kept }]));
 
 function planIn(row: RecordValue): PlanShareRow | null {
   const provider = idOf(row.provider);
@@ -238,59 +284,70 @@ function addonIn(row: RecordValue): AddonRow | null {
 }
 
 const valueIn =
-  (days: StatsPeriod) =>
+  (days: number) =>
   (row: RecordValue): ValueRow | null => {
     const [provider, tier] = [idOf(row.provider), idOf(row.tier)];
-    const [usd, factor] = [amounts.usd(row.usd), amounts.factor(row.factor)];
-    if (!provider || !tier || usd === undefined || factor === undefined) return null;
-    return { provider, tier, usd, factor, course: courseOf(row.course, days, amounts.factor) };
+    const [usd, worth, factor] = [amounts.usd(row.usd), amounts.worth(row.worth), amounts.factor(row.factor)];
+    if (!provider || !tier || usd === undefined || worth === undefined || factor === undefined) return null;
+    return { provider, tier, usd, worth, factor, course: courseOf(row.course, days, amounts.factor) };
   };
 
-const DAY = 86_400_000;
-const dayStart = (day: string) => Date.parse(`${day}T00:00:00Z`);
+export const DAY = 86_400_000;
+export const dayStart = (day: string) => Date.parse(`${day}T00:00:00Z`);
+/** Whether a day without a file may still get one: yesterday's is made with its first report, which right after midnight
+ *  (UTC) may not be in. */
+export const mayStillCome = (day: string, now = Date.now()) => dayStart(day) >= now - (now % DAY) - DAY;
 const isDay = (value: unknown): value is string =>
   typeof value === 'string' &&
   /^\d{4}-\d{2}-\d{2}$/.test(value) &&
   Number.isFinite(dayStart(value)) &&
   new Date(dayStart(value)).toISOString().startsWith(value);
 
-const read = (figures: RecordValue, to: string, days: StatsPeriod): StatsFigures => ({
+/** An older server names no first day, but in the file of 1 day `days`, those that have figures, the newest first. */
+const firstDayOf = ({ firstDay, days }: RecordValue, to: string) =>
+  [firstDay, ...(Array.isArray(days) ? days.toReversed() : [])].filter(isDay).find((day) => day <= to);
+
+const read = (figures: RecordValue, to: string, days: number): StatsFigures => ({
+  period: days,
   to,
-  picks: byAgent(figures.picks, picksIn),
+  firstDay: firstDayOf(figures, to),
   share: byAgent(figures.share, sharesIn(days)),
   speed: byAgent(figures.speed, speedsIn),
-  languages: listOf(figures.languages, languageIn, ({ lang }) => lang),
   trend: modelsOf<TrendRow>(figures.trend, (row, own) => ({
     ...own,
-    kept: courseOf(row.kept, days, portion),
-    taskMs: courseOf(row.taskMs, days, amounts.taskMs),
-    tokS: courseOf(row.tokS, days, amounts.tokS),
+    ...coursesIn(days)(row),
+    efforts: effortsIn(row.efforts, coursesIn(days)),
   })),
   sweet: modelsOf<SweetRow>(figures.sweet, (row, own) => ({
     ...own,
-    sweet: row.sweet === null ? null : idOf(row.sweet),
-    efforts: listOf(row.efforts, effortIn, ({ effort }) => effort),
+    sweet: idOf(row.sweet),
+    efforts: keptEfforts(row.efforts),
   })),
   plans: listOf(figures.plans, planIn, ({ provider }) => provider),
   mix: listOf(figures.mix, mixIn, ({ members }) => members.join(' ')),
   extensions: listOf(figures.extensions, addonIn, ({ id }) => id),
   connectors: listOf(figures.connectors, addonIn, ({ id }) => id),
   value: listOf(figures.value, valueIn(days), ({ provider, tier }) => `${provider} ${tier}`),
+  perPct: perPctIn(figures.perPct),
+  few: fewIn(record(figures.few)),
+});
+const fewIn = ({ speed, sweet }: RecordValue): StatsFigures['few'] => ({
+  speed: byAgent(speed, speedsIn),
+  sweet: modelsOf(sweet, (row, own) => ({ ...own, efforts: effortsIn(row.efforts, tookIn) })),
 });
 
-/** null for what is no figures of a version and a period this app knows. Rows that do not fit are left out, lists end
- *  where the contract ends them and a measurement that can be none is not known, so the pages need not ask. */
-export function readStatsFigures(value: unknown): StatsFigures | null {
+/** null for what is no figures of a version this app knows, or not of the days they were asked for by. Rows that do not fit
+ *  are left out, lists end where the contract ends them and a measurement that can be none is not known, so the pages need
+ *  not ask. */
+export function readStatsFigures(value: unknown, span: StatsSpan): StatsFigures | null {
   const figures = record(value);
-  const { kind, v, to } = figures;
-  const period = STATS_PERIODS.find((days) => days === figures.period);
-  return kind === 'mixdog-stats' && v === 1 && isDay(to) && period ? read(figures, to, period) : null;
+  const { kind, v, to, period } = figures;
+  const days = typeof span === 'number' ? span : 1;
+  const isAsked = period === days && (typeof span === 'number' || to === span);
+  return kind === 'mixdog-stats' && v === 1 && isDay(to) && isAsked ? read(figures, to, days) : null;
 }
 
-/** What there is before anything is published. */
-export const NO_FIGURES = read({}, '', 1);
-
-const sum = (values: readonly number[]) => values.reduce((all, value) => all + value, 0);
+export const sum = (values: readonly number[]) => values.reduce((all, value) => all + value, 0);
 
 /** `values` in proportion as whole units that add up to `total`: the rest goes to the largest remainders. */
 function wholeUnits(values: readonly number[], total: number): number[] {
@@ -309,32 +366,30 @@ function wholeUnits(values: readonly number[], total: number): number[] {
 }
 
 export type ModelFilter = (row: { model: string; maker: string }) => boolean;
+const any: ModelFilter = () => true;
 
-/** The first `most` models of an agent; their shares stay those of everybody who uses it. */
-export function picksOf(figures: StatsFigures, agent: string, filter?: ModelFilter, most = 3): PickRow[] {
-  const all = figures.picks.get(agent) ?? [];
-  return (filter ? all.filter(filter) : all).slice(0, most);
+/** The models by an agent's requests, `all` of them together unless one is named. A filter leaves some of them out and ranks
+ *  the others among themselves; their shares stay those of all requests, and how far they moved is the server's. */
+export function sharesOf(figures: StatsFigures, filter?: ModelFilter, agent = 'all'): ShareRow[] {
+  const rows = figures.share.get(agent) ?? [];
+  return filter ? rows.filter(filter).map((row, index) => ({ ...row, rank: index + 1 })) : rows;
 }
 
-/** The models by share. Under a filter the ones left are ranked, moved and shared out among themselves. */
-export function sharesOf(figures: StatsFigures, filter?: ModelFilter): ShareRow[] {
-  const rows = figures.share.get('all') ?? [];
-  if (!filter) return rows;
-  const left = rows.filter(filter);
-  const all = sum(left.map(({ share }) => share)) / 100 || 1;
-  const before = left
-    .filter(({ move }) => typeof move === 'number')
-    .sort((a, b) => a.rank + (a.move ?? 0) - (b.rank + (b.move ?? 0)));
-  return left.map((row, index) => ({
-    ...row,
-    rank: index + 1,
-    move: typeof row.move === 'number' ? before.indexOf(row) - index : row.move,
-    share: row.share / all,
-    course: row.course?.map((value) => (value === null ? null : value / all)),
-  }));
+/** The model whose share rose the most from the first to the last day that has shares, in points; null: none did; undefined:
+ *  no day has any. */
+export function risingOf(figures: StatsFigures): { model: string; rise: number } | null | undefined {
+  const rows = sharesOf(figures).map(({ model, course = [] }) => ({ model, course }));
+  const days = rows[0]?.course.flatMap((_, at) => (rows.some(({ course }) => course[at] != null) ? at : [])) ?? [];
+  const [first, last] = [days[0], days.at(-1)];
+  if (first === undefined || last === undefined) return undefined;
+  const on = (course: ReadonlyArray<number | null>, at: number) => course[at] ?? 0;
+  const [most] = rows
+    .map(({ model, course }) => ({ model, rise: Math.round((on(course, last) - on(course, first)) * 10) / 10 }))
+    .sort((a, b) => b.rise - a.rise);
+  return most && most.rise > 0 ? most : null;
 }
 
-export type SpeedFact = 'kept' | 'taskTokens' | 'taskLimit' | 'taskMs' | 'tokS' | 'ttftMs';
+export type SpeedFact = 'kept' | 'taskTokens' | 'taskLimit' | 'taskMs' | 'tokS';
 
 /** In the order of the columns. `low`: the less, the better. */
 export const SPEED_FACTS: ReadonlyArray<{ key: SpeedFact; low?: boolean }> = [
@@ -343,7 +398,6 @@ export const SPEED_FACTS: ReadonlyArray<{ key: SpeedFact; low?: boolean }> = [
   { key: 'taskMs', low: true },
   { key: 'taskTokens', low: true },
   { key: 'tokS' },
-  { key: 'ttftMs', low: true },
 ];
 
 export interface SpeedSort {
@@ -351,51 +405,64 @@ export interface SpeedSort {
   turned: boolean;
 }
 
-/** The wanted column if it is shown, or the one most models have a figure for, the first of several. */
-export function speedSort(all: readonly SpeedRow[], wanted: SpeedSort | null, shown: readonly SpeedFact[]): SpeedSort {
-  if (wanted && shown.includes(wanted.key)) return wanted;
-  const known = (key: SpeedFact) => all.filter((row) => row[key] !== undefined).length;
-  const key = shown.reduce((best, one) => (known(one) > known(best) ? one : best), shown[0] ?? 'kept');
-  return { key, turned: false };
+/** As model performance opens. */
+export const KEPT: SpeedSort = { key: 'kept', turned: false };
+
+/** The wanted column if it is shown, or the first: kept code, once a model has it. */
+export function speedSort(wanted: SpeedSort | null, shown: readonly SpeedFact[]): SpeedSort {
+  return wanted && shown.includes(wanted.key) ? wanted : { key: shown[0] ?? 'kept', turned: false };
 }
 
-/** Best first; a model without the figure stands below, whichever way round. */
+/** Of two figures of a column the better one first. */
+const betterFirst = (key: SpeedFact) => {
+  const way = SPEED_FACTS.find((fact) => fact.key === key)?.low ? 1 : -1;
+  return (a: number, b: number) => (a - b) * way;
+};
+
+/** A model at one of its efforts; without one where none is told of it. */
+export interface EffortSpeed extends ModelRow, SpeedFigures {
+  rank?: number;
+}
+
+/** The models `agent` ran, each at each of its efforts, by a column: the best first and each with its place, whichever way
+ *  it is turned; one without a figure in it has none and stands below. */
 export function speedsOf(
   figures: StatsFigures,
   agent: string,
   { key, turned }: SpeedSort,
-  filter?: ModelFilter
-): SpeedRow[] {
-  const all = figures.speed.get(agent) ?? [];
-  const way = (SPEED_FACTS.find((fact) => fact.key === key)?.low ? 1 : -1) * (turned ? -1 : 1);
-  return (filter ? all.filter(filter) : [...all]).sort((a, b) => {
-    const [one, other] = [a[key], b[key]];
-    if (one === undefined || other === undefined) {
-      if (one !== other) return one === undefined ? 1 : -1;
-    } else if (one !== other) return (one - other) * way;
-    return a.model.localeCompare(b.model, 'en');
-  });
+  filter = any
+): EffortSpeed[] {
+  const better = betterFirst(key);
+  const rows = (figures.speed.get(agent) ?? [])
+    .filter(filter)
+    .sort((a, b) => a.model.localeCompare(b.model, 'en'))
+    .flatMap(({ efforts, effort: _most, ...own }): EffortSpeed[] =>
+      efforts.length ? efforts.map((one) => ({ model: own.model, maker: own.maker, ...one })) : [own]
+    );
+  const ranked = rows
+    .flatMap((row) => {
+      const value = row[key];
+      return value === undefined ? [] : [{ row, value }];
+    })
+    .sort((a, b) => better(a.value, b.value))
+    .map(({ row }, index) => ({ ...row, rank: index + 1 }));
+  return [...(turned ? ranked.reverse() : ranked), ...rows.filter((row) => row[key] === undefined)];
 }
 
-/** The most used Lead model first; one that is no longer among them stands last. */
-export function byLead(figures: StatsFigures): (a: { model: string }, b: { model: string }) => number {
-  const leads = (figures.picks.get('lead') ?? []).map(({ model }) => model);
-  const place = ({ model }: { model: string }) => (leads.includes(model) ? leads.indexOf(model) : leads.length);
-  return (a, b) => place(a) - place(b);
+export type AddonKind = 'extensions' | 'connectors';
+
+/** The lowest first. */
+export const EFFORTS = ['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra', 'persistent'];
+/** The efforts that stand beside each other, lowest first: those of any model, whichever models are chosen. */
+export function effortsOf(figures: StatsFigures): string[] {
+  const found = new Set(sweetsOf(figures).flatMap((row) => [row.sweet, ...row.efforts.map(({ effort }) => effort)]));
+  return EFFORTS.filter((effort) => found.has(effort));
 }
 
-const EFFORTS = ['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra', 'persistent'];
-/** These have their place whether a model has them or not. */
-const USUAL_EFFORTS = new Set(['low', 'medium', 'high', 'xhigh', 'max']);
-
-/** The efforts that stand beside each other, lowest first. */
-export function effortsOf({ sweet }: StatsFigures): string[] {
-  const found = new Set(sweet.flatMap(({ efforts }) => efforts.map(({ effort }) => effort)));
-  return EFFORTS.filter((effort) => USUAL_EFFORTS.has(effort) || found.has(effort));
-}
-
-/** The models whose efforts can be compared: with two and more. */
-export function sweetsOf(figures: StatsFigures, filter?: ModelFilter): SweetRow[] {
+/** The models whose efforts can be compared: with two and more. In the order model performance opens in. */
+export function sweetsOf(figures: StatsFigures, filter = any): SweetRow[] {
+  const places = speedsOf(figures, 'all', KEPT).map(({ model }) => model);
+  const placeOf = ({ model }: SweetRow) => (places.includes(model) ? places.indexOf(model) : places.length);
   return figures.sweet
     .map((row) => ({
       ...row,
@@ -403,35 +470,34 @@ export function sweetsOf(figures: StatsFigures, filter?: ModelFilter): SweetRow[
         .filter(({ effort }) => EFFORTS.includes(effort))
         .sort((a, b) => EFFORTS.indexOf(a.effort) - EFFORTS.indexOf(b.effort)),
     }))
-    .filter((row) => row.efforts.length > 1 && (!filter || filter(row)))
-    .sort(byLead(figures));
+    .filter((row) => row.efforts.length > 1 && filter(row))
+    .sort((a, b) => placeOf(a) - placeOf(b));
 }
 
-/** Whether a figure of the models' days is known at all: kept code comes a week after the first reports. */
-const TREND_FACTS = ['kept', 'taskMs', 'tokS'] as const;
+/** The figures of model performance that are told by day, too. */
+export const TREND_FACTS = ['kept', 'taskMs', 'tokS'] as const;
 export type TrendFact = (typeof TREND_FACTS)[number];
-export const hasDays = (course?: ReadonlyArray<number | null>) => course?.some((value) => value !== null) ?? false;
-export const trendFacts = ({ trend }: StatsFigures) =>
-  TREND_FACTS.filter((fact) => trend.some((row) => hasDays(row[fact])));
+/** Those any row of model performance has: kept code comes a day after the first reports. */
+export const trendFacts = (figures: StatsFigures): TrendFact[] =>
+  TREND_FACTS.filter((fact) => speedsOf(figures, 'all', KEPT).some((row) => row[fact] !== undefined));
 
 export interface PlanGroup {
   provider: string;
   /** Of all subscriptions, %, as the plans under it. */
   share: number;
-  /** One without a name where too few have any of its plans. */
+  /** Largest first; none where the shares of its plans are not known. */
   plans: Array<{ tier: string; share: number }>;
 }
 
-/** The subscriptions, largest first; the plans of a provider add up to it, to the tenth. */
+/** The subscriptions, largest first; the plans of a provider, if any, add up to it, to the tenth. */
 export function plansOf(figures: StatsFigures): PlanGroup[] {
   const tenths = wholeUnits(
     figures.plans.map(({ share }) => share),
     1000
   );
   return figures.plans
-    .map(({ provider, tiers: published }, index) => {
+    .map(({ provider, tiers }, index) => {
       const own = tenths[index] ?? 0;
-      const tiers = published.length ? published : [{ tier: '', share: 100 }];
       const parts = wholeUnits(
         tiers.map(({ share }) => share),
         own
@@ -445,7 +511,7 @@ export function plansOf(figures: StatsFigures): PlanGroup[] {
     .sort((a, b) => b.share - a.share);
 }
 
-/** A point of a line through the days, `ago` days before the last one; the oldest comes first. */
+/** The figure of a day, `ago` days before the last one; the oldest comes first. */
 export interface CurveDay {
   ago: number;
   value: number;
@@ -454,11 +520,15 @@ export interface CurveDay {
 export interface PlanValue {
   tier: string;
   usd: number;
-  /** What the full limit is worth at API prices, in times the price: where the period ends. */
+  /** What a month of its full limit is worth at API prices, in dollars, and in times the price. */
+  worth: number;
   factor: number;
-  /** The same where the period begins. */
-  was: number;
-  /** Where its limit changed: how many days before the last one of the figures, and the factor from then on. */
+  course?: ReadonlyArray<number | null>;
+}
+interface PlanCurve {
+  /** The level its days lie about where they begin. */
+  was?: number;
+  /** Where its limit changed: how many days before the last one the new factor was reached. */
   changes: Array<{ ago: number; factor: number }>;
   days: CurveDay[];
 }
@@ -481,63 +551,91 @@ function putIn(sorted: number[], value: number): number {
   return Math.max(0, low - value, value - high);
 }
 
-/** The line through the days: the fewest level stretches that explain them, each at the median of its days. A day is off
- *  by a few, since use is told in whole per cents: a new stretch must save more than it costs, and is no single day. */
-export function levelsOf(course: ReadonlyArray<number | null>): Array<{ ago: number; factor: number }> {
-  const days = course.flatMap((value, at) => (value === null ? [] : [{ value, at }]));
-  const values = days.map(({ value }) => value);
-  const price = middle(values) * 0.12;
+/** What a new level costs, in what its days are off by: two days a third off each. */
+const LEVEL_PRICE = 0.6;
+/** How far a day must have gone from one level to the next to have reached it. */
+const REACHED = 0.75;
+
+/** The fewest level stretches that explain the days, each at the median of its own. A day is off by a part of its figure:
+ *  a new stretch must save more than it costs, and is no single day. A change can take more than one: the new level begins
+ *  where it is reached. */
+function levelsOf(days: readonly CurveDay[]): CurveDay[] {
+  // Nothing is no part of anything.
+  const known = days.filter(({ value }) => value > 0);
+  const shortest = Math.min(2, known.length);
   const least = [0];
   const from = [0];
-  for (let end = 1; end <= values.length; end++) {
+  for (let end = 1; end <= known.length; end++) {
     least[end] = Number.POSITIVE_INFINITY;
     // The stretch grows towards the first day, and with it what its days are off by.
     const stretch: number[] = [];
     let off = 0;
     for (let start = end - 1; start >= 0; start--) {
-      off += putIn(stretch, values[start] ?? 0);
-      if (start && end - start < 2) continue;
-      const cost = (least[start] ?? 0) + price + off;
+      off += putIn(stretch, Math.log(known[start]?.value ?? 1));
+      if (end - start < shortest) continue;
+      const cost = (least[start] ?? 0) + LEVEL_PRICE + off;
       if (cost <= (least[end] ?? 0)) {
         least[end] = cost;
         from[end] = start;
       }
     }
   }
-  const levels: Array<{ ago: number; factor: number }> = [];
-  for (let end = values.length; end > 0; end = from[end] ?? 0) {
-    const start = from[end] ?? 0;
-    levels.unshift({ ago: course.length - 1 - (days[start]?.at ?? 0), factor: middle(values.slice(start, end)) });
+  const stretches: CurveDay[][] = [];
+  for (let end = known.length; end > 0; end = from[end] ?? 0) stretches.unshift(known.slice(from[end] ?? 0, end));
+  const levels: CurveDay[] = [];
+  for (const stretch of stretches) {
+    const value = middle(stretch.map((day) => day.value));
+    const was = levels.at(-1)?.value ?? 0;
+    const reached = stretch.find((day) => (day.value - was) / (value - was) >= REACHED);
+    if (reached) levels.push({ ago: reached.ago, value });
   }
-  return levels.filter(({ factor }, index) => !index || factor !== levels[index - 1]?.factor);
+  return levels;
 }
 
-const REACH = [3, 2, 1];
+/** The days of a course that have a figure. */
+const daysOf = (course: ReadonlyArray<number | null> = []): CurveDay[] =>
+  course.flatMap((value, at) => (value === null ? [] : [{ ago: course.length - 1 - at, value }]));
 
-/** The days as a line: each evened with the two on either side, the nearest weighing most. It runs from the first day
- *  that has a figure to the last; one between them that lacks it is made of its neighbours. With `open` the last day is
- *  not over yet: it stands as it is, and evens no other. */
-export function evenedOf(course: ReadonlyArray<number | null>, open = false): CurveDay[] {
-  const over = open ? course.length - 1 : course.length;
-  const first = course.findIndex((value) => value !== null);
-  const last = course.findLastIndex((value) => value !== null);
-  return course.flatMap((own, at) => {
-    if (first < 0 || at < first || at > last) return [];
-    if (at === over) return own === null ? [] : [{ ago: 0, value: own }];
-    let total = 0;
-    let weight = 0;
-    for (let step = -2; step <= 2; step++) {
-      const value = at + step < over ? (course[at + step] ?? null) : null;
-      const part = REACH[Math.abs(step)] ?? 0;
-      if (value === null) continue;
-      total += value * part;
-      weight += part;
-    }
-    return weight ? [{ ago: course.length - 1 - at, value: total / weight }] : [];
-  });
+/** From the first two days in a row: one that lies by itself before them begins no curve. */
+function curveOf(days: readonly CurveDay[]): CurveDay[] {
+  const from = days.findIndex(({ ago }, at) => days[at + 1]?.ago === ago - 1);
+  return from < 0 ? [] : days.slice(from);
 }
 
-/** Where a line is on a day; null before it begins and after it ends. */
+/** A row of model performance, and the curve of its days. */
+export interface EffortLine {
+  effort?: string;
+  value: number;
+  rank: number;
+  /** The oldest first; none where there are no two in a row. */
+  days: CurveDay[];
+}
+/** A model with its rows, the best first, one at the least. */
+interface ModelLines {
+  model: string;
+  maker: string;
+  lines: EffortLine[];
+}
+
+/** The rows of model performance that have `fact`, put together by their models: these in the order of their best rows. */
+export function modelLines(figures: StatsFigures, fact: TrendFact, filter?: ModelFilter): ModelLines[] {
+  const found = new Map<string, ModelLines>();
+  for (const row of speedsOf(figures, 'all', { key: fact, turned: false }, filter)) {
+    const { model, maker, effort, rank, [fact]: value } = row;
+    if (rank === undefined || value === undefined) continue;
+    const told = figures.trend.find((one) => one.model === model);
+    const courses = effort ? told?.efforts.find((one) => one.effort === effort) : told;
+    const one = found.get(model) ?? { model, maker, lines: [] };
+    one.lines.push({ effort, value, rank, days: curveOf(daysOf(courses?.[fact])) });
+    found.set(model, one);
+  }
+  return [...found.values()];
+}
+
+/** The published figure of a day, if it has one. */
+export const figureOn = (days: readonly CurveDay[], ago: number) => days.find((day) => day.ago === ago)?.value;
+
+/** Where a line is on a day, or between two; null before it begins and after it ends. */
 export function valueOn(days: readonly CurveDay[], ago: number): number | null {
   const next = days.findIndex((day) => day.ago <= ago);
   const [before, after] = [days[next - 1], days[next]];
@@ -546,36 +644,13 @@ export function valueOn(days: readonly CurveDay[], ago: number): number | null {
   return after.value + ((before.value - after.value) * (ago - after.ago)) / (before.ago - after.ago);
 }
 
-/** The factor of a day by the limits of that day; its line lies beside it by what one day is off. */
-export const levelOn = ({ was, changes }: PlanValue, ago: number) =>
-  changes.findLast((change) => change.ago >= ago)?.factor ?? was;
-
-/** A plan as its line runs from `since` days before the last one. */
-export const latelyOf = (plan: PlanValue, since: number): PlanValue => ({
-  ...plan,
-  was: levelOn(plan, since),
-  changes: plan.changes.filter(({ ago }) => ago < since),
-  days: plan.days.filter(({ ago }) => ago <= since),
-});
-
-function planValue({ tier, usd, factor, course = [] }: ValueRow, open: boolean): PlanValue {
-  const [first, ...changes] = levelsOf(course);
-  const days = evenedOf(course, open);
-  const now = changes.at(-1)?.factor;
-  // The published factor is the period's median; where the limit changed within it, what it is now counts.
-  return first && now !== undefined
-    ? { tier, usd, factor: now, was: first.factor, changes, days }
-    : { tier, usd, factor, was: factor, changes: [], days };
-}
-
 /** The providers by their best plan, each with its plans by factor. */
 export function valuesOf(figures: StatsFigures): ProviderValue[] {
   const found = new Map<string, PlanValue[]>();
-  const open = endsToday(figures);
-  for (const row of figures.value) {
-    const plans = found.get(row.provider);
-    if (plans) plans.push(planValue(row, open));
-    else found.set(row.provider, [planValue(row, open)]);
+  for (const { provider, ...plan } of figures.value) {
+    const plans = found.get(provider);
+    if (plans) plans.push(plan);
+    else found.set(provider, [plan]);
   }
   return [...found]
     .map(([provider, plans]) => ({
@@ -585,14 +660,19 @@ export function valuesOf(figures: StatsFigures): ProviderValue[] {
     .sort((a, b) => (b.plans[0]?.factor ?? 0) - (a.plans[0]?.factor ?? 0));
 }
 
-/** How many days the last day of the figures lies back: they end today, or when they were kept. */
-export const daysBehind = ({ to }: StatsFigures, now = Date.now()) =>
+/** The factor of a plan on each day. */
+export function planCurve({ course }: PlanValue): PlanCurve {
+  const days = daysOf(course);
+  const [first, ...changes] = levelsOf(days).map(({ ago, value }) => ({ ago, factor: value }));
+  return { was: first?.factor, changes, days };
+}
+
+/** How many days the last day of the figures lies back: they end today or yesterday, or earlier when they were kept. */
+export const daysBehind = ({ to }: Pick<StatsFigures, 'to'>, now = Date.now()) =>
   Math.max(0, Math.floor((now - dayStart(to)) / DAY));
-/** Whether their last day is not over yet. */
-export const endsToday = (figures: StatsFigures) => daysBehind(figures) === 0;
 
 /** The date `ago` days before the last day of the figures. */
-export const dayOf = ({ to }: StatsFigures, ago: number, locale: string) =>
+export const dayOf = ({ to }: Pick<StatsFigures, 'to'>, ago: number, locale: string) =>
   new Intl.DateTimeFormat(locale, { month: 'short', day: 'numeric', timeZone: 'UTC' }).format(dayStart(to) - ago * DAY);
 
 // ── names ──
@@ -610,16 +690,21 @@ const FIRST_AGENTS: readonly StatsAgent[] = [
 /** They stand before the agents that work for another. */
 const SERVICES = ['explore', 'maintainer'];
 
-/** The built-in agents of this app as its Workflows page has them; until they are read, those the figures are about. */
+/** The agents the figures tell of, and the `chosen` one: built-in ones alone, which the app's own list does not tell from
+ *  those a person made. Named and ordered as the app's Workflows page has them; until that is read, as the figures do. */
 export function statsAgents(
-  live: ReadonlyArray<{ id: string; label: string; custom: boolean; contact: boolean }>,
-  figures?: StatsFigures | null
+  live: ReadonlyArray<{ id: string; label: string; contact: boolean }>,
+  figures: StatsFigures | null | undefined,
+  chosen: string
 ): StatsAgent[] {
-  const own = live.filter(({ custom, contact }) => !custom && !contact).map(({ id, label }) => ({ id, name: label }));
-  const told = [...(figures?.picks.keys() ?? [])].filter((id) => !FIRST_AGENTS.some((first) => first.id === id));
-  const known = own.length ? own : told.map((id) => ({ id, name: titled(id) }));
+  const told = new Set([...(figures?.share.keys() ?? []), ...(figures?.speed.keys() ?? []), chosen]);
+  told.delete('all');
+  const first = FIRST_AGENTS.filter(({ id }) => told.delete(id));
+  const known = live.length
+    ? live.filter(({ id, contact }) => !contact && told.has(id)).map(({ id, label }) => ({ id, name: label }))
+    : [...told].map((id) => ({ id, name: titled(id) }));
   const services = SERVICES.flatMap((service) => known.find(({ id }) => id === service) ?? []);
-  return [...FIRST_AGENTS, ...services, ...known.filter((agent) => !services.includes(agent))];
+  return [...first, ...services, ...known.filter((agent) => !services.includes(agent))];
 }
 
 /** The ink a provider or a maker has in every picture of the window, by the names stats.css has them under; what has none
@@ -630,24 +715,31 @@ const INKS = new Map([
   ['google', 'mauve'],
   ['antigravity', 'mauve'],
   ['xai', 'gold'],
-  ['opencode', 'green'],
   ['meta', 'blue'],
-  ['command-code', 'orange'],
 ]);
+/** Providers in the order they are named above, each once, and the others after them by their ids. */
+export function inOrder(providers: readonly string[]): string[] {
+  const known = [...INKS.keys()];
+  const placeOf = (id: string) => (known.includes(id) ? known.indexOf(id) : known.length);
+  return [...new Set(providers)].sort((a, b) => placeOf(a) - placeOf(b) || (a < b ? -1 : 1));
+}
 export const statsInk = (id: string) => `var(--stats-${INKS.get(id) ?? 'grey'})`;
 
+const WORDS = new Map([
+  ['ai', 'AI'],
+  ['supergrok', 'SuperGrok'],
+]);
 /** "ai-ultra-5x" as "AI Ultra 5x". */
 const titled = (id: string) =>
   id
     .split('-')
-    .map((word) => (word === 'ai' ? 'AI' : word.charAt(0).toUpperCase() + word.slice(1)))
+    .map((word) => WORDS.get(word) ?? word.charAt(0).toUpperCase() + word.slice(1))
     .join(' ');
 
 /** The providers whose id in the figures is not the one they have here. */
 const SIGNED_IN_AS = new Map([
   ['xai', 'grok'],
   ['meta', 'muse-code'],
-  ['opencode', 'opencode-go'],
 ]);
 /** The provider of this app a subscription belongs to. */
 function providerOf(id: string): string | null {
@@ -655,10 +747,7 @@ function providerOf(id: string): string | null {
   return subscriptionLabel(provider) ? provider : null;
 }
 /** Shorter than this app has them elsewhere: they stand over a column. */
-const SHORT_NAMES = new Map([
-  ['meta', 'Muse'],
-  ['opencode', 'OpenCode'],
-]);
+const SHORT_NAMES = new Map([['meta', 'Muse']]);
 
 /** A subscription: one name for a provider wherever it stands, and the id its mark is drawn from. */
 export function subscriptionOf(id: string): { name: string; icon: string; ink: string } {
@@ -672,15 +761,13 @@ const PLAN_BRANDS = new Map([
   ['openai', 'ChatGPT'],
   ['meta', 'Muse'],
   ['antigravity', ''],
-  ['opencode', ''],
 ]);
-/** A plan's full name on two lines, "Claude / Pro", "ChatGPT / Pro 200"; on one where it is sold under no brand. */
+/** A plan's full name on two lines: "Claude / Pro", "ChatGPT / Pro 200". Where it is sold under no brand, or its name says
+ *  it, the last word has the second: "AI Ultra / 20x", "SuperGrok / Heavy". */
 export function planLines(provider: string, tier: string): string[] {
-  const brand =
-    provider === 'opencode' && tier === 'go'
-      ? 'OpenCode'
-      : (PLAN_BRANDS.get(provider) ?? subscriptionLabel(providerOf(provider) ?? ''));
-  return [brand, titled(tier)].filter((line): line is string => Boolean(line));
+  const brand = PLAN_BRANDS.get(provider) ?? subscriptionLabel(providerOf(provider) ?? '');
+  const name = titled(tier);
+  return brand && !name.includes(brand) ? [brand, name] : name.split(/ (?=\S+$)/);
 }
 
 /** The makers of models: the name in the list of choices, and the id its mark is drawn from. */
@@ -696,23 +783,10 @@ const MAKERS = new Map<string, { name: string; icon?: string }>([
   ['xiaomi', { name: 'Xiaomi', icon: 'mimo' }],
   ['mistral', { name: 'Mistral' }],
   ['meta', { name: 'Meta', icon: 'muse-code' }],
+  ['stepfun', { name: 'StepFun' }],
 ]);
 export const makerMark = (maker: string) => MAKERS.get(maker)?.icon;
 export const makerNames = () => [...MAKERS].map(([id, { name }]) => ({ id, name }));
-
-const LANGUAGES = new Map([
-  ['typescript', 'TypeScript'],
-  ['javascript', 'JavaScript'],
-  ['csharp', 'C#'],
-  ['cpp', 'C++'],
-  ['objc', 'Objective-C'],
-  ['php', 'PHP'],
-  ['powershell', 'PowerShell'],
-  ['sql', 'SQL'],
-  ['html', 'HTML'],
-  ['css', 'CSS'],
-]);
-export const languageName = (id: string) => LANGUAGES.get(id) ?? titled(id);
 
 /** The app's own name of a model; one it has no name for is read from its id. */
 export function statsModelName(model: string): string {

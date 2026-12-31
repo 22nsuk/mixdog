@@ -63,12 +63,13 @@ Tests run on the user's working machine. These hold in every mode.
 
 ## Run
 
-1. Run the smallest covering set and check which cases actually ran.
-2. Before an expensive run depends on a new or changed evaluator, try one
-   known failure. Check that it fails for the intended reason. If it passes,
-   fix the fixture or evaluator before trusting the larger run.
-3. Finish with checks required by the project and affected contracts. Reuse
-   results under the shared Verification rules.
+1. Reuse valid passes under the shared Verification rules, including those
+   from agents. Run the narrowest remaining checks and confirm which cases ran.
+2. Before relying on a new or changed evaluator for a costly run, confirm
+   it catches a known failure for the intended reason.
+3. For a shared contract or integration point, Lead or the assigned tester
+   runs the broader checks once after all pieces are in. Otherwise stop at
+   the covering file unless the project requires more.
 
 ## Resources
 

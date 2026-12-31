@@ -17,9 +17,12 @@ const TEXT_FILE = /\.(?:css|m?js|html?|svg|json|map|txt|md|xml|csv)$/i;
 export type AssetsCall = (asks: VisualizePaneAssetAsk[], room: number) => Promise<VisualizePaneAssets>;
 
 /** A file as the host described it: `first` is what the builder's first range of it answers. */
-interface FoundFile {
+export interface FoundFile {
   size: number;
+  mime?: string;
   version?: string;
+  mediaAssetId?: string;
+  mediaVersion?: string;
   width?: number;
   height?: number;
   error?: string;
@@ -51,7 +54,8 @@ export function createPaneFiles(
     found.set(path, { file, settle });
   };
   const follow = (path: string, bytes: Uint8Array, mime: string): void => {
-    if (/css|javascript|html/i.test(mime)) want(fileReferences(new TextDecoder().decode(bytes), path, mime));
+    if (/css|javascript|html/i.test(mime))
+      want(fileReferences(new TextDecoder().decode(bytes), path, mime, assets !== null));
   };
 
   /** One answer for `asks`; whole files it had no room for are asked again, as many as fit together. `isAhead`: the
@@ -221,6 +225,16 @@ export function createPaneFiles(
       want(...keptReferences(files));
       want(...keptReferences(own));
       for (const { path } of own) fetched.add(path);
+    },
+    /** The file at `path` as the host describes it, for the shown page to read by itself; null from an older host. */
+    async about(path: string): Promise<FoundFile | null> {
+      if (!assets) return null;
+      const known = await describe(path);
+      if (known) return known;
+      if (!versions.has(path)) fetched.add(path);
+      expect(path);
+      void askTogether([{ rel: path, most: SMALL_PICTURE_BYTES }], false, false);
+      return describe(path);
     },
     /** The file at `path` for the shown page, as the host has it now or has named it to this load once; null when it is too
      *  large for an answer. */

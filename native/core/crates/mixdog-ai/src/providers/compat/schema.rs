@@ -275,11 +275,23 @@ pub fn repaired_tool_input_schema(input: &JsonValue, rule: Rule) -> Option<JsonV
     Some(if rule == Rule::Gemini { lowered } else { repair_root(lowered) })
 }
 
+#[cfg(test)]
+thread_local! {
+    static SCHEMA_COMPILES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn schema_compile_count() -> usize {
+    SCHEMA_COMPILES.with(std::cell::Cell::get)
+}
+
 fn assert_valid_2020_12(schema: &JsonValue) -> Result<(), Problem> {
     // Worded as Ajv words it: the text reaches the user and the model (`ajv_meta`).
     if let Some(error) = ajv_meta::first_error(schema) {
         return Err(problem(error.pointer, format!("not a valid JSON Schema 2020-12 schema: {}", error.message)));
     }
+    #[cfg(test)]
+    SCHEMA_COMPILES.with(|c| c.set(c.get() + 1));
     jsonschema::draft202012::new(schema).map(|_| ()).map_err(|error| ajv_meta::compile_problem(schema, &error.to_string()))
 }
 
@@ -314,10 +326,7 @@ pub(crate) fn wire_problem(schema: &JsonValue, rule: Rule) -> Option<Problem> {
     assert_valid_2020_12(&rest).and_then(|()| assert_object_root(&rest, rule)).err()
 }
 
-/// The schema to send for a tool on a `rule` wire: the input itself when it is
-/// accepted as written, else its lowered copy; `Err` when broken even after
-/// lowering.
-pub fn wire_input_schema(input: &JsonValue, rule: Rule) -> Result<JsonValue, Problem> {
+fn wire_input_schema_uncached(input: &JsonValue, rule: Rule) -> Result<JsonValue, Problem> {
     let Some(problem) = wire_problem(input, rule) else {
         return Ok(input.clone());
     };
@@ -328,6 +337,13 @@ pub fn wire_input_schema(input: &JsonValue, rule: Rule) -> Result<JsonValue, Pro
         },
         None => Err(problem),
     }
+}
+
+/// The schema to send for a tool on a `rule` wire: the input itself when it is
+/// accepted as written, else its lowered copy; `Err` when broken even after
+/// lowering.
+pub fn wire_input_schema(input: &JsonValue, rule: Rule) -> Result<JsonValue, Problem> {
+    SchemaMemo::shared().verdict(input, rule)
 }
 
 /// Whether a schema's `$schema` names draft-07 (`dialectOf`); 2020-12 when it is absent. Any other
@@ -411,9 +427,11 @@ fn schema_hash(value: &JsonValue) -> u64 {
     h.finish()
 }
 
-/// `a` and `b` are the same schema with their keys in the same order (`==` on a preserve-order map ignores the order).
+/// `a` and `b` are the same schema with their keys in the same order (`==` on a preserve-order map ignores the order,
+/// and `0.0 == -0.0` although their JSON bytes differ).
 fn same_schema(a: &JsonValue, b: &JsonValue) -> bool {
     match (a, b) {
+        (JsonValue::Number(x), JsonValue::Number(y)) => x == y && x.as_f64().map(f64::to_bits) == y.as_f64().map(f64::to_bits),
         (JsonValue::Array(x), JsonValue::Array(y)) => x.len() == y.len() && x.iter().zip(y).all(|(x, y)| same_schema(x, y)),
         (JsonValue::Object(x), JsonValue::Object(y)) => x.len() == y.len() && x.iter().zip(y).all(|((kx, vx), (ky, vy))| kx == ky && same_schema(vx, vy)),
         (JsonValue::Array(_) | JsonValue::Object(_), _) | (_, JsonValue::Array(_) | JsonValue::Object(_)) => false,
@@ -487,8 +505,14 @@ pub struct SchemaMemo {
 const MEMO_LIMIT: usize = 256;
 
 impl SchemaMemo {
+    /// The process's memo, for builders that are made anew for each request.
+    pub(crate) fn shared() -> &'static Self {
+        static SHARED: LazyLock<SchemaMemo> = LazyLock::new(SchemaMemo::default);
+        &SHARED
+    }
+
     fn verdict(&self, schema: &JsonValue, rule: Rule) -> Result<JsonValue, Problem> {
-        memoized(&self.verdicts, rule, schema, || wire_input_schema(schema, rule))
+        memoized(&self.verdicts, rule, schema, || wire_input_schema_uncached(schema, rule))
     }
 
     /// `tools` with each unacceptable one left out (reported through
@@ -587,5 +611,139 @@ mod tests {
         let (out, report) = accept(&[tool("t", schema)], Rule::Anthropic);
         assert!(out.is_empty());
         assert_eq!(report[0].pointer, "/anyOf");
+    }
+
+    #[test]
+    fn a_memo_keeps_rule_number_and_key_order_separate() {
+        let memo = SchemaMemo::default();
+
+        // Same schema with reordered keys compiles separately and preserves key order.
+        let s1 = json!({"type": "object", "properties": {"a": {"type": "string"}, "b": {"type": "number"}}});
+        let s2 = json!({"type": "object", "properties": {"b": {"type": "number"}, "a": {"type": "string"}}});
+        let r0 = schema_compile_count();
+        let v1 = memo.verdict(&s1, Rule::OpenAi).unwrap();
+        let v2 = memo.verdict(&s2, Rule::OpenAi).unwrap();
+        let v1_again = memo.verdict(&s1, Rule::OpenAi).unwrap();
+        let r1 = schema_compile_count();
+        assert_eq!(r1 - r0, 2);
+        let keys = |v: &JsonValue| v["properties"].as_object().unwrap().keys().cloned().collect::<Vec<_>>();
+        assert_eq!(keys(&v1), ["a", "b"]);
+        assert_eq!(keys(&v2), ["b", "a"]);
+        assert_eq!(keys(&v1_again), ["a", "b"]);
+
+        // Same schema under a different Rule gets its own verdict.
+        let any_of = json!({"type": "object", "anyOf": [{"required": ["x"]}, {"required": ["y"]}]});
+        assert!(memo.verdict(&any_of, Rule::OpenAi).is_ok());
+        assert!(memo.verdict(&any_of, Rule::Anthropic).is_err());
+
+        // 0.0 vs -0.0 and integer 1 vs float 1.0 serialize to distinct JSON bytes and must not alias.
+        let pos_zero = json!({"type": "object", "properties": {"n": {"type": "number", "minimum": 0.0}}});
+        let neg_zero = json!({"type": "object", "properties": {"n": {"type": "number", "minimum": -0.0}}});
+        let int_one = json!({"type": "object", "properties": {"n": {"type": "number", "minimum": 1}}});
+        let float_one = json!({"type": "object", "properties": {"n": {"type": "number", "minimum": 1.0}}});
+        assert!(!same_schema(&pos_zero, &neg_zero));
+        assert!(!same_schema(&int_one, &float_one));
+        let z0 = schema_compile_count();
+        let vp = memo.verdict(&pos_zero, Rule::OpenAi).unwrap();
+        let vn = memo.verdict(&neg_zero, Rule::OpenAi).unwrap();
+        let vi = memo.verdict(&int_one, Rule::OpenAi).unwrap();
+        let vf = memo.verdict(&float_one, Rule::OpenAi).unwrap();
+        let z1 = schema_compile_count();
+        assert_eq!(z1 - z0, 4, "distinct numeric representations must compile separately");
+        assert_eq!(serde_json::to_string(&vp).unwrap(), r#"{"type":"object","properties":{"n":{"type":"number","minimum":0.0}}}"#);
+        assert_eq!(serde_json::to_string(&vn).unwrap(), r#"{"type":"object","properties":{"n":{"type":"number","minimum":-0.0}}}"#);
+        assert_eq!(serde_json::to_string(&vi).unwrap(), r#"{"type":"object","properties":{"n":{"type":"number","minimum":1}}}"#);
+        assert_eq!(serde_json::to_string(&vf).unwrap(), r#"{"type":"object","properties":{"n":{"type":"number","minimum":1.0}}}"#);
+    }
+
+    #[test]
+    fn first_party_openai_and_anthropic_builders_memoize_tool_schemas_byte_identically() {
+        use std::sync::Arc;
+
+        use mixdog_core_api::domain::provider::{Content, Message, ModelRequest, Role, WireCodec};
+
+        use crate::providers::anthropic::{AnthropicCodec, AnthropicConfig, Flavor};
+        use crate::providers::openai::adapter::SessionContext;
+        use crate::providers::openai::config::{NoFacts, OpenAiConfig};
+
+        let mut tools: Vec<ToolDefinition> = (0..10)
+            .map(|i| {
+                tool(
+                    &format!("first_party_memo_tool_{i}"),
+                    json!({
+                        "type": "object",
+                        "properties": { format!("p_{}", i / 2): {"type": "string"}, "n": {"type": "number", "minimum": if i % 2 == 0 { 0.0 } else { -0.0 }} },
+                        "required": [format!("p_{}", i / 2)]
+                    }),
+                )
+            })
+            .collect();
+        // Include a draft-07 schema that requires lowering to verify repaired outputs stay byte-identical too.
+        tools.push(tool(
+            "first_party_memo_draft07",
+            json!({
+                "$schema": "http://json-schema.org/draft-07/schema#",
+                "type": "object",
+                "properties": { "x": { "type": "number", "minimum": 0, "exclusiveMinimum": true } }
+            }),
+        ));
+        let request = ModelRequest {
+            model: "gpt-5.4".to_owned(),
+            messages: vec![Message::new(Role::User, Content::Text("hi".into()))],
+            tools: tools.clone(),
+            options: RequestOptions::default(),
+        };
+
+        // OpenAI: cold build compiles, warm build compiles 0, wire bytes are byte-for-byte identical.
+        let openai_cfg = OpenAiConfig::api_key(false, Arc::new(NoFacts), Arc::new(SessionContext::new()));
+        let o0 = schema_compile_count();
+        let body1 = crate::providers::openai::body::build(&openai_cfg, &request);
+        let o1 = schema_compile_count();
+        let body2 = crate::providers::openai::body::build(&openai_cfg, &request);
+        let known_oai = crate::providers::openai::profile::known_tool_names(
+            &request,
+            crate::providers::openai::profile::ToolLowering::Function,
+            true,
+            "[openai] tool",
+            Some(SchemaMemo::shared()),
+        );
+        let o2 = schema_compile_count();
+        assert!(o1 - o0 >= 11, "first OpenAI build compiles all tool schemas (got {})", o1 - o0);
+        assert_eq!(o2 - o1, 0, "repeat OpenAI build and known_tool_names must compile 0 schemas");
+        assert_eq!(serde_json::to_vec(&body1.map).unwrap(), serde_json::to_vec(&body2.map).unwrap());
+        assert_eq!(known_oai.len(), 11);
+
+        // Compare every lowered OpenAI tool schema directly against uncached lowering.
+        let wire_tools_oai = body2.map["tools"].as_array().expect("openai tools array");
+        assert_eq!(wire_tools_oai.len(), tools.len());
+        for (tool_def, wire_tool) in tools.iter().zip(wire_tools_oai.iter()) {
+            let expected_schema = wire_input_schema_uncached(&tool_def.input_schema, Rule::OpenAi).unwrap();
+            assert_eq!(
+                serde_json::to_vec(&wire_tool["parameters"]).unwrap(),
+                serde_json::to_vec(&expected_schema).unwrap(),
+                "OpenAI tool {} schema bytes must match uncached output",
+                tool_def.name
+            );
+        }
+
+        // Anthropic: cold encode compiles, warm encode + known_tool_names compile 0, wire bytes identical.
+        let mut ant_req = request;
+        ant_req.model = "claude-sonnet-4-5".to_owned();
+        let codec = AnthropicCodec::new(Flavor::ApiKey, AnthropicConfig::new(Arc::new(|_| None)));
+        let a0 = schema_compile_count();
+        let w1 = codec.encode(&ant_req).expect("first encode");
+        let a1 = schema_compile_count();
+        let w2 = codec.encode(&ant_req).expect("second encode");
+        let known_ant = crate::providers::anthropic::known_tool_names(&ant_req, "anthropic");
+        let a2 = schema_compile_count();
+        assert!(a1 - a0 >= 11, "first Anthropic encode compiles all tool schemas (got {})", a1 - a0);
+        assert_eq!(a2 - a1, 0, "repeat Anthropic encode and known_tool_names must compile 0 schemas");
+        assert_eq!(w1.body, w2.body, "Anthropic request wire bytes must be byte-identical");
+        assert_eq!(known_ant.len(), 11);
+        let sent: JsonValue = serde_json::from_slice(&w2.body).unwrap();
+        for (tool_def, wire_tool) in tools.iter().zip(sent["tools"].as_array().expect("anthropic tools array")) {
+            let expected = wire_input_schema_uncached(&tool_def.input_schema, Rule::Anthropic).unwrap();
+            assert_eq!(serde_json::to_vec(&wire_tool["input_schema"]).unwrap(), serde_json::to_vec(&expected).unwrap(), "{}", tool_def.name);
+        }
     }
 }

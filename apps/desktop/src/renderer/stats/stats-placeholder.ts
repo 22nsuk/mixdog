@@ -1,6 +1,6 @@
 // What stands under the bars while the figures load: nobody reads it, it gives the page its places and the bars their
 // lengths.
-import { readStatsFigures, type StatsFigures } from './stats-figures';
+import { readStatsFigures, type StatsFigures, type StatsPeriod } from './stats-figures';
 
 const MODELS = [
   ['anthropic', 'claude-opus-5', 'high'],
@@ -12,11 +12,9 @@ const MODELS = [
 ] as const;
 const PLANS = [
   ['anthropic', 40, ['max', 'pro', 'ultra']],
-  ['openai', 32, ['plus', 'pro-100', 'pro-200', 'pro-500']],
+  ['openai', 32, ['plus', 'pro-100', 'pro-200', 'business-standard']],
   ['antigravity', 12, ['ai-pro', 'ai-ultra-5x', 'ai-ultra-20x']],
-  ['xai', 7, ['premium', 'plus', 'super', 'ultra']],
-  ['opencode', 5, ['go', 'go-plus', 'go-teams']],
-  ['meta', 4, ['everyday', 'high', 'power', 'maximum']],
+  ['xai', 7, ['supergrok', 'supergrok-heavy']],
 ] as const;
 const AGENTS = ['lead', 'web-search', 'explore', 'maintainer', 'worker', 'heavy-worker', 'reviewer', 'advisor'];
 const ADDONS = {
@@ -24,48 +22,52 @@ const ADDONS = {
   connectors: ['gmail', 'notion', 'google-calendar', 'google-drive', 'jira', 'linear', 'supabase', 'vercel', 'sentry'],
 };
 
-const month = (value: number) => Array.from({ length: 30 }, () => value);
-
-function placeholder(): StatsFigures | null {
+function placeholder(days: StatsPeriod): StatsFigures | null {
+  const level = (value: number) => Array.from({ length: days }, () => value);
   const rows = Array.from({ length: 14 }, (_, index) => {
     const [maker, name, effort] = MODELS[index % MODELS.length] ?? MODELS[0];
     const model = index < MODELS.length ? name : `${name}-${index}`;
     const share = 24 / (index + 1);
-    return { maker, model, effort, share, rank: index + 1, move: 0, course: month(share) };
+    // One model rose, so that the tile of the dashboard has a figure too.
+    const course = index === 0 ? level(share).fill(share - 8.8, 0, 1) : level(share);
+    return { maker, model, effort, share, rank: index + 1, move: 0, course };
   });
+  const speed = { kept: 88.8, taskTokens: 188_000, taskLimit: 2.2, taskMs: 380_000, tokS: 88 };
   const speeds = rows.map(({ maker, model, effort }) => ({
-    maker,
-    model,
-    effort,
-    kept: 88.8,
-    taskTokens: 188_000,
-    taskLimit: 2.2,
-    taskMs: 380_000,
-    tokS: 88,
-    ttftMs: 2200,
+    ...{ maker, model, ...speed },
+    efforts: ['medium', effort].map((one) => ({ effort: one, ...speed })),
   }));
+  const courses = (index: number, at: number) => ({
+    kept: level(88 - index * 3 + at * 4),
+    taskMs: level(380_000 - index * 36_000 - at * 20_000),
+    tokS: level(84 - index * 8 + at * 4),
+  });
   const addons = (ids: readonly string[]) =>
     ids.map((id, index) => ({ id, on: 88 - index * 8, used: 66 - index * 6, rank: index + 1, move: 0 }));
-  return readStatsFigures({
+  const figures = {
     kind: 'mixdog-stats',
     v: 1,
-    period: 30,
+    period: days,
     to: '2026-01-31',
-    picks: Object.fromEntries(AGENTS.map((id) => [id, rows.slice(0, 3).map((row) => ({ ...row, share: 33 }))])),
-    share: { all: rows, lead: rows.map((row) => ({ ...row, gain: 3.3 })) },
+    share: {
+      ...Object.fromEntries(AGENTS.map((id) => [id, rows.slice(0, 3).map((row) => ({ ...row, share: 33 }))])),
+      all: rows,
+      lead: rows,
+    },
     speed: Object.fromEntries(['all', ...AGENTS].map((id) => [id, speeds])),
-    trend: rows.slice(0, 6).map(({ maker, model }, index) => ({
+    trend: rows.slice(0, 10).map(({ maker, model }, index) => ({
       maker,
       model,
-      kept: month(92 - index * 3),
-      taskMs: month(380_000 - index * 40_000),
-      tokS: month(88 - index * 8),
+      ...courses(index, 1),
+      efforts: ['medium', 'high'].map((effort, at) => ({ effort, ...courses(index, at) })),
     })),
     sweet: rows.slice(0, 6).map(({ maker, model }) => ({
       maker,
       model,
       sweet: 'high',
-      efforts: ['medium', 'high'].map((effort) => ({ effort, kept: 88.8, limit: 0.88, ms: 88_000, tokens: 88_000 })),
+      efforts: ['medium', 'high', 'xhigh'].map((effort) => ({
+        ...{ effort, kept: 88.8, limit: 0.88, ms: 88_000, tokens: 88_000 },
+      })),
     })),
     plans: {
       rows: PLANS.map(([provider, share, tiers]) => ({
@@ -86,14 +88,16 @@ function placeholder(): StatsFigures | null {
         provider,
         tier,
         usd: 20,
+        worth: 880,
         factor: share + 10 - index * 4,
-        course: month(share + 10 - index * 4),
+        course: level(share + 10 - index * 4),
       }))
     ),
-  });
+  };
+  return readStatsFigures(figures, days);
 }
-let made: StatsFigures | null = null;
-export const placeholderFigures = () => {
-  made ??= placeholder();
-  return made;
-};
+const made = new Map<number, StatsFigures | null>();
+export function placeholderFigures(days: StatsPeriod): StatsFigures | null {
+  if (!made.has(days)) made.set(days, placeholder(days));
+  return made.get(days) ?? null;
+}

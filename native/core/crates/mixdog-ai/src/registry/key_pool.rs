@@ -503,6 +503,7 @@ struct KeySend {
 impl KeySend {
     fn failed(&self, mut error: ProviderError, emitted: bool) -> Failed {
         super::accounted::observe_pool_failure(&mut error);
+        crate::retry::classify::settle(&self.pool.provider, &mut error);
         error.unsafe_to_retry |= emitted;
         // The walk can replace this error with a roster write error. That is not a new opportunity
         // to send a tool call or other already exposed output.
@@ -583,7 +584,7 @@ impl AccountSender<()> for KeySend {
 
     fn notify(&self, stage: Stage) {
         let stage = match stage {
-            Stage::Reconnecting { message, .. } => AccountStage::Switching { message },
+            Stage::Reconnecting { message, retry_at, .. } => AccountStage::Switching { message, retry_at },
             Stage::AccountChanged { provider, account_id, at } => AccountStage::Changed { provider, account_id, at },
         };
         lock(&self.queue).queue.push_back(StreamEvent::AccountStage(stage));

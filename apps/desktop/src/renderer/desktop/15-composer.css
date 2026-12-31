@@ -1448,12 +1448,10 @@ ul.composer-island-jobs > .composer-island-row {
   color: var(--mx-row-title-ink);
   font-weight: var(--mx-weight-medium);
 }
-/* What stands after the chevron (the mark, the count) ends the line. */
-.composer-island-agent-fold-cv + * {
-  margin-left: auto;
-}
 .composer-island-agent-fold-cv {
   flex: none;
+  /* What stands after the chevron (the mark, the count) ends the line. */
+  margin-right: auto;
   color: var(--mx-text-muted);
   transform: translateY(1px);
 }
@@ -1657,7 +1655,7 @@ ul.composer-island-jobs > .composer-island-row {
   color: var(--mx-warning);
   flex: none;
 }
-/* A notice (ComposerNotice.tsx: the quota's, a command's that may be asking):
+/* A notice (ComposerNotice.tsx: the quota's, a damaged conversation's, a command's that may be asking):
    one pill line in the island's material at the composer's width, between the
    island and the prompt input. Only the icon carries the warning hue. A radius
    of half the one-line height draws the same pill, and a notice that wraps
@@ -1691,7 +1689,7 @@ ul.composer-island-jobs > .composer-island-row {
 /* No part wraps inside itself; the parts wrap between them. What gives way,
    in order: the quiet line (it takes only the room left on its line; when
    that runs out the quota's guidance is hidden, keeping its box so the
-   overflow measurement stays stable, and a command's words are cut); the
+   overflow measurement stays stable, and the others' words are cut); the
    quota's title, to its short form (useCompactQuota); the button, to a line
    of its own; the reset, under the title; and last the title, cut. The icon
    and the title are one part, so the icon never stands on a line of its own.
@@ -1730,7 +1728,7 @@ ul.composer-island-jobs > .composer-island-row {
   overflow: hidden;
   contain: inline-size;
 }
-.composer-command-card .composer-notice-guide {
+:is(.composer-command-card, .composer-damage-card) .composer-notice-guide {
   text-overflow: ellipsis;
 }
 .composer-notice-title {
@@ -1932,15 +1930,6 @@ ul.composer-island-jobs > .composer-island-row {
 .composer-island .session-goal-control[data-primary="true"]:hover:not(:disabled) {
   background: color-mix(in srgb, var(--mx-accent) 24%, transparent);
 }
-.composer-island .session-goal-control[data-danger="true"] {
-  font-weight: var(--mx-weight-medium);
-  color: var(--mx-danger);
-  background: color-mix(in srgb, var(--mx-danger) 14%, transparent);
-  box-shadow: inset 0 0 0 var(--mx-hairline) color-mix(in srgb, var(--mx-danger) 30%, transparent);
-}
-.composer-island .session-goal-control[data-danger="true"]:hover:not(:disabled) {
-  background: color-mix(in srgb, var(--mx-danger) 22%, transparent);
-}
 .composer-island-button:disabled {
   opacity: var(--mx-op-disabled);
   cursor: default;
@@ -1950,7 +1939,7 @@ ul.composer-island-jobs > .composer-island-row {
   cursor: default;
 }
 .composer-island-button-primary,
-.composer-island-button-primary:hover {
+.composer-island-button-primary:is(:hover, :active):not(:disabled) {
   /* A theme's accent-text (unset: the same white). */
   color: var(--mx-accent-fg, var(--mx-grey-50));
   background: var(--mx-accent-bg);
@@ -2145,33 +2134,9 @@ ul.composer-island-jobs > .composer-island-row {
   font-size: 12px;
   font-weight: 400;
 }
+/* The box every asking card ends with (own-words.tsx), under the options. */
 .question-other {
-  min-height: 36px;
-  display: flex;
-  align-items: center;
-  padding: 6px 12px 6px 38px;
-  cursor: text;
-}
-.question-other:hover,
-.question-other:focus-within {
-  background: var(--mx-hover);
-}
-.question-other input {
-  width: 100%;
-  min-width: 0;
-  padding: 0;
-  border: 0;
-  outline: none;
-  background: transparent;
-  color: var(--mx-text);
-  font: inherit;
-  font-weight: 400;
-}
-.question-card .question-other input:focus-visible {
-  outline: none;
-}
-.question-other input::placeholder {
-  color: var(--mx-text-muted);
+  padding: 6px 12px 12px;
 }
 .question-foot {
   min-height: 44px;
@@ -2218,6 +2183,7 @@ ul.composer-island-jobs > .composer-island-row {
 }
 .ask-user-record-typed {
   overflow-wrap: anywhere;
+  white-space: pre-wrap;
 }
 .ask-user-record-none {
   color: var(--mx-text-muted);
@@ -2247,9 +2213,13 @@ ul.composer-island-jobs > .composer-island-row {
 html[data-mixdog-mobile-tabs] .question-card[data-agent-mode] {
   width: min(var(--mx-agent-bubble-max, 100%), 86%);
 }
-html[data-mixdog-mobile-tabs] .question-option,
-html[data-mixdog-mobile-tabs] .question-other {
-  min-height: var(--mx-touch-min);
+html[data-mixdog-mobile-tabs] .question-option {
+  min-height: var(--mx-touch);
+}
+html[data-mixdog-mobile-tabs] .question-close {
+  width: var(--mx-touch);
+  height: var(--mx-touch);
+  margin: -6px -8px -6px 0;
 }
 /* A narrow card stacks the meta under the title instead of cutting the title. */
 html[data-mixdog-mobile-tabs] .question-title {
@@ -2920,9 +2890,9 @@ html:not([data-mixdog-mobile-tabs]) form.composer.composer[data-card] .composer-
   color: var(--mx-grey-100);
   /* LONGHAND on purpose: the phone paints this disc INSIDE a 44 touch target
      with background-clip: content-box, and the `background` shorthand resets
-     that clip. A tap leaves :hover stuck on touch, which let the shorthand win
-     on specificity, spill the fill across the padding, and draw the recording
-     disc larger than the send disc beside it on the phone. */
+     that clip. Under a press the shorthand would win on specificity, spill the
+     fill across the padding, and draw the recording disc larger than the send
+     disc beside it on the phone. */
   background-color: var(--mx-accent-bg);
 }
 .composer-mic.is-transcribing {
@@ -3596,7 +3566,7 @@ html:not([data-mixdog-mobile-tabs]) form.composer.composer[data-card] .composer-
   color: var(--mx-text-muted);
 }
 .slash-palette.skill-mention-palette .skill-mention-settings,
-.slash-palette.skill-mention-palette .skill-mention-settings:hover {
+.slash-palette.skill-mention-palette .skill-mention-settings:is(:hover, :active) {
   display: inline;
   width: auto;
   height: auto;
@@ -3937,6 +3907,32 @@ button.attachment-card-file {
   cursor: default;
   opacity: 0;
 }
+/* Under a finger both stand, at its size, 14px outside the card: the row's gaps and its padding on those two sides grow
+   with them, so they neither cover the next card nor are clipped. */
+@media (hover: none) {
+  .composer-attachments,
+  .composer-attachments.schedules-attachments {
+    padding-top: 18px;
+    padding-right: 16px;
+    gap: 22px 16px;
+  }
+  .attachment-card > :is(.attachment-card-edit, .attachment-card-remove) {
+    top: -14px;
+    width: 28px;
+    height: 28px;
+    opacity: 1;
+  }
+  .attachment-card > .attachment-card-remove {
+    right: -14px;
+  }
+  .attachment-card > .attachment-card-edit {
+    right: 16.8px;
+  }
+  .attachment-card > .attachment-card-remove:disabled {
+    opacity: 0;
+    pointer-events: none;
+  }
+}
 .composer-paste-dialog textarea {
   min-height: 320px;
   resize: vertical;
@@ -4275,6 +4271,9 @@ html[data-mixdog-mobile-tabs] .composer-paste-dialog textarea {
   color: var(--mx-text);
   background: var(--mx-hover);
   outline: 0;
+}
+.composer-quote-remove:disabled {
+  visibility: hidden;
 }
 .message.user .message-body .message-quote {
   margin-bottom: 6px;

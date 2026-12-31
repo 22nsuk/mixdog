@@ -3,12 +3,13 @@ import {
   type CSSProperties,
   createContext,
   type ReactNode,
-  type RefObject,
   memo,
+  useCallback,
   useContext,
   useEffect,
   useId,
   useLayoutEffect,
+  useMemo,
   useReducer,
   useRef,
   useState,
@@ -22,19 +23,22 @@ import { resolveContextDisplayUsage } from './context-usage';
 import type { Snapshot, TranscriptItem } from './desktop-types';
 import { useHoverPopover } from './hover-popover';
 import { centeredPanelOffset, rectFrom, viewportRect } from './anchored-panel';
+import { onTypeChange } from './appearance/type-changes';
 import { isPhoneSurfaceMarked } from './mobile-surface';
+import { isHovered } from './touch-gestures';
 import { cachedAutoEffortCapable, useAutoEffortShown } from './auto-effort-store';
 import { cachedModelCatalogRevision, cachedModelRow, subscribeCachedModelCatalog } from './model-catalog-cache';
 import { useAgentRoute } from './acp-agent-status';
 import { subscribeUiLanguage, t, uiFormatLocale } from './i18n';
+import { layoutReader } from './layout-reader';
 import { isPersistentEffort, PersistentGlyph } from './persistent-effort';
 import { modelDisplayName } from './provider-display';
 import { uiCurrency } from './ui-format';
 import { useClock } from './use-clock';
 import { liveLoopOf, type LoopWaiting, loopWaitingOf, type TurnLoopEnd, useTurnLoopEnd } from './turn-loop';
 import { liveAgentRows } from './agent-activity-model';
+import { runningCommands } from './background-jobs-model';
 import { onSessionPreviewsDeleted } from './image-preview-store';
-import { goalHasBackgroundWork } from './session-goal-presentation';
 import { MxIcon } from './MxIcon';
 import { NoticeDetailDisclosure } from './ErrorNotice';
 import { showLocalizedErrorToast } from './notifications';
@@ -43,11 +47,8 @@ import { BandDividerContext, completionTone, formatTokenCount, TextShimmer } fro
 import { defaultSessionLaneStore, useSessionLaneSelector } from './session-lane-store';
 import type { ConversationView, SessionWorkFacts } from './desktop-snapshot-store';
 import type { SessionWork } from './session-work';
-import type { ToolActivityRow, TurnWorkRow } from './transcript-rows';
-import { useReplyStyle } from './reply-style-store';
-import { lineCountsWords, ToolDiffCounts } from './tool-line-counts';
-import { ChangingSlot, ChangingWords } from './transcript-word-change';
-import { type LineWords, useLineWords } from './working-line';
+import { endingThought, groupSteps, stepsAtEnd, type ToolActivityRow, type TurnWorkRow } from './transcript-rows';
+import { callsIn, callsMade, useModelThinks, useThoughtTitle } from './working-line';
 import {
   effectiveSessionCompactEpoch,
   type ObservedCompactMeasurement,
@@ -55,7 +56,7 @@ import {
   useEffectiveSessionCompactEpoch,
 } from './session-glance-store';
 import { localizedTurnFailureReason } from './transcript-failure-text';
-import { activityVerb, isResponsePhaseMode } from './activity-verbs';
+import { activityVerb, isResponsePhaseMode, thinkingLabel, workPhrase } from './activity-verbs';
 import { QuietCue, useLaneSpinnerQuiet, useLaneSpinnerResponse, useLaneSpinnerStopping } from './quiet-cue';
 import { quietProgressParts } from '../../../../packages/protocol-client/src/rows/quiet-progress.mjs';
 // @ts-expect-error The shared TUI module is plain ESM and has no declaration file.
@@ -807,7 +808,6 @@ function useTurnTokens(key: string, { tokens: target, exact }: { tokens: number;
  *  holds for the mount so a later frame never cuts a running entrance. */
 function useActivityEntrance(liveKey: string, startedAt: number): boolean {
   const mountedAt = useRef(Date.now());
-  useLayoutEffect(() => (liveKey ? mountLiveActivityTurn(liveKey) : undefined), [liveKey]);
   const enterRef = useRef(false);
   if (
     !enterRef.current &&
@@ -847,8 +847,8 @@ function usePacedPhase(phase: string): { shown: string; nowMs: number } {
   return { shown: known.shown, nowMs };
 }
 
-/** The time and the output count to name; 0 names none. */
-function liveActivityMeta(elapsedMs: number, tokens: number): ReactNode {
+/** The time and the output count to name; 0 names none. `then`: what is said after them. */
+function liveActivityMeta(elapsedMs: number, tokens: number, then = ''): ReactNode {
   const elapsed = formatTurnDuration(elapsedMs);
   const meta = buildSpinnerMeta({ outputTokens: tokens });
   const tokensLabel = meta.showTokens ? t('{{tokens}} tokens', { tokens: meta.tokensCount }) : '';
@@ -865,6 +865,7 @@ function liveActivityMeta(elapsedMs: number, tokens: number): ReactNode {
           {tokensLabel}
         </span>
       ) : null}
+      {then && ` · ${then}`}
     </span>
   );
 }
@@ -893,7 +894,7 @@ function resolveActivityClock(
     activityStartedAt: number;
     submitStartedAt: number;
   }
-): { startedAt: number; reset: boolean } {
+): number {
   const sessionChanged = state.session !== session;
   const activityChanged = state.activity > 0 && activityStartedAt > 0 && activityStartedAt !== state.activity;
   const turnChanged =
@@ -913,7 +914,7 @@ function resolveActivityClock(
     } else {
       state.startedAt = submitStartedAt;
     }
-    return { startedAt: state.startedAt, reset: true };
+    return state.startedAt;
   }
 
   state.session = session;
@@ -932,77 +933,161 @@ function resolveActivityClock(
       state.startedAt = submitStartedAt;
     }
   }
-  return { startedAt: state.startedAt, reset: false };
+  return state.startedAt;
 }
 
-/** The working line's words: the thing named, and what a call works on beside it. */
-function LineLabel({ text, detail, after, tool, unseen, kind, still }: LineWords) {
-  if (unseen) return <span className="sr-only">{text}</span>;
-  return (
-    <span className="live-activity-words" data-tool={tool ? '' : undefined}>
-      <LineParts text={text} detail={detail} after={after} kind={kind} still={still} />
-    </span>
-  );
-}
-
-function LineParts({ text, detail, after, kind, still }: LineWords) {
-  return (
-    <>
-      {text ? <TextShimmer text={text} active={!still} kind={kind} /> : null}
-      {detail ? <small>{detail}</small> : null}
-      {after ? <TextShimmer text={after} active={!still} /> : null}
-    </>
-  );
-}
-
-/** The words of the line over a turn's work, which go over from one call to the next and to what was done. */
-function WorkLabel(words: LineWords) {
-  const { text, detail = '', after = '', tool, still, counts = null } = words;
-  return (
-    <>
-      <ChangingWords
-        className="live-activity-words"
-        said={[{ text }, { text: detail, detail: true }, { text: after }]}
-        carries="out"
-        tool={tool}
-        title={still ? text : undefined}
-      >
-        <LineParts {...words} />
-      </ChangingWords>
-      <ChangingSlot of={counts ? 'end' : ''} carries="out">
-        <ToolDiffCounts counts={counts} total />
-      </ChangingSlot>
-    </>
-  );
-}
-
-/** Whether `box` cuts its words short. Its scroll width counts the shimmer's light too, which reaches past them. */
-function cutsWords(box: Element): boolean {
-  if (box.scrollWidth <= box.clientWidth + 1 || !box.firstChild) return false;
+/** How wide `box`'s words run, cut short or not. Its scroll width counts the shimmer's light too, which reaches past them. */
+function wordsWidth(box: Element): number {
+  if (!box.firstChild) return 0;
   const words = box.ownerDocument.createRange();
   words.selectNodeContents(box.firstChild);
-  return words.getBoundingClientRect().width > box.clientWidth + 1;
+  return words.getBoundingClientRect().width;
 }
 
-/** `said`: the line stands in the header of the tool group the turn ends in, and its words are written there for the
- *  header's name and for a screen reader (working-line.ts `WorkingLine`). Without it the line is a row of its own. */
+const LIVE_WORDS = '.live-activity-words [data-slot="text-shimmer-char"]';
+
+/** Fits the working line `status`: too narrow for its words, it drops its tokens first (`data-tight`, 14-live-activity.css).
+ *  Only the line it stands in is watched: what it holds takes other sizes by the fit itself. */
+function fitLiveLine(status: HTMLElement): { again(): void; stop(): void } {
+  const line = status.parentElement as HTMLElement;
+  status.removeAttribute('data-tight');
+  // The least width of the line its tokens may come back at.
+  let roomFrom = 0;
+  /** Whether the words are cut beside the tokens, as laid out; `room` is the line's. */
+  const cuts = (room: number): boolean => {
+    const box = status.querySelector(LIVE_WORDS);
+    if (!box || room === 0) return false;
+    const cut = wordsWidth(box) - box.clientWidth;
+    if (cut > 1) roomFrom = room + cut - 1;
+    return cut > 1;
+  };
+  const drop = () => status.setAttribute('data-tight', '');
+  const reader = layoutReader(() => {
+    const room = line.clientWidth;
+    if (!status.hasAttribute('data-tight')) return cuts(room) ? drop : undefined;
+    if (room < roomFrom) return undefined;
+    return () => {
+      status.removeAttribute('data-tight');
+      back.observe(status);
+    };
+  });
+  // The tokens are back: laid out beside the words again, before this frame is painted.
+  const back = layoutReader(() => {
+    back.disconnect();
+    return cuts(line.clientWidth) ? drop : undefined;
+  });
+  reader.observe(line);
+  // Other words, figures or type: the line is measured whole.
+  const again = () => {
+    status.removeAttribute('data-tight');
+    reader.again();
+  };
+  const stopType = onTypeChange(again);
+  return {
+    again,
+    stop() {
+      stopType();
+      reader.disconnect();
+      back.disconnect();
+    },
+  };
+}
+
+/** The parts of a reply's foot whose words an ellipsis may cut. */
+const CUT_PARTS = '.turn-status, .turn-changes-footer-pill';
+
+/** How wide a part of a reply's foot is with none of its words cut. */
+function wholeWidth(part: Element): number {
+  const words = part.matches(CUT_PARTS) ? part.querySelector(':scope > span') : null;
+  const cut = words ? Math.max(0, wordsWidth(words) - words.getBoundingClientRect().width) : 0;
+  return part.getBoundingClientRect().width + cut;
+}
+
+/** Fits a reply's `foot` that names, in `count`, the commands still running: too narrow for all its words, it drops the end
+ *  time first, and the count itself where that is not enough (`data-drops`, 12-transcript.css). It goes by the widest count
+ *  it showed at this width, so a count that changes its width brings nothing back. While a pointer is in the foot the count
+ *  keeps the room it had as the pointer came, so no action moves from under it. */
+function fitRunningCommands(foot: HTMLElement, count: HTMLElement): () => void {
+  let room = 0;
+  let widest = 0;
+  const dropsFor = (label: Element): string => {
+    const time = foot.querySelector(':scope > .response-time');
+    const others = [...foot.children].filter((part) => part !== count && part !== time);
+    const gap = Number.parseFloat(getComputedStyle(foot).columnGap);
+    widest = Math.max(widest, label.getBoundingClientRect().width);
+    // The count's own margin takes back its gap.
+    const least = others.reduce((sum, part) => sum + wholeWidth(part), widest + gap * (others.length - 1));
+    if (least > room) return 'count';
+    return time && least + gap + time.getBoundingClientRect().width > room ? 'time' : '';
+  };
+  const reader = layoutReader(() => {
+    const width = foot.getBoundingClientRect().width;
+    if (width === 0 || foot.hasAttribute('data-holds-room')) return undefined;
+    const label = count.firstElementChild;
+    if (!label || width !== room) widest = 0;
+    room = width;
+    const drops = label ? dropsFor(label) : '';
+    if (drops === (foot.dataset.drops ?? '')) return undefined;
+    return () => {
+      if (drops) foot.dataset.drops = drops;
+      else delete foot.dataset.drops;
+    };
+  });
+  const refit = () => {
+    widest = 0;
+    reader.again();
+  };
+  // Another count or time of day; or another part in the line, which is then another line.
+  const written = new MutationObserver((records) =>
+    records.some(({ target }) => target === foot) ? refit() : reader.again()
+  );
+  const hold = (width: number) => {
+    foot.style.setProperty('--running-commands-room', `${width}px`);
+    foot.setAttribute('data-holds-room', '');
+  };
+  const enter = () => hold(foot.dataset.drops === 'count' ? 0 : count.getBoundingClientRect().width);
+  const leave = () => {
+    foot.style.removeProperty('--running-commands-room');
+    foot.removeAttribute('data-holds-room');
+    reader.again();
+  };
+  reader.observe(foot);
+  written.observe(foot, { childList: true, characterData: true, subtree: true });
+  foot.addEventListener('pointerenter', enter);
+  foot.addEventListener('pointerleave', leave);
+  const stopType = onTypeChange(refit);
+  // The answer finished under the pointer.
+  if (isHovered(foot)) hold(0);
+  return () => {
+    stopType();
+    foot.removeEventListener('pointerenter', enter);
+    foot.removeEventListener('pointerleave', leave);
+    written.disconnect();
+    leave();
+    reader.disconnect();
+    delete foot.dataset.drops;
+  };
+}
+
+/** The session's working line, in a row of its own under the turn's work. */
 export function LiveActivity({
   snapshot,
   optimisticStartedAt = 0,
   turnKey = '',
   work,
   writing = false,
-  said,
   fold,
+  headed = false,
 }: {
   snapshot: ConversationView;
   optimisticStartedAt?: number;
   turnKey?: string;
   work?: ToolActivityRow;
   writing?: boolean;
-  /** The turn's folded work, the line of which this is. */
+  /** The turn's work, under the line of which this stands. */
   fold?: TurnWorkRow;
-  said?: RefObject<HTMLElement | null>;
+  /** That line, or the header of the group the turn is at, stands over this. */
+  headed?: boolean;
 }) {
   const spinner = snapshot.spinner && snapshot.spinner.active !== false ? snapshot.spinner : null;
   const command = snapshot.commandStatus && snapshot.commandStatus.active !== false ? snapshot.commandStatus : null;
@@ -1022,7 +1107,7 @@ export function LiveActivity({
     activity: 0,
     startedAt: 0,
   });
-  const { startedAt, reset: clockReset } = resolveActivityClock(clockRef.current, {
+  const startedAt = resolveActivityClock(clockRef.current, {
     session: liveSessionId,
     turn: turnKey,
     activityStartedAt,
@@ -1038,53 +1123,9 @@ export function LiveActivity({
   // an earlier compaction's.
   const dividerAbove = useContext(BandDividerContext);
   const compactingUnder = useRef<string | null>(null);
-  if (phase !== 'compacting') {
-    compactingUnder.current = null;
-    if (liveKey) compactingDividers.delete(liveKey);
-  } else if (compactingUnder.current === null) {
-    // The line may have begun it in another row: the group above the divider.
-    compactingUnder.current = compactingDividers.get(liveKey) ?? dividerAbove;
-    if (liveKey) compactingDividers.set(liveKey, compactingUnder.current);
-  }
+  if (phase !== 'compacting') compactingUnder.current = null;
+  else compactingUnder.current ??= dividerAbove;
   const compacted = phase === 'compacting' ? dividerAbove !== compactingUnder.current : dividerAbove !== '';
-  const compactingClockRef = useRef({ session: liveSessionId, turn: turnKey, prevPhase: '', since: 0 });
-  if (
-    compactingClockRef.current.session !== liveSessionId ||
-    compactingClockRef.current.turn !== turnKey ||
-    clockReset
-  ) {
-    compactingClockRef.current = { session: liveSessionId, turn: turnKey, prevPhase: '', since: 0 };
-  }
-  const rawCompactingStartedAt = Number(asRecord(activity)?.compactingStartedAt || 0);
-  const publishedCompactingStartedAt =
-    Number.isFinite(rawCompactingStartedAt) && rawCompactingStartedAt > 0 ? rawCompactingStartedAt : 0;
-  if (phase === 'compacting' && !compacted) {
-    if (!spinner) {
-      // Standalone `/compact` owns its own fresh command `startedAt`; never inherit a prior command's timestamp.
-      compactingClockRef.current.since = publishedCompactingStartedAt || startedAt || nowMs;
-      if (liveKey) compactingActivityStarts.delete(liveKey);
-    } else if (publishedCompactingStartedAt > 0) {
-      compactingClockRef.current.since = publishedCompactingStartedAt;
-      if (liveKey) rememberCompactingStart(liveKey, publishedCompactingStartedAt, startedAt);
-    } else if (!compactingClockRef.current.since) {
-      const remembered = liveKey ? compactingActivityStarts.get(liveKey) : undefined;
-      if (remembered && remembered.since > 0 && remembered.turnStartedAt === startedAt) {
-        compactingClockRef.current.since = remembered.since;
-      } else {
-        const midTurn =
-          (compactingClockRef.current.prevPhase !== '' && compactingClockRef.current.prevPhase !== 'compacting') ||
-          hadLiveActivity(liveSessionId, turnKey);
-        compactingClockRef.current.since = midTurn ? nowMs : startedAt || nowMs;
-      }
-      if (liveKey && compactingClockRef.current.since > 0) {
-        rememberCompactingStart(liveKey, compactingClockRef.current.since, startedAt);
-      }
-    }
-  } else if (compacted || (phase !== 'compacting' && shownPhase !== 'compacting')) {
-    compactingClockRef.current.since = 0;
-    if (liveKey) compactingActivityStarts.delete(liveKey);
-  }
-  compactingClockRef.current.prevPhase = phase;
   const stopping = useLaneSpinnerStopping(liveSessionId, spinner?.stopping === true);
   // The activity the band last read, with the start it counted from: the core drops its activity a moment before the
   // band closes (and the turn may take its settled key then), and that moment keeps the turn's count and clock.
@@ -1117,34 +1158,49 @@ export function LiveActivity({
   const activeTurn = Boolean(
     snapshot.busy || snapshot.commandBusy || shownPhase || activity || optimisticActivity || startedAt
   );
-  const folds = useReplyStyle() !== 'full';
-  const { words: lineWords, moved } = useLineWords(liveSessionId, { work, writing, said, fold, folds });
-  const statusRef = useRef<HTMLElement | null>(null);
-  const label = useRef('');
-  useLayoutEffect(() => {
-    const element = said?.current;
-    if (element && element.textContent !== label.current) element.textContent = label.current;
+  const calls = useMemo(() => (fold ? callsIn(fold.rows) : work ? callsMade(work.items) : []), [fold, work]);
+  const thought = headed ? endingThought(fold ? stepsAtEnd(fold) : work ? groupSteps(work) : []) : undefined;
+  const thoughtTitle = useThoughtTitle(liveSessionId, thought);
+  const thoughtsOnly = fold ? fold.thoughts === true : work?.items.length === 0;
+  // A shut line over the work says all of it; an open one has the thought in a row under it.
+  const told =
+    fold?.open === false ||
+    (headed && (thoughtsOnly || thoughtTitle !== '' || (fold !== undefined && thought !== undefined)));
+  const lineThinks = useModelThinks(liveSessionId, {
+    tells: !told,
+    stretch: fold?.key ?? work?.key,
+    calls,
+    writing,
+    rests: fold !== undefined && (fold.over === true || calls.length === 0),
   });
-  const fitted = useRef('');
-  // Too narrow for the words, the line drops its tokens first.
+  // The first start named for the turn: its phrase goes by it, so that the phrase does not turn as the turn goes on.
+  const phraseSince = useRef(0);
+  const statusRef = useRef<HTMLDivElement | null>(null);
+  const fitted = useRef<(ReturnType<typeof fitLiveLine> & { status: HTMLElement; text: string }) | null>(null);
   useLayoutEffect(() => {
-    const status = statusRef.current;
-    const words = status?.querySelector('.live-activity-words');
-    if (!status || !words) {
-      status?.removeAttribute('data-tight');
-      fitted.current = '';
-      return;
+    // Only its tokens give way: a line without them has nothing to fit.
+    const status = statusRef.current?.querySelector('.live-activity-tokens') ? statusRef.current : null;
+    if (fitted.current && fitted.current.status !== status) {
+      fitted.current.stop();
+      fitted.current = null;
     }
-    const shown = `${status.clientWidth}\0${status.textContent}`;
-    if (fitted.current === shown) return;
-    fitted.current = shown;
-    status.removeAttribute('data-tight');
-    status.toggleAttribute(
-      'data-tight',
-      [...words.children].some((part) => cutsWords(part.firstElementChild ?? part))
-    );
+    if (!status) return;
+    const text = status.textContent ?? '';
+    if (!fitted.current) fitted.current = { ...fitLiveLine(status), status, text };
+    else if (fitted.current.text !== text) {
+      fitted.current.text = text;
+      fitted.current.again();
+    }
   });
+  useLayoutEffect(
+    () => () => {
+      fitted.current?.stop();
+      fitted.current = null;
+    },
+    []
+  );
   if (!activeTurn) {
+    phraseSince.current = 0;
     heldActivityRef.current = null;
     return null;
   }
@@ -1154,10 +1210,14 @@ export function LiveActivity({
   if (mode === 'compacting' && compacted) mode = phase && phase !== 'compacting' ? phase : fallbackMode;
   if (stopping) mode = 'stopping';
   if (mode === 'resuming' && !snapshot.busy && !shownPhase) {
+    phraseSince.current = 0;
     heldActivityRef.current = null;
     return null;
   }
   if (mode === 'resuming') mode = fallbackMode;
+  if (!phraseSince.current || (startedAt > 0 && Math.abs(startedAt - phraseSince.current) > 5_000)) {
+    phraseSince.current = startedAt || nowMs;
+  }
   const rawPhase = phase === 'compacting' && compacted ? fallbackMode : phase;
   const responseAllowed =
     !stopping &&
@@ -1194,20 +1254,13 @@ export function LiveActivity({
     now: nowMs,
     language,
   });
-  // Where work folds the line has one clock, the turn's own, whatever its words are.
-  const compactingSince = mode === 'compacting' && !folds ? compactingClockRef.current.since : 0;
+  // The line has one clock, the turn's own, whatever its words are.
   let elapsedMs = 0;
-  if (compactingSince > 0) elapsedMs = Math.max(0, nowMs - compactingSince);
-  else if (heldTurn?.from) elapsedMs = Math.max(0, nowMs - heldTurn.from - personWaitMs(heldTurn.activity, nowMs));
+  if (heldTurn?.from) elapsedMs = Math.max(0, nowMs - heldTurn.from - personWaitMs(heldTurn.activity, nowMs));
   else if (startedAt) elapsedMs = Math.max(0, nowMs - startedAt - personWaitMs(activity, nowMs));
-  // The line over folded work tells what is at work there, the band under it all else.
-  const over = folds && said !== undefined;
-  const asked = folds && !over && phase === 'tool-approval' ? asRecord(snapshot.toolApproval) : null;
-  let words: LineWords | null = verb === null || over ? lineWords : { text: verb, tool: true };
-  if (asked) {
-    const text = asked.kind === 'question' ? t('Waiting for your answer') : t('Waiting for approval');
-    words = { text, tool: true, still: true };
-  }
+  const asked = phase === 'tool-approval' ? asRecord(snapshot.toolApproval) : null;
+  let words = verb ?? workPhrase(phraseSince.current, nowMs, language);
+  if (asked) words = asked.kind === 'question' ? t('Waiting for your answer') : t('Waiting for approval');
   let metaActivity = activity;
   if (activity) {
     heldActivityRef.current = { session: liveSessionId, activity, from: startedAt };
@@ -1216,18 +1269,18 @@ export function LiveActivity({
   }
   // The row names the turn's time and output once it has worked LIVE_META_AFTER_MS; the clock hides while the turn waits on
   // the person, whose wait its time leaves out.
-  const metaShown = elapsedMs >= LIVE_META_AFTER_MS && !over;
-  const waitingOnPerson = compactingSince === 0 && Number(asRecord(metaActivity)?.pausedSince) > 0;
-  const activityMeta = liveActivityMeta(metaShown && !waitingOnPerson ? elapsedMs : 0, metaShown ? tokens : 0);
+  const metaShown = elapsedMs >= LIVE_META_AFTER_MS;
+  const waitingOnPerson = Number(asRecord(metaActivity)?.pausedSince) > 0;
+  // That the model thinks stands behind the numbers: they keep their place as it comes and goes.
+  const thinks = lineThinks && verb === null && !asked ? thinkingLabel(language) : '';
+  const activityMeta = liveActivityMeta(metaShown && !waitingOnPerson ? elapsedMs : 0, metaShown ? tokens : 0, thinks);
   // `quiet` uses the fixed verb without duplicating the wait text; `waiting` leaves the quiet cue visible since meta holds the turn total.
   const hideQuietText = stalledResponse === 'quiet' && responseQuietCovered;
   const showQuietCue = Boolean(quietParts && (!hideQuietText || (quietParts.escalated && liveSessionId)));
   // The same effort the meta reads: Auto never resolves to Persistent, so a judged turn is not one.
   const persistentTurn = isPersistentEffort(String(snapshot.turnEffort || (autoShown ? '' : snapshot.effort) || ''));
   const persistent = persistentTurn ? '' : undefined;
-  const parts = over ? (
-    words && <WorkLabel {...words} />
-  ) : (
+  const parts = (
     <>
       {persistentTurn ? (
         <span className="live-activity-icon live-activity-persistent" aria-hidden="true">
@@ -1236,14 +1289,9 @@ export function LiveActivity({
       ) : (
         <LiveActivityIcon gradientId={logoGradientId} />
       )}
-      {words ? (
-        <LineLabel {...words} />
-      ) : (
-        // The line over folded work says itself what goes on there.
-        <span className="sr-only" aria-hidden={fold && !writing ? true : undefined}>
-          {writing ? t('Writing') : t('Working')}
-        </span>
-      )}
+      <span className="live-activity-words">
+        <TextShimmer text={words} active={!asked} />
+      </span>
       {activityMeta ? (
         // A screen reader would tell each second of the clock.
         <span className="live-activity-meta" aria-hidden="true">
@@ -1260,25 +1308,11 @@ export function LiveActivity({
       ) : null}
     </>
   );
-  if (said) {
-    label.current = words
-      ? [words.text, words.detail, words.after, words.counts && lineCountsWords(words.counts)].filter(Boolean).join(' ')
-      : t('Working');
-    return (
-      <span className="live-activity" data-persistent={persistent} data-moved={moved ? '' : undefined}>
-        <span className="live-activity-status" ref={statusRef} data-animate={animateEnter ? 'true' : undefined}>
-          {parts}
-        </span>
-      </span>
-    );
-  }
   return (
     <div className="live-activity" data-persistent={persistent}>
       <div
         className="live-activity-status"
-        ref={(element) => {
-          statusRef.current = element;
-        }}
+        ref={statusRef}
         role="status"
         aria-live="polite"
         data-animate={animateEnter ? 'true' : undefined}
@@ -1332,86 +1366,44 @@ function translateStatusDetail(detail: unknown): string {
   return localizedTurnFailureReason(text);
 }
 
-/** Turns a live band was shown for, oldest first: the ENTERED_ACTIVITY_TURN_LIMIT most recent are kept, and every
- *  turn whose band is mounted now. */
-const liveActivityTurns = new Set<string>();
-const mountedLiveTurns = new Map<string, number>();
 /** Turns whose live band already played its entrance in this view, oldest
  *  first; the ENTERED_ACTIVITY_TURN_LIMIT most recently rendered are kept. */
 const enteredActivityTurns = new Set<string>();
-const compactingActivityStarts = new Map<string, { since: number; turnStartedAt: number }>();
-/** The divider above the line as the compaction under way began, by its turn. */
-const compactingDividers = new Map<string, string>();
 const ENTERED_ACTIVITY_TURN_LIMIT = 128;
 
-function rememberActivityTurn(turns: Set<string>, key: string, kept?: (key: string) => boolean): void {
-  turns.delete(key);
-  turns.add(key);
-  for (const oldest of turns) {
-    if (turns.size <= ENTERED_ACTIVITY_TURN_LIMIT) break;
-    if (!kept?.(oldest)) turns.delete(oldest);
-  }
-}
-
-function rememberCompactingStart(key: string, since: number, turnStartedAt: number): void {
-  compactingActivityStarts.delete(key);
-  compactingActivityStarts.set(key, { since, turnStartedAt });
-  for (const oldest of compactingActivityStarts.keys()) {
-    if (compactingActivityStarts.size <= ENTERED_ACTIVITY_TURN_LIMIT) break;
-    if (!mountedLiveTurns.has(oldest)) compactingActivityStarts.delete(oldest);
-  }
-}
-
 function markActivityTurnEntered(key: string): void {
-  rememberActivityTurn(enteredActivityTurns, key);
-}
-
-/** A mounted band's turn is live until its completion shows; returns the unmount. */
-function mountLiveActivityTurn(key: string): () => void {
-  mountedLiveTurns.set(key, (mountedLiveTurns.get(key) ?? 0) + 1);
-  rememberActivityTurn(liveActivityTurns, key, (turn) => mountedLiveTurns.has(turn));
-  return () => {
-    const count = (mountedLiveTurns.get(key) ?? 1) - 1;
-    if (count > 0) mountedLiveTurns.set(key, count);
-    else mountedLiveTurns.delete(key);
-  };
+  enteredActivityTurns.delete(key);
+  enteredActivityTurns.add(key);
+  for (const oldest of enteredActivityTurns) {
+    if (enteredActivityTurns.size <= ENTERED_ACTIVITY_TURN_LIMIT) break;
+    enteredActivityTurns.delete(oldest);
+  }
 }
 const liveTurnKey = (sessionId: string, turnKey: string) => `${sessionId}\0${turnKey}`;
 
 // A deleted session's turns never render again: drop its entries.
 onSessionPreviewsDeleted((sessionId) => {
   const prefix = `${sessionId}\0`;
-  for (const turns of [liveActivityTurns, enteredActivityTurns]) {
-    for (const key of turns) if (key.startsWith(prefix)) turns.delete(key);
-  }
-  for (const held of [compactingActivityStarts, compactingDividers]) {
-    for (const key of held.keys()) if (key.startsWith(prefix)) held.delete(key);
-  }
+  for (const key of enteredActivityTurns) if (key.startsWith(prefix)) enteredActivityTurns.delete(key);
 });
 
-export function completionActivityKey(sessionId: string, turnKey: string): string {
-  return sessionId && turnKey ? liveTurnKey(sessionId, turnKey) : '';
-}
-
-/** Did this mounted view show a live activity for the session's turn? */
-export function hadLiveActivity(sessionId: string, turnKey: string): boolean {
-  const key = completionActivityKey(sessionId, turnKey);
-  return Boolean(key) && liveActivityTurns.has(key);
-}
-
-/** Background work still running for the session, or undefined when none.
- *  Same facts as goalHasBackgroundWork: shell jobs plus non-queued agents. */
+/** The non-queued agents at work for the session and the commands beside them, or undefined with no agent at work: with no
+ *  loop open, commands alone leave an answer finished. */
 function backgroundWorkCounts(work: Omit<SessionWorkFacts, 'turnLoop'>): LoopWaiting | undefined {
   const agent = liveAgentRows(work).filter((row) => !row.queued).length;
-  const shell = Math.max(Number(work.shellJobs?.count) || 0, work.shellJobs?.jobs?.length || 0);
-  return goalHasBackgroundWork(work, agent > 0) ? { shell, agent } : undefined;
+  return agent > 0 ? { shell: runningCommands(work), agent } : undefined;
 }
 
 export type TurnEndWork = SessionWork & {
-  /** The end the session's own work is named at while no turn runs (an end stored before loops were recorded). */
+  /** The conversation's last end, while no turn runs: the commands that still run are named at it, and the agents still at
+   *  work too when it was stored before loops were recorded. */
   latest: TranscriptItem | undefined;
 };
 export const TurnEndWorkContext = createContext<TurnEndWork | null>(null);
+
+/** By id: a history window holds the live rows' last end as an object of its own. */
+const isLatestEnd = (work: TurnEndWork | null, item: TranscriptItem): boolean =>
+  work?.latest !== undefined && (work.latest === item || (item.id != null && work.latest.id === item.id));
 
 function openLoopWork(work: SessionWorkFacts): LoopWaiting | undefined {
   const { open } = liveLoopOf(work, false);
@@ -1424,7 +1416,7 @@ const sameWork = (left: LoopWaiting | undefined, right: LoopWaiting | undefined)
 export function useTurnEndWaiting(item: TranscriptItem, loop: TurnLoopEnd | undefined): LoopWaiting | undefined {
   const work = useContext(TurnEndWorkContext);
   const inOpenLoop = Boolean(loop?.waiting);
-  const heard = inOpenLoop || (loop?.waiting === undefined && work?.latest === item) ? work : null;
+  const heard = inOpenLoop || (loop?.waiting === undefined && isLatestEnd(work, item)) ? work : null;
   const waiting = useSessionLaneSelector<LoopWaiting | undefined>(
     heard?.sessionId ?? '',
     (lane) => (heard ? (inOpenLoop ? openLoopWork : backgroundWorkCounts)(heard.of(lane)) : undefined),
@@ -1441,6 +1433,49 @@ function backgroundWorkLabel({ shell, agent }: LoopWaiting): string {
   return t('{{work}} running', { work: [commands, agents].filter(Boolean).join(' · ') });
 }
 
+/** The commands that still run once the conversation's last answer, ended by `end`, is finished; nothing at any other end
+ *  or while none runs, where its empty box takes no room but what the footer holds under a pointer. An end that still waits
+ *  (`useTurnEndWaiting`) names its own work instead. */
+export function RunningCommands({ end }: { end: TranscriptItem }) {
+  const work = useContext(TurnEndWorkContext);
+  const heard = completionTone(end) === 'complete' && isLatestEnd(work, end) ? work : null;
+  const count = useSessionLaneSelector<number>(
+    heard?.sessionId ?? '',
+    (lane) => (heard ? runningCommands(heard.of(lane)) : 0),
+    defaultSessionLaneStore,
+    Object.is,
+    Boolean(heard)
+  );
+  const names = Boolean(heard) && count > 0;
+  const box = useRef<HTMLSpanElement>(null);
+  const stopFit = useRef<(() => void) | undefined>(undefined);
+  const stop = useCallback(() => {
+    stopFit.current?.();
+    stopFit.current = undefined;
+  }, []);
+  useLayoutEffect(() => {
+    const foot = box.current?.closest<HTMLElement>('.response-footer');
+    if (!foot || !box.current) return undefined;
+    if (names) {
+      stopFit.current ??= fitRunningCommands(foot, box.current);
+      return undefined;
+    }
+    // The room a pointer holds stays until it leaves.
+    if (!stopFit.current || !foot.hasAttribute('data-holds-room')) {
+      stop();
+      return undefined;
+    }
+    foot.addEventListener('pointerleave', stop, { once: true });
+    return () => foot.removeEventListener('pointerleave', stop);
+  }, [names, stop]);
+  useLayoutEffect(() => stop, [stop]);
+  return (
+    <span ref={box} className="running-commands">
+      {names && <span>{t('{{count}} commands running', { count })}</span>}
+    </span>
+  );
+}
+
 export function ModelSwitchDivider({ label, detail }: { label: string; detail?: string }) {
   const divider = (
     <div className="compaction-divider" role="status">
@@ -1452,6 +1487,15 @@ export function ModelSwitchDivider({ label, detail }: { label: string; detail?: 
     <div>
       {divider}
       <NoticeDetailDisclosure details={[detail]} />
+    </div>
+  );
+}
+
+/** Where a damaged conversation was cut: what follows it was written after the repair. */
+export function RepairDivider() {
+  return (
+    <div className="compaction-divider" role="status">
+      <span>{t('Damaged content was set aside')}</span>
     </div>
   );
 }
@@ -1554,18 +1598,15 @@ function completedLabel(item: TranscriptItem, label: string): string {
 
 export function CompletionStatus({
   item,
-  completionActivityKey: activityKey = '',
   toolless = false,
+  alone = false,
 }: {
   item: TranscriptItem;
-  completionActivityKey?: string;
   /** The turn did no tool work: a finished turn's "Worked for" stays out. */
   toolless?: boolean;
+  /** No reply's footer holds this line: it names the commands that still run itself. */
+  alone?: boolean;
 }) {
-  useLayoutEffect(() => {
-    if (!activityKey) return;
-    liveActivityTurns.delete(activityKey);
-  }, [activityKey]);
   const waitingOn = useTurnEndWaiting(item, useTurnLoopEnd(item));
   const tone = completionTone(item);
   const label = String(item.label || item.status || '');
@@ -1577,9 +1618,9 @@ export function CompletionStatus({
     return (
       <div className="turn-status complete waiting" role="status">
         <span className="turn-status-dots" aria-hidden="true">
-          <span />
-          <span />
-          <span />
+          <span className="hop-dot" />
+          <span className="hop-dot" />
+          <span className="hop-dot" />
         </span>
         <span>{backgroundWorkLabel(waitingOn)}</span>
       </div>
@@ -1592,6 +1633,7 @@ export function CompletionStatus({
       <MxIcon name="check" className="turn-status-icon" size={16} />
       <span>{completedLabel(item, label)}</span>
       {item.kind === 'statusdone' && displayDetail && <small>· {displayDetail}</small>}
+      {alone && <RunningCommands end={item} />}
     </div>
   );
 }

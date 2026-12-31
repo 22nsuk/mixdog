@@ -400,6 +400,10 @@ jobs:
           ref: ${{ inputs.ref }}
           persist-credentials: false
 
+      # Before the cache key, which hashes the file: a list newer than the gate's build makes this job build anew.
+      - name: Refresh the built-in sponsor list
+        run: node apps/desktop/scripts/update-credits.mjs
+
       # The manifests cannot enter this key through hashFiles: Deploy rewrites
       # their version field one job earlier, which missed the cache on every
       # single release. The manifest digest below ignores that field, so the
@@ -743,6 +747,11 @@ jobs:
           - { key: darwin-arm64, runner: macos-15, own: mixdog-m4-build2 }
           - { key: win32-x64, runner: windows-2022 }
     steps:
+      # As in mixdogd-build.yml.
+      - name: Forget an earlier job's sparse checkout (the project's own machine)
+        if: runner.environment == 'self-hosted'
+        shell: bash
+        run: if [ -d .git ]; then rm -f .git/info/sparse-checkout .git/config.worktree; git config --local --unset-all core.sparseCheckout || true; fi
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           ref: ${{ inputs.ref }}
