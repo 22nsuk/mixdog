@@ -18,7 +18,6 @@ use mixdog_core_api::domain::common::AbsPath;
 use mixdog_core_ports::ports::route_facts::AgentAskError;
 use mixdog_core_run::run_host::progress::RunProgress;
 use mixdog_core_session::session::RunOutcome;
-use mixdog_core_session::session::transcript_writer::TurnTranscript;
 use mixdog_protocol::ThreadId;
 use mixdog_protocol::TurnId;
 use mixdog_store::schema::record::Header;
@@ -110,6 +109,11 @@ pub trait Conversation: Send + Sync {
     /// after the compaction was stored so the turn must fail without sending a request under pre-compaction rules.
     fn rebuilt_prompt(&self) -> Result<Option<Option<String>>, String> {
         Ok(None)
+    }
+
+    /// The turn's `input` as it is sent behind a summary, whose rebuilt prompt says what its notices told.
+    fn sent_input(&self, input: Value) -> Value {
+        input
     }
 
     /// The session's folder as it stands now, which a workspace move during the turn changed: the folder the agent's
@@ -746,7 +750,6 @@ fn clone_turn_context(base: &TurnContext, record: Option<HeaderChange>, mid_turn
         selected_window: base.selected_window,
         attachments: base.attachments.clone(),
         pictures: base.pictures.clone(),
-        transcript: base.transcript.clone(),
         output_produced: base.output_produced.clone(),
         mid_turn_compaction,
         compaction_guard: base.compaction_guard.clone(),
@@ -1799,6 +1802,10 @@ async fn begin(
                 }
                 let archive_accessible = session_can_read_archive(&session, context.calls.as_deref());
                 lead.push(summary.render_lead(archive_accessible));
+                let sent = conversation.sent_input(input.clone());
+                if sent != input {
+                    blocks = prompt_blocks_with_attachments(&sent, capabilities, attachments.as_ref()).await.0;
+                }
             }
             Ok(None) => {}
             Err(why) => {
@@ -1861,7 +1868,6 @@ pub struct AgentTurn {
     pub surface: Arc<dyn TurnSurface>,
     pub cancel: CancellationToken,
     pub progress: Option<watch::Sender<RunProgress>>,
-    pub transcript: Option<TurnTranscript>,
     /// The session's tools, each call run as the loop runs one.
     pub calls: Option<Arc<mixdog_agent::handed::HandedCalls>>,
     pub conversation: Arc<dyn Conversation>,
@@ -1908,7 +1914,6 @@ pub async fn drive(agents: &Arc<Agents>, preset: &AgentPreset, now_ms: Arc<dyn F
         surface,
         cancel,
         progress,
-        transcript,
         calls,
         conversation,
         attachments,
@@ -1963,7 +1968,6 @@ pub async fn drive(agents: &Arc<Agents>, preset: &AgentPreset, now_ms: Arc<dyn F
         selected_window,
         attachments: Some(attachments),
         pictures: Some(pictures),
-        transcript: transcript.clone(),
         output_produced,
         mid_turn_compaction: None,
         compaction_guard,
@@ -1994,7 +1998,7 @@ pub async fn drive(agents: &Arc<Agents>, preset: &AgentPreset, now_ms: Arc<dyn F
             }
             RunOutcome::Failed(agents.failure(preset, message, code, data, check).await)
         }
-        (end, _) => outcome(&preset.provider, end, transcript.as_ref()),
+        (end, _) => outcome(&preset.provider, end),
     }
 }
 
@@ -2190,7 +2194,6 @@ pub(crate) async fn ask_routed<'a>(
             selected_window: AcpWindow::Automatic,
             attachments: None,
             pictures: None,
-            transcript: None,
             output_produced: None,
             mid_turn_compaction: None,
             compaction_guard: mixdog_agent::limits::CompactionGuard::default(),
@@ -2230,12 +2233,9 @@ pub(crate) async fn ask_routed<'a>(
     answered
 }
 
-fn outcome(provider: &str, end: TurnEnd, transcript: Option<&TurnTranscript>) -> RunOutcome {
+fn outcome(provider: &str, end: TurnEnd) -> RunOutcome {
     match end {
         TurnEnd::Completed { text, stop_reason, tool_calls } => {
-            if let Some(transcript) = transcript {
-                transcript.final_text(&text);
-            }
             let termination = match stop_reason.as_deref() {
                 Some("refusal") => Some(Termination::Refusal),
                 Some("max_tokens" | "max_turn_requests") => Some(Termination::Truncated),

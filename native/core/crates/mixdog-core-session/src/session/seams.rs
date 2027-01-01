@@ -125,11 +125,11 @@ pub struct HeadRead(pub Box<dyn Any + Send>);
 /// Store-private result of open job J2 (window rows, open sets, checkpoint-state blob).
 pub struct WindowRead(pub Box<dyn Any + Send>);
 
-/// Today's `ingestSessionTurn` (`session-search-ingest.mjs:121`): the session-search copy of a
-/// completed turn's transcript, after its terminal record is durable.
+/// Today's `ingestSessionTurn` (`session-search-ingest.mjs:121`): the session-search copy of what
+/// a session stored, after a turn's terminal record is durable.
 pub trait TurnIngest: Send + Sync + 'static {
-    /// Fire-and-forget; never fails the caller. `messages` is the model context.
-    fn ingest_turn(&self, id: &ThreadId, header: &Header, messages: Vec<Value>);
+    /// Fire-and-forget; never fails the caller.
+    fn ingest_turn(&self, id: &ThreadId);
 }
 
 /// A session's stored metadata as today's `readStoredSessionMetadata` gives it
@@ -1379,6 +1379,16 @@ impl PrefixGuardSlot {
     }
 }
 
+/// A routine run no host marks as unattended: a fire run from its stored queue entry, which its host no longer waits on, the
+/// turn a report of the run's work woke, or the runtime's retry of either.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RestoredRoutine {
+    pub kind: mixdog_services::bots::RoutineKind,
+    /// The bot whose chat runs it; empty in any other thread.
+    pub agent_id: String,
+    pub name: String,
+}
+
 /// What the actor hands a new run.
 pub struct RunStart {
     /// The actor incarnation's prefix guard.
@@ -1403,6 +1413,8 @@ pub struct RunStart {
     /// No person is attached to the turn: a worker's turn, a routine fire (schedule, webhook,
     /// room) or an automatic Goal turn. The progress watchdog stops only such a turn.
     pub unattended: bool,
+    /// The run marks itself as this routine's for its own length.
+    pub restored_routine: Option<RestoredRoutine>,
     /// `pickDoneVerb(stats.turns)` for the turn (`beginTurn`): the one count of closed turns the session keeps.
     pub verb: &'static str,
     pub thread: ThreadId,

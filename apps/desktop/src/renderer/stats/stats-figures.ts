@@ -84,6 +84,7 @@ interface MixRow {
 interface PlanShareRow {
   provider: string;
   share: number;
+  /** Parts of all subscriptions, as `share` is; `tier` is empty for those whose plan is not known. */
   tiers: Array<{ tier: string; share: number }>;
 }
 interface ValueRow {
@@ -114,6 +115,8 @@ export interface StatsFigures {
   mix: MixRow[];
   extensions: AddonRow[];
   connectors: AddonRow[];
+  /** Of a day: what three people and more told of and none had. An empty list alone may be one that nobody told of. */
+  none: AddonKind[];
   value: ValueRow[];
   /** Of a day: what a percent of the weekly limit of a $20 plan was worth on it, in USD, by maker. */
   perPct: ReadonlyMap<string, number>;
@@ -264,10 +267,13 @@ function planIn(row: RecordValue): PlanShareRow | null {
   const share = portion(row.share);
   if (!provider || share === undefined) return null;
   const tierIn = (one: RecordValue) => {
-    const [tier, part] = [idOf(one.tier), portion(one.share)];
-    return tier && part !== undefined ? { tier, share: part } : null;
+    const [tier, own] = [idOf(one.tier), portion(one.share)];
+    // A file made before `part` tells a plan as a part of its provider's known ones alone.
+    return tier && own !== undefined ? { tier, share: portion(one.part) ?? (share * own) / 100 } : null;
   };
-  return { provider, share, tiers: listOf(row.tiers, tierIn, ({ tier }) => tier) };
+  const tiers = listOf(row.tiers, tierIn, ({ tier }) => tier);
+  const unknown = portion(row.unknown);
+  return { provider, share, tiers: unknown === undefined ? tiers : [...tiers, { tier: '', share: unknown }] };
 }
 
 function mixIn(row: RecordValue): MixRow | null {
@@ -327,6 +333,7 @@ const read = (figures: RecordValue, to: string, days: number): StatsFigures => (
   mix: listOf(figures.mix, mixIn, ({ members }) => members.join(' ')),
   extensions: listOf(figures.extensions, addonIn, ({ id }) => id),
   connectors: listOf(figures.connectors, addonIn, ({ id }) => id),
+  none: ADDON_KINDS.filter((kind) => Array.isArray(figures.none) && figures.none.includes(kind)),
   value: listOf(figures.value, valueIn(days), ({ provider, tier }) => `${provider} ${tier}`),
   perPct: perPctIn(figures.perPct),
   few: fewIn(record(figures.few)),
@@ -375,17 +382,27 @@ export function sharesOf(figures: StatsFigures, filter?: ModelFilter, agent = 'a
   return filter ? rows.filter(filter).map((row, index) => ({ ...row, rank: index + 1 })) : rows;
 }
 
+/** The models by all requests, with their shares on each day that has any, where one that was not used has 0. */
+export function shareCurves(figures: StatsFigures): Array<ShareRow & { days: CurveDay[] }> {
+  const rows = sharesOf(figures);
+  const told = Array.from({ length: figures.period }, (_, at) => at).filter((at) =>
+    rows.some(({ course }) => course?.[at] != null)
+  );
+  return rows.map((row) => ({
+    ...row,
+    days: told.map((at) => ({ ago: figures.period - 1 - at, value: row.course?.[at] ?? 0 })),
+  }));
+}
+
 /** The model whose share rose the most from the first to the last day that has shares, in points; null: none did; undefined:
  *  no day has any. */
 export function risingOf(figures: StatsFigures): { model: string; rise: number } | null | undefined {
-  const rows = sharesOf(figures).map(({ model, course = [] }) => ({ model, course }));
-  const days = rows[0]?.course.flatMap((_, at) => (rows.some(({ course }) => course[at] != null) ? at : [])) ?? [];
-  const [first, last] = [days[0], days.at(-1)];
-  if (first === undefined || last === undefined) return undefined;
-  const on = (course: ReadonlyArray<number | null>, at: number) => course[at] ?? 0;
-  const [most] = rows
-    .map(({ model, course }) => ({ model, rise: Math.round((on(course, last) - on(course, first)) * 10) / 10 }))
-    .sort((a, b) => b.rise - a.rise);
+  const rows = shareCurves(figures).flatMap(({ model, days }) => {
+    const [first, last] = [days[0], days.at(-1)];
+    return first && last ? [{ model, rise: Math.round((last.value - first.value) * 10) / 10 }] : [];
+  });
+  if (!rows.length) return undefined;
+  const [most] = rows.sort((a, b) => b.rise - a.rise);
   return most && most.rise > 0 ? most : null;
 }
 
@@ -449,7 +466,8 @@ export function speedsOf(
   return [...(turned ? ranked.reverse() : ranked), ...rows.filter((row) => row[key] === undefined)];
 }
 
-export type AddonKind = 'extensions' | 'connectors';
+const ADDON_KINDS = ['extensions', 'connectors'] as const;
+export type AddonKind = (typeof ADDON_KINDS)[number];
 
 /** The lowest first. */
 export const EFFORTS = ['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra', 'persistent'];
@@ -485,7 +503,7 @@ export interface PlanGroup {
   provider: string;
   /** Of all subscriptions, %, as the plans under it. */
   share: number;
-  /** Largest first; none where the shares of its plans are not known. */
+  /** Largest first, and last, without a `tier`, those whose plan is not known; none where a file tells of no plan. */
   plans: Array<{ tier: string; share: number }>;
 }
 
@@ -505,7 +523,9 @@ export function plansOf(figures: StatsFigures): PlanGroup[] {
       return {
         provider,
         share: own / 10,
-        plans: tiers.map(({ tier }, at) => ({ tier, share: (parts[at] ?? 0) / 10 })).sort((a, b) => b.share - a.share),
+        plans: tiers
+          .map(({ tier }, at) => ({ tier, share: (parts[at] ?? 0) / 10 }))
+          .sort((a, b) => Number(!a.tier) - Number(!b.tier) || b.share - a.share),
       };
     })
     .sort((a, b) => b.share - a.share);
@@ -794,4 +814,20 @@ export function statsModelName(model: string): string {
   return (name === model ? titled(model) : name)
     .replace(/(\d)-(?=[A-Z][a-z])/g, '$1 ')
     .replace(/([a-z])-(?=[A-Z]\d)/g, '$1 ');
+}
+
+/** The family a name begins with, which the mark of its maker tells as well. */
+const FAMILY = /^(?:Claude|GPT-[\d.]+|Gemini [\d.]+|DeepSeek V[\d.]+) /;
+/** The names of models that stand together, each parted into its family and what is its own: where two would be called the
+ *  same without it, the family is a part of that. */
+export function partedNames(models: readonly string[]): Array<{ family: string; own: string }> {
+  const names = models.map((model) => {
+    const name = statsModelName(model);
+    return { name, own: name.replace(FAMILY, '') };
+  });
+  return names.map(({ name, own }) =>
+    names.filter((other) => other.own === own).length > 1
+      ? { family: '', own: name }
+      : { family: name.slice(0, name.length - own.length), own }
+  );
 }

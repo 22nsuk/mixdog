@@ -359,7 +359,7 @@ export function BrowserApprovalCard({
   const [sendText, setSendText] = useState(() => takeHandedOver<string>(hostSessionId, draft) ?? prompt.sendText ?? '');
   const edited = prompt.sendTextEditable && sendText !== prompt.sendText ? sendText : undefined;
   useHandedOver(hostSessionId, draft, () => edited);
-  useConversationReleaseHold(() => edited !== undefined);
+  useConversationReleaseHold(() => edited !== undefined, true);
   const openPage = page.available ? () => void page.show('') : undefined;
   // A request that cannot be remembered offers no 항상 허용.
   const buttons: ApprovalButton[] = [
@@ -427,6 +427,14 @@ export function BrowserApprovalCard({
             <p className="approval-text">{spelled(prompt.sendText)}</p>
           </ApprovalWords>
         ))}
+      {prompt.sendTextOmitted && (
+        <p className="approval-text">
+          {t('{{n}} more characters are not shown here. They are sent too.', {
+            n: prompt.sendTextOmitted.toLocaleString(),
+          })}
+        </p>
+      )}
+      {prompt.sendTextUnread && <p className="approval-text">{t('This card cannot show what is sent.')}</p>}
       {prompt.details && !prompt.sendText && <ApprovalRaw text={prompt.details} />}
       {!beside && <ApprovalOwnWords />}
     </ApprovalPrompt>

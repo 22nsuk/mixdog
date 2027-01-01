@@ -69,16 +69,15 @@ const openMenu = async () => {
 };
 const page = { kind: 'html', label: 'a.html', target: 'a.html', url: '' };
 
+const say = (source, data) =>
+  act(async () => window.dispatchEvent(new window.MessageEvent('message', { data, source })));
+
 /** The document the pane hands its frame once the relay's /preview-frame page says it is ready. */
 async function framedDocument() {
   const frame = document.querySelector('.visualize-pane-content iframe');
   const sent = [];
   frame.contentWindow.postMessage = (message) => sent.push(message);
-  await act(async () =>
-    window.dispatchEvent(
-      new window.MessageEvent('message', { data: { type: 'mixdog-preview-ready' }, source: frame.contentWindow })
-    )
-  );
+  await say(frame.contentWindow, { type: 'mixdog-preview-ready' });
   return { frame, html: sent[0]?.html ?? '' };
 }
 const cspOf = (html) => /<meta http-equiv="Content-Security-Policy" content="([^"]*)">/.exec(html)?.[1];
@@ -89,7 +88,7 @@ test('a remote agent page runs scripts at once, with no Run gate or run-pages me
   try {
     const { frame, html } = await framedDocument();
     assert.equal(frame.getAttribute('sandbox'), 'allow-scripts allow-forms allow-modals');
-    assert.equal(frame.getAttribute('allow'), 'fullscreen');
+    assert.equal(frame.getAttribute('allow'), "fullscreen; focus-without-user-activation 'none'");
     assert.equal(document.querySelector('.visualize-script-gate'), null);
     assert.match(html, /<script>go\(\)<\/script>/);
     const labels = (await openMenu()).map((button) => button.textContent);
@@ -112,10 +111,7 @@ async function withRemotePage(tab, run) {
   }
 }
 
-const postBlocked = (data, source) =>
-  act(async () =>
-    window.dispatchEvent(new window.MessageEvent('message', { data: { type: 'mixdog-page-blocked', ...data }, source }))
-  );
+const postBlocked = (data, source) => say(source, { type: 'mixdog-page-blocked', ...data });
 
 test('a remote page document blocks outside origins like the desktop, with the policy before the page', async () => {
   await withRemotePage({ id: 'r1b', label: 'a.html', revision: 0, panes: [page] }, async ({ html }) => {
@@ -195,6 +191,30 @@ test('revoking outside network retires the permissive page at once; allowing it 
   );
 });
 
+test('marks the agent draws load a remote page again with what the user typed in it, never scrolled as it was', async () => {
+  const tab = { id: 'r1e', label: 'a.html', revision: 0, panes: [page] };
+  const field = { selector: '#name', value: 'half a letter' };
+  const tell = (source, message) => say(source, { __mixdogVisualize: 1, ...message });
+  await withRemotePage(tab, async ({ frame: { contentWindow: shown } }) => {
+    await say(shown, { type: 'mixdog-preview-painted' });
+    await tell(shown, { type: 'ready' });
+    await tell(shown, { type: 'used', fields: [field] });
+    await act(async () => putTab({ ...tab, annotations: [{ pane: 0, selector: 'h1', label: 'here' }] }));
+    await settle();
+    const { contentWindow: next } = document.querySelector('.visualize-frame-pending');
+    const sent = [];
+    next.postMessage = (message) => sent.push(message);
+    await say(next, { type: 'mixdog-preview-ready' });
+    await tell(next, { type: 'ready' });
+    await say(next, { type: 'mixdog-preview-painted' });
+    const given = sent.filter(({ type }) => type === 'fill' || type === 'scroll-to');
+    assert.deepEqual(
+      given.map(({ type, fields }) => [type, fields]),
+      [['fill', [field]]]
+    );
+  });
+});
+
 /** The pane index a press of the remote header's Download / Share reads its file from. */
 async function downloadedPane() {
   const original = remote.source;
@@ -227,11 +247,7 @@ test('a remote page behind another tab rests once it has painted, not before', a
     await show('rest1');
     await rest();
     assert.equal(kept(), '');
-    await act(async () =>
-      window.dispatchEvent(
-        new window.MessageEvent('message', { data: { type: 'mixdog-preview-painted' }, source: frame.contentWindow })
-      )
-    );
+    await say(frame.contentWindow, { type: 'mixdog-preview-painted' });
     for (let wait = 0; wait < 5 && kept() !== 'resting'; wait += 1) await rest();
     assert.equal(kept(), 'resting');
   } finally {

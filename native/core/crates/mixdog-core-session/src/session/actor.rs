@@ -707,6 +707,9 @@ struct RunSlot {
     /// reminders, effort): a turn that fails while `last_model` is still the input row is recorded on this one, so
     /// a retry reads the prompt as it was typed.
     typed_input: Option<ItemRecord>,
+    /// The header before the run's first compaction, once one is stored: what a prompt handed back takes its count, time
+    /// and context reading from.
+    before_compaction: Option<Arc<Header>>,
     /// When the run began (`askStartedAt`) and the input row's `meta.transcript` (`transcriptMeta`): what a
     /// failure record that no end item states is built from.
     started_at: i64,
@@ -904,19 +907,28 @@ pub(super) struct Taken {
 
 impl Taken {
     pub(super) fn of(queued: &Queued) -> Self {
+        // Only what a person typed ever goes back to a composer.
+        if !super::pending::is_persons_entry(&queued.entry) {
+            return Self { id: queued.qid.clone(), ..Self::default() };
+        }
+        Self::of_prompt(queued.qid.clone(), &queued.entry)
+    }
+
+    /// [`Self::of`] for a prompt already known to be a person's.
+    pub(super) fn of_prompt(id: String, entry: &Value) -> Self {
         // `entry.text` is `promptDisplayText(content, options)` (`entry-shape.mjs:17`): the display text when it is not blank, so
         // a composer's chip tokens come back though the intake turned the pasted texts they name into stored parts
         // (`materializePromptSubmission`); else the prompt's text, less the captions its images come back with.
-        let shown = queued.entry.pointer("/options/displayText").and_then(Value::as_str).filter(|text| !mixdog_js::js_trim(text).is_empty());
-        let written = || match &queued.entry["message"] {
+        let shown = entry.pointer("/options/displayText").and_then(Value::as_str).filter(|text| !mixdog_js::js_trim(text).is_empty());
+        let written = || match &entry["message"] {
             Value::Array(parts) => Value::Array(super::restore_hydrate::without_captions(parts, None).into_iter().cloned().collect()),
             message => message.clone(),
         };
         let text = shown.map_or_else(|| message_text(written()), str::to_owned);
-        let files = queued.entry["message"].as_array().map(|parts| parts.iter().filter(|part| part["type"] == "file").cloned().collect()).unwrap_or_default();
-        let pasted_images = queued.entry.pointer("/options/pastedImages").cloned();
-        let image_positions = super::prompt_submission::sent_image_positions(&queued.entry["message"], pasted_images.as_ref().unwrap_or(&Value::Null));
-        Self { id: queued.qid.clone(), text, pasted_images, pasted_texts: queued.entry.pointer("/options/pastedTexts").cloned(), image_positions, files }
+        let files = entry["message"].as_array().map(|parts| parts.iter().filter(|part| part["type"] == "file").cloned().collect()).unwrap_or_default();
+        let pasted_images = entry.pointer("/options/pastedImages").cloned();
+        let image_positions = super::prompt_submission::sent_image_positions(&entry["message"], pasted_images.as_ref().unwrap_or(&Value::Null));
+        Self { id, text, pasted_images, pasted_texts: entry.pointer("/options/pastedTexts").cloned(), image_positions, files }
     }
 }
 
@@ -1446,8 +1458,9 @@ impl Drop for DecisionEnd {
     }
 }
 
-/// A crashed run's id, what it left, and the end it is closed with when it stores its end as a record.
-pub(crate) type RecoveredRun = (String, super::seams::CrashedRows, Option<serde_json::Map<String, Value>>);
+/// A crashed run's id, what it left, the end it is closed with when it stores its end as a record, and the reminders its stored
+/// message told.
+pub(crate) type RecoveredRun = (String, super::seams::CrashedRows, Option<serde_json::Map<String, Value>>, super::prompt_notice::Revisions);
 
 /// State-change update to apply durably to stored `turndone` rows.
 pub(crate) enum TurnChangesPatch {
@@ -2013,6 +2026,8 @@ pub(crate) struct SessionActor {
     outbox: Outbox,
     /// Records released unsaved (a failed barrier) are handed again with the next records (`retry_due`).
     retry_due: bool,
+    /// The last handoff left units behind for want of room in the durability lane: the next goes once there is some.
+    short_of_room: bool,
     /// The callers of the repair under way ([`Ctl::Repair`]); empty while none is.
     repairs: Vec<Waiter>,
     /// The checks of a damaged context started so far: only the newest one's answer counts.
@@ -2522,6 +2537,11 @@ async fn resumed_tools_settled(gate: Option<&super::handle::ResumedToolsGate>) {
     }
 }
 
+/// The durability lane has room for one unit, or is gone.
+async fn lane_room(lane: &mpsc::Sender<ToDurability>) {
+    let _ = lane.reserve().await;
+}
+
 /// A delete's go for its mark; an error when the delete dropped it.
 async fn mark_go(mark: &mut Option<oneshot::Receiver<serde_json::Map<String, Value>>>) -> Result<serde_json::Map<String, Value>, oneshot::error::RecvError> {
     match mark {
@@ -2633,6 +2653,7 @@ impl SessionActor {
             projected: state.clone(),
             acked: state,
             retry_due: false,
+            short_of_room: false,
             repairs: Vec::new(),
             context_checks: 0,
             writes_landed: Vec::new(),
@@ -2870,9 +2891,16 @@ impl SessionActor {
                 // First: a write announces before it answers, so a read sent after the answer sees the change counted.
                 Some(announced) = settings_changed(&mut settings) => { self.stepping(); self.on_settings_changed(announced) }
                 Some(ctl) = self.ch.ctl_rx.recv() => { self.stepping(); self.on_ctl(ctl) }
+                // Ahead of what may end the damage (a stored compaction, a check that reads whole), so it is not told after its
+                // end. A thread that closes leaves it be: a close that is undone takes it then.
+                () = self.cell.context_unreadable.notified(), if !self.deleting && !self.tombstoned && !self.cell.closed.load(SeqCst) => {
+                    self.stepping();
+                    self.context_unreadable();
+                }
                 go = mark_go(&mut self.delete_mark), if marking => { self.stepping(); self.mark_deleted(go.ok()) }
                 Some(msg) = self.ch.dur_rx.recv() => { self.stepping(); self.on_durability(msg) }
                 Some(done) = self.jobs_rx.recv() => { self.stepping(); self.on_job(done) }
+                () = lane_room(&self.ch.dur_tx), if self.short_of_room => self.stepping(),
                 // The core's hold moved while a queue drain waits on it: the pump below drains once it is open (a release, a
                 // cancelled drain).
                 Ok(()) = self.start_hold.changed(), if self.drain_held => self.stepping(),
@@ -3014,6 +3042,7 @@ impl SessionActor {
         self.settle_idle_loop();
         self.pump();
         self.cell.queue_holds_work.store(self.queue_holds_work(), SeqCst);
+        self.cell.restored_queue.store(self.restored_queue, SeqCst);
         // Nobody watches it until a client attaches (a worker, a headless run never does): it starts on the idle clock.
         self.arm_idle_evict();
         // `applyResolvedCwd` of the opened session's cwd (`resume.mjs:158`): unchanged.
@@ -3035,6 +3064,7 @@ impl SessionActor {
         self.cell.turn_held.store(self.ask_lock_held(), SeqCst);
         self.cell.turn_pending.store(self.turn_pending(), SeqCst);
         self.cell.queue_holds_work.store(self.queue_holds_work(), SeqCst);
+        self.cell.restored_queue.store(self.restored_queue, SeqCst);
         self.cell.undo_blocking.store(self.pending_undo_blocking(), SeqCst);
         self.cell.ui_busy.store(self.ui_busy(), SeqCst);
         self.cell.compacting.store(self.compactions > 0, SeqCst);
@@ -3098,7 +3128,31 @@ impl SessionActor {
         self.accept_record_with_final(record, class, display, notes, effects, false)
     }
 
-    fn accept_record_with_final(&mut self, record: Record, class: Class, display: Display, notes: Vec<Note>, effects: Vec<Effect>, turn_final: bool) -> u64 {
+    fn accept_record_with_final(
+        &mut self,
+        record: Record,
+        class: Class,
+        display: Display,
+        notes: Vec<Note>,
+        mut effects: Vec<Effect>,
+        turn_final: bool,
+    ) -> u64 {
+        // A queued host submission taken off unrun is settled once its removal is written: its sender waits on this answer,
+        // and a removal rolled back leaves the entry to run.
+        if let Record::Queue(queue) = &record
+            && queue.action == QueueAction::Dequeue
+            && queue.reason == Some(DequeueReason::Cancelled)
+            && let Some(submission) = self
+                .projected
+                .queue
+                .iter()
+                .find(|q| q.qid == queue.qid.as_str())
+                .and_then(|q| q.entry.pointer("/options/clientSubmissionId"))
+                .and_then(Value::as_str)
+            && let Some(start) = self.cell.routine_starts.lock().unwrap_or_else(|p| p.into_inner()).remove(submission)
+        {
+            effects.push(Effect::SettleStart(submission.to_owned(), Box::new(start)));
+        }
         if matches!(&record, Record::Queue(queue) if matches!(queue.action, QueueAction::Enqueue | QueueAction::Prioritize)) {
             self.restored_queue = false;
         }
@@ -3693,6 +3747,9 @@ impl SessionActor {
                     let _ = ack.send(Ok(()));
                 }
                 self.draft_pump();
+                if !self.draft_fenced() {
+                    self.retry_due |= self.outbox.encoded_behind_held();
+                }
             }
             JobDone::DraftRetryDue => self.draft_retry(),
             JobDone::DraftEnded(rid) => {
@@ -3913,6 +3970,7 @@ impl SessionActor {
         match found {
             Ok(Some(answer)) => {
                 self.submissions.remember(&id, answer.clone());
+                self.take_up_known(&id);
                 self.answer_op(&req, tx, answer);
             }
             Ok(None) => {
@@ -3936,14 +3994,15 @@ impl SessionActor {
                     *display = Display::Shared(shown);
                 }
                 self.outbox.encoded(id, encoded, stored, unit);
-                if self.outbox.has_unsaved() || self.outbox.awaits_retry() {
-                    self.retry_due = true;
-                }
             }
             Err(error) => {
                 self.fail_unit(id, &error);
                 self.rebuild_projected();
             }
+        }
+        // A record that could not be encoded holds back what is behind it no more, as one that was.
+        if self.outbox.has_unsaved() || self.outbox.awaits_retry() {
+            self.retry_due = true;
         }
     }
 
@@ -4227,7 +4286,6 @@ impl SessionActor {
             }
             Ctl::Decide(decision, arbitrated) => self.decided(decision, arbitrated),
             Ctl::RunEnded { turn, outcome, changes } => self.run_ended(turn, outcome, changes),
-            Ctl::ContextUnreadable => self.context_unreadable(),
             Ctl::Repair(tx) => self.repair_requested(tx),
             Ctl::RetryStorage => {
                 let _ = self.ch.dur_tx.try_send(ToDurability::Retry);
@@ -4425,7 +4483,9 @@ impl SessionActor {
                 {
                     run.last_model = Some(row.clone());
                 }
-                let entry = self.accept_record_with_final(record, Class::Normal, display, Vec::new(), vec![Effect::ItemAck(ack)], turn_final);
+                let mut effects = producer::transcribed(&record);
+                effects.push(Effect::ItemAck(ack));
+                let entry = self.accept_record_with_final(record, Class::Normal, display, Vec::new(), effects, turn_final);
                 if let Some(call) = drafted {
                     self.draft_results.insert(entry, (turn.as_str().to_owned(), call));
                 }

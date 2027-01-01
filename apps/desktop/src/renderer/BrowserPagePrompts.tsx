@@ -1,15 +1,16 @@
+import { giveKeysTo } from './approval-focus';
 import { emptyStateHost } from './empty-state-host';
-import { useState, type ReactNode } from 'react';
+import { useLayoutEffect, useRef, useState, type ReactNode } from 'react';
 import { BROWSER_PERMISSION_MAX_SITES } from '../shared/browser-permission-policy';
 import type { DesktopBrowserPageAction, DesktopBrowserPageFrame } from '../shared/contract';
 import { t } from './i18n';
 import { useMobileBack } from './mobile-back';
+import { holdsUserFocus } from './surface-input-focus';
 import { DialogFoot } from './ui/dialog';
 import { Button } from './ui/primitives';
 
-function focusOnArrival(node: HTMLElement | null) {
-  node?.focus({ preventScroll: true });
-}
+/** What is typed here goes to the page: its area, and the line that takes the keys of a remote pane's page. */
+const PAGE_GROUND = '.browser-pane-content, .browser-remote-keyboard';
 
 /** A sibling of the pixel/input surface, never an event ancestor of it. */
 export function BrowserPagePrompts({
@@ -66,7 +67,15 @@ export function BrowserPagePrompts({
   const remember = siteListFull && chosen === 'site' ? '' : chosen;
   const rememberField = asking && !devices && dialog ? (remember ? { remember } : {}) : {};
   // Like an ordinary browser's page dialog: an opaque card naming the site,
-  // focused on arrival so Enter accepts and Escape dismisses it.
+  // focused on arrival so Enter accepts and Escape dismisses it, unless the person types outside the page that asks. Each
+  // prompt is a card of its own (`key`).
+  const card = useRef<HTMLElement>(null);
+  useLayoutEffect(() => {
+    if (!card.current) return;
+    const active = document.activeElement;
+    const typedInPage = active?.closest(PAGE_GROUND) && card.current.closest('.browser-pane')?.contains(active);
+    if (typedInPage || !holdsUserFocus(active)) giveKeysTo(card.current);
+  }, []);
   const accept = () => {
     if (dialog) {
       void answer({
@@ -116,7 +125,7 @@ export function BrowserPagePrompts({
       // A permission card takes focus itself, not a button: Escape reaches
       // it and Enter grants nothing.
       tabIndex={asking ? -1 : undefined}
-      ref={asking ? focusOnArrival : undefined}
+      ref={card}
       onKeyDown={(event) => {
         event.stopPropagation();
         if (event.key === 'Escape') dismiss();
@@ -159,8 +168,7 @@ export function BrowserPagePrompts({
                 }}
                 maxLength={2000}
                 disabled={busy}
-                // biome-ignore lint/a11y/noAutofocus: a page prompt dialog must put focus in its response field
-                autoFocus
+                data-initial=""
               />
             )}
           </div>
@@ -176,7 +184,7 @@ export function BrowserPagePrompts({
                 disabled={busy || (devices !== undefined && !picked)}
                 onClick={accept}
                 // A page dialog puts the focus on its default action.
-                autoFocus={dialog.type !== 'prompt' && !asking}
+                data-initial={asking ? undefined : ''}
               >
                 {confirmLabel}
               </Button>
@@ -280,7 +288,7 @@ function FileChooserCard({ busy, onCancel, onChoose }: { busy: boolean; onCancel
           {t('Cancel')}
         </Button>
         {/* A file-chooser dialog puts the focus on its default action. */}
-        <Button variant="primary" disabled={busy} onClick={onChoose} autoFocus>
+        <Button variant="primary" disabled={busy} onClick={onChoose} data-initial="">
           {t('Choose files')}
         </Button>
       </DialogFoot>

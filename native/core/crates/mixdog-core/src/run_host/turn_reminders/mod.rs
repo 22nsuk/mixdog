@@ -9,8 +9,6 @@ mod zone_names;
 use mixdog_core_prompt::prompt::notice;
 use mixdog_core_session::session::prompt_notice::Revisions;
 use mixdog_core_session::session::reminders;
-use mixdog_core_session::session::thread_switches::mode_notice_text;
-use mixdog_core_session::session::tool_access::can_delegate;
 use mixdog_core_session::session::tool_access::has_todo_tool;
 use mixdog_store::schema::record::Header;
 use serde_json::Value;
@@ -100,45 +98,46 @@ impl Reminders {
     }
 }
 
+/// The notices of what the prompt says that a turn of `header` carries now: a workflow or mode switch and moved settings, then
+/// the working folder, which the agent list goes ahead of; with the revisions the turn acknowledges.
+fn prompt_notices(header: &Header, mode_instructions: Option<&str>) -> Result<(Vec<String>, Option<String>, Revisions), String> {
+    let mut parts: Vec<String> = Vec::new();
+    let mut revisions = Revisions::default();
+    if let Some(workflow) = reminders::workflow_notice(header) {
+        revisions.workflow = workflow.revision;
+        parts.push(workflow.content);
+    }
+    if let Some((revision, content)) = notice::snapshot_pending(header) {
+        revisions.settings = Some(revision);
+        parts.push(content);
+    }
+    if let Some(mode) = reminders::orchestration_notice(header) {
+        revisions.orchestration = mode.revision;
+        let missing = || format!("the {} orchestration mode notice has no instructions to carry", mode.mode);
+        parts.push(reminders::orchestration_content(header, &mode, mode_instructions).ok_or_else(missing)?);
+    }
+    let folder = reminders::workspace_notice(header).map(|workspace| {
+        revisions.workspace = workspace.revision;
+        workspace.content
+    });
+    Ok((parts, folder, revisions))
+}
+
 /// The turn's reminder block, in Node's order.
 pub fn build(facts: &Facts<'_>) -> Result<Reminders, String> {
     let header = facts.header;
-    let mut parts: Vec<String> = Vec::new();
-    let mut revisions = Revisions::default();
+    let (mut parts, folder, mut revisions) = prompt_notices(header, facts.mode_instructions)?;
     let mut push = |content: String| {
         if !content.is_empty() {
             parts.push(content);
         }
     };
 
-    if let Some(workflow) = reminders::workflow_notice(header) {
-        revisions.workflow = workflow.revision;
-        push(workflow.content);
-    }
-    if let Some((revision, content)) = notice::snapshot_pending(header) {
-        revisions.settings = Some(revision);
-        push(content);
-    }
-    if let Some(mode) = reminders::orchestration_notice(header) {
-        revisions.orchestration = mode.revision;
-        let delegates = can_delegate(header);
-        match mode.overlay {
-            Some(content) if delegates => push(content),
-            overlay => {
-                let missing = || format!("the {} orchestration mode notice has no instructions to carry", mode.mode);
-                let instructions = if delegates { Some(facts.mode_instructions.ok_or_else(missing)?) } else { None };
-                push(mode_notice_text(&mode.mode, overlay.is_none(), &[], instructions));
-            }
-        }
-    }
     let listed = listing::notice(header, facts.prior, facts.current_agents);
     if let Some(listed) = &listed {
         push(listed.content.clone());
     }
-    if let Some(workspace) = reminders::workspace_notice(header) {
-        revisions.workspace = workspace.revision;
-        push(workspace.content);
-    }
+    push(folder.unwrap_or_default());
     if let Some(setup) = reminders::setup_notice(header) {
         revisions.setup = setup.revision;
         push(setup.content);

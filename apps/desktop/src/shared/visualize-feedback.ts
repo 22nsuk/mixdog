@@ -107,6 +107,10 @@ export interface VisualizePageMarker {
   seenKey?: string;
 }
 
+/** Who made a pick, as the page tells it: its own script while nobody touches
+ *  the page, a person, or a person by a press main does not hear. */
+export type VisualizeChoiceBy = 'script' | 'person' | 'unheard';
+
 /** Page → renderer. */
 export type VisualizeFeedbackPageMessage =
   | { type: 'ready' }
@@ -114,7 +118,15 @@ export type VisualizeFeedbackPageMessage =
   | { type: 'picked'; id: string; pick: VisualizePagePick; pin?: string }
   | ({ type: 'measured'; id: string } & VisualizePageMeasure)
   /** `selector`: the picked element, for its thumbnail. */
-  | { type: 'choice'; group: string; choice: string; label: string; selected: boolean; selector?: string }
+  | {
+      type: 'choice';
+      group: string;
+      choice: string;
+      label: string;
+      selected: boolean;
+      selector?: string;
+      by: VisualizeChoiceBy;
+    }
   | { type: 'exit-comment' }
   /** A web link the user clicked; `external`: Ctrl/Cmd asked for the system browser. */
   | { type: 'link'; url: string; external: boolean }
@@ -127,6 +139,8 @@ export type VisualizeFeedbackPageMessage =
   | { type: 'scrolled'; x: number; y: number; height: number }
   /** The user did more in the page than scroll it. `fields`: what he filled in that it can be given back. */
   | { type: 'used'; fields: VisualizePageField[] }
+  /** The element of the page that has its focus ('': none), for a reload to give it back. */
+  | { type: 'focused'; selector: string }
   /** From the sound script (visualize-sound.ts), as it starts: it waits to hear whether the page is `seen`. */
   | { type: 'sounds' }
   /** From the same, out of sight: a frame inside the page may go on sounding out of its reach. */
@@ -150,15 +164,14 @@ export type VisualizePageField = { selector: string } & (
   | { picked: number[] }
 );
 
-/** Renderer → page. `choices` (the pane's queued picks) is sent only in
- *  answer to `ready`, so a reloaded page shows them again. Points are in the
- *  pane's viewport CSS px. */
+/** Renderer → page. `choices`: the picks the page marks, the queued ones and
+ *  those already sent. Points are in the pane's viewport CSS px. */
 export type VisualizeFeedbackParentMessage =
   | {
       type: 'state';
       comment: boolean;
       markers: VisualizePageMarker[];
-      choices?: Array<{ group: string; choice: string }>;
+      choices: Array<{ group: string; choice: string }>;
       /** Element kind nouns in the UI language, for the hover label. */
       nouns?: Record<string, string>;
     }
@@ -183,6 +196,8 @@ export type VisualizeFeedbackParentMessage =
   | { type: 'scroll-to'; x: number; y: number }
   /** Fill in what the user had filled in a page that was let go. */
   | { type: 'fill'; fields: VisualizePageField[] }
+  /** The page has the focus of the one it replaced: on this element of it. */
+  | { type: 'focus'; selector: string }
   /** Whether the page can be seen. Out of sight its sound script lets it make no sound. */
   | { type: 'seen'; on: boolean }
   /** To the same: that frame does sound; it is unloaded until the page is seen. */
@@ -266,6 +281,7 @@ export function visualizeFeedbackPageMessage(value: unknown): VisualizeFeedbackP
     const raw = Array.isArray(data.fields) ? data.fields.slice(0, MAX_VISUALIZE_FIELDS) : [];
     return { type: 'used', fields: raw.flatMap(pageField) };
   }
+  if (data.type === 'focused') return { type: 'focused', selector: clip(data.selector, MAX_SELECTOR) };
   if (data.type === 'media') {
     const raw = Array.isArray(data.places) ? data.places.slice(0, MAX_VISUALIZE_PLACES) : [];
     return {
@@ -302,6 +318,7 @@ export function visualizeFeedbackPageMessage(value: unknown): VisualizeFeedbackP
       label: clip(data.label, MAX_LABEL),
       selected: data.selected === true,
       ...(selector ? { selector } : {}),
+      by: data.by === 'person' || data.by === 'unheard' ? data.by : 'script',
     };
   }
   if (data.type === 'measured') {
@@ -990,9 +1007,30 @@ const FEEDBACK_SOURCE = String.raw`(function (target) {
     var text = node.getAttribute('data-choice-label') || node.getAttribute('aria-label') || node.textContent || '';
     return cut(redact(text.replace(/\s+/g, ' ').replace(/^\s+|\s+$/g, '')), 80);
   }
+  // The person's press being handled, by the trusted event it comes as: a click the page makes of it is the person's too.
+  // Main counts a mouse, Enter and Space in this page; a finger, a pen, any other key (the arrows of a radio group) and a
+  // screen reader's press it does not ('unheard').
+  var press = '';
+  var held = false;
+  function onPress(event) {
+    if (!event.isTrusted) return;
+    var counted = event.key === 'Enter' || event.key === ' ';
+    if (event.type === 'keyup') {
+      if (counted) setTimeout(function () { held = false; }, 0);
+      return;
+    }
+    if (event.type === 'keydown') held = counted;
+    var heard = event.type === 'click' && event.pointerType ? event.pointerType === 'mouse' : held;
+    press = heard ? 'person' : 'unheard';
+    setTimeout(function () { press = ''; }, 0);
+  }
+  // One press is one choice: a label's click goes on to its field as a second one.
+  var chosen = null;
   function choose(start) {
     var node = start && start.closest ? start.closest('[data-choice]') : null;
-    if (!node) return;
+    if (!node || node === chosen) return;
+    chosen = node;
+    setTimeout(function () { chosen = null; }, 0);
     var group = groupOf(node);
     var choice = choiceOf(node);
     if (!choice) return;
@@ -1000,7 +1038,10 @@ const FEEDBACK_SOURCE = String.raw`(function (target) {
     var all = document.querySelectorAll('[data-choice]');
     for (var i = 0; i < all.length; i++) if (groupOf(all[i]) === group) all[i].removeAttribute('data-choice-selected');
     if (selected) node.setAttribute('data-choice-selected', '');
-    post({ type: 'choice', group: group, choice: choice, label: choiceLabel(node), selected: selected, selector: selectorFor(node) });
+    // A browser without this API tells a person by the press alone.
+    var active = navigator.userActivation;
+    var by = press || (active && active.isActive ? 'person' : 'script');
+    post({ type: 'choice', group: group, choice: choice, label: choiceLabel(node), selected: selected, selector: selectorFor(node), by: by });
   }
   function markChoices(list) {
     var all = document.querySelectorAll('[data-choice]');
@@ -1123,6 +1164,15 @@ const FEEDBACK_SOURCE = String.raw`(function (target) {
     }
   }
 
+  // As an element loses the focus to another the document has it for a moment; as the frame does, the element keeps it.
+  function tellFocus() {
+    var node = document.activeElement;
+    var held = node && node !== document.body && node !== document.documentElement;
+    post({ type: 'focused', selector: held ? selectorFor(node) : '' });
+  }
+  addEventListener('focusin', tellFocus, true);
+  addEventListener('focusout', tellFocus, true);
+
   // A picture of the page is kept only when nothing in it is secret: no
   // secret-looking field in view, and no other page inside, which this one cannot read.
   function picturable(scope) {
@@ -1141,8 +1191,10 @@ const FEEDBACK_SOURCE = String.raw`(function (target) {
 
   // Comment mode lays the panel's own layer over the pane, so a page click
   // here is always an ordinary click (a choice, or the page's own). The panel
-  // takes a choice only with live user activation (visualize-feedback-gate).
-  addEventListener('click', function (event) {
+  // takes a choice only with a person behind it (visualize-feedback-gate).
+  ['keydown', 'keyup', 'click'].forEach(function (type) { addEventListener(type, onPress, true); });
+  // On the document, not the window: iOS makes a tap on a plain element a click only for a listener on it or on a node above it.
+  document.addEventListener('click', function (event) {
     if (!state.comment) choose(event.target);
   }, true);
   addEventListener('click', function (event) {
@@ -1262,6 +1314,11 @@ const FEEDBACK_SOURCE = String.raw`(function (target) {
       if (Array.isArray(message.fields)) fill(message.fields);
       return;
     }
+    if (message.type === 'focus') {
+      var field = typeof message.selector === 'string' ? find(message.selector) : null;
+      if (field) field.focus({ preventScroll: true });
+      return;
+    }
     if (message.type === 'picture') {
       if (typeof message.id === 'string') post({ type: 'pictured', id: message.id, ok: picturable(document) });
       return;
@@ -1309,6 +1366,7 @@ const FEEDBACK_SOURCE = String.raw`(function (target) {
     post({ type: 'ready' });
     post({ type: 'tweaks', raw: readTweaks() });
     noteUsed();
+    if (document.hasFocus()) tellFocus();
   }
   if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', install);
   else install();

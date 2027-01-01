@@ -11,7 +11,8 @@ use sha2::Digest;
 use sha2::Sha256;
 
 /// `PROMPT_SETTING_SECTIONS`, in prompt order.
-pub(crate) const SECTIONS: [&str; 7] = ["meta", "workflow", "orchestration", "skills", "instructionFiles", "coreMemory", "language"];
+pub(crate) const SECTIONS: [&str; 10] =
+    ["meta", "workflow", "orchestration", "skills", "instructionFiles", "coreMemory", "language", "projectInstructions", "customRules", "agentProfile"];
 
 static SKILL_NAME: LazyLock<JsRegex> = LazyLock::new(|| JsRegex::new_static(r"^- ([^:[]+?)(?::|\s\[|$)", ""));
 
@@ -29,6 +30,11 @@ pub struct Sections<'a> {
     pub core_memory: &'a str,
     pub language: &'a str,
     pub instruction_files_mode: &'a str,
+    pub project_instructions: &'a str,
+    pub custom_rules: &'a str,
+    pub agent_profile: &'a str,
+    /// The user's shared part of the output styles, as a file.
+    pub style_common: &'a str,
 }
 
 /// `hashOf`: the first 16 hex digits of the SHA-256 of the trimmed text.
@@ -48,7 +54,7 @@ pub(crate) fn skill_names(manifest: &str) -> Vec<String> {
         .collect()
 }
 
-fn section_text<'a>(sections: &Sections<'a>, key: &str) -> &'a str {
+pub(super) fn section_text<'a>(sections: &Sections<'a>, key: &str) -> &'a str {
     match key {
         "meta" => sections.meta,
         "workflow" => sections.workflow,
@@ -56,6 +62,9 @@ fn section_text<'a>(sections: &Sections<'a>, key: &str) -> &'a str {
         "skills" => sections.skills,
         "instructionFiles" => sections.instruction_files,
         "coreMemory" => sections.core_memory,
+        "projectInstructions" => sections.project_instructions,
+        "customRules" => sections.custom_rules,
+        "agentProfile" => sections.agent_profile,
         _ => sections.language,
     }
 }
@@ -67,8 +76,12 @@ pub fn prompt_settings_record(sections: &Sections) -> Value {
     let text = |value: &str| Value::String(value.to_owned());
     let mut texts = Map::new();
     texts.insert("meta".into(), text(sections.meta));
+    if !sections.style_common.is_empty() {
+        texts.insert("styleCommon".into(), text(sections.style_common));
+    }
     if !sections.workflow_id.is_empty() {
         texts.insert("workflowId".into(), text(sections.workflow_id));
+        texts.insert("workflow".into(), text(sections.workflow));
     }
     texts.insert("orchestration".into(), text(sections.orchestration));
     texts.insert("orchestrationMode".into(), text(sections.orchestration_mode));
@@ -77,6 +90,12 @@ pub fn prompt_settings_record(sections: &Sections) -> Value {
     texts.insert("skills".into(), Value::Array(skill_names(sections.skills).into_iter().map(Value::String).collect()));
     if !sections.instruction_files_mode.is_empty() {
         texts.insert("instructionFilesMode".into(), text(sections.instruction_files_mode));
+    }
+    for key in ["projectInstructions", "customRules", "agentProfile"] {
+        let files = section_text(sections, key);
+        if !files.is_empty() {
+            texts.insert(key.into(), text(files));
+        }
     }
     let mut record = Map::new();
     record.insert("revision".into(), Value::String(revision));

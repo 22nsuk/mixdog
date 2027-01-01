@@ -30,9 +30,15 @@ impl Ask {
         Value::from(self.messages.clone()).to_string()
     }
 
-    /// Of the conversation at the end of its own request, or of a transcript of it.
+    /// The work note of a compaction, which asks for one, at the end of the conversation's own request or of a transcript of it.
     pub fn is_summary(&self) -> bool {
-        self.last().contains("<compaction-request>") || self.system.contains("anchored context summarization assistant")
+        // As the message holds it: escaped.
+        self.last().contains(Value::from(mixdog_agent::compact::summary::NOTE_REQUEST).to_string().trim_matches('"'))
+    }
+
+    /// A recap of what leaves the conversation: a compaction asks for as many as that takes.
+    pub fn is_recap(&self) -> bool {
+        self.system.contains("# Role: cycle1-agent")
     }
 }
 

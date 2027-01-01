@@ -406,6 +406,7 @@ impl SessionActor {
             && let Some(id) = submission_id(&params.input).map(str::to_owned)
         {
             if let Some(answer) = self.submissions.answers.get(&id).cloned() {
+                self.take_up_known(&id);
                 self.answer_op(&req, tx, answer);
                 return Ok(());
             }
@@ -476,6 +477,32 @@ impl SessionActor {
                 Ok(())
             }
             Err(error) => fail(error, tx, &mut self.ops),
+        }
+    }
+
+    /// A start the runtime sent again under an id taken in before (the core restarted): its stored entry is that start's turn, so
+    /// the restored queue drains without waiting for a resume, and one whose turn runs hears that turn's end. Any other is let
+    /// go of: nothing would claim it. Its turn is starting, settling or not stored yet, which the stored conversation tells
+    /// later; or the thread is idle without the entry, and the start hears that it will not run.
+    pub(super) fn take_up_known(&mut self, id: &str) {
+        let waits = self.projected.queue.iter().any(|q| super::super::pending::client_submission(&q.entry) == Some(id));
+        let begun = self.pending_work.as_ref().is_some_and(|work| work.submissions.iter().any(|owned| owned == id));
+        let mut starts = self.cell.routine_starts.lock().unwrap_or_else(|p| p.into_inner());
+        if waits && !begun {
+            let drains = starts.contains_key(id) && std::mem::take(&mut self.restored_queue);
+            drop(starts);
+            if drains {
+                self.start_next_queued();
+            }
+            return;
+        }
+        let Some(start) = starts.remove(id) else { return };
+        drop(starts);
+        if let Some(run) = self.run.as_mut().filter(|run| run.work.submissions.iter().any(|owned| owned == id)) {
+            (start.on_start)();
+            run.joined.push(start.done);
+        } else if !self.turn_busy() && self.outbox.is_empty() {
+            let _ = start.done.send(crate::session::RunOutcome::Interrupted);
         }
     }
 
@@ -669,6 +696,7 @@ impl SessionActor {
         // The entry's `transcriptMeta` (`pending-messages`; read by `mergeSteeringMetadata`,
         // `steering.mjs:62`): the hop and bot chain a host submitter gave this submission. Only a
         // host submission has them (`SubmitOptions` refuses `hop`), registered under its id.
+        let mut skill_selection = None;
         let host_meta = params.input.options.as_ref().and_then(|o| o.client_submission_id.as_deref()).and_then(|submission| {
             let starts = self.cell.routine_starts.lock().unwrap_or_else(|p| p.into_inner());
             let start = starts.get(submission)?;
@@ -685,19 +713,24 @@ impl SessionActor {
             if !start.bot_chain.is_empty() {
                 meta.insert("botChain".into(), json!(start.bot_chain));
             }
+            if let Some(trigger) = &start.trigger {
+                meta.insert("routineTrigger".into(), trigger.clone());
+            }
+            skill_selection.clone_from(&start.skill_selection);
             (!meta.is_empty()).then_some(Value::Object(meta))
         });
         if let Some(meta) = host_meta {
             entry["transcriptMeta"] = meta;
+        }
+        if let Some(selection) = skill_selection {
+            entry[super::super::pending::SKILL_SELECTION] = Value::String(selection);
         }
         super::super::staged_originals::record_missing(&mut entry, &missing);
         super::super::pending::record_wait(&mut entry, super::super::pending::waited_route(&req.params).as_ref());
         if let Some(submitter) = &submitter {
             with_submitter(&mut entry, submitter);
         }
-        if typed {
-            entry[mixdog_agent::message_row::TYPED] = json!(true);
-        }
+        entry[mixdog_agent::message_row::TYPED] = json!(typed);
         entry["queuedAtOrdinal"] = json!(self.acked_end);
         if let Some(run) = &self.run {
             entry["queuedDuringTurn"] = json!(run.turn.as_str());
@@ -756,6 +789,7 @@ impl SessionActor {
             .queue
             .iter()
             .filter(|q| !self.sending_steers.contains_key(&q.qid) && !super::super::control::is_delivery_uncertain(&q.entry))
+            .filter(|q| super::super::pending::is_persons_entry(&q.entry))
             .cloned()
             .collect()
     }
@@ -817,7 +851,8 @@ impl SessionActor {
             records.push((record, Class::Normal, Display::None, Vec::new()));
         }
         let mut extra = Vec::new();
-        if params.restore {
+        // What is not a person's gives the composer nothing.
+        if params.restore && queued.iter().any(|q| super::super::pending::is_persons_entry(&q.entry)) {
             let device = match req.ctx.caller {
                 Caller::Connection(connection) => self.deps.devices.describe(connection).device,
                 Caller::Internal(name) => name.to_owned(),
@@ -825,7 +860,7 @@ impl SessionActor {
             let present = |text: &&String| !mixdog_js::js_trim(text).is_empty();
             let text = taken.iter().map(|entry| &entry.text).filter(present).cloned().collect::<Vec<_>>().join("\n");
             extra.push(Change::Section(Section::PromptRestore(Some(prompt_restore(submissions_of(&queued), text, device, self.deps.clock.now_ms())))));
-            extra.extend(taken.into_iter().map(|entry| Change::PromptWithout(entry.text)));
+            extra.extend(taken.into_iter().filter(|entry| !entry.text.is_empty()).map(|entry| Change::PromptWithout(entry.text)));
         }
         Ok(Plan { kind: PlanKind::Records(records, extra), value, after: None, prompt: None })
     }
@@ -968,9 +1003,10 @@ impl SessionActor {
         if let Some(reset) = self.agent_session_reset() {
             records.push((reset, Class::Normal, Display::None, Vec::new()));
         }
-        if let Some(change) = crate::session::thread_switches::retell_tool_list(&self.projected.header) {
-            records.push((Record::Meta(MetaRecord { op: None, change: Slot::Inline(change) }), Class::Normal, Display::None, Vec::new()));
-        }
+        records.extend(
+            crate::session::reminders::retell(&self.projected.header)
+                .map(|change| (Record::Meta(MetaRecord { op: None, change: Slot::Inline(change) }), Class::Normal, Display::None, Vec::new())),
+        );
         records.extend(cards.into_iter().map(|(record, display)| (record, Class::Normal, display, Vec::new())));
         let extra = vec![Change::PromptWithout(text)];
         let grants = self.skill_grants_after_rewind(&cut);

@@ -360,18 +360,16 @@ function SignInCard({
   const [shown, setShown] = useState(false);
   const [busyWith, setBusyWith] = useState<'page' | 'account' | ''>('');
   const [chosen, setChosen] = useState<string | null>(null);
-  useConversationReleaseHold(() => !settled && entry.typed());
+  useConversationReleaseHold(() => !settled && entry.typed(), true);
   const icon = useRequestIcon(asRecord(secret ? approval.secret : approval.takeover));
   // Another device hears of the icon from the PC whose browser holds the page.
   const favicon = icon ?? safeApprovalImageUrl(host?.favicon);
   const { owner: ownerSession, viewer } = page;
-  useEffect(
-    () =>
-      waiting && ownerSession
-        ? holdBrowserTakeover(ownerSession, signIn.tab, { id, viewer, favicon: favicon ?? '' })
-        : undefined,
-    [waiting, ownerSession, signIn.tab, id, viewer, favicon]
-  );
+  useEffect(() => {
+    if (!waiting || !ownerSession) return undefined;
+    const request = { id, viewer, favicon: favicon ?? '', stopping: !controlReady };
+    return holdBrowserTakeover(ownerSession, signIn.tab, request);
+  }, [waiting, ownerSession, signIn.tab, id, viewer, favicon, controlReady]);
 
   const canOpen =
     page.available &&
@@ -491,7 +489,7 @@ function SignInCard({
       focus="card"
       enterAllows
       own={own}
-      onSend={(words) => void answerInstead(words, decide)}
+      onSend={takesInstead() ? (words) => void answerInstead(words, decide) : undefined}
       status={approvalSettledStatus('takeover', settled)}
       error={error}
       busy={resolving || entry.sending}
@@ -531,6 +529,11 @@ function SignInCard({
       <ApprovalOwnWords besideValue={step === 'form' || step === 'code'} />
     </ApprovalPrompt>
   );
+}
+
+/** A paired phone's PC may predate `instead`, and refuses it. */
+function takesInstead(): boolean {
+  return desktopApi()?.remoteInsteadRefused !== true;
 }
 
 /** The person's own words in place of done or cancel (shared/handoff-answer.ts). */
@@ -1293,15 +1296,24 @@ function ToolApprovalCard({
   const { decide, decided, resolving, error, setError } = decision;
   const page = useHandoverPage(approval, hostSessionId, setError);
   const siteIcon = useRequestIcon(asRecord(model.kind === 'secret' ? approval.secret : approval.takeover));
-  const takeoverSessionId = page.owner;
+  const { owner: takeoverSessionId, viewer } = page;
   const controlReady = useControlReady(id, takeoverSessionId, model.kind === 'takeover' && !settled && !decided);
   const browserTakeover = model.kind === 'takeover' && model.surface === 'browser' && !settled;
-  // While it waits, a phone tap on the streamed page raises the soft keyboard.
+  // While it waits, a phone tap on the streamed page raises the soft keyboard, and a view of the page over this card can
+  // finish it.
   const takeoverTab = model.takeoverTarget?.tab ?? '';
-  useEffect(
-    () => (browserTakeover && takeoverSessionId ? holdBrowserTakeover(takeoverSessionId, takeoverTab) : undefined),
-    [browserTakeover, takeoverSessionId, takeoverTab]
-  );
+  const endsInValue = model.stepValue !== null;
+  useEffect(() => {
+    if (!browserTakeover || !takeoverSessionId) return undefined;
+    return holdBrowserTakeover(takeoverSessionId, takeoverTab, {
+      id,
+      viewer,
+      favicon: siteIcon ?? '',
+      step: true,
+      value: endsInValue,
+      stopping: !controlReady,
+    });
+  }, [browserTakeover, takeoverSessionId, takeoverTab, id, viewer, siteIcon, endsInValue, controlReady]);
   const openScreen = remoteScreenAvailable(desktopApi(), isMobileRemoteSurface());
   const [text, setText] = useState(() => takeHandedOver<string>(hostSessionId, `approval:${id}`) ?? model.payload);
   const entry = useSecretEntry(model, decision);
@@ -1311,7 +1323,7 @@ function ToolApprovalCard({
   useHandedOver(hostSessionId, `approval:${id}`, () => (!settled && edited ? text : undefined));
   // Changed text or a partly filled sign-in form not sent yet keeps the
   // conversation; a field's value is only tested for emptiness, never kept.
-  useConversationReleaseHold(() => !settled && (edited || entry.typed()));
+  useConversationReleaseHold(() => !settled && (edited || entry.typed()), true);
   // The desktop API supplies both; a paired phone's takes no secret, and a hand-over's value from a PC that says so.
   const api = desktopApi();
   const secretEntry = typeof (model.stepValue ? api?.provideHandoffValue : api?.provideSecretInput) === 'function';
@@ -1411,7 +1423,7 @@ function ToolApprovalCard({
     visual = <ApprovalPageSnapshot snapshot={pageSnapshot} label={model.title} onOpen={openPlace} />;
   let title = model.kind === 'outbound' ? actionQuestion(model.action) : model.title;
   if (model.kind === 'secret' && !secretEntry) title = t('Enter it on your PC');
-  const takesValue = model.kind === 'secret' || model.stepValue !== null;
+  const takesValue = model.kind === 'secret' || endsInValue;
   const ownWords = <ApprovalOwnWords besideValue={takesValue && secretEntry} />;
   return (
     <ApprovalPrompt
@@ -1430,7 +1442,7 @@ function ToolApprovalCard({
       focus={handsOver ? 'card' : clickOnly ? 'deny' : 'primary'}
       enterAllows={!clickOnly}
       own={own}
-      onSend={sendWords}
+      onSend={handsOver && !takesInstead() ? undefined : sendWords}
       status={status}
       error={error}
       busy={busy}

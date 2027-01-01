@@ -17,7 +17,7 @@ type RouteSheetRefs = {
  *  sheet and flyout occupy, and the refs the panes share. */
 export function useRouteSheet({
   field = false,
-  rowWide = false,
+  panelRow = false,
   placement,
   align,
   sheetHeight,
@@ -26,8 +26,8 @@ export function useRouteSheet({
 }: {
   /** The trigger is a form's field (useRouteLayout). */
   field?: boolean;
-  /** The trigger is a session panel row: the sheet stands on its edges (useRouteLayout). */
-  rowWide?: boolean;
+  /** The trigger is a session panel row (useRouteLayout). */
+  panelRow?: boolean;
   placement: 'above' | 'below';
   align: 'start' | 'end';
   sheetHeight: number;
@@ -110,7 +110,7 @@ export function useRouteSheet({
     setFlyoutBox,
     setDrill,
     field,
-    rowWide,
+    panelRow,
     bottomSheet: phoneSheet,
   });
   const paneRow = () => (pane ? rowButtons.current[pane] : null);
@@ -231,6 +231,7 @@ function useRouteSheetGuards({
 export function useRoutePaneNavigation({
   tuningDisabled,
   respondsToModelPicker,
+  onConnectProvider,
   onOpenModelPane,
   setPane,
   layoutFor,
@@ -239,6 +240,8 @@ export function useRoutePaneNavigation({
 }: {
   tuningDisabled: boolean;
   respondsToModelPicker: boolean;
+  /** Set while no provider is connected: it answers the request in place of the picker. */
+  onConnectProvider?: () => void;
   onOpenModelPane?: () => void;
   setPane: (pane: RouteSheetPane) => void;
   layoutFor: (pane: RouteSheetPane) => void;
@@ -260,6 +263,10 @@ export function useRoutePaneNavigation({
 
   const openModelPicker = useRef(() => {});
   openModelPicker.current = () => {
+    if (onConnectProvider) {
+      onConnectProvider();
+      return;
+    }
     show();
     openPane('model');
   };
@@ -299,5 +306,5 @@ export function useRoutePaneNavigation({
     }, 0);
   };
 
-  return { modelCatalogReady, openPane, focusPane };
+  return { modelCatalogReady, openPane, focusPane, openModelPicker: () => openModelPicker.current() };
 }

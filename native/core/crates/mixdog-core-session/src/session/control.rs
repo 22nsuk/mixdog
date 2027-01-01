@@ -98,8 +98,6 @@ pub(crate) enum Ctl {
         outcome: RunOutcome,
         changes: Option<mixdog_protocol::TurnEndChanges>,
     },
-    /// A read of the thread's model context met damage of its log.
-    ContextUnreadable,
     /// The user's repair of the thread's damaged log (`thread/repair`), answered once the thread takes writes again.
     Repair(tokio::sync::oneshot::Sender<Result<mixdog_core_api::Reply, CoreError>>),
     /// The user's "Retry storage" (SM §8 `PendingRollback`).
@@ -385,6 +383,9 @@ pub(crate) struct ControlCell {
     /// The session's "Allow for this session" grants: in memory, one set per loaded session.
     pub grants: Arc<mixdog_tools::policy::SessionGrants>,
     pub ctl_tx: mpsc::Sender<Ctl>,
+    /// Told when a read of the thread's model context met damage of its log. No lane: the read may be the last one, so a full
+    /// lane must not lose it.
+    pub context_unreadable: tokio::sync::Notify,
     pub steer_cap: usize,
     /// The admission word: the feed subscribers attached now (the low bits), [`ATTACHED`] once an
     /// attach was ever admitted, and [`CLOSING`] once the thread is closed to attaches. Attach
@@ -406,6 +407,8 @@ pub(crate) struct ControlCell {
     pub turn_pending: std::sync::atomic::AtomicBool,
     /// The actor's `queue_holds_work()` after its last step: the queue holds runnable work, not only held completion notices.
     pub queue_holds_work: std::sync::atomic::AtomicBool,
+    /// The queue is what an earlier process left: nothing of it runs until a resume or a new start.
+    pub restored_queue: std::sync::atomic::AtomicBool,
     /// True while a pending undo operation locks this thread against new mutations and deletes.
     pub undo_blocking: std::sync::atomic::AtomicBool,
     /// Node's `state.busy` (a turn runs or starts) and `state.commandBusy` (a compaction runs), as
@@ -984,7 +987,8 @@ pub(super) fn is_prioritizable_entry(entry: &Value) -> bool {
 /// Queued user prompts waiting to be inserted into the running turn (`now`/`next`, not slash commands,
 /// held entries, or `later`): only these turn a user Stop into an interrupt.
 pub(super) fn is_steering_entry(entry: &Value) -> bool {
-    is_editable_entry(entry)
+    !is_delivery_uncertain(entry)
+        && super::pending::is_persons_entry(entry)
         && !super::pending::is_slash_entry(entry)
         && !is_held_by_stop(entry)
         && super::run::within_priority(entry, super::run::Priority::Next)

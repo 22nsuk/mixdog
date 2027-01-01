@@ -61,6 +61,30 @@ fn answers(compact: Arc<tokio::sync::Notify>) -> Script {
     })
 }
 
+/// Holds the next open once its thread is loaded and before the directory has it, until told.
+#[derive(Clone, Default)]
+struct HeldOpen(Arc<std::sync::Mutex<Option<std::sync::mpsc::Receiver<()>>>>);
+
+#[async_trait::async_trait]
+impl super::NewThreadRoute for HeldOpen {
+    async fn adopt(&self, _: &ThreadId, _: Option<&serde_json::Map<String, Value>>) -> Result<serde_json::Map<String, Value>, String> {
+        Ok(Default::default())
+    }
+    async fn adopt_control(&self, _: &ThreadId) -> Result<serde_json::Map<String, Value>, String> {
+        Ok(Default::default())
+    }
+    async fn seat(&self, _: &ThreadId) -> Result<(), String> {
+        Ok(())
+    }
+    fn boot(&self, _: &ThreadId, _: &mixdog_store::schema::record::Header) {
+        let held = self.0.lock().unwrap().take();
+        if let Some(held) = held {
+            // Hands the worker's other tasks on: the read this waits for may be one of them.
+            tokio::task::block_in_place(|| held.recv()).expect("the test lets the open go on");
+        }
+    }
+}
+
 struct World {
     data: DataDir,
     index: SqliteStore,
@@ -68,6 +92,7 @@ struct World {
     rig: Rig,
     directory: SessionDirectory,
     compact: Arc<tokio::sync::Notify>,
+    held_open: HeldOpen,
 }
 
 impl World {
@@ -106,8 +131,10 @@ impl World {
         rig.set_script(answers(compact.clone()));
         let mut deps = rig.deps_parts(threads.clone());
         deps.transcript = Arc::new(super::testing::RecordTranscript::new());
+        let held_open = HeldOpen::default();
+        deps.new_route = Arc::new(held_open.clone());
         let directory = SessionDirectory::new(Arc::new(deps));
-        Self { data, index, threads, rig, directory, compact }
+        Self { data, index, threads, rig, directory, compact, held_open }
     }
 
     fn dir(&self, id: &ThreadId) -> PathBuf {
@@ -169,12 +196,6 @@ impl World {
         self.open(&ThreadId::from(value["thread"]["id"].as_str().expect("the fork's id"))).await
     }
 
-    async fn summary(&self, id: &ThreadId) -> Value {
-        // An acknowledged turn can still be waiting for the index writer.
-        self.threads.projected().await;
-        serde_json::from_str(&self.index.summary(id.as_str()).await.unwrap().expect("listed")).unwrap()
-    }
-
     /// The conversation takes a message and its answer, stored.
     async fn says(&self, handle: &SessionHandle, prompt: &str) {
         turn(handle, prompt, &format!("op-{}", &prompt[..prompt.len().min(20)])).await;
@@ -216,6 +237,7 @@ impl World {
         });
         self.index.project(written.unwrap().await.unwrap()).await.unwrap();
     }
+
     /// Every blob file of the store.
     fn blobs(&self) -> Vec<PathBuf> {
         let mut found = Vec::new();
@@ -320,7 +342,9 @@ async fn a_repaired_conversation_goes_on_from_before_its_damage() {
     let [aside] = kept_aside.as_slice() else { panic!("one repair: {kept_aside:?}") };
     let cut = std::fs::read(aside.join(log_name(0))).unwrap();
     assert!(damaged.ends_with(&cut) && !cut.is_empty(), "the bytes cut off are kept as they were");
-    let summary = world.summary(&id).await;
+    // As the list does: the row is read once the index has the writes acknowledged before it.
+    world.threads.projected().await;
+    let summary: Value = serde_json::from_str(&world.index.summary(id.as_str()).await.unwrap().expect("listed")).unwrap();
     let messages = context.len() as u64;
     assert_eq!(summary["messageCount"], messages, "the list counts what is there: {summary}");
 
@@ -464,6 +488,50 @@ async fn a_context_that_cannot_be_read_is_told_and_forked() {
     handle.request(request("thread/clear", json!({ "threadId": id, "opId": "op-clear" }), "op-clear")).await.expect("cleared");
     eventually_on!(&[&handle.cell.stepped], || (damage_of(&handle).is_none() && settled_idle(&handle)).then_some(())).await;
     world.says(&handle, "after").await;
+}
+
+/// The open's own read of the context may meet the damage before the directory has the thread; no read follows it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn damage_met_before_the_open_ends_is_told() {
+    let world = World::new().await;
+    let id = world.conversation().await;
+    world.damage(&id, "two", false);
+    let watch = world.threads.context_damage.lock().unwrap().clone().expect("the directory watches");
+    let (met, held) = std::sync::mpsc::channel();
+    *world.held_open.0.lock().unwrap() = Some(held);
+    world.threads.watch_context_damage(Arc::new(move |thread| {
+        watch(thread);
+        let _ = met.send(());
+    }));
+    let handle = world.open(&id).await;
+    let told = told_unreadable(&handle).await;
+    assert_eq!(world.damages(&id), [told], "told once");
+}
+
+/// Damage met while the thread's control lane is full is told all the same. The runtime's one worker is held, so the actor
+/// takes nothing off the lane while the damage is met.
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn damage_met_with_a_full_control_lane_is_told() {
+    let world = World::new().await;
+    let id = world.conversation().await;
+    let handle = world.open(&id).await;
+    handle.image_gate.settled().await;
+    world.damage(&id, "two", false);
+    let watch = world.threads.context_damage.lock().unwrap().clone().expect("the directory watches");
+    let (holds, held) = tokio::sync::oneshot::channel();
+    let (go, stop) = std::sync::mpsc::channel::<()>();
+    let worker = tokio::spawn(async move {
+        let _ = holds.send(());
+        let _ = stop.recv();
+    });
+    held.await.expect("the worker is held");
+    while handle.cell.ctl_tx.try_send(super::control::Ctl::Unsubscribed).is_ok() {}
+    watch(&id);
+    watch(&id);
+    go.send(()).expect("the worker waits");
+    worker.await.expect("the worker is let go");
+    let told = told_unreadable(&handle).await;
+    assert_eq!(world.damages(&id), [told], "told once");
 }
 
 /// A compaction that leaves the damaged row out ends the state, in the same run and for the next open.
@@ -683,7 +751,8 @@ async fn a_repair_the_index_did_not_follow_is_finished_by_what_comes_next() {
             }
         }
         world.says(&handle, "four").await;
-        let summary = world.summary(&id).await;
+        world.threads.projected().await;
+        let summary: Value = serde_json::from_str(&world.index.summary(id.as_str()).await.unwrap().expect("listed")).unwrap();
         assert_eq!(summary["messageCount"], handle.history_context().read().await.expect("the context").len(), "{next}: {summary}");
     }
 }
@@ -714,6 +783,7 @@ async fn a_failed_repair_of_a_group_file_is_finished() {
     assert_eq!((texts(&handle), damage_of(&handle)), ([&kept[..], &["repaired".to_owned()]].concat(), None));
     world.says(&handle, "four").await;
 }
+
 /// An interrupted turn whose rows and draft lost their contents opens, told as one no repair helps, is read, forked and deleted.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_interrupted_turn_that_lost_contents_opens() {
