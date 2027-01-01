@@ -6,4 +6,5 @@
   applicable handoffs from coordinating skills. Explain deliberate skips.
 - After compaction or handoff, restore missing instructions needed next
   with `Skill`, especially when a drop notice names them. Reuse retained
-  bodies unless stale. For a missing tool schema use `load_tool` alone.
+  bodies unless stale. For a missing tool schema use only the
+  loader you have (`load_tool` or `tool_search`).
