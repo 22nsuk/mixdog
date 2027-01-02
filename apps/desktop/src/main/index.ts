@@ -4,6 +4,8 @@ import * as nodeModule from 'node:module';
 import { constants as osConstants, freemem, hostname, setPriority, totalmem } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
 import { setMainOutputDir } from './built-paths';
+import { removeStaleAttachmentFolders } from './attachment-temp';
+import { guardPageTeardown } from './browser/guest-teardown';
 import { loginTakeoverOf } from './browser/login-takeover-snapshot';
 import { installRendererConsoleErrorTail } from './renderer-console-error-tail';
 import { inlineBootScriptHash, withInlineBootScript } from './renderer-csp';
@@ -160,6 +162,7 @@ import type { ComputerHost } from './computer';
 import type { ComputerCommand } from './computer/shared/types';
 import { bridgeDiscoveryDirectory } from './bridge/discovery-file';
 import { defaultBrowserPermissionPolicy } from '../shared/browser-permission-policy';
+import { FRAME_FOCUS_FEATURE } from '../shared/frame-focus';
 import type { VisualizeBridgeServer } from './visualize/bridge-server';
 import type { DesktopVisualize } from './visualize/host';
 import { coreLocalPages, createCoreLocalPages, setCoreLocalPages } from './core-local-pages';
@@ -353,6 +356,9 @@ if (holdsSingleInstanceLock && process.platform === 'win32') {
     console.warn('Mixdog desktop crash handler failed to start:', error);
   }
 }
+guardPageTeardown(app, (key, value) => {
+  if (crashReporterStatus === 'local') crashReporter.addExtraParameter(key, value);
+});
 // A second crashReporter.start() is a silent no-op and children inherit CHROME_CRASHPAD_PIPE_NAME, so after the Crashpad
 // handler dies the watcher drops the dead pipe and later children fall back to Windows' own handler.
 let stopCrashHandlerWatch: (() => void) | null = null;
@@ -439,6 +445,8 @@ if (softwareRenderingThisLaunch) {
 if (process.platform === 'win32') {
   app.commandLine.appendSwitch('disable-features', 'CalculateNativeWinOcclusion');
 }
+// For the pages in the side panel's frames. Not by a window's own preferences: windows share the processes of a site.
+app.commandLine.appendSwitch('enable-blink-features', FRAME_FOCUS_FEATURE);
 
 const configuredRendererHeapMb = Number(process.env.MIXDOG_RENDERER_HEAP_MB);
 const rendererHeapMb =
@@ -460,7 +468,7 @@ app.commandLine.appendSwitch(
 // Shell/agent launchers may themselves run below normal priority, which the desktop chrome must not inherit.
 // On Windows it runs a step above the agents' commands, so a loaded machine does not freeze the app.
 if (process.platform === 'win32') {
-  raiseForegroundPriority(() => BrowserWindow.getAllWindows());
+  raiseForegroundPriority(() => BrowserWindow.getAllWindows(), app);
 } else {
   try {
     setPriority(0, osConstants.priority.PRIORITY_NORMAL);
@@ -3381,7 +3389,7 @@ function pinShellZoom(window: BrowserWindow): void {
   window.webContents.setZoomFactor(1);
   void window.webContents.setVisualZoomLevelLimits(1, 1);
   window.webContents.on('dom-ready', () => {
-    window.webContents.setZoomFactor(1);
+    if (!window.isDestroyed()) window.webContents.setZoomFactor(1);
   });
 }
 
@@ -3925,6 +3933,7 @@ if (holdsSingleInstanceLock) {
       installDesktopMenu();
       // The settings read may have landed before the app was ready to host a tray.
       syncDesktopTray();
+      void removeStaleAttachmentFolders(app.getPath('temp')).catch(() => undefined);
       app.on('activate', () => {
         // A Dock click brings back a window hidden by close-to-background.
         if (mainWindow && !mainWindow.isDestroyed()) {

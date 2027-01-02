@@ -9,9 +9,9 @@ use serde_json::Value;
 use super::rules::{KEY_VALUE, QUOTE_EDGES, file_names, read_optional, split_lines, strip_frontmatter};
 use mixdog_core_config::config::PROFILE_EXPERIENCE_LEVELS;
 use mixdog_core_config::config::PROFILE_LANGUAGES;
+use mixdog_core_config::config::harness::decode_file;
 use mixdog_core_config::config::normalize_profile;
 use mixdog_core_config::config::output_style::style_slug;
-use mixdog_core_domains::domains::instructions::decode_file;
 
 const DEFAULT_OUTPUT_STYLE_ID: &str = "simple";
 const OUTPUT_STYLE_ORDER: [&str; 4] = ["detailed", "simple", "minimal", "extreme-minimal"];
@@ -247,8 +247,14 @@ fn list_styles(paths: &LeadPaths) -> Vec<StyleEntry> {
 
 /// `readSharedFormatPartial`: a user copy overrides the built-in one.
 fn shared_format_partial(paths: &LeadPaths) -> String {
-    let user = strip_frontmatter(&read_optional(paths.files, &paths.data_dir.join("output-styles").join("common.md")));
-    if user.is_empty() { strip_frontmatter(&read_optional(paths.files, &shipped_common(paths))) } else { user }
+    user_common(paths).map_or_else(|| strip_frontmatter(&read_optional(paths.files, &shipped_common(paths))), |(_, text)| text)
+}
+
+/// The user's copy of the shared format, `(path, text)`; `None` for one that is absent, empty or unusable.
+pub(super) fn user_common(paths: &LeadPaths) -> Option<(PathBuf, String)> {
+    let path = paths.data_dir.join("output-styles").join("common.md");
+    let text = strip_frontmatter(js_trim(&decode_file(&paths.files.read(&path)?).ok()?));
+    (!text.is_empty()).then_some((path, text))
 }
 
 struct Resolved {

@@ -66,7 +66,6 @@ use super::prompt_submission::Submission;
 use super::prompt_submission::materialize_prompt_submission;
 use super::prompt_submission::touches_store;
 use super::run::ProducerMsg;
-use super::state::Queued;
 use super::stop;
 use super::view::SnapshotParams;
 use mixdog_core_base::approvals::Lineage;
@@ -760,6 +759,9 @@ impl SessionHandle {
         // The resume's release drains what an earlier process left queued (`resume.mjs:72`) and restarts the idle clock, a full
         // control lane or not.
         self.cell.deliver(super::control::Ctl::Resumed);
+        let (admission, id) = (self.deps.turn_admission.clone(), self.id.clone());
+        // The transcript does not wait for the checkout.
+        drop(mixdog_rt::spawn("worktree.opened", mixdog_rt::TaskClass::Work, async move { admission.opened(id.as_str()).await }));
         Ok(Reply::Subscribe(Subscribe { result: json!({ "thread": *view.summary }), feed, window, resume_from }))
     }
 
@@ -770,11 +772,16 @@ impl SessionHandle {
     /// of the messages, amended as above, satisfies it, or the whole conversation is read. Whether any message satisfies
     /// `wanted` is then the answer the whole conversation gives: a match is a message the whole read holds too, and no match
     /// is only answered once every row is read.
+    pub async fn model_messages(&self, wanted: Option<&(dyn Fn(&serde_json::Value) -> bool + Sync)>) -> Result<Vec<serde_json::Value>, CoreError> {
+        Ok(self.model_rows(wanted).await?.into_iter().map(|(_, message)| message).collect())
+    }
+
+    /// [`Self::model_messages`] with each message's stored item.
     #[allow(
         clippy::disallowed_methods,
         reason = "on a replay's virtual clock mixdog_rt::time stops the replay at the count wait and starts the full-history read there; tokio's timer does not"
     )]
-    pub async fn model_messages(&self, wanted: Option<&(dyn Fn(&serde_json::Value) -> bool + Sync)>) -> Result<Vec<serde_json::Value>, CoreError> {
+    pub(super) async fn model_rows(&self, wanted: Option<&(dyn Fn(&serde_json::Value) -> bool + Sync)>) -> Result<Vec<(String, serde_json::Value)>, CoreError> {
         let unsaved = self.unsaved_rows().await?;
         let context = self.history_context();
         // The count waits for a held store (a save that failed), which the whole read does not: a count that does not come at
@@ -798,10 +805,9 @@ impl SessionHandle {
                     None => {}
                 }
             }
-            let messages: Vec<serde_json::Value> = rows.into_iter().map(|(_, message)| message).collect();
             match wanted {
-                Some(wanted) if skip > 0 && !messages.iter().any(wanted) => take = take.saturating_mul(8),
-                _ => return Ok(messages),
+                Some(wanted) if skip > 0 && !rows.iter().any(|(_, message)| wanted(message)) => take = take.saturating_mul(8),
+                _ => return Ok(rows),
             }
         }
     }

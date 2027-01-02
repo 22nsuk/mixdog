@@ -13,6 +13,7 @@ import type { Snapshot } from '../desktop-types';
 import {
   followSettingsWindow,
   openSettingsWindow,
+  reportSettingsTour,
   settingsHaveWindow,
   type SettingsTour,
 } from '../separate/settings-window';
@@ -72,10 +73,11 @@ export function useAppSettingsRouter({
         showSideView('extensions');
         return;
       }
-      if (section === 'model' && requestOpenModelPicker()) {
+      if (section === 'model') {
+        // Closed before the request: with no provider connected the picker answers it by opening Settings itself.
         setSettingsOpen(false);
         setCommandSurface(null);
-        return;
+        if (requestOpenModelPicker()) return;
       }
       if (section === 'workflow' || section === 'websearch' || section === 'model') {
         if (!desktopFeatureEnabled('projects')) return;
@@ -87,6 +89,8 @@ export function useAppSettingsRouter({
         return;
       }
       if (!desktopFeatureEnabled('settings')) return;
+      // Settings asked for anything else no longer show the tour's stop.
+      if (!tour) reportSettingsTour('skip');
       const page = section === 'memory' ? 'memory-enabled' : section;
       if (settingsHaveWindow()) {
         setCommandSurface(null);

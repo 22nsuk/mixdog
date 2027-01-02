@@ -14,6 +14,7 @@ use mixdog_rt::DurabilityIo;
 use mixdog_rt::InLane;
 use mixdog_rt::InteractiveIo;
 use mixdog_rt::MaintenanceIo;
+use mixdog_services::memory::session_search::db::HistoryMessage;
 use mixdog_store::blobs::BlobStore;
 use mixdog_store::context::ContextBlobs;
 use mixdog_store::context::ContextCursor;
@@ -42,6 +43,7 @@ use mixdog_store::schema::checkpoint::FramePos;
 use mixdog_store::schema::record::Header;
 use mixdog_store::schema::record::ItemRecord;
 use mixdog_store::schema::record::Record;
+use mixdog_store::sqlite::AfterCursor;
 use mixdog_store::sqlite::DbError;
 use mixdog_store::sqlite::DirtyMark;
 use mixdog_store::sqlite::Divider;
@@ -518,6 +520,10 @@ impl Drop for Rewriting {
         self.0.running.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
         self.0.done.notify_waiters();
     }
+}
+
+fn index_behind() -> CoreError {
+    internal("index-behind", &"the index did not take a write of the thread: its rows are read again after the next start")
 }
 
 fn writer_lost() -> BarrierError {
@@ -1025,22 +1031,34 @@ mod projector_tests {
 }
 
 /// [`super::seams::TurnIngest`] over the session-search writer; `None` when the process has no memory runtime.
-pub struct SessionSearchTurns(pub Option<Arc<mixdog_services::memory::session_search::ingest::SessionSearchIngest>>);
+pub struct SessionSearchTurns(pub Option<SearchWriter>);
+type SearchWriter =
+    (Arc<mixdog_services::memory::session_search::ingest::SessionSearchIngest>, Arc<dyn mixdog_services::memory::session_search::ingest::StoredSessions>);
 impl SessionSearchTurns {
     /// Over the memory service's one session-search writer (`SessionSearchIngest::new(db,
     /// sensitive)`, the same one `forgetSessionSearch` and the backfill use).
-    pub fn new(ingest: Option<Arc<mixdog_services::memory::session_search::ingest::SessionSearchIngest>>) -> Self {
-        Self(ingest)
+    pub fn new(
+        ingest: Option<Arc<mixdog_services::memory::session_search::ingest::SessionSearchIngest>>,
+        stored: Arc<dyn mixdog_services::memory::session_search::ingest::StoredSessions>,
+    ) -> Self {
+        Self(ingest.map(|ingest| (ingest, stored)))
     }
 }
-/// What the session-search writer takes of a session: its model context, and
+/// Rows with their places in the log, whether more follow, whether some are held back.
+type HistoryAfter = (Vec<(u64, ItemRecord)>, bool, bool);
+/// Messages as memory takes them, each of one it keeps out left out, and where the next page starts.
+type SaidPage = (Vec<HistoryMessage>, Option<AfterCursor>);
+/// What a read of settled logs gives, or what it has to wait for ([`ThreadStore::page_held`]) before it is asked again.
+type AtRest<T> = Result<Result<T, super::seams::HeldBy>, CoreError>;
+
+/// What the session-search writer takes of a session: its stored messages, and
 /// `isAgentOnlySession` (store-summary-visibility.mjs) of the session record. Node's record is
 /// the header with its `id` (`{ ...header, id }`); a stored header carries no `id`, and a root
 /// Lead is recognized by its owner link naming that id.
 pub(crate) fn search_session(
     id: &ThreadId,
     header: &mixdog_store::schema::record::Header,
-    messages: Vec<Value>,
+    messages: Vec<mixdog_services::memory::session_search::db::HistoryMessage>,
 ) -> mixdog_services::memory::session_search::ingest::IngestSession {
     let mut session = header.clone();
     session.insert("id".into(), Value::String(id.as_str().to_owned()));
@@ -1048,12 +1066,13 @@ pub(crate) fn search_session(
         id: id.as_str().to_owned(),
         messages,
         agent_only: mixdog_store::summary::session_visibility(&session) == "agent-only",
+        held: false,
     }
 }
 impl super::seams::TurnIngest for SessionSearchTurns {
-    fn ingest_turn(&self, id: &ThreadId, header: &mixdog_store::schema::record::Header, messages: Vec<Value>) {
-        if let Some(ingest) = &self.0 {
-            ingest.ingest_turn(search_session(id, header, messages));
+    fn ingest_turn(&self, id: &ThreadId) {
+        if let Some((ingest, stored)) = &self.0 {
+            ingest.ingest_turn(stored.clone(), id.as_str());
         }
     }
 }
@@ -1995,7 +2014,7 @@ pub struct StoreThreads {
     /// Per-thread read caches (`shapes`, `picked`) and the lifecycles (`retained`, `open_logs`) that keep them populated.
     read_cache: Arc<std::sync::Mutex<ReadCache>>,
     /// Whom a context read that meets damage of a log tells ([`ThreadStore::watch_context_damage`]).
-    context_damage: std::sync::Mutex<Option<DamageWatch>>,
+    pub(super) context_damage: std::sync::Mutex<Option<DamageWatch>>,
     unrebuilt: Arc<Unrebuilt>,
     /// The length of each thread's model context, followed in memory through the thread's own commits.
     context_lens: Arc<super::context_lens::ContextLens>,
@@ -3032,6 +3051,130 @@ impl StoreThreads {
         }
     }
 
+    /// A page of the thread's stored history past the place `after`, oldest first, each row with its place in the
+    /// log, whether more follow and whether rows are held back: a turn still running is, with everything after it, as
+    /// a refusal or a withdrawal may yet take its prompt out.
+    pub(super) fn history_after(&self, lane: &InLane<InteractiveIo>, id: &ThreadId, after: Option<u64>, limit: usize) -> Result<HistoryAfter, CoreError> {
+        self.wait(lane, self.projector.caught_up_of(id.as_str()))?;
+        let _gate = self.read_gate(id)?;
+        let ctl = super::read_trace::ReadCtl::untraced(mixdog_rt::CancellationToken::new());
+        loop {
+            let shape = self.shape(lane, id)?;
+            let cursor = match after {
+                Some(after) => {
+                    let from = after.saturating_add(1);
+                    let level = (0..shape.lineage.len()).rev().find(|&level| shape.lineage[level].end.is_none_or(|end| from < end));
+                    let history_rev = self.index.history_rev_on_lane(lane, &shape.lineage).map_err(|e| internal("history", &e))?;
+                    Some(mixdog_store::sqlite::AfterCursor { history_rev, level: level.unwrap_or(0), from })
+                }
+                None => None,
+            };
+            let Some((rows, marks, complete)) = self.read_rows_after(lane, id, &shape.lineage, shape.base_cut, cursor, limit, &ctl, None)? else {
+                continue;
+            };
+            let running = self.index.running_turns_on_lane(lane, id.as_str()).map_err(|e| internal("history", &e))?;
+            let mut page: Vec<_> = marks.iter().map(|mark| mark.ordinal).zip(rows).collect();
+            let held = page.iter().position(|(_, row)| row.turn.as_ref().is_some_and(|turn| running.iter().any(|rid| rid == turn.as_str())));
+            if let Some(at) = held {
+                page.truncate(at);
+            }
+            return Ok((page, !complete && held.is_none(), held.is_some()));
+        }
+    }
+
+    /// What `read` takes of the index at the revision, and with the cut, of the logs: asked again where they moved apart. An
+    /// append leaves both as they are, so a conversation being written is read. Asked after [`ThreadStore::page_ready`]. An error
+    /// where they stay apart with nothing under way that brings them together ([`Self::under_way`]).
+    fn settled<T>(
+        &self,
+        lane: &InLane<InteractiveIo>,
+        id: &ThreadId,
+        read: impl FnOnce(&LogShape) -> Result<Result<T, super::seams::HeldBy>, CoreError>,
+    ) -> AtRest<T> {
+        let Some(_gate) = self.try_read_gate(id)? else { return Ok(Err(super::seams::HeldBy::Rewrite)) };
+        let mark = self.projector.settled();
+        let shape = self.shape(lane, id)?;
+        if shape.logs.iter().any(|log| self.projector.rows_lost(log)) {
+            return Err(index_behind());
+        }
+        if let Some(by) = self.held_by(lane, id, &shape, mark)? {
+            return self.under_way(lane, id, &shape, by).map(Err);
+        }
+        let read = read(&shape)?;
+        match self.held_by(lane, id, &shape, mark)? {
+            Some(by) => self.under_way(lane, id, &shape, by).map(Err),
+            None => Ok(read),
+        }
+    }
+
+    /// `by` where its wait is sure to end. Logs at rest hold a revision the index never reaches when a rewind's frame could
+    /// not be cut after its sync failed, and one the index is past when they lost a rewind to damage.
+    fn under_way(&self, lane: &InLane<InteractiveIo>, id: &ThreadId, shape: &LogShape, by: super::seams::HeldBy) -> Result<super::seams::HeldBy, CoreError> {
+        use super::seams::HeldBy;
+        match &by {
+            HeldBy::Index { behind: None } if shape.stands() => Err(internal("history", &"the log lacks a rewind the index holds")),
+            HeldBy::Index { behind: Some(_) } if self.projector.outstanding.newest(&[id.as_str()]).is_empty() => {
+                // Asked of the index again: what was under way until now may be in it.
+                let held = self.index.history_rev_on_lane(lane, &shape.lineage).map_err(|e| internal("history", &e))?;
+                if held < shape.history_rev && shape.stands() {
+                    return Err(internal("history", &"the log holds a rewind no one was told of"));
+                }
+                Ok(HeldBy::Index { behind: None })
+            }
+            _ => Ok(by),
+        }
+    }
+
+    /// The messages `items` that are there, a turn still running and what no transcript lists included, and the revision they
+    /// are of: `rev`, where one is given.
+    pub(super) fn said_items(&self, lane: &InLane<InteractiveIo>, id: &ThreadId, rev: Option<u64>, items: &[String]) -> AtRest<(Vec<HistoryMessage>, u64)> {
+        self.settled(lane, id, |shape| {
+            if rev.is_some_and(|rev| rev != shape.history_rev) {
+                return Ok(Err(super::seams::HeldBy::Index { behind: None }));
+            }
+            let places = self.index.said_places_on_lane(lane, &shape.lineage, shape.base_cut, items).map_err(|e| internal("history", &e))?;
+            let mut found = Vec::new();
+            for at in places {
+                match self.said_rows(lane, id, shape, at, 1)? {
+                    Ok((said, _)) => found.extend(said.into_iter().filter(|said| said.ordinal == at.from && items.contains(&said.iid))),
+                    Err(by) => return Ok(Err(by)),
+                }
+            }
+            Ok(Ok((found, shape.history_rev)))
+        })
+    }
+
+    /// What was said, as [`said_items`](Self::said_items) has it, in at most `limit` messages from `at` on, else from the oldest.
+    pub(super) fn said_page(&self, lane: &InLane<InteractiveIo>, id: &ThreadId, at: Option<AfterCursor>, limit: usize) -> AtRest<SaidPage> {
+        self.settled(lane, id, |shape| {
+            let oldest = AfterCursor { history_rev: shape.history_rev, level: shape.lineage.len() - 1, from: 0 };
+            self.said_rows(lane, id, shape, at.unwrap_or(oldest), limit)
+        })
+    }
+
+    /// Each row is read and shaped before the next.
+    fn said_rows(&self, lane: &InLane<InteractiveIo>, id: &ThreadId, shape: &LogShape, at: AfterCursor, limit: usize) -> AtRest<SaidPage> {
+        let moved = super::seams::HeldBy::Index { behind: None };
+        if at.history_rev != shape.history_rev {
+            return Ok(Err(moved));
+        }
+        let (rows, next) = match self.index.said_after_on_lane(lane, &shape.lineage, shape.base_cut, at, limit) {
+            Ok(page) => page,
+            Err(DbError::CursorStale) => return Ok(Err(moved)),
+            Err(e) => return Err(internal("history", &e)),
+        };
+        let mut reader = log::FrameReader::default();
+        let mut messages = Vec::with_capacity(rows.len());
+        for row in rows {
+            let item = self.folded_item(lane, id, &row.session, (row.pos, row.frame_len), &row.amends, &mut reader)?;
+            let Slot::Inline(body) = &item.body else { return Err(unexpected("item body")) };
+            if let Some(message) = mixdog_services::memory::ingest_shape::memory_row(body) {
+                messages.push(HistoryMessage { iid: item.iid.as_str().to_owned(), ordinal: row.ordinal, message });
+            }
+        }
+        Ok(Ok((messages, next)))
+    }
+
     fn undo_stored_row(
         &self,
         lane: &InLane<InteractiveIo>,
@@ -3230,16 +3373,35 @@ impl StoreThreads {
     }
 
     fn history_item_with(&self, lane: &InLane<InteractiveIo>, id: &ThreadId, row: &HistoryRow, reader: &mut log::FrameReader) -> Result<ItemRecord, CoreError> {
+        let mut item = self.folded_item(lane, id, &row.session, (row.pos, row.frame_len), &row.amends, reader)?;
+        item.prompt = match &item.prompt {
+            Some(prompt) => self.resolve_found(lane, prompt)?,
+            None => None,
+        };
+        super::transcript::fold_model_switches(&mut item, &row.model_switches);
+        Ok(item)
+    }
+
+    /// The item record in `frame` of `session`'s log, its body as `amends` leave it and read back.
+    fn folded_item(
+        &self,
+        lane: &InLane<InteractiveIo>,
+        id: &ThreadId,
+        session: &str,
+        (pos, frame_len): (FramePos, u64),
+        amends: &[(FramePos, u64)],
+        reader: &mut log::FrameReader,
+    ) -> Result<ItemRecord, CoreError> {
         #[cfg(any(test, feature = "test-support"))]
         mixdog_store::read_count::add(id.as_str(), 1);
-        let dir = self.dir(&row.session);
-        let Record::Item(mut item) = reader.read(lane, &dir, row.pos, row.frame_len).map_err(|e| Self::read_error(id, e))? else {
+        let dir = self.dir(session);
+        let Record::Item(mut item) = reader.read(lane, &dir, pos, frame_len).map_err(|e| Self::read_error(id, e))? else {
             return Err(unexpected("item"));
         };
         // Newest first, down to the amend whose body replaces the row's: only the amends read after it are extensions.
         let mut extensions = Vec::new();
         let mut replaced = None;
-        for &(pos, len) in row.amends.iter().rev() {
+        for &(pos, len) in amends.iter().rev() {
             let Record::Amend(amend) = reader.read(lane, &dir, pos, len).map_err(|e| Self::read_error(id, e))? else {
                 return Err(unexpected("amend"));
             };
@@ -3261,11 +3423,6 @@ impl StoreThreads {
             extensions.reverse();
             *body = super::transcript::amended_body(item.iid.as_str(), std::mem::take(body), &extensions);
         }
-        item.prompt = match &item.prompt {
-            Some(prompt) => self.resolve_found(lane, prompt)?,
-            None => None,
-        };
-        super::transcript::fold_model_switches(&mut item, &row.model_switches);
         Ok(item)
     }
 
@@ -3461,6 +3618,40 @@ impl StoreThreads {
         Ok(Some(StoredOp { method: row.method, digest: row.payload_digest, audience, state: row.state, seq: row.pos.ordinal, result, detail }))
     }
 
+    /// What keeps a read of the index from being of `shape`, asked before its first read and after its last: `None` both times,
+    /// it is of the shape's revision with its cut, as the logs were at rest as they were read, the index was at that revision
+    /// throughout (its revision only grows) and nothing reshaped the logs meanwhile: a rewind moves the shape's version before
+    /// it writes, and holds it unsettled until its frames are synced or cut. `mark`: [`Projector::settled`] before the shape.
+    fn held_by(&self, lane: &InLane<InteractiveIo>, id: &ThreadId, shape: &LogShape, mark: u64) -> Result<Option<super::seams::HeldBy>, CoreError> {
+        use super::seams::HeldBy;
+        let writing = || Ok(Some(HeldBy::Writer { logs: shape.logs.clone() }));
+        // A frame written and not yet synced is in the log for as long as its append runs, and is cut when the sync
+        // fails: nothing read meanwhile is a page's, and the index is not asked about it.
+        if !shape.at_rest() {
+            return writing();
+        }
+        let held = self.index.history_rev_on_lane(lane, &shape.lineage).map_err(|e| internal("history", &e))?;
+        if held == shape.history_rev && shape.stands() {
+            return Ok(None);
+        }
+        // The index is past the logs as they were read: a rewind landed and was projected since.
+        if held > shape.history_rev {
+            return Ok(Some(HeldBy::Index { behind: None }));
+        }
+        // An operation that may change the shape began after the read: asked again once it has ended.
+        if !shape.stands() {
+            return writing();
+        }
+        // The logs at rest hold a write the index lacks. Refused, it never comes; else its projection is on its way
+        // or about to be sent (a batch is in the log before it is), and is answered after `mark`, unless the write
+        // is cut first (a rollback that failed and runs again), which moves the shape.
+        if self.projector.rows_lost(id.as_str()) {
+            return Err(index_behind());
+        }
+        let logs = shape.logs.iter().cloned().zip(shape.shapes.iter().copied()).collect();
+        Ok(Some(HeldBy::Index { behind: Some(super::seams::Behind { mark, logs }) }))
+    }
+
     /// One stored page ([`ThreadStore::history_page`]), of records or, with `occurrences`, of records and compaction
     /// boundaries ([`ThreadStore::unit_page`]): the same read, gates and revision checks for both.
     fn page_read(
@@ -3496,39 +3687,13 @@ impl StoreThreads {
             Some(super::seams::PageWatermark { rewrite, rev, base_cut: cut, lineage: logs })
         };
         let watermark_before = snapshot();
-        // The page is of revision `rev` with the cut of `shape` when the logs were at rest as they were read, the index
-        // was at `rev` before its first read and after its last (its revision only grows) and nothing reshaped the logs
-        // meanwhile: a rewind moves the shape's version before it writes, and holds it unsettled until its frames are
-        // synced or cut. Asked before the reads and again after them; `None`: so far the read holds.
+        // Asked before the reads and again after them; `None`: so far the read holds.
         let moved = || -> Result<Option<PageRead>, CoreError> {
-            let writing = || Ok(Some(PageRead::Held(HeldBy::Writer { logs: shape.logs.clone() })));
-            // A frame written and not yet synced is in the log for as long as its append runs, and is cut when the sync
-            // fails: nothing read meanwhile is a page's, and the index is not asked about it.
-            if !shape.at_rest() {
+            let held = self.held_by(lane, id, &shape, mark);
+            if !matches!(held, Ok(None)) {
                 ctl.trace.restart();
-                return writing();
             }
-            let held = self.index.history_rev_on_lane(lane, lineage).map_err(|e| internal("history", &e))?;
-            if held == rev && shape.stands() {
-                return Ok(None);
-            }
-            ctl.trace.restart();
-            // The index is past the logs as they were read: a rewind landed and was projected since.
-            if held > rev {
-                return Ok(Some(PageRead::Held(HeldBy::Index { behind: None })));
-            }
-            // An operation that may change the shape began after the read: asked again once it has ended.
-            if !shape.stands() {
-                return writing();
-            }
-            // The logs at rest hold a write the index lacks. Refused, it never comes; else its projection is on its way
-            // or about to be sent (a batch is in the log before it is), and is answered after `mark`, unless the write
-            // is cut first (a rollback that failed and runs again), which moves the shape.
-            if self.projector.rows_lost(id.as_str()) {
-                return Err(internal("index-behind", &"the index did not take a write of the thread: its rows are read again after the next start"));
-            }
-            let logs = shape.logs.iter().cloned().zip(shape.shapes.iter().copied()).collect();
-            Ok(Some(PageRead::Held(HeldBy::Index { behind: Some(super::seams::Behind { mark, logs }) })))
+            Ok(held?.map(PageRead::Held))
         };
         let again = || -> Result<PageRead, CoreError> { Ok(moved()?.unwrap_or(PageRead::Held(HeldBy::Index { behind: None }))) };
         if let Some(held) = moved()? {

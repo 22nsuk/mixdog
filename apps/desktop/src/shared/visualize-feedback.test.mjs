@@ -51,6 +51,18 @@ function page(t, body, url = undefined) {
     click,
     frames,
     at,
+    /** The user's own press; `pointerType` '' as a key makes it. */
+    press: (node, pointerType = '') => {
+      const event = new window.MouseEvent('click', { bubbles: true, cancelable: true });
+      userEvent(node, Object.assign(event, { pointerType }));
+    },
+    /** What the page told of `act`: the option, whether it was picked, and by whom. */
+    told: async (act) => {
+      sent.length = 0;
+      act();
+      await settled();
+      return sent.filter(({ type }) => type === 'choice').map(({ choice, selected, by }) => [choice, selected, by]);
+    },
     overlay: () => window.__overlay,
     drawn: () => [...window.__overlay.querySelectorAll('.num')].map((number) => number.textContent),
   };
@@ -336,6 +348,8 @@ test('page messages are shape-checked, bounded, and fail closed on masks', () =>
     false,
     'a pick without a usable selector gets no thumbnail'
   );
+  const madeBy = (by) => visualizeFeedbackPageMessage({ ...tag, type: 'choice', choice: 'b', by }).by;
+  assert.deepEqual([undefined, 'unheard', 'person', 'main'].map(madeBy), ['script', 'unheard', 'person', 'script']);
   assert.equal(visualizeFeedbackPageMessage({ ...tag, type: 'picked', pick: { selector: 'a' } }), null, 'needs its id');
   const picked = (pick) =>
     visualizeFeedbackPageMessage({ ...tag, type: 'picked', id: 'r', pick: { selector: 'a', ...pick } }).pick;
@@ -436,6 +450,52 @@ test('what the user filled in is told as it changes, and given to a page that lo
     change();
   await settled();
   assert.deepEqual(last().fields, [], 'emptied again, nothing is put back');
+});
+
+test('a pick says who made it, and a label whose click goes on to its field is picked once', async (t) => {
+  const { window, document, press, told } = page(
+    t,
+    '<label data-choice="a" data-choice-group="g"><input type="radio">A</label><p data-choice="b"></p><button></button>'
+  );
+  const [label, card, button] = ['label', 'p', 'button'].map((name) => document.querySelector(name));
+  const activation = { isActive: true };
+  Object.defineProperty(window.navigator, 'userActivation', { value: activation });
+  const key = (type, name) => userEvent(card, new window.KeyboardEvent(type, { key: name, bubbles: true }));
+
+  assert.deepEqual(await told(() => press(label, 'mouse')), [['a', true, 'person']]);
+  assert.deepEqual(await told(() => press(label, 'touch')), [['a', false, 'unheard']], 'a second press takes it back');
+  assert.deepEqual(await told(() => press(card, 'pen')), [['b', true, 'unheard']]);
+  // An arrow moves a radio group on by a click of its own; Enter and Space main counts itself.
+  const typed = (name) => () => {
+    key('keydown', name);
+    press(card);
+    key('keyup', name);
+  };
+  assert.deepEqual(await told(typed('ArrowDown')), [['b', false, 'unheard']]);
+  assert.deepEqual(await told(typed('Enter')), [['b', true, 'person']]);
+  // A click the page makes: of a press it is handling, some time after one, and of none.
+  button.addEventListener('click', () => card.click());
+  assert.deepEqual(await told(() => press(button, 'touch')), [['b', false, 'unheard']]);
+  assert.deepEqual(await told(() => card.click()), [['b', true, 'person']]);
+  activation.isActive = false;
+  assert.deepEqual(await told(() => card.click()), [['b', false, 'script']]);
+});
+
+test('a browser without navigator.userActivation: only a trusted press is a person’s pick', async (t) => {
+  const { window, document, press, told, api } = page(
+    t,
+    '<label data-choice="a"><input type="checkbox"></label><button></button>'
+  );
+  assert.equal(window.navigator.userActivation, undefined);
+  const by = async (act) => (await told(act)).map(([, , who]) => who);
+  const [label, field, button] = ['label', 'input', 'button'].map((name) => document.querySelector(name));
+  assert.deepEqual(await by(() => label.click()), ['script'], 'a page that picks as it loads');
+  const filled = { type: 'fill', fields: [{ selector: 'body > label > input', checked: !field.checked }] };
+  assert.deepEqual(await by(() => api.apply(filled)), ['script'], 'a field filled in again');
+  assert.deepEqual(await by(() => press(label, 'mouse')), ['person']);
+  button.addEventListener('click', () => label.click());
+  assert.deepEqual(await by(() => press(button, 'mouse')), ['person'], 'the page’s click of a press it is handling');
+  assert.deepEqual(await by(() => label.click()), ['script'], 'and none after it');
 });
 
 test('a password is never told; a page that sets its own fields is not used', async (t) => {

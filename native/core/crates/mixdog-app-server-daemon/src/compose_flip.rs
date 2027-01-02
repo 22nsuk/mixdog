@@ -736,6 +736,8 @@ pub struct Real {
     pub system_idle: Arc<dyn mixdog_core_session::session::auto_retention::SystemIdle>,
     /// The writer of `<data>/gateway-usage.local.jsonl`, the sessions' too.
     pub gateway_usage: mixdog_core_session::session::gateway_usage::GatewayUsage,
+    /// The conversations' compactions written ahead, those of unloaded ones among them: stopped at the stop.
+    pub side_store: Arc<mixdog_core::run_host::side_question_store::SideQuestionStore>,
     /// The agent index's writer: `workers_step` drains it at the stop.
     pub workers: Arc<mixdog_core_session::session::agent_registry::StoreWorkers>,
     /// The phone's whole-PC screen control: its sessions release their input at the stop.
@@ -1225,10 +1227,13 @@ impl Real {
         // compaction runs. The process's `exit` hook (`flushGatewayUsageEventsSync`) is not a stop step: a stuck step skips the
         // steps, so `compose::flush_at_exit` writes what was recorded since on every release path.
         let usage = self.gateway_usage.clone();
+        let ahead = self.side_store.clone();
+        let preparations: StopStep = ("prepared compactions", Box::pin(async move { ahead.stop_preps().await }));
         let settle: StopStep = ("gateway usage", Box::pin(async move { usage.settle().await }));
         vec![
             self.connections.stop_step(),
             self.screens.stop_step(),
+            preparations,
             settle,
             agent_index,
             drain,
@@ -1293,20 +1298,26 @@ impl mixdog_core_session::session::TurnStarts for HomeTurnStarts {
             return;
         }
         let Some(delivery) = self.delivery.get().cloned() else { return };
-        let home = home.to_owned();
-        drop(mixdog_rt::spawn("home-rounds-reset", mixdog_rt::TaskClass::Work, async move {
-            if let Err(error) = delivery.reset_rounds(&home).await {
-                mixdog_rt::node_stderr!("resetting the round trips of {home} failed: {error}");
-            }
-        }));
+        start_rounds_over(delivery, home.to_owned());
     }
 }
 
-/// A user's message into a room, which runs no turn of the room's own thread, counted as the user's activity too.
+/// A person wrote in `home`, an agent's home or a room's log: its round trips start over.
+fn start_rounds_over(delivery: Arc<mixdog_services::bots::delivery::home::AgentHomeDelivery>, home: String) {
+    drop(mixdog_rt::spawn("home-rounds-reset", mixdog_rt::TaskClass::Work, async move {
+        if let Err(error) = delivery.reset_rounds(&home).await {
+            mixdog_rt::node_stderr!("resetting the round trips of {home} failed: {error}");
+        }
+    }));
+}
+
+/// A user's message into a room, which runs no turn of the room's own thread, counted as the user's activity too; the members'
+/// round trips start over with it.
 struct NotedRoomSend {
     inner: Arc<dyn mixdog_core_rooms::rooms::user_send::RoomSend>,
     activity: Arc<mixdog_services::bots::beat::UserActivity>,
     now_ms: Arc<dyn Fn() -> i64 + Send + Sync>,
+    delivery: Arc<mixdog_services::bots::delivery::home::AgentHomeDelivery>,
 }
 
 #[async_trait::async_trait]
@@ -1315,6 +1326,7 @@ impl mixdog_core_rooms::rooms::user_send::RoomSend for NotedRoomSend {
         let posted = self.inner.send(message).await?;
         if posted {
             self.activity.note_user_turn((self.now_ms)());
+            start_rounds_over(self.delivery.clone(), message.session_id.clone());
         }
         Ok(posted)
     }
@@ -3361,7 +3373,7 @@ pub async fn real_core(b: Built) -> Result<Real, ComposeError> {
     // The one session-search writer of the memory service: `SessionDeps.search` and the import sessions ingest through it.
     // Under `MIXDOG_DAEMON_SKIP_MEMORY=1` the process has no memory runtime, and its session-search copy would start one.
     let skip_memory = (b.env)("MIXDOG_DAEMON_SKIP_MEMORY").as_deref() == Some("1");
-    let session_search = Arc::new(mixdog_core_session::session::SessionSearchTurns::new((!skip_memory).then(|| memory.search())));
+    let session_search = Arc::new(mixdog_core_session::session::SessionSearchTurns::new((!skip_memory).then(|| memory.search()), stored_sessions.clone()));
     // The search-copy debts the owed rewrites leave (and an earlier boot's) are discharged through the memory stack; without
     // a memory runtime they stay owed for a boot that has one, and no search answers those sessions meanwhile.
     if !skip_memory {
@@ -3567,6 +3579,7 @@ pub async fn real_core(b: Built) -> Result<Real, ComposeError> {
     let transcript_files =
         mixdog_core_session::session::transcript_writer::TranscriptFiles::new(&mixdog_home, b.tokens.durability_io, clock.clone(), sensitive.clone());
     transcript_files.attach_ingest(memory.clone());
+    transcript_files.attach_attachments(mixdog_store::blobs::BlobStore::new(&b.data_dir));
     let purge = mixdog_core_session::session::delete::PurgeHooks::new(mixdog_core_session::session::purge::PurgeOwners {
         data_dir: b.data_dir.clone(),
         mixdog_home: mixdog_home.clone(),
@@ -3703,9 +3716,15 @@ pub async fn real_core(b: Built) -> Result<Real, ComposeError> {
         hub_surface_host.clone(),
         clock_agent.clone(),
     ));
+    let recaps: mixdog_core::run_host::compactors::RecapStores = {
+        let memory = (!skip_memory).then(|| memory.clone());
+        Arc::new(move |thread, cwd| memory.as_ref()?.recap_store(thread, cwd))
+    };
     let compactors = Arc::new(
         mixdog_core::run_host::compactors::SessionCompactors::new(compaction_world.clone(), clock_agent.clone())
             .with_skills(mcp.catalog.clone(), skill_arm.clone())
+            .with_recaps(recaps)
+            .with_items(late.clone())
             .with_file_restore(mixdog_core::run_host::compactors::FileRestore {
                 io: b.tokens.interactive_io,
                 access: late_attachments.clone(), // judged by the session's own `read`: its hooks, its switched-off tools, the folders it may reach
@@ -4409,6 +4428,7 @@ pub async fn real_core(b: Built) -> Result<Real, ComposeError> {
     }
     let worktree_task = worktree_maintenance.start(&maintenance_schedule, &now_ms, b.log.line_log(), worktree_stop.clone());
     crate::op_retention::register(&maintenance_schedule, b.gates.clone(), &now_ms, b.log.line_log());
+    crate::idle_memory::register(&maintenance_schedule, [job_board.clone(), call_board.clone()], read_state.clone(), directory.clone(), &now_ms);
     let maintenance_loop = maintenance_schedule.start(mixdog_core_base::maintenance::DEFAULT_TICK, now_ms.clone(), maintenance_stop.clone());
     let late_temps = tokio::sync::watch::Sender::new(None);
     let storage_work = crate::storage::Work::new(&b.cancel);
@@ -4469,6 +4489,11 @@ pub async fn real_core(b: Built) -> Result<Real, ComposeError> {
     // Node's `agentRoomHost()` registry: the delivery asks it on every relay, and it refuses with Node's text while no host is registered. The rooms stack below
     // registers its `MemberRelay` once the rooms are recovered, and `Real::runtime_stop_steps` unregisters it (the desktop service's dispose in Node).
     let room_hosts = Arc::new(mixdog_core_rooms::rooms::room_hosts::RoomHostRegistry::default());
+    // The user's `desktop.botHandoffLimit`: how deep a chain of sends goes, and how many round trips one goes on for.
+    let handoff_limit: Arc<dyn Fn() -> u32 + Send + Sync> = {
+        let config = config.clone();
+        Arc::new(move || config.bot_handoff_limit() as u32)
+    };
     let home_delivery = mixdog_services::bots::delivery::home::AgentHomeDelivery::new(
         Arc::new(mixdog_core_session::session::home_threads::DirectoryHomeThreads::new(directory.clone())),
         Arc::new(mixdog_core::run_host::home_directory::DefinitionsDirectory::new(agents.clone())),
@@ -4477,7 +4502,7 @@ pub async fn real_core(b: Built) -> Result<Real, ComposeError> {
         routine_queue,
         scheduler_clock,
         Arc::new(mixdog_services::bots::delivery::env::SleepRetry),
-        mixdog_services::bots::delivery::env::DeliveryConfig::node(),
+        mixdog_services::bots::delivery::env::DeliveryConfig::node(handoff_limit.clone()),
     );
     home_delivery.redact_with(sensitive.clone());
     home_turn_starts.delivery.set(home_delivery.clone()).map_err(|_| ComposeError::AlreadyBound("home turn starts delivery"))?;
@@ -4900,10 +4925,14 @@ pub async fn real_core(b: Built) -> Result<Real, ComposeError> {
                 channel_runtime: channel_runtime.clone(),
                 channel_admin: channel_admin.clone(),
                 hooks: hook_status.clone(),
+                folders: extension_host.clone(),
                 bridge: bridges.clone(),
                 config: config.clone(),
                 live: live_surface.clone(),
                 memory: (!skip_memory).then(|| memory.clone()),
+                main_route: config_hosts.clone(),
+                catalog: b.catalog.clone(),
+                remote: built_remote.runtime.clone(),
             }),
             harness_tools: Arc::new(crate::compose_domains::DaemonHarnessTools::new(
                 &tool_pool,
@@ -5408,6 +5437,7 @@ pub async fn real_core(b: Built) -> Result<Real, ComposeError> {
             inner: Arc::new(mixdog_core_rooms::rooms::user_send::UserSend::new(rooms.clone(), live_rooms.clone(), room_calls.clone())),
             activity: user_activity.clone(),
             now_ms: now_ms.clone(),
+            delivery: home_delivery.clone(),
         }),
     )))?;
     // A room member's tool approval (wp-session-36) is wired through the ports above: `SessionRoomApprovals` is `RoomPorts.approvals` (`answer_member_approval`) and publishes the
@@ -5478,6 +5508,7 @@ pub async fn real_core(b: Built) -> Result<Real, ComposeError> {
         )),
         mixdog_core_session::session::worktree::AdmissionGate::new(),
     );
+    workspaces.end_with(close_requested.clone());
     late_workspaces.bind(Arc::new(workspaces.clone())).map_err(|_| ComposeError::AlreadyBound("session workspaces"))?;
     let resolver = Arc::new(crate::project_workspaces::SessionProjectWorkspaces::new(
         Arc::new(mixdog_core_session::session::thread_settings::WorkspaceFolders::new(workspace.clone(), session_lanes())),
@@ -5809,11 +5840,9 @@ pub async fn real_core(b: Built) -> Result<Real, ComposeError> {
                     io: b.tokens.interactive_io,
                 }),
                 rooms: room_hosts.clone(),
-                hop_limit: {
-                    let config = config.clone();
-                    Arc::new(move || config.bot_handoff_limit() as u32)
-                },
+                hop_limit: handoff_limit,
                 media: recipient_media,
+                runs: unattended.clone(),
             }))
             .map_err(ComposeError::AlreadyBound)?;
         late_bot_sources
@@ -6470,6 +6499,7 @@ pub async fn real_core(b: Built) -> Result<Real, ComposeError> {
         core_state: b.core_state.clone(),
         skip_memory,
         gateway_usage,
+        side_store,
         workers: workers.clone(),
         #[cfg(feature = "replay-controls")]
         replay_writers: crate::replay_stores_settled::WriteBehind { workers, read_state: read_state.clone() },

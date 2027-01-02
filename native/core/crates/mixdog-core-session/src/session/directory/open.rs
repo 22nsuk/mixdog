@@ -39,7 +39,7 @@ impl DirInner {
                     }
                     return Ok(handle);
                 }
-                Some(Slot_::Loading(rx, loading_for_use)) => {
+                Some(Slot_::Loading(rx, loading_for_use, _)) => {
                     if for_use {
                         loading_for_use.store(true, std::sync::atomic::Ordering::SeqCst);
                     }
@@ -52,7 +52,7 @@ impl DirInner {
                     self.opens.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                     let opening = Arc::new(rx.clone());
                     let loading_for_use = Arc::new(std::sync::atomic::AtomicBool::new(for_use));
-                    shard.insert(id.clone(), Slot_::Loading(opening.clone(), loading_for_use.clone()));
+                    shard.insert(id.clone(), Slot_::Loading(opening.clone(), loading_for_use.clone(), false));
                     let me = self.me.upgrade().expect("the directory is alive while used");
                     let thread = id.clone();
                     let cause = match &ctx.caller {
@@ -69,13 +69,10 @@ impl DirInner {
                                 super::super::close::owner_named(&header),
                                 if for_use { "use" } else { "record" },
                             );
-                            // The context reader reports damage through the directory. A scan before publication
-                            // can finish while the slot is still Loading and lose the only notification.
-                            if loading_for_use.load(std::sync::atomic::Ordering::SeqCst) {
-                                me.ensure_resumed_for_use(handle);
-                            }
                             if for_use {
                                 me.spawn_resumed_tools(handle.clone());
+                            } else if loading_for_use.load(std::sync::atomic::Ordering::SeqCst) {
+                                me.ensure_resumed_for_use(handle);
                             }
                         }
                         tx.send_replace(Some(result));
@@ -371,8 +368,13 @@ impl DirInner {
             if for_use { ResumedToolsMode::Armed } else { ResumedToolsMode::PendingOpen },
             for_use,
         );
-        // Block sends before launch. First use claims the scan once, after recovery and publication.
-        handle.image_gate.mark_pending();
+        // The gate shuts before the actor can take a send; for a use open, the history's images are imported in the
+        // background and it opens when each has a verdict. A non-use open defers the scan until first use.
+        if for_use {
+            handle.image_gate.begin();
+        } else {
+            handle.image_gate.mark_pending();
+        }
         launch();
         // Node recovers an interrupted turn before the session is returned (`turn-checkpoint-recovery.mjs:131`):
         // the first read sees the recovered conversation. A dropped actor ends the wait too.
@@ -389,6 +391,10 @@ impl DirInner {
                 recover_ms = ms(fenced_at, recovered_at),
                 "slow session load"
             );
+        }
+        // The history is read for its images once the recovery has settled it, never beside the recovery's own read.
+        if for_use {
+            drop(mixdog_rt::spawn("image-gate", mixdog_rt::TaskClass::Work, image_gate_run(deps.clone(), id.clone(), handle.image_gate.clone())));
         }
         Ok(handle)
     }
@@ -577,6 +583,7 @@ impl DirInner {
             routine_starts: Default::default(),
             grants: Arc::new(mixdog_tools::policy::SessionGrants::of(deps.session_grants.clone(), id.as_str())),
             ctl_tx,
+            context_unreadable: Default::default(),
             steer_cap: deps.limits.steer_queue,
             subscribers: Default::default(),
             closed: Default::default(),
@@ -584,6 +591,7 @@ impl DirInner {
             turn_held: Default::default(),
             turn_pending: Default::default(),
             queue_holds_work: Default::default(),
+            restored_queue: Default::default(),
             undo_blocking: Default::default(),
             ui_busy: Default::default(),
             compacting: Default::default(),

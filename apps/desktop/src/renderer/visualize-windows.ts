@@ -24,7 +24,8 @@ type VisualizeNote =
   | { type: 'preview'; sessionId: string; target: string; exact: boolean; silent: boolean }
   | { type: 'missing'; sessionId: string; target: string }
   | { type: 'link'; sessionId: string; url: string }
-  | { type: 'feedback'; sessionId: string; feedback: VisualizeFeedback }
+  /** `sent` and `picked`: as `update` in visualize-feedback-store.ts has them. */
+  | { type: 'feedback'; sessionId: string; feedback: VisualizeFeedback; sent: readonly string[]; picked?: string }
   | { type: 'pin-open'; sessionId: string; pinId: string };
 type NoteOf<T extends VisualizeNote['type']> = Extract<VisualizeNote, { type: T }>;
 

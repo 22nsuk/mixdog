@@ -20,6 +20,7 @@ use super::host::{LiveWatch, TaskReportHost};
 use super::rearm::{REPORT_RETRY_DELAYS, RearmHost, deliver_with_retries};
 use super::turn_report_run_id;
 use crate::bots::delivery::queue::WatchError;
+use crate::bots::live::UnattendedRun;
 use crate::memory::cycles::requests::{spawn_work, wait};
 
 /// Why a send of a task session created with `notify: false` reports nothing back.
@@ -51,6 +52,8 @@ pub struct Origin {
     pub agent_name: String,
     pub hop: u32,
     pub bot_chain: Vec<String>,
+    /// The schedule or webhook run the send was made in.
+    pub run: Option<UnattendedRun>,
 }
 
 /// `attr(value)`: one line, its markup escaped.
@@ -99,6 +102,18 @@ fn escape_tags(text: &str) -> String {
 
 fn wrap_text(text: &str, name: &str, agent_id: &str) -> String {
     format!("<agent-message from=\"{}\" agent_id=\"{}\">\n{AGENT_MESSAGE_NOTE}\n{}\n</agent-message>", attr(name), attr(agent_id), escape_tags(text))
+}
+
+/// The message inside an [`wrap_agent_message`] envelope, followed by what the shown text adds after it; any other
+/// text unchanged.
+pub fn strip_agent_message_envelope(text: &str) -> String {
+    let Some((body, after)) =
+        text.strip_prefix("<agent-message ").and_then(|rest| rest.split_once(">\n")).and_then(|(_, rest)| rest.split_once("\n</agent-message>"))
+    else {
+        return text.to_owned();
+    };
+    let body = body.strip_prefix(AGENT_MESSAGE_NOTE).and_then(|body| body.strip_prefix('\n')).unwrap_or(body);
+    format!("{}{}", body.replace("&lt;agent-message", "<agent-message").replace("&lt;/agent-message", "</agent-message"), after.trim_end())
 }
 
 /// `wrapAgentMessage(content, { name, agentId })`: a bot's message to another session as the
@@ -253,6 +268,9 @@ impl TaskSends {
         }
         if origin.hop > 0 {
             watch.insert("hop".into(), json!(origin.hop));
+        }
+        if let Some(run) = &origin.run {
+            watch.insert("run".into(), json!(run));
         }
         watch.insert("owner".into(), json!(self.process_token));
         watch.insert("at".into(), json!((self.now_ms)()));
@@ -546,6 +564,9 @@ impl SendTurn {
         }
         if origin.hop > 0 {
             payload.insert("hop".into(), json!(origin.hop));
+        }
+        if let Some(run) = &origin.run {
+            payload.insert("run".into(), json!(run));
         }
         if self.host().is_room_member_session(&origin.session_id) {
             payload.insert("from".into(), json!(origin.session_id));

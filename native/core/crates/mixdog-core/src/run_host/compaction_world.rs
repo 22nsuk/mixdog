@@ -8,9 +8,9 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use mixdog_agent::boundary::CompactSettings;
-use mixdog_agent::compact::compactor::{Handoff, HandoffSource, PlannedHandoff};
-use mixdog_agent::env::{Clock, CompactError, SeatedRoute, SummarySpendLog};
-use mixdog_agent::message::AgentMessage;
+use mixdog_agent::compact::compactor::{Handoff, HandoffSource, PlannedHandoff, Work};
+use mixdog_agent::compact::summary_run::SummaryMode;
+use mixdog_agent::env::{Clock, CompactError, SeatedRoute};
 use mixdog_ai::service::model_proxy_inline::AttachmentReader;
 use mixdog_core_api::domain::ext::DocumentText;
 use mixdog_core_api::domain::provider::{MediaSupport, ModelRequest, RequestOptions};
@@ -29,7 +29,7 @@ use super::recipient_media::RouteMedia;
 use super::run_seams::CacheLapse;
 use super::side_question_store::{NoSavedRequest, SideQuestionStore};
 use super::summary_host::SummaryServices;
-use super::summary_routes::{ForkSender, SavedRequest, SessionFork, SummaryRoutes};
+use super::summary_routes::{ForkSender, SavedRequest, SessionFork, SummaryHost, SummaryRoutes};
 use mixdog_core_config::config::Config;
 use mixdog_core_ports::ports::route_facts::RouteFacts;
 
@@ -135,6 +135,7 @@ pub struct CompactionServices {
 #[cfg(test)]
 pub(crate) mod tests {
     use async_trait::async_trait;
+    use mixdog_agent::message::AgentMessage;
     use mixdog_agent::offload::{Artifact, ArtifactStore};
     use mixdog_ai::catalog::{CatalogService, CatalogSnapshot, ModelsDevSource};
     use mixdog_ai::oauth::CredentialIo;
@@ -181,8 +182,9 @@ pub(crate) mod tests {
     struct Store;
     #[async_trait]
     impl AttachmentReader for Store {
-        async fn read(&self, _: &str) -> Result<Vec<u8>, ReadError> {
-            Err(ReadError::Permanent)
+        /// A long pasted text; nothing else is there.
+        async fn read(&self, reference: &str) -> Result<Vec<u8>, ReadError> {
+            if reference.starts_with("7e") { Ok("pasted text ".repeat(10_000).into_bytes()) } else { Err(ReadError::Permanent) }
         }
     }
     struct Recorded;
@@ -209,11 +211,11 @@ pub(crate) mod tests {
     struct Archive;
     #[async_trait]
     impl ArtifactStore for Archive {
-        async fn persist(&self, _: &str) -> Option<Artifact> {
-            None
+        async fn persist(&self, content: &str) -> Option<Artifact> {
+            Some(Artifact { display_path: "a.jsonl".into(), path: "a.jsonl".into(), lines: content.lines().count(), sha256: "ab".repeat(32) })
         }
-        async fn preview(&self, _: &str) -> Option<Artifact> {
-            None
+        async fn preview(&self, content: &str) -> Option<Artifact> {
+            self.persist(content).await
         }
     }
     struct NoBlobs;
@@ -483,6 +485,104 @@ pub(crate) mod tests {
         assert_eq!(other, "compact summary route unavailable: never-registered/m");
     }
 
+    /// A provider that runs one request at a time on a lane, as a socket's owner does until the answer ends: four texts written at
+    /// once are out together, each on a lane that is closed with it and serves its second request too, all booked to the session.
+    #[tokio::test]
+    async fn texts_written_at_once_have_a_lane_each() {
+        use mixdog_agent::compact::summary_run::{RouteResolver, RouteStep, SummaryCall};
+        use mixdog_agent::one_shot::CallShape;
+        use std::sync::Mutex;
+
+        struct Held {
+            inner: MockProvider,
+            owned: Mutex<std::collections::HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+            together: tokio::sync::Barrier,
+            seen: Mutex<Vec<(String, Option<String>)>>,
+            closed: Mutex<Vec<String>>,
+        }
+        #[async_trait]
+        impl ProviderAdapter for Held {
+            fn release_send(&self, _group: &str) {}
+            fn id(&self) -> &ProviderId {
+                self.inner.id()
+            }
+            fn codec(&self) -> &dyn WireCodec {
+                self.inner.codec()
+            }
+            fn retry_policy(&self) -> &RetryPolicy {
+                self.inner.retry_policy()
+            }
+            fn keepalive(&self) -> &KeepaliveSchedule {
+                self.inner.keepalive()
+            }
+            async fn attempt(&self, request: Arc<ModelRequest>) -> Result<Box<dyn ModelStream>, ProviderError> {
+                let options = &request.options;
+                let key = options.transport_scope.clone().or_else(|| options.session_id.clone()).unwrap();
+                let lane = self.owned.lock().unwrap().entry(key.clone()).or_default().clone();
+                let _owner = lane.lock().await;
+                let first = {
+                    let mut seen = self.seen.lock().unwrap();
+                    seen.push((key, options.usage_session_id.clone()));
+                    seen.len() <= 4
+                };
+                if first {
+                    self.together.wait().await;
+                }
+                self.inner.attempt(request).await
+            }
+            fn release_transport_scope(&self, scope: &str) {
+                self.closed.lock().unwrap().push(scope.to_owned());
+            }
+        }
+        struct Serves(Arc<Held>);
+        #[async_trait]
+        impl ProviderBuilder for Serves {
+            async fn build(&self, _: &str, _: &Value) -> Result<Arc<dyn ProviderAdapter>, String> {
+                Ok(self.0.clone())
+            }
+            async fn custom_key_ids(&self, _: &str) -> Result<Vec<String>, String> {
+                Ok(Vec::new())
+            }
+            fn available(&self, _: &str) -> bool {
+                true
+            }
+            async fn oauth_credentials_usable(&self, _: &str) -> Result<bool, String> {
+                Ok(false)
+            }
+        }
+
+        let held = Arc::new(Held {
+            inner: MockProvider::new((0..5).map(|_| MockAttempt::Body(b"t:written\ndone\n".to_vec()))),
+            owned: Mutex::default(),
+            together: tokio::sync::Barrier::new(4),
+            seen: Mutex::default(),
+            closed: Mutex::default(),
+        });
+        let registry = Arc::new(ProviderRegistry::new(Arc::new(Serves(held.clone()))));
+        registry.init_providers(json!({ "anthropic": { "enabled": true } }).as_object().unwrap()).await.unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let services = services_over(dir.path(), json!({}), Arc::default(), Arc::new(SideQuestionStore::new()), registry, Map::new()).await;
+        let routes = SummaryRoutes::new(services.summaries.host(&thread(), &header("anthropic")));
+        let write = async |requests: usize| {
+            let route = routes.resolve(RouteStep::Session).await.unwrap().unwrap();
+            let call = SummaryCall { model: "m".into(), max_output_tokens: None, max_output_tokens_at_most: None, fast: false, shape: CallShape::compaction() };
+            for _ in 0..requests {
+                assert_eq!(route.sender.send("SYSTEM", "PROMPT", &call).await.expect("answered").text, "written");
+            }
+        };
+        let all = futures::future::join4(write(2), write(1), write(1), write(1));
+        tokio::time::timeout(std::time::Duration::from_secs(20), all).await.expect("none waits for another's answer");
+        let seen = held.seen.lock().unwrap().clone();
+        assert!(seen.iter().all(|(_, session)| session.as_deref() == Some("sess_a")), "{seen:?}");
+        let mut lanes: Vec<String> = seen.into_iter().map(|(lane, _)| lane).collect();
+        assert!(lanes[..4].contains(&lanes[4]), "the second request of a text is on its lane");
+        lanes.sort();
+        lanes.dedup();
+        let mut closed = held.closed.lock().unwrap().clone();
+        closed.sort();
+        assert_eq!((lanes.len(), &closed), (4, &lanes));
+    }
+
     /// With the default route on an agent outside the loop and a Maintainer that has no route of its own, a session's
     /// title is written by that agent, as a summary on that route is, instead of failing on a provider the registry
     /// never held.
@@ -530,6 +630,31 @@ pub(crate) mod tests {
         assert!(moved.preflight_attachments(&messages).await.is_none());
         let blind = moved.estimate_tokens(&messages);
         assert!(blind * 10 < sighted, "{blind} of {sighted}");
+    }
+
+    /// Defect caught: the session's compactor let the reading of its stored files go by, so between turns, where nothing else
+    /// reads them, a long text weighed nothing and pictures past the route's size counted for none.
+    #[tokio::test]
+    async fn a_session_compactor_prepared_for_its_messages_weighs_their_stored_files() {
+        use mixdog_core_api::domain::provider::{BinarySource, Content, ContentPart};
+
+        let dir = tempfile::tempdir().unwrap();
+        let compactors = SessionCompactors::new(Arc::new(world(dir.path(), json!({}), Arc::default()).await), Arc::new(Fixed));
+        let settings = CompactSettings { auto: true, context_window: Some(1_000_000), ..CompactSettings::default() };
+        let input = CompactorInput { settings, rows: Arc::new(StoredRows::new()), archive: Arc::new(Archive), blobs: Arc::new(NoBlobs) };
+        let compactor = compactors.compactor(&thread(), &header("anthropic"), &[], input).await.unwrap();
+        let stored = |part| AgentMessage::user_content(Content::Parts(vec![part]));
+        let pasted = stored(ContentPart::File {
+            source: BinarySource::AttachmentRef("7e".repeat(32)),
+            mime_type: "text/plain".into(),
+            filename: None,
+            text: Some(Default::default()),
+        });
+        let captures: Vec<AgentMessage> = (0..90).map(|n| stored(capture(n))).collect();
+        compactor.prepare(std::slice::from_ref(&pasted)).await;
+        compactor.prepare(&captures).await;
+        let weight = compactor.estimate_tokens(&[pasted]);
+        assert!(weight > 10_000 && compactor.request_media(&captures), "{weight}");
     }
 
     #[tokio::test]
@@ -648,6 +773,67 @@ pub(crate) mod tests {
         assert_eq!((calls(&latest), calls(&old), calls(&other)), (1, 0, 0));
     }
 
+    /// The merge a compaction left waits for the next note only where that is a fork of the session's own request which writes its
+    /// addition: another summary model, a Maintainer of the same model, another mode or a session that has sent none leaves it to be
+    /// written at once.
+    #[tokio::test]
+    async fn the_merge_waits_for_the_next_note_only_where_the_session_can_be_forked() {
+        use mixdog_agent::compact::kept::{Held, Kept};
+        use mixdog_agent::compact::recap::Recap;
+        use mixdog_agent::compact::running::RunningSummary;
+
+        let held = |n: usize| Held { recap: Recap { text: format!("{n} {}", "was done ".repeat(800)), ..Recap::default() }, ..Held::default() };
+        let running = RunningSummary { rules: Vec::new(), history: "- it began".into() };
+        let kept = Kept { running, recaps: (0..14).map(held).collect(), ..Kept::default() };
+        let messages = [kept.message(mixdog_agent::compact::fresh::SUMMARY_PREFIX)];
+        for (name, mode, maintainer, summary_model, sent, leaves) in [
+            ("its own model", "smart", "mini", None, true, true),
+            ("its own model, named", "smart", "mini", Some("m"), true, true),
+            ("another model", "smart", "mini", Some("another"), true, false),
+            ("the Maintainer's model", "smart", "m", None, true, false),
+            ("another mode", "self", "mini", None, true, false),
+            ("nothing sent", "smart", "mini", None, false, false),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let config = json!({
+                "compaction": { "summaryMode": mode },
+                "enabledAgents": ["maintainer"],
+                "agents": { "maintainer": { "provider": "openai", "model": maintainer } },
+            });
+            let snapshot = config.as_object().unwrap().clone();
+            let services = services_over(dir.path(), config, Arc::default(), Arc::default(), registry().await, snapshot).await;
+            let store = services.requests.saved.clone();
+            if sent {
+                let request = SavedRequest {
+                    provider_name: "openai".into(),
+                    model: "m".into(),
+                    cache_strategy: None,
+                    catalog_supports_prompt_caching: true,
+                    sent_at: 1,
+                    settled: true,
+                    compacted: false,
+                    prompt_tokens: 1,
+                    shared_prefix_messages: 1,
+                };
+                let sent = ModelRequest { model: "m".into(), messages: Vec::new(), tools: Vec::new(), options: Default::default() };
+                let side = crate::run_host::side_question_store::SideMaterial { request: Arc::new(sent), provider: Arc::new(MockProvider::new(None)) };
+                let capture = store.capture(&thread(), request, Arc::new(NoSavedRequest), side, false);
+                store.settle(&capture, Some(Default::default()));
+                store.retire_compaction_fork(&thread());
+            }
+            let mut header = header("openai");
+            if let Some(model) = summary_model {
+                header.insert("compaction".into(), json!({ "summaryModel": model }));
+            }
+            let settings = CompactSettings { context_window: Some(200_000), ..CompactSettings::default() };
+            let input = CompactorInput { settings, rows: Arc::new(StoredRows::new()), archive: Arc::new(Archive), blobs: Arc::new(NoBlobs) };
+            let compactors = SessionCompactors::new(Arc::new(ProcessCompactionWorld::new(services)), Arc::new(Fixed));
+            let compactor = compactors.compactor(&thread(), &header, &[], input).await.unwrap();
+            assert!(compactor.merge_due(&messages), "{name}");
+            assert_eq!(compactor.leaves_merge(&messages), leaves, "{name}");
+        }
+    }
+
     #[tokio::test]
     async fn smart_compaction_keeps_the_first_failure_when_the_maintenance_chain_also_fails() {
         use mixdog_agent::boundary::CompactPolicy;
@@ -710,7 +896,7 @@ pub(crate) mod tests {
         assert!(!log.contains("private input") && !log.contains("private reply") && !log.contains("private refusal"));
         let error = outcome.err().expect("all summary routes failed");
         assert!(matches!(&error, CompactError::RouteFailed(_, route) if route.model == "sol"), "{error:?}\n{log}");
-        assert!(log.contains("maintenance/anthropic/haiku request=isolated reason=provider_unavailable"), "{log}");
+        assert!(log.contains("maintenance/anthropic/haiku fallback"), "{log}");
         let failures: Vec<_> = log.lines().filter(|line| line.contains("[compact] provider-failure")).collect();
         assert_eq!(failures.len(), 3, "{log}");
         assert!(failures[0].contains("model=astra request=fork") && failures[0].contains("status=502"), "{log}");
@@ -906,9 +1092,16 @@ pub(crate) mod tests {
             fn keepalive(&self) -> &KeepaliveSchedule {
                 self.inner.keepalive()
             }
-            async fn attempt(&self, _request: Arc<ModelRequest>) -> Result<Box<dyn ModelStream>, ProviderError> {
-                self.calls.fetch_add(1, Ordering::SeqCst);
-                let text = self.replies.lock().unwrap().pop_front().expect("scripted summary reply");
+            async fn attempt(&self, request: Arc<ModelRequest>) -> Result<Box<dyn ModelStream>, ProviderError> {
+                let asked = format!("{:?}", request.messages);
+                let text = if asked.contains(mixdog_agent::compact::summary::NOTE_SYSTEM) {
+                    self.calls.fetch_add(1, Ordering::SeqCst);
+                    self.replies.lock().unwrap().pop_front().expect("a scripted note")
+                } else if asked.contains("RUNNING HISTORY:") {
+                    "HISTORY:\nm\nRULES:\nEND".to_owned()
+                } else {
+                    "k|fact\nr".to_owned()
+                };
                 Ok(Box::new(SingleTextStream(VecDeque::from([
                     StreamEvent::TextDelta(text),
                     StreamEvent::Completed { stop: Some(StopReason::EndTurn), pricing_model: None, request_ms: None },
@@ -936,10 +1129,10 @@ pub(crate) mod tests {
             }
         }
 
-        let concise_valid = "## Goal\n- a\n## Constraints\n- b\n## User Messages\n- c\n## Progress\n- d\n## Key Decisions\n- e\n## Next Steps\n- f\n## Critical Context\n- g\n## Relevant Files\n- h";
-        let long_valid = format!("{concise_valid}\n{}", "- detail ".repeat(40));
+        let short_note = "short";
+        let long_note = "- detail ".repeat(50);
 
-        let replies = Arc::new(Mutex::new(VecDeque::from([concise_valid.to_owned()])));
+        let replies = Arc::new(Mutex::new(VecDeque::from([short_note.to_owned()])));
         let calls = Arc::new(AtomicUsize::new(0));
         let cfg = json!({
             "compaction": { "summaryMode": "smart" },
@@ -980,7 +1173,7 @@ pub(crate) mod tests {
             }
         }
 
-        let older_user = format!("이전 대화: {}", "기록".repeat(2_000));
+        let older_user = format!("이전 대화: {}", "기록".repeat(10_000));
         let older_assistant = format!("이전 응답: {}", "완료".repeat(2_000));
         let base_latest = "요청: ".to_owned();
         let probe_msgs =
@@ -989,30 +1182,32 @@ pub(crate) mod tests {
         let probe_out = probe_compactor.compact(req(&probe_msgs, false, false)).await.expect("probe fits");
         assert!(probe_out.summarized(), "probe must trigger summary (header sets conversationThresholdTokens=1)");
         assert_eq!(calls.load(Ordering::SeqCst), 1);
-        let base_header_bytes = fresh_prompt_text_bytes(&project_for_wire(&probe_out.messages)) - (2 + concise_valid.len());
+        let summary = probe_out.messages.iter().find(|m| m.source == Some(mixdog_agent::message::Source::CompactSummary)).expect("a summary");
+        let body = 2 + mixdog_agent::compact::kept::Kept::of(summary).render().len();
+        let base_header_bytes = fresh_prompt_text_bytes(&project_for_wire(&probe_out.messages)) - body;
         calls.store(0, Ordering::SeqCst);
         let padded_latest = |headroom: usize| format!("{base_latest}{}", "x".repeat(PROMPT_TEXT_LIMIT - headroom - base_header_bytes));
         let turn1 =
-            vec![AgentMessage::user(older_user.clone()), AgentMessage::assistant(older_assistant.clone(), Vec::new()), AgentMessage::user(padded_latest(180))];
+            vec![AgentMessage::user(older_user.clone()), AgentMessage::assistant(older_assistant.clone(), Vec::new()), AgentMessage::user(padded_latest(400))];
         let turn2 = vec![
             AgentMessage::user(older_user.clone()),
             AgentMessage::assistant(older_assistant.clone(), Vec::new()),
-            AgentMessage::user(padded_latest(180)),
+            AgentMessage::user(padded_latest(400)),
             AgentMessage::assistant("ok", Vec::new()),
-            AgentMessage::user(padded_latest(180)),
+            AgentMessage::user(padded_latest(400)),
         ];
-        let turn_improved = vec![AgentMessage::user(older_user), AgentMessage::assistant(older_assistant, Vec::new()), AgentMessage::user(padded_latest(200))];
+        let turn_improved = vec![AgentMessage::user(older_user), AgentMessage::assistant(older_assistant, Vec::new()), AgentMessage::user(padded_latest(420))];
 
         let thread = thread();
         let acp_route = (ACP_ANTIGRAVITY.to_owned(), "m".to_owned());
 
-        // Turn 1: paid handoff overflows ACP limit and records exact available room (180B) in SideQuestionStore.
-        replies.lock().unwrap().push_back(long_valid.clone());
+        // Turn 1: what was written overflows the ACP limit and records the exact available room (400B) in SideQuestionStore.
+        replies.lock().unwrap().push_back(long_note.clone());
         let c1 = build_compactor(&compactors, &settings, &thread, &acp_header).await;
         assert!(c1.reduces(&req(&turn1, true, true)).await);
         assert!(c1.compact(req(&turn1, true, true)).await.is_err());
         assert_eq!(calls.load(Ordering::SeqCst), 1);
-        assert_eq!(saved.acp_handoff_room_floor(&thread, &acp_route), Some(181));
+        assert_eq!(saved.acp_handoff_room_floor(&thread, &acp_route), Some(401));
 
         // Turn 2: brand-new compactor on an equally tight next turn skips proactive auto-compact and rejects before summary.
         let c2 = build_compactor(&compactors, &settings, &thread, &acp_header).await;
@@ -1021,7 +1216,7 @@ pub(crate) mod tests {
         assert_eq!(calls.load(Ordering::SeqCst), 1, "must not pay for a second summary while room has not improved");
 
         // Manual /compact (active_turn=false) stays allowed and clears the marker on actual success.
-        replies.lock().unwrap().push_back(concise_valid.to_owned());
+        replies.lock().unwrap().push_back(short_note.to_owned());
         let c3 = build_compactor(&compactors, &settings, &thread, &acp_header).await;
         assert!(c3.reduces(&req(&turn2, false, true)).await);
         let manual_out = c3.compact(req(&turn2, false, true)).await.expect("manual override succeeds");
@@ -1029,8 +1224,8 @@ pub(crate) mod tests {
         assert_eq!(calls.load(Ordering::SeqCst), 2);
         assert_eq!(saved.acp_handoff_room_floor(&thread, &acp_route), None);
 
-        // Re-arm marker, then verify improved room (200B > 180B, still < long_valid) recovers automatically.
-        replies.lock().unwrap().extend([long_valid.clone(), concise_valid.to_owned()]);
+        // Re-arm marker, then verify improved room (420B > 400B, still less than the long note takes) recovers automatically.
+        replies.lock().unwrap().extend([long_note.clone(), short_note.to_owned()]);
         assert!(build_compactor(&compactors, &settings, &thread, &acp_header).await.compact(req(&turn1, true, true)).await.is_err());
         assert_eq!(calls.load(Ordering::SeqCst), 3);
         let c4 = build_compactor(&compactors, &settings, &thread, &acp_header).await;
@@ -1041,7 +1236,7 @@ pub(crate) mod tests {
         assert_eq!(saved.acp_handoff_room_floor(&thread, &acp_route), None);
 
         // Re-arm marker, then verify session clear/end drops the marker.
-        replies.lock().unwrap().extend([long_valid.clone(), concise_valid.to_owned()]);
+        replies.lock().unwrap().extend([long_note.clone(), short_note.to_owned()]);
         assert!(build_compactor(&compactors, &settings, &thread, &acp_header).await.compact(req(&turn1, true, true)).await.is_err());
         assert_eq!(calls.load(Ordering::SeqCst), 5);
         saved.end(&thread, SideEnd::Transcript);
@@ -1051,7 +1246,7 @@ pub(crate) mod tests {
         assert_eq!(calls.load(Ordering::SeqCst), 6);
 
         // Re-arm marker, then verify mid-turn route fallback (ACP model change and provider fallback) clears it.
-        replies.lock().unwrap().extend([long_valid.clone(), concise_valid.to_owned()]);
+        replies.lock().unwrap().extend([long_note.clone(), short_note.to_owned()]);
         let c6 = build_compactor(&compactors, &settings, &thread, &acp_header).await;
         assert!(c6.compact(req(&turn1, true, true)).await.is_err());
         assert_eq!(calls.load(Ordering::SeqCst), 7);
@@ -1063,7 +1258,7 @@ pub(crate) mod tests {
         assert!(!resized_model.compact(req(&turn1, true, true)).await.expect("ACP model switch clears old route marker").skipped);
         assert_eq!(calls.load(Ordering::SeqCst), 8);
 
-        replies.lock().unwrap().extend([long_valid.clone(), long_valid]);
+        replies.lock().unwrap().extend([long_note.clone(), long_note]);
         let c7 = build_compactor(&compactors, &settings, &thread, &acp_header).await;
         assert!(c7.compact(req(&turn1, true, true)).await.is_err());
         assert_eq!(calls.load(Ordering::SeqCst), 9);
@@ -1108,6 +1303,16 @@ struct FoldHandoff {
     seated: (String, String),
 }
 
+/// `planned` for the session of `host`. Its note is forked alone where another model is configured for the session's own summaries,
+/// which could fork no request of it, and where the Maintainer is the same model, which mistakes what leaves less often where it is
+/// given that alone.
+fn plan_on(host: &dyn SummaryHost, mut planned: PlannedHandoff) -> PlannedHandoff {
+    let session = host.session();
+    let maintains = host.maintainer_routes().first().is_some_and(|route| route.model == session.model);
+    planned.config.note_alone = maintains || SummaryRoutes::session_model(&session) != session.model;
+    planned
+}
+
 /// The provider and model a session header seats it on.
 fn seated_identity(header: &Header) -> (String, String) {
     let model = header.get("model").and_then(Value::as_str).map_or("", mixdog_js::js_trim);
@@ -1126,10 +1331,6 @@ fn fork_on_seated(seated: &(String, String), offered: Option<(SavedRequest, Arc<
 
 #[async_trait]
 impl HandoffSource for FoldHandoff {
-    fn minimum_handoff_text(&self) -> Option<String> {
-        self.planned.minimum_handoff_text()
-    }
-
     fn acp_handoff_room_floor(&self) -> Option<usize> {
         self.store.acp_handoff_room_floor(&self.thread, &self.seated)
     }
@@ -1153,7 +1354,9 @@ impl HandoffSource for FoldHandoff {
         if next_seated != self.seated {
             self.store.clear_acp_handoff_overflow(&self.thread);
         }
-        let resolver = Arc::new(SummaryRoutes::new(self.summaries.host(&self.thread, &seated.header)));
+        let host = self.summaries.host(&self.thread, &seated.header);
+        let planned = plan_on(&*host, planned);
+        let resolver = Arc::new(SummaryRoutes::new(host));
         Some(Arc::new(FoldHandoff {
             planned: PlannedHandoff { resolver, ..planned },
             thread: self.thread.clone(),
@@ -1163,8 +1366,9 @@ impl HandoffSource for FoldHandoff {
             seated: next_seated,
         }))
     }
-    async fn handoff(&self, messages: &[AgentMessage], budget_tokens: u64, spent: Option<&SummarySpendLog>) -> Result<Handoff, CompactError> {
-        self.forking(false).handoff(messages, budget_tokens, spent).await
+
+    async fn write(&self, work: Work<'_>) -> Result<Handoff, CompactError> {
+        self.forking(false).write(work).await
     }
 
     fn summary_prep(&self) -> Option<Arc<mixdog_agent::compact::prep::SummaryPrep>> {
@@ -1173,6 +1377,20 @@ impl HandoffSource for FoldHandoff {
 
     fn can_prepare(&self) -> Result<(), &'static str> {
         self.forking(true).can_prepare()
+    }
+
+    fn combines(&self) -> bool {
+        self.forking(true).combines()
+    }
+
+    fn will_combine(&self) -> bool {
+        use mixdog_ai::service::routes::{CacheLifetime, request_cache_lifetime};
+        let caches = |saved: &SavedRequest| {
+            (&saved.provider_name, &saved.model) == (&self.seated.0, &self.seated.1)
+                && request_cache_lifetime(&saved.provider_name, saved.cache_strategy.as_ref(), saved.catalog_supports_prompt_caching) != CacheLifetime::Ms(0)
+        };
+        let config = &self.planned.config;
+        !config.note_alone && config.mode == SummaryMode::Smart && self.store.saved_request(&self.thread).as_ref().is_some_and(caches)
     }
 
     fn pinned(&self) -> Option<Arc<dyn HandoffSource>> {
@@ -1189,7 +1407,6 @@ impl FoldHandoff {
         let (saved, sender) = fork_on_seated(&self.seated, offered);
         PlannedHandoff {
             fork: Arc::new(SessionFork::new(saved, self.clock.clone(), sender)),
-            parts: self.planned.parts.clone(),
             resolver: self.planned.resolver.clone(),
             config: self.planned.config.clone(),
         }
@@ -1239,7 +1456,7 @@ impl CompactionWorld for ProcessCompactionWorld {
 
     fn handoff(&self, thread: &ThreadId, header: &Header, clock: &Arc<dyn Clock>, planned: PlannedHandoff) -> Arc<dyn HandoffSource> {
         Arc::new(FoldHandoff {
-            planned,
+            planned: plan_on(&*self.services.summaries.host(thread, header), planned),
             thread: thread.clone(),
             clock: clock.clone(),
             store: self.services.requests.saved.clone(),

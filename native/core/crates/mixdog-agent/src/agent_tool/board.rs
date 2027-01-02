@@ -50,8 +50,6 @@ pub use render::render_failed_call;
 
 /// A job's report renderer.
 type RenderFn = Arc<dyn Fn(&Value) -> String + Send + Sync>;
-/// The text appended to a job's report once the session its meta names is known.
-type Appendix = Arc<dyn Fn(Option<&str>) -> String + Send + Sync>;
 /// A listener told a task id.
 type NameListener = Arc<dyn Fn(&str) + Send + Sync>;
 
@@ -136,9 +134,6 @@ pub struct NewJob {
     /// Blocks model-initiated `task cancel` (`AgentTasks::cancel`); internal and session-close cancels still stop it.
     pub block_task_cancel: bool,
     pub started_at_ms: Option<i64>,
-    /// The directory the work ran in (`task.input.cwd || task.meta.cwd`): its end is a command
-    /// boundary for the review (see [`JobBoard::on_command_settled`]).
-    pub cwd: Option<String>,
     /// `renderResult`: reads a structured result as its body.
     pub render: Option<RenderFn>,
 }
@@ -272,9 +267,6 @@ struct Record {
     cancel_timer: Option<TimerHandle>,
     /// The bot-chain hop of the turn that started the job; its completion returns at it (0: none).
     hop: u32,
-    /// Given the session the job's meta names when the report is built (a spawn gets it while it runs).
-    appendix: Option<Appendix>,
-    cwd: Option<String>,
     terminal_reason: Option<String>,
     render: Option<RenderFn>,
     turn_stage: Option<(TurnStage, i64)>,
@@ -291,6 +283,10 @@ fn owner_of(task: &Record) -> String {
 
 fn is_terminal(status: &str) -> bool {
     matches!(status, "completed" | "failed" | "cancelled")
+}
+
+fn is_expired(task: &Record, now: i64) -> bool {
+    task.finished_ms.is_some_and(|finished| finished > 0 && now - finished > TASK_TTL_MS)
 }
 
 fn normalize_status(status: &str) -> String {
@@ -463,7 +459,6 @@ struct Inner {
     clock: Arc<dyn Clock>,
     notifier: Option<Arc<dyn TaskNotifier>>,
     on_change: Option<NameListener>,
-    command_settled: OnceLock<NameListener>,
     error_text: OnceLock<Arc<dyn ErrorText>>,
     workers: OnceLock<Weak<dyn Workers>>,
     report_settled: OnceLock<ReportSettled>,
@@ -526,8 +521,6 @@ impl Drop for RunGuard {
 struct Effects {
     send: Vec<Outgoing>,
     changed: Vec<String>,
-    /// Directories whose work just ended.
-    settled: Vec<String>,
     /// Durable launch provenance terminal settlements `(task_id, state, settled_at_ms)`.
     settled_provenance: Vec<(String, mixdog_core_api::work_provenance::WorkState, u64)>,
     /// The jobs whose end nobody is to be told of any more, as `(worker session, task id)`.
@@ -563,7 +556,6 @@ impl JobBoard {
                 clock,
                 notifier,
                 on_change,
-                command_settled: OnceLock::new(),
                 error_text: OnceLock::new(),
                 workers: OnceLock::new(),
                 report_settled: OnceLock::new(),
@@ -610,12 +602,6 @@ impl JobBoard {
             }
             woken.await;
         }
-    }
-
-    /// `noteCommandToolSettled(cwd)`: runs when a job that worked in a directory finishes, in
-    /// any way (its files may have changed after its turn sealed). Set once, before jobs run.
-    pub fn on_command_settled(&self, listener: NameListener) {
-        let _ = self.inner.command_settled.set(listener);
     }
 
     /// Set once, before jobs run.
@@ -681,11 +667,6 @@ impl JobBoard {
         if let Some(on_change) = &self.inner.on_change {
             for owner in &effects.changed {
                 on_change(owner);
-            }
-        }
-        if let Some(listener) = self.inner.command_settled.get() {
-            for cwd in &effects.settled {
-                listener(cwd);
             }
         }
         if !effects.settled_provenance.is_empty()
@@ -871,8 +852,7 @@ impl JobBoard {
         let now = self.now();
         let State { tasks, lost, evicted_delivered, .. } = state;
         tasks.retain(|t| {
-            let expired = force || t.finished_ms.is_some_and(|f| f > 0 && now - f > TASK_TTL_MS);
-            let evict = expired && matches_scope(t, scope, true);
+            let evict = (force || is_expired(t, now)) && matches_scope(t, scope, true);
             if evict {
                 note_evicted(lost, evicted_delivered, t);
             }
@@ -897,6 +877,21 @@ impl JobBoard {
                 !evict
             });
         }
+    }
+
+    /// Drops the rows finished more than the TTL ago, for a board nobody calls any more; one whose run or report is still
+    /// under way waits for the next call.
+    pub fn drop_expired(&self) {
+        let now = self.now();
+        let mut state = self.lock();
+        let State { tasks, lost, evicted_delivered, .. } = &mut *state;
+        tasks.retain(|t| {
+            let evict = is_expired(t, now) && !t.run_active && t.delivering_count == 0 && !report_pending(t);
+            if evict {
+                note_evicted(lost, evicted_delivered, t);
+            }
+            !evict
+        });
     }
 
     fn allocate_id(&self, state: &mut State, requested: Option<&str>) -> Result<String, String> {
@@ -968,8 +963,6 @@ impl JobBoard {
             cancel_state: None,
             cancel_timer: None,
             hop: 0,
-            appendix: None,
-            cwd: job.cwd.filter(|c| !c.is_empty()),
             terminal_reason: None,
             render: job.render,
             turn_stage: None,
@@ -1257,22 +1250,6 @@ impl JobBoard {
         }
     }
 
-    pub fn set_report_appendix(&self, task_id: &str, appendix: Appendix) {
-        if let Some(task) = self.lock().tasks.iter_mut().find(|t| t.task_id == task_id) {
-            task.appendix = Some(appendix);
-        }
-    }
-
-    /// What the report of `task_id` tells beside its result.
-    fn appendix_of(&self, task_id: &str) -> Option<String> {
-        let (appendix, session) = {
-            let state = self.lock();
-            let task = state.tasks.iter().find(|t| t.task_id == task_id)?;
-            (task.appendix.clone()?, task.meta.session_id.clone())
-        };
-        Some(appendix(session.as_deref()))
-    }
-
     /// `mergeJobMeta`: a later update to a job's identity fields.
     pub fn update_meta(&self, task_id: &str, update: impl FnOnce(&mut JobMeta)) {
         let mut state = self.lock();
@@ -1389,9 +1366,6 @@ impl JobBoard {
             task.error = Some(completion.error_notes.iter().fold(self.present(&error), |text, note| format!("{text} {note}")));
         }
         effects.changed.push(task.session_id.clone().unwrap_or_default());
-        if let Some(cwd) = task.cwd.clone() {
-            effects.settled.push(cwd);
-        }
         if !(completion.notify && self.notify_locked(task, effects)) {
             effects.reports.extend(report_of(task));
         }
@@ -1699,12 +1673,13 @@ impl Tasks for JobBoard {
     fn forget_lost(&self, session_id: &str, tag: &str, owner: &str) {
         JobBoard::forget_lost(self, session_id, tag, owner);
     }
-    fn report_read(&self, task_id: &str, reader: &str) -> Option<String> {
+    fn report_read(&self, task_id: &str, reader: &str) -> bool {
         let state = self.lock();
-        let task = state.tasks.iter().find(|t| t.task_id == task_id)?;
-        let stands = is_terminal(&task.status) && !report_pending(task) && task.notify_session.as_deref() == Some(reader);
-        drop(state);
-        stands.then(|| self.appendix_of(task_id).unwrap_or_default())
+        state
+            .tasks
+            .iter()
+            .find(|t| t.task_id == task_id)
+            .is_some_and(|task| is_terminal(&task.status) && !report_pending(task) && task.notify_session.as_deref() == Some(reader))
     }
 }
 
@@ -1806,12 +1781,7 @@ impl mixdog_tools::exec::AgentTasks for JobBoard {
         let (task, allow_live) = self.get_scoped(task_id, &scope)?;
         let activity = allow_live.then(|| self.live_response_activity(&task)).flatten();
         let images = images_of(&task);
-        let mut text = render_task(self.inner.kind, &task, activity.as_ref(), true);
-        if task.is_terminal()
-            && let Some(rest) = self.appendix_of(task_id).filter(|rest| !rest.is_empty())
-        {
-            text = format!("{text}\n\n{rest}");
-        }
+        let text = render_task(self.inner.kind, &task, activity.as_ref(), true);
         Some(mixdog_tools::exec::AgentTaskView {
             text,
             head: render_task(self.inner.kind, &task, activity.as_ref(), false),

@@ -21,9 +21,9 @@ import { estimateRetainedChars } from './renderer-value-weight';
 import { useSurfaceActive } from './surface-activity';
 import { timeFormatOptions } from './time-format-preference';
 import { livePanes, releaseVisualizeSessionCards, sameTarget, trimVisualizeCardMemory } from './visualize-card-model';
-import { pruneVisualizeProposals, releaseVisualizeProposals } from './visualize-feedback-gate';
+import { pruneVisualizeSentPicks } from './visualize-feedback-store';
 import { pruneVisualizeInlineBodies } from './visualize-inline-body';
-import { dropVisualizeTweakDefs, pruneVisualizeTweaks, releaseVisualizeTweaks } from './visualize-tweaks-store';
+import { dropVisualizeTweakDefs, pruneVisualizeTweaks } from './visualize-tweaks-store';
 import { pruneVisualizePages } from './visualize-page-memory';
 import { pruneVisualizeZoom } from './visualize-zoom';
 import {
@@ -250,7 +250,7 @@ function pruneSessionPaneState(sessionId: string, state: VisualizeSessionState |
   const tabs = state?.tabs ?? [];
   pruneVisualizeInlineBodies(sessionId, tabs);
   pruneVisualizeTweaks(sessionId, tabs);
-  pruneVisualizeProposals(sessionId, tabs);
+  pruneVisualizeSentPicks(sessionId, tabs);
   pruneVisualizePages(sessionId, tabs);
   pruneVisualizeZoom(sessionId, tabs);
 }
@@ -668,7 +668,6 @@ function emit(): void {
 
 /** A session was deleted: everything the visualize panel holds for it goes. */
 export function releaseVisualizeSession(sessionId: string): void {
-  pruneVisualizeInlineBodies(sessionId, []);
   bootTouchedSessions?.add(sessionId);
   setVisualizePanelOnScreen(sessionId, false);
   recentReaderSessions.delete(sessionId);
@@ -696,10 +695,7 @@ export function releaseVisualizeSession(sessionId: string): void {
   } else if (hadEvicted || hadGoneOnly) {
     emit();
   }
-  releaseVisualizeTweaks(sessionId);
-  releaseVisualizeProposals(sessionId);
-  pruneVisualizePages(sessionId, []);
-  pruneVisualizeZoom(sessionId, []);
+  pruneSessionPaneState(sessionId, undefined);
   releaseVisualizeSessionCards(sessionId);
 }
 

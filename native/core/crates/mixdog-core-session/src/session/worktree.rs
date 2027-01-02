@@ -117,8 +117,11 @@ pub use self::worktree_reroot::PendingReroot;
 pub use self::worktree_reroot::PromptReroot;
 pub use self::worktree_reroot::PromptRewrite;
 pub use self::worktree_reroot::PromptView;
+pub(crate) use self::worktree_reroot::heir_reroot;
+pub use self::worktree_reroot::lacks_slices;
 pub use self::worktree_reroot::pending_workspace_reroot;
 pub use self::worktree_reroot::presented_workspace;
+pub use self::worktree_reroot::rebuilt_reroot;
 pub use self::worktree_reroot::route_prompt_refresh;
 pub use self::worktree_service::ThreadScmService;
 pub(crate) use self::worktree_service::scm_error;
@@ -404,6 +407,7 @@ struct Inner {
     gate: Arc<AdmissionGate>,
     intents: Mutex<HashMap<String, Intent>>,
     settled_moves: Mutex<Option<std::sync::Weak<dyn SettledMoves>>>,
+    closing: std::sync::OnceLock<CancellationToken>,
     /// Test seam at the step boundary just before the worktree is removed.
     #[cfg(any(test, feature = "test-support"))]
     before_remove: Mutex<Option<Box<dyn FnOnce() + Send>>>,
@@ -437,6 +441,7 @@ impl SessionWorkspaces {
             gate,
             intents: Mutex::new(HashMap::new()),
             settled_moves: Mutex::new(None),
+            closing: std::sync::OnceLock::new(),
             #[cfg(any(test, feature = "test-support"))]
             before_remove: Mutex::new(None),
             #[cfg(any(test, feature = "test-support"))]
@@ -466,6 +471,11 @@ impl SessionWorkspaces {
         *self.inner.fail_project_switch.lock().unwrap() = Some(failure);
     }
 
+    /// What nobody waits for, the restore of an opened conversation's worktree, ends with `closing`, the stop of the core.
+    pub fn end_with(&self, closing: CancellationToken) {
+        let _ = self.inner.closing.set(closing);
+    }
+
     /// Who carries out the Project moves sessions settle with ([`TurnAdmission::settled_move`]).
     pub fn set_settled_moves(&self, moves: std::sync::Weak<dyn SettledMoves>) {
         *self.inner.settled_moves.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(moves);
@@ -492,6 +502,10 @@ pub trait TurnAdmission: Send + Sync {
     async fn prepare(&self, _thread: &str, _start: TurnStart, _cancel: &CancellationToken) -> Result<(), ScmFailure> {
         Ok(())
     }
+
+    /// Somebody opened the conversation: a worktree the cleanup saved and took from it comes back. What prevents that is told to its
+    /// next turn.
+    async fn opened(&self, _thread: &str) {}
 
     /// The pending Project move `pending` the settled session's actor began ([`SettledMoves::settled_move`]), the session held
     /// until it ends; `None` when this host moves no session.
@@ -532,6 +546,13 @@ impl TurnAdmission for SessionWorkspaces {
     async fn prepare(&self, thread: &str, start: TurnStart, cancel: &CancellationToken) -> Result<(), ScmFailure> {
         self.prepare_turn_workspace(thread, start, cancel).await?;
         Ok(())
+    }
+
+    async fn opened(&self, thread: &str) {
+        let closing = self.inner.closing.get().cloned().unwrap_or_default();
+        if let Err(failure) = self.inner.restore_archived(thread, &closing).await {
+            tracing::warn!(thread, "the worktree of an opened conversation was not made again: {failure}");
+        }
     }
 
     fn settled_move(&self, thread: &str, pending: JsonValue) -> Option<futures::future::BoxFuture<'static, Result<(), mixdog_core_api::CoreError>>> {
@@ -664,11 +685,26 @@ impl SessionWorkspaces {
 
     /// Makes the worktree the cleanup took again now, as the next turn of its conversation would.
     pub async fn restore_worktree(&self, entry_id: &str, cancel: &CancellationToken) -> Result<WorktreeRecord, ScmFailure> {
-        let record = self.inner.ops.wt.restore_worktree(entry_id, cancel).await?;
+        self.inner.restore_entry(entry_id, cancel).await
+    }
+}
+
+impl Inner {
+    async fn restore_entry(&self, entry_id: &str, cancel: &CancellationToken) -> Result<WorktreeRecord, ScmFailure> {
+        let record = self.ops.wt.restore_worktree(entry_id, cancel).await?;
         let subdir = record.extra.get("projectSubdir").and_then(JsonValue::as_str).unwrap_or_default();
         let folder = subdir.split('/').filter(|part| !part.is_empty()).fold(PathBuf::from(&record.path), |path, part| path.join(part));
-        self.inner.identify_restored(&record, &folder.to_string_lossy()).await;
+        self.identify_restored(&record, &folder.to_string_lossy()).await;
         Ok(record)
+    }
+
+    /// Brings back the worktree archived on `branch`, which whoever asks for the branch finds then as one that stands.
+    pub(super) async fn restore_branch(&self, project_path: &str, branch: &str, cancel: &CancellationToken) -> Result<(), ScmFailure> {
+        let repo = self.ops.inspect(project_path, cancel).await?;
+        if let Some(archived) = self.ops.wt.archived_on(&repo.common_dir, branch, cancel).await? {
+            self.restore_entry(&archived.record.id, cancel).await?;
+        }
+        Ok(())
     }
 }
 

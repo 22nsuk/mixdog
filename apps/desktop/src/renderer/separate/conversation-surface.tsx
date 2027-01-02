@@ -5,7 +5,7 @@ import { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRe
 import type { DesktopModelSelection, SessionSnapshot } from '../../shared/contract';
 import { isAgentHomeSessionId } from '../../shared/core-src/runtime/agent/orchestrator/session/agent-home.mjs';
 import { sessionProjectPath } from '../../shared/project-identity';
-import type { SeparateHandover, SeparateMessage, SeparatePart } from '../../shared/separate-window';
+import type { SeparateHandover, SeparatePart } from '../../shared/separate-window';
 import { isDeletedBotSession } from '../agent-chat-mode';
 import { agentHomeTitle } from '../agent-contacts-model';
 import { openAgentProfile } from '../agent-panel-tab';
@@ -60,7 +60,14 @@ import { takeVisualizePartBack } from '../visualize-windows';
 import { adoptWorktreeChoice, draftWorktreeChoice } from '../worktree-branch-model';
 import { WorkspaceTabStrip } from '../WorkspaceTabStrip';
 import { collectArrivedPanels } from './arrived-panels';
-import { askMainWindow, type ConversationRequests, forwardShellRequests } from './conversation-requests';
+import {
+  askMainWindow,
+  askSettings,
+  askUpdate,
+  type ConversationRequests,
+  forwardShellRequests,
+  tellMainWindow,
+} from './conversation-requests';
 import { useCoverHeld } from './cover';
 import { conversationTab, draftOf } from './draft-part';
 import { useEngagedSession } from './engaged-sessions';
@@ -80,10 +87,6 @@ const conversation = (sessionId: string): ConversationPart => ({ kind: 'conversa
 const TITLE_REFERENCES = ['agents'] as const;
 const NO_REFERENCES: Parameters<typeof useSidebarReferences>[1] = [];
 const noop = (): void => undefined;
-
-function tellMainWindow(message: SeparateMessage): void {
-  window.mixdogDesktop?.separate?.self?.tell(message);
-}
 
 /** The conversation's row, its read marks, and the end of the window with its session. */
 function useOwnSession(sessionId: string, selection: NavigationSelection, onClose: () => void) {
@@ -190,15 +193,12 @@ function useCommandSurface(sessionId: string, inherit: Inherit) {
             : undefined
         }
         onOpenSettings={surface === 'doctor' ? openSettings : undefined}
+        onOpenUpdate={askUpdate}
         onClose={close}
       />
     </Suspense>
   );
   return { element, open: setSurface };
-}
-
-function askSettings(section: ConversationRequests['open-settings']['section'] = null): void {
-  askMainWindow(tellMainWindow, 'open-settings', { section });
 }
 
 /** The app's own keymap over a window with one tab: what it opens outside the conversation opens in the main window. */
@@ -445,7 +445,7 @@ function ConversationSurface({ part, handover: given, onClose, onGoOn }: Separat
     openSettings: askSettings,
     projects,
     stageNewTaskModelSelection: draft.stageModel,
-    rememberSessionRouteForNextTask: noop,
+    rememberSessionRouteForNextTask: draft.sessionModelApplied,
     stageNewTaskWorkflow: (workflow) => draft.stage({ workflow }),
     stageNewTaskOrchestrationMode: (orchestrationMode) => draft.stage({ orchestrationMode }),
     conversationSelectProject: (path) => draft.stage({ projectPath: path.trim() }),

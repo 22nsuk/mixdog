@@ -380,7 +380,8 @@ html[data-mixdog-mobile-tabs] .art-effort {
   inset: 42px 0 0 auto;
   width: 238px;
 }
-.is-own > .art-sheet {
+.is-own > .art-sheet,
+.is-stats .art-sheet {
   left: 0;
   border-radius: 0 0 10px 10px;
 }
@@ -389,7 +390,232 @@ html[data-mixdog-mobile-tabs] .art-effort {
   top: 9px;
 }
 
-/* Without motion the picture shows what is held on its way: that says what the act does. */
+/* The lead, and the roles it hands work to; each with its model. */
+.art-team {
+  position: absolute;
+  inset: 0;
+  display: grid;
+  grid-template: repeat(3, 40px) / auto 48px auto;
+  place-content: center;
+  column-gap: 12px;
+}
+html[data-mixdog-mobile-tabs] .art-team {
+  grid-template-columns: auto 34px auto;
+  column-gap: 9px;
+}
+.art-role {
+  grid-column: 3;
+  display: grid;
+  grid-template-columns: auto auto;
+  place-content: center start;
+  align-items: center;
+  column-gap: 9px;
+}
+.art-role > .mx-av {
+  grid-row: span 2;
+  width: 32px;
+  height: 24px;
+}
+.art-role > b {
+  line-height: 15px;
+}
+.art-role > span {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  color: var(--mx-text-muted);
+  font-size: 11px;
+  line-height: 15px;
+}
+.art-role:first-child {
+  grid-area: 1 / 1 / span 3;
+  grid-template-columns: auto;
+  justify-items: center;
+}
+.art-role:first-child > .mx-av {
+  grid-row: auto;
+  width: 48px;
+  height: 36px;
+  margin-bottom: 5px;
+}
+.release-art .art-ways {
+  grid-area: 1 / 2 / span 3;
+  align-self: center;
+  width: 100%;
+  height: 81px;
+  color: var(--mx-border-strong);
+  /* On a phone the lines lose their start, not their size. */
+  overflow: hidden;
+}
+[data-play] :is(.art-ways, .art-role:not(:first-child)) {
+  animation: art-sent 420ms calc(500ms + var(--turn, 0) * 130ms) cubic-bezier(0.3, 0, 0.12, 1) backwards;
+}
+.art-role:nth-of-type(3) {
+  --turn: 1;
+}
+.art-role:nth-of-type(4) {
+  --turn: 2;
+}
+@keyframes art-sent {
+  from {
+    opacity: 0;
+    transform: translateX(-14px);
+  }
+}
+
+/* One task twice: what its requests carry, and the same read once. */
+.art-read {
+  --talk: 41px;
+  --file: 23px;
+  position: absolute;
+  top: 46px;
+  left: 16px;
+  display: flex;
+  align-items: center;
+  gap: 11px;
+}
+html[data-mixdog-mobile-tabs] .art-read {
+  --talk: 35px;
+  --file: 19px;
+  left: 14px;
+  gap: 9px;
+}
+.art-read.is-once {
+  top: 90px;
+}
+.art-read > svg {
+  width: 32px;
+  color: var(--mx-icon-muted);
+}
+.art-read > .mx-av {
+  height: 24px;
+}
+.art-read > p {
+  display: flex;
+  gap: 8px;
+  margin: 0;
+}
+.art-read span {
+  display: flex;
+  gap: 2px;
+}
+.art-read i {
+  flex: none;
+  width: var(--file);
+  height: 26px;
+  display: grid;
+  place-items: center;
+  border-radius: 5px;
+  background: color-mix(in srgb, var(--mx-accent) 34%, transparent);
+}
+.art-read .is-talk {
+  width: var(--talk);
+}
+.art-read i[data-again] {
+  color: var(--mx-icon-muted);
+  background: color-mix(in srgb, var(--mx-text) 9%, transparent);
+}
+/* Each file starts where the requests over it had it first. */
+.is-once i:nth-child(3) {
+  --from: calc(var(--talk) + var(--file) + 10px);
+}
+.is-once i:nth-child(4) {
+  --from: calc(2 * var(--talk) + 3 * var(--file) + 22px);
+}
+[data-play] .is-once i:nth-child(n + 3) {
+  animation: art-gather 800ms 500ms cubic-bezier(0.3, 0, 0.12, 1) backwards;
+}
+@keyframes art-gather {
+  from {
+    transform: translateX(var(--from));
+  }
+}
+
+/* A few give a piece each time, and the pieces are one chart before everybody. The columns and the people share one step. */
+.release-art.is-stats {
+  --pitch: 32px;
+  --column: 22px;
+}
+html[data-mixdog-mobile-tabs] .release-art.is-stats {
+  --pitch: 28px;
+  --column: 20px;
+}
+.art-address {
+  position: absolute;
+  top: 3px;
+  left: 11px;
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  color: var(--mx-text-muted);
+  font-size: 11px;
+}
+.art-chart {
+  position: absolute;
+  top: 10px;
+  left: calc(50% - 5 * var(--pitch) - var(--column) / 2);
+  height: 98px;
+  display: flex;
+  align-items: flex-end;
+  gap: calc(var(--pitch) - var(--column));
+}
+.art-chart::before {
+  content: "";
+  position: absolute;
+  inset: 0 -8px -1px;
+  background: repeating-linear-gradient(0deg, var(--mx-border) 0 1px, transparent 1px 28px);
+}
+.art-chart > p {
+  position: relative;
+  width: var(--column);
+  display: flex;
+  flex-direction: column-reverse;
+  gap: 2px;
+  margin: 0;
+}
+.art-chart i {
+  height: var(--tall);
+  border-radius: 3px;
+  background: var(--tone);
+}
+/* Who gave stands in front, in the colour of the pieces; behind, everybody else. */
+.art-crowd > i {
+  --head: 18px;
+  position: absolute;
+  top: 162px;
+  left: calc(50% + (var(--at) - 5) * var(--pitch));
+  width: calc(var(--head) * 2);
+  height: 60px;
+  margin-left: calc(var(--head) * -1);
+  border-radius: var(--head) var(--head) 0 0;
+  background: var(--tone, color-mix(in srgb, var(--mx-chart-grey) 58%, var(--field-foot)));
+}
+.art-crowd > i::before {
+  content: "";
+  position: absolute;
+  bottom: calc(100% + 2px);
+  left: 25%;
+  width: var(--head);
+  height: var(--head);
+  border-radius: 50%;
+  background: inherit;
+}
+.art-crowd > .is-giver {
+  --head: 24px;
+  z-index: 1;
+  top: 166px;
+  filter: drop-shadow(0 0 5px rgb(var(--cast) / 26%));
+}
+[data-play] .art-chart i {
+  animation: art-given 700ms calc(500ms + var(--turn) * 70ms) cubic-bezier(0.3, 0, 0.12, 1) backwards;
+}
+@keyframes art-given {
+  from {
+    transform: translate(calc(var(--from) * var(--pitch)), var(--up));
+  }
+}
+
+/* Without motion the picture shows what is held on its way: that says what the act does. The others stand done. */
 @media (prefers-reduced-motion: reduce) {
   [data-play] .art-held:not(#_) {
     transform: translate(var(--dx), var(--dy));
@@ -398,6 +624,9 @@ html[data-mixdog-mobile-tabs] .art-effort {
   [data-play] .art-held:not(#_)::before,
   [data-play] .art-mark:not(#_) {
     opacity: 1;
+    animation: none;
+  }
+  [data-play] :is(.art-ways, .art-role, .is-once i, .art-chart i):not(#_) {
     animation: none;
   }
 }

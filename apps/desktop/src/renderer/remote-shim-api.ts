@@ -680,7 +680,8 @@ export const createRemoteApi = (ctx: RemoteShimContext): DesktopApi => {
     ghPrCreate: (cwd, input) => call('ghPrCreate', [cwd, input]),
     ghPrView: (cwd, number) => call('ghPrView', [cwd, number]),
     ghPrCheckout: (cwd, number) => call('ghPrCheckout', [cwd, number]),
-    ghPrMerge: (cwd, number, method) => call('ghPrMerge', [cwd, number, method]),
+    ghPrMerge: (cwd, number, method, expectedHead) =>
+      call('ghPrMerge', expectedHead === undefined ? [cwd, number, method] : [cwd, number, method, expectedHead]),
     ghPrDiff: (cwd, number) => call('ghPrDiff', [cwd, number]),
   };
   for (const key of Object.keys(gated) as GatedKey[]) {
@@ -734,6 +735,11 @@ export const createRemoteApi = (ctx: RemoteShimContext): DesktopApi => {
   });
   // Read per access: a reconnect may reach a host that predates `termSizeOwner`.
   Object.defineProperty(api, 'remoteTermSizeOwner', { enumerable: true, get: () => ctx.peerTermSizeOwner === true });
+  // Read per access: a reconnect may reach a host that predates `approvalInstead`.
+  Object.defineProperty(api, 'remoteInsteadRefused', {
+    enumerable: true,
+    get: () => ctx.peerApprovalInstead !== true,
+  });
   // Read per access: a reconnect may reach a host that predates `usageRequests`.
   Object.defineProperty(api, 'remoteUsageRequests', { enumerable: true, get: () => ctx.peerUsageRequests === true });
   // Read per access: only a host advertising `secretInput` takes the value a takeover ends in from this device. A secret card

@@ -259,6 +259,8 @@ pub(crate) struct SessionState {
     /// copies it for the state it changes (`Arc::make_mut`), and the states meet again once both have folded it.
     pub header: Arc<Header>,
     pub history_rev: u64,
+    /// Moved by each stored replacement of the model context (`compacted`), which leaves `history_rev` as it was.
+    pub context_rev: u64,
     pub lineage_start: u64,
     /// Runs started without a terminal phase, with their drafts (`draft` records).
     pub runs: BTreeMap<String, super::turn_draft::RunDraft>,
@@ -684,7 +686,10 @@ impl SessionState {
             },
             Record::Queue(queue) => self.apply_queue(queue, display),
             Record::ModelSwitch(switch) => self.apply_model_switch(switch, display),
-            Record::Compacted(_) => self.apply_compacted(display, ordinal),
+            Record::Compacted(_) => {
+                self.context_rev += 1;
+                self.apply_compacted(display, ordinal);
+            }
             Record::Draft(draft) => {
                 if let (Some(run), Slot::Inline(body)) = (self.runs.get_mut(draft.rid.as_str()), &draft.body) {
                     run.apply(body);
@@ -1071,13 +1076,14 @@ impl SessionState {
         }
     }
 
-    /// The queued prompts the composer shows; a queued completion is runtime input, not one, nor is a kickoff put back by a stop
-    /// (`isMeta`, `isQueuedEntryVisible`, queue-helpers.mjs).
+    /// The queued prompts the composer shows; a queued completion is runtime input, not one, nor is a kickoff put back by a stop,
+    /// a meta entry (`isMeta`, `isQueuedEntryVisible`, queue-helpers.mjs) or a runtime prompt.
     pub fn queued_rows(&self) -> Vec<Value> {
         self.queue
             .iter()
             .filter(|q| !super::completions::is_notification(&q.entry))
             .filter(|q| q.entry.pointer("/options/kickoff") != Some(&Value::Bool(true)))
+            .filter(|q| q.entry.get("isMeta") != Some(&Value::Bool(true)) && !super::pending::is_runtime_entry(&q.entry))
             .map(|q| q.display.clone())
             .collect()
     }

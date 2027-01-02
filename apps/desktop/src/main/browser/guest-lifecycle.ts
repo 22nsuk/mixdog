@@ -1,6 +1,7 @@
 import type { BrowserWindow, WebContents } from 'electron';
 import { app, screen } from 'electron';
 
+import { FRAME_FOCUS_FEATURE } from '../../shared/frame-focus';
 import type { BrowserGuestCdp } from './cdp';
 import { BROWSER_PARTITION, NAVIGATE_SETTLE_TIMEOUT_MS, OFFSCREEN_VIEWPORT } from './host-types';
 import { createBrowserBackgroundPages } from './guest-background-pages';
@@ -40,8 +41,11 @@ interface BrowserGuestLifecycleHost {
   /** `selected`: a person's gesture opened it, and it is now their selected tab. */
   onPopup?(opener: WebContents, popup: WebContents, selected: boolean): void;
   onGuest?(guest: WebContents): void;
-  /** Whose sound a page makes, and what an agent's page left loading (page-power). */
-  power?: Pick<ReturnType<typeof createBrowserPagePower<WebContents>>, 'personActs' | 'isPersons' | 'openedByAgent'>;
+  /** Whose sound a page makes, what an agent's page left loading, and when a page was last in use (page-power). */
+  power?: Pick<
+    ReturnType<typeof createBrowserPagePower<WebContents>>,
+    'personActs' | 'isPersons' | 'openedByAgent' | 'lastActiveAt'
+  >;
   waitForLoadSettle(guest: WebContents, timeoutMs: number, signal?: AbortSignal): Promise<unknown>;
   /** True once a panel (or native view) on this PC shows the page; false
    *  when none does within `timeoutMs` (display-tracking). */
@@ -104,6 +108,10 @@ export function offscreenWindowOptions(nativeView = false): Electron.BrowserWind
       // Pages are throttled by default; page-power lifts it while a panel
       // displays the page or an agent command drives it.
       backgroundThrottling: true,
+      // The panel shows the page in the app's window, where Electron would give it the keyboard each time it loads.
+      focusOnNavigation: false,
+      // On for the app's own frames (main/index.ts): the frames of a site keep a browser's defaults.
+      disableBlinkFeatures: FRAME_FOCUS_FEATURE,
       // A page's own JavaScript dialog is an OS dialog box in Electron, outside
       // the pane and nobody's to answer. Dialogs reach the pane through the
       // dialog bridge; anything that slips past it is dismissed instead.
@@ -134,6 +142,7 @@ export function createBrowserGuestLifecycle(host: BrowserGuestLifecycleHost) {
   const backgroundPages = createBrowserBackgroundPages(
     {
       ...host,
+      lastActiveAt: host.power?.lastActiveAt,
       beforePopupInit: (opener, popup, selected) => {
         if (host.power?.isPersons(opener)) host.power.personActs(popup);
         if (selected) return;

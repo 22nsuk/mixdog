@@ -6,6 +6,9 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::Mutex;
+use std::sync::PoisonError;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
@@ -15,6 +18,7 @@ use serde_json::Value;
 use serde_json::json;
 use sha2::Digest;
 use sha2::Sha256;
+use tokio::sync::oneshot;
 
 use mixdog_acp::agents::Refusal;
 use mixdog_acp::preset::AgentPreset;
@@ -35,6 +39,16 @@ const CONTRACT: &str = include_str!("pristine-contract.json");
 /// `AGENT_PROVIDER_ENV_ALIASES`.
 const KEY_ALIASES: [(&str, &[&str]); 1] = [("xai", &["GROK_API_KEY"])];
 const REMOVAL_RETRY_DELAY_MS: u64 = 100;
+/// How long the process lives on for the leftover root its [`sweep`] is removing; a later run's sweep finds the rest.
+pub(super) const SWEEP_WAIT: Duration = Duration::from_secs(1);
+/// What a root's name begins with; the process that made it follows ([`named_folder`]).
+const ROOT_PREFIX: &str = "mixdog-headless-pristine-";
+/// The file in a root that names the processes using it, as `mixdog_spawn::left::still_run` takes them.
+const USERS: &str = "users";
+/// What the first line of a record begins with on Linux, before the inode of the pid namespace its pids are of: containers that
+/// share a temp folder see none of each other's processes.
+#[cfg(target_os = "linux")]
+const PID_NAMESPACE: &str = "pidns ";
 
 /// The host's credential lookups that need the keychain and the account pool.
 pub trait HostCredentials {
@@ -84,6 +98,27 @@ pub struct Boundary {
     pub env: BTreeMap<String, Option<String>>,
     pub audit: Value,
     cleaned: AtomicBool,
+    sweeping: Mutex<Option<Sweeping>>,
+}
+
+/// The [`sweep`] beside a run.
+struct Sweeping {
+    stop: Arc<AtomicBool>,
+    /// Closes when the sweep ends.
+    ended: oneshot::Receiver<()>,
+}
+
+impl Sweeping {
+    fn start(temp_dir: PathBuf) -> Self {
+        let stop = Arc::new(AtomicBool::new(false));
+        let (running, ended) = oneshot::channel();
+        let stopped = stop.clone();
+        let _ = std::thread::Builder::new().name("exec-sweep".to_owned()).spawn(move || {
+            let _running = running;
+            sweep(&temp_dir, &stopped);
+        });
+        Self { stop, ended }
+    }
 }
 
 /// How hard the root is removed.
@@ -388,11 +423,14 @@ impl Boundary {
         let provider = canonical_provider(clean(Some(request.provider)), request.agent_presets).to_owned();
         let model = clean(Some(request.model)).to_owned();
         let effort = clean(request.effort).to_lowercase();
-        let root_dir = tempfile::Builder::new().prefix("mixdog-headless-pristine-").tempdir_in(request.temp_dir).map_err(|err| err.to_string())?.keep();
-        let built = Self::populate(request, &contract, &provider, &model, &effort, &root_dir);
-        if built.is_err() {
+        let root_dir = named_folder(request.temp_dir).map_err(|err| err.to_string())?.keep();
+        let built = record_users(&root_dir, &this_run())
+            .map_err(|err| err.to_string())
+            .and_then(|()| Self::populate(request, &contract, &provider, &model, &effort, &root_dir));
+        match &built {
+            Ok(boundary) => *boundary.sweeping.lock().unwrap_or_else(PoisonError::into_inner) = Some(Sweeping::start(request.temp_dir.to_path_buf())),
             // The root holds nothing but what this call wrote.
-            let _ = std::fs::remove_dir_all(&root_dir);
+            Err(_) => drop(std::fs::remove_dir_all(&root_dir)),
         }
         built
     }
@@ -530,20 +568,32 @@ impl Boundary {
             env,
             audit,
             cleaned: AtomicBool::new(false),
+            sweeping: Mutex::new(None),
         })
     }
 
-    /// Removes the root (once). Windows releases file handles a beat after the owner exits, so a
-    /// refused removal is retried with a linear backoff.
-    pub async fn cleanup(&self, how: Cleanup) -> Result<Option<std::io::Error>, std::io::Error> {
-        if self.cleaned.swap(true, Ordering::SeqCst) || how.preserve_root {
+    /// Notes `processes` (`mixdog_spawn::left`'s lines) as ones that use the root ([`sweep`]).
+    pub fn record_users(&self, processes: &str) -> std::io::Result<()> {
+        record_users(&self.root_dir, processes)
+    }
+
+    /// Removes the root (once), all but the folders `kept`, which a later run's [`sweep`] removes, and tells this run's own sweep to
+    /// begin no other root. Windows releases file handles a beat after the owner exits, so a refused removal is retried with a
+    /// linear backoff.
+    pub async fn cleanup(&self, how: Cleanup, kept: &[PathBuf]) -> Result<Option<std::io::Error>, std::io::Error> {
+        if self.cleaned.swap(true, Ordering::SeqCst) {
+            return Ok(None);
+        }
+        if let Some(sweeping) = self.sweeping.lock().unwrap_or_else(PoisonError::into_inner).as_ref() {
+            sweeping.stop.store(true, Ordering::SeqCst);
+        }
+        if how.preserve_root {
             return Ok(None);
         }
         let mut attempt = 0;
         loop {
-            match std::fs::remove_dir_all(&self.root_dir) {
+            match remove_root(&self.root_dir, kept) {
                 Ok(()) => return Ok(None),
-                Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
                 Err(err) if attempt >= how.removal_retries => {
                     return if how.tolerate_removal_failure { Ok(Some(err)) } else { Err(err) };
                 }
@@ -554,4 +604,178 @@ impl Boundary {
             }
         }
     }
+
+    /// Returns once the sweep [`Self::cleanup`] stopped has ended, after [`SWEEP_WAIT`] at the latest.
+    pub async fn sweep_ended(&self) {
+        let sweeping = self.sweeping.lock().unwrap_or_else(PoisonError::into_inner).take();
+        if let Some(sweeping) = sweeping {
+            let _ = mixdog_rt::time::timeout(SWEEP_WAIT, sweeping.ended).await;
+        }
+    }
+
+    /// Stands a sweep that ends once the answer is dropped in place of the run's own.
+    #[cfg(test)]
+    pub(super) fn stall_sweep(&self) -> oneshot::Sender<()> {
+        let (running, ended) = oneshot::channel();
+        *self.sweeping.lock().unwrap() = Some(Sweeping { stop: Arc::default(), ended });
+        running
+    }
+}
+
+/// Removes the root, or all of it but `kept`. The record of who uses it goes last: a root still there tells the next [`sweep`].
+fn remove_root(root: &Path, kept: &[PathBuf]) -> std::io::Result<()> {
+    let users = root.join(USERS);
+    let stays: Vec<&Path> = kept.iter().map(PathBuf::as_path).chain([users.as_path()]).collect();
+    remove_all_but(root, &stays)?;
+    if kept.is_empty() { gone(std::fs::remove_dir_all(root)) } else { Ok(()) }
+}
+
+fn gone(removed: std::io::Result<()>) -> std::io::Result<()> {
+    removed.or_else(|err| if err.kind() == std::io::ErrorKind::NotFound { Ok(()) } else { Err(err) })
+}
+
+/// Removes what it can of `folder`, no link to one; the first refusal is the error.
+fn remove_all_but(folder: &Path, stays: &[&Path]) -> std::io::Result<()> {
+    let entries = match std::fs::symlink_metadata(folder) {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        meta => meta?.is_dir().then(|| std::fs::read_dir(folder)).ok_or(std::io::ErrorKind::NotADirectory)??,
+    };
+    let mut result = Ok(());
+    for entry in entries {
+        let entry = entry?;
+        let path = entry.path();
+        if stays.contains(&path.as_path()) {
+            continue;
+        }
+        let removed = if !entry.file_type()?.is_dir() {
+            // A link to a folder is removed as one on Windows.
+            std::fs::remove_file(&path).or_else(|err| std::fs::remove_dir(&path).map_err(|_| err))
+        } else if stays.iter().any(|stay| stay.starts_with(&path)) {
+            remove_all_but(&path, stays)
+        } else {
+            std::fs::remove_dir_all(&path)
+        };
+        result = result.and(gone(removed));
+    }
+    result
+}
+
+/// Notes `processes` in the folder `root` as ones that use it, in one step: a reader finds the record before or after it.
+fn record_users(root: &Path, processes: &str) -> std::io::Result<()> {
+    let users = root.join(USERS);
+    let noted = match std::fs::read_to_string(&users) {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => String::new(),
+        noted => noted?,
+    };
+    let staged = root.join(format!("{USERS}.new"));
+    std::fs::write(&staged, noted + processes)?;
+    std::fs::rename(staged, users)
+}
+
+#[cfg(target_os = "linux")]
+fn pid_namespace() -> Option<String> {
+    use std::os::unix::fs::MetadataExt;
+    std::fs::metadata("/proc/self/ns/pid").ok().map(|namespace| namespace.ino().to_string())
+}
+
+/// The record a root of this process begins with. One whose namespace could not be read is kept by every [`sweep`].
+fn this_run() -> String {
+    let process = mixdog_spawn::left::this_process();
+    #[cfg(target_os = "linux")]
+    let process = format!("{PID_NAMESPACE}{}\n{process}", pid_namespace().unwrap_or_default());
+    process
+}
+
+/// Whether a process of `record` may still run: always in another pid namespace, where this process cannot tell. A record of an
+/// earlier version names no namespace and is read as of this one.
+fn still_used(record: &str) -> bool {
+    #[cfg(target_os = "linux")]
+    let record = match record.strip_prefix(PID_NAMESPACE).map(|rest| rest.split_once('\n')) {
+        None => record,
+        Some(Some((namespace, processes))) if pid_namespace().is_some_and(|own| own == namespace) => processes,
+        Some(_) => return true,
+    };
+    mixdog_spawn::left::still_run(record)
+}
+
+/// This process as a root's name tells it, its pid namespace first on Linux; `None` when either cannot be read.
+pub(super) fn maker() -> Option<String> {
+    let maker = mixdog_spawn::left::this_process().trim_end().replace(' ', "-");
+    if maker.is_empty() {
+        return None;
+    }
+    #[cfg(target_os = "linux")]
+    let maker = format!("{}-{maker}", pid_namespace()?);
+    Some(maker)
+}
+
+/// A new folder in `temp_dir` whose name tells the process that makes it, so that every [`sweep`] can judge it whatever it holds:
+/// before its record is written, half removed, or made again by a write that came after the removal.
+fn named_folder(temp_dir: &Path) -> std::io::Result<tempfile::TempDir> {
+    let prefix = maker().map_or_else(|| ROOT_PREFIX.to_owned(), |maker| format!("{ROOT_PREFIX}{maker}-"));
+    tempfile::Builder::new().prefix(&prefix).tempdir_in(temp_dir)
+}
+
+/// The process the name of `root` tells, as a record of it. An earlier version's name tells none.
+fn maker_of(root: &Path) -> Option<String> {
+    let (maker, _random) = root.file_name()?.to_str()?.strip_prefix(ROOT_PREFIX)?.rsplit_once('-')?;
+    let number = |text: &str| !text.is_empty() && text.bytes().all(|byte| byte.is_ascii_digit());
+    #[cfg(target_os = "linux")]
+    let (namespace, maker) = maker.split_once('-').filter(|(namespace, _)| number(namespace))?;
+    let (pid, token) = maker.split_once('-').filter(|(pid, token)| number(pid) && number(token))?;
+    let record = format!("{pid} {token}\n");
+    #[cfg(target_os = "linux")]
+    let record = format!("{PID_NAMESPACE}{namespace}\n{record}");
+    Some(record)
+}
+
+/// Whether `folder`, the root made as `root`, is a folder of this user's, no link, whose whole record names no process that runs;
+/// without a record, the process `root` names.
+fn is_unused(folder: &Path, root: &Path) -> bool {
+    let Ok(meta) = std::fs::symlink_metadata(folder) else { return false };
+    // Windows has no such check: its TEMP is the user's own, and in a shared one the system refuses another user the folder.
+    #[cfg(unix)]
+    if std::os::unix::fs::MetadataExt::uid(&meta) != mixdog_spawn::left::user() {
+        return false;
+    }
+    let users = folder.join(USERS);
+    let record = match std::fs::symlink_metadata(&users) {
+        Ok(users_meta) if users_meta.is_file() => std::fs::read_to_string(&users).ok(),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => maker_of(root),
+        _ => None,
+    };
+    meta.is_dir() && record.is_some_and(|record| !still_used(&record))
+}
+
+/// Removes the roots of earlier runs in `temp_dir` that nothing uses any more: what a run kept for the commands it left running,
+/// and the root of one that was killed or could not remove it. Begins no other root once `stop` is set.
+pub(super) fn sweep(temp_dir: &Path, stop: &AtomicBool) {
+    let Ok(entries) = std::fs::read_dir(temp_dir) else { return };
+    let stopped = || stop.load(Ordering::SeqCst);
+    for entry in entries.take_while(|_| !stopped()).flatten() {
+        let root = entry.path();
+        if entry.file_name().to_string_lossy().starts_with(ROOT_PREFIX) && is_unused(&root, &root) && !stopped() {
+            let _ = remove_unused(temp_dir, &root);
+        }
+    }
+}
+
+/// Removes `root` out of a new folder of this user alone, where it is judged once more: nobody puts another in its place there.
+/// What cannot be removed goes back for a later sweep; where this process ends first, that one finds the new folder by its name.
+fn remove_unused(temp_dir: &Path, root: &Path) -> std::io::Result<()> {
+    let own = named_folder(temp_dir)?;
+    let taken = own.path().join("unused");
+    std::fs::rename(root, &taken)?;
+    let own = own.keep();
+    let removed = if is_unused(&taken, root) {
+        remove_root(&taken, &[])
+    } else {
+        // With a record that names nobody no sweep removes the folder, should what it holds not go back.
+        std::fs::write(own.join(USERS), "")?;
+        Err(std::io::ErrorKind::ResourceBusy.into())
+    };
+    if removed.is_err() {
+        std::fs::rename(&taken, root)?;
+    }
+    std::fs::remove_dir_all(own).and(removed)
 }

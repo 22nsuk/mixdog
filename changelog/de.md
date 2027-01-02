@@ -4,39 +4,76 @@ Wichtige Änderungen, die neuesten zuerst. Die Deploy-Pipeline verweigert einen 
 
 ## Unreleased
 
-Mit diesem Update beantworten Sie jede Abfragekarte in eigenen Worten, behalten beim Öffnen und Aktualisieren von Chats Ihre Leseposition und öffnen große Dateien sowie `localhost`-Seiten auf dem Smartphone.
+<!-- release banner
+title: Welches Modell passt zu welcher Rolle?
+text: Sehen Sie das Orchestrierungs-Setup des Mixdog-Maintainers und eine Variante für ein einzelnes Abo.
+picture: drawn:roles
+alt: Lead gibt Arbeit an Worker, Reviewer und Websuche weiter, jede Rolle mit einem anderen Modell
+open: blog:orchestration-models
+
+title: Macht Mixdog Ihre KI dümmer?
+text: Wie Mixdog vermeidet, dieselben Anweisungen und Logs neu zu lesen, ohne den Reasoning-Aufwand zu senken.
+picture: drawn:reading
+alt: Zwei Balken für dieselbe Aufgabe: Chat und Dateien immer wieder gelesen, und dieselben nur einmal gelesen
+open: blog:does-mixdog-make-ai-dumber
+
+title: Mixdog-Statistiken sind jetzt offen
+text: Dank anonymer Datenspenden veröffentlichen wir jetzt echte KI-Coding-Statistiken für die Allgemeinheit.
+picture: drawn:stats
+alt: Kleine Teile mehrerer Menschen fügen sich zu einem gemeinsamen Diagramm zusammen
+open: site:stats
+-->
+
+Mit diesem Update merkt sich das Komprimieren langer Unterhaltungen mehr vom bisherigen Gespräch, in Doctor gefundene Probleme lassen sich in einem Zug beheben, und das allmähliche Langsamerwerden der Desktop-App bei längerer Nutzung wurde behoben.
 
 ### Neue Funktionen
 
-- **Direkt auf Karten antworten** — Auf Frage-, Freigabe-, Shell- und Zugangsdaten-Karten können Sie jetzt eine eigene Antwort eingeben; Token und Passwörter bleiben auch auf dem Smartphone in der Karte statt im Chat.
+- **Direkt auf Karten antworten** — Auf Freigabe-, Shell- und Zugangsdaten-Karten können Sie jetzt ebenfalls eine eigene Antwort eingeben; Werte wie Token bleiben auch auf dem Smartphone in der Karte statt im Chat.
 - **Breite der Unterhaltung** — Unter Einstellungen → Design können Sie für Unterhaltungen jetzt zwischen Standard, Breit und Volle Breite wählen (#711).
-- **`localhost` auf dem Smartphone** — `localhost`-Links Ihres PCs öffnen sich jetzt im Browser-Bereich des Smartphones. Seiten, die das Smartphone nicht darstellen kann, öffnen sich als Ansicht des PC-Browsers.
+- **`localhost` auf dem Smartphone** — `localhost`-Seiten Ihres PCs öffnen sich jetzt direkt im Browser-Bereich des Smartphones. Seiten, die das Smartphone nicht darstellen kann, öffnen sich wie bisher als Ansicht des PC-Browsers.
 - **Formeln in Sätzen und Tabellen** — `$...$` wird jetzt in Sätzen und Tabellen als Formel dargestellt. Preise wie `$10` und Variablen wie `$PATH` bleiben normaler Text (#712).
+- **Beschädigte Unterhaltungen reparieren** — Über dem Eingabefeld erscheint jetzt ein Hinweis mit „Reparieren“, um alles bis zur beschädigten Stelle zu behalten, oder „In neuer Sitzung fortfahren“, wenn eine Reparatur nicht möglich ist (#702).
+- **Doctor** — In Doctor (geöffnet über „Diagnose ausführen“ unter Einstellungen → System → Diagnose) gibt es jetzt für jedes gefundene Problem eine eigene Lösungsschaltfläche sowie „Alles beheben“ für automatisch behebbare Probleme.
+- **Tägliche Modellanteile** — In Statistiken zeigt jetzt eine Kurve, wie sich die Anteile der fünf meistgenutzten Modelle Tag für Tag verändert haben.
+- **Tutorial** — Die Einführung nach dem Onboarding auf dem PC führt jetzt Schritt für Schritt durch die wichtigsten Bereiche, und „Erneut anzeigen“ unter Einstellungen → Allgemein → Tutorial öffnet sie jederzeit erneut.
 
 ### Änderungen
 
-- Bots zeigen Beiträge, Kommentare und E-Mails vor dem Senden jetzt vollständig auf der Karte an, sodass Sie sie dort bearbeiten können; Dateianhänge, Anmeldungen und einfache Formulare fragen nicht mehr nach.
-- Dateien auf dem Smartphone öffnen sich jetzt unabhängig von ihrer Größe, Videos werden gestreamt und lassen sich an jede Stelle spulen, und Office-Dateien werden als Original heruntergeladen.
-- Im Seitenbereich werden Dateien jetzt als Original gespeichert, vergrößerte Bilder lassen sich per Ziehen verschieben und hohe Bilder öffnen in Bereichsbreite.
+- In Bot-Unterhaltungen zeigen Bots Beiträge, Kommentare und E-Mails, die sie über den Browser senden wollen, vor dem Senden vollständig auf einer Karte zum Bearbeiten an; Dateianhänge und Anmeldungen fragen nicht mehr nach.
+- Auf dem Smartphone lassen sich jetzt auch große Dateien öffnen, Videos beim Laden direkt abspielen und spulen, und Office-Dateien aus Visualisieren als Original herunterladen.
+- In Visualisieren werden Dateien jetzt als Original gespeichert, vergrößerte Bilder lassen sich per Ziehen verschieben und hohe Bilder öffnen in Bereichsbreite.
 - Die Ansicht des PC-Browsers auf dem Smartphone wirkt jetzt schärfer und bewegt sich flüssiger.
-- Statistiken unterstützt jetzt 7 Tage, 30 Tage und eigene Zeiträume, und Leistung listet Modelle nach Reasoning-Aufwand auf.
+- Statistiken unterstützt jetzt eigene Zeiträume bis zu 90 Tagen, und Leistung listet Modelle nach Reasoning-Aufwand auf.
 - Der empfohlene Aufwand unter Statistiken nutzt jetzt immer die letzten 30 Tage und erscheint nur, wenn er das Limit deutlich schont.
-- Die Seite „Sponsoren“ in den Einstellungen lädt bei jedem Öffnen aktuelle Sponsoren und Mitwirkende und zeigt offline die zuletzt geladene Liste an.
+- Die Seite „Sponsoren“ in den Einstellungen lädt aktuelle Sponsoren und Mitwirkende und zeigt offline die zuletzt geladene Liste an.
 - Hintergrundbefehle wie Server markieren eine Unterhaltung nicht mehr als aktiv arbeitend, es sei denn, der Agent wartet auf sie.
 - Unter Windows wird die App jetzt weniger langsam, wenn Builds oder Tests den gesamten Prozessor auslasten.
 - Sehr lange Antworten und Unterhaltungen öffnen sich jetzt schneller, beginnend am Ende (#709).
-- Nicht sichtbare Seiten, Videos und Visualisieren ruhen jetzt und verbrauchen weniger Arbeitsspeicher; Anrufe, Aufnahmen, laufendes Audio und Bild-in-Bild laufen weiter.
+- Nicht sichtbare Seiten, Videos und Visualisieren in der Desktop-App pausieren jetzt und verbrauchen weniger Arbeitsspeicher; Anrufe, Aufnahmen, laufendes Audio und Bild-in-Bild laufen weiter.
 - Das App-Symbol kommt jetzt ohne silbernen Rand aus und wirkt in kleinen Größen klarer.
-- Schaltflächen wurden angepasst: Unten auf dem Smartphone teilen sie sich die Breite, Hinzufügen-Schaltflächen in Listen zeigen ein Plus-Symbol, und Löschen/Entfernen bestätigt in vollflächigem Rot.
-- Auf Tablets und PCs mit Touchscreen erscheinen Schaltflächen, die sonst nur per Maus sichtbar sind, nun bei Berührung – etwa zum Entfernen von Anhängen oder Öffnen und Verwerfen geänderter Dateien; Branches erhalten ein `⋯`-Menü.
-- Nachrichten aus einer anderen Sitzung oder von einem Bot zeigen Absender und Uhrzeit jetzt in einer umrandeten Blase; ein Tippen auf den Namen öffnet diese Sitzung.
+- Schaltflächen wurden angepasst: Unten auf dem Smartphone teilen sie sich die Breite, Hinzufügen-Schaltflächen in Listen zeigen ein Plus-Symbol, und Löschen/Entfernen nutzen roten Text sowie eine vollflächig rote Bestätigungsschaltfläche.
+- Dropdowns auf dem PC passen sich jetzt der Breite ihres Texts an, statt sich über die ganze Spalte zu strecken, sodass der Pfeil direkt neben dem Text sitzt.
+- Auf Tablets und PCs mit Touchscreen erscheinen Schaltflächen, die sonst nur per Maus sichtbar sind, nun bei Berührung – etwa zum Entfernen von Anhängen oder Öffnen und Verwerfen geänderter Dateien; die Branch-Liste in Quellcodeverwaltung erhält ein `⋯`-Menü.
+- Die Modell-Schaltfläche auf PC und Smartphone zeigt ohne verbundenen Anbieter jetzt „Anbieter verbinden“ an. Ein Klick öffnet die Einstellungen unter Anbieter, und wenn Lead noch kein Modell hat, wird das zuerst gewählte sofort zugewiesen.
+- Beim Senden mit einem nicht mehr verfügbaren Modell auf PC und Smartphone öffnet sich jetzt die Modellauswahl statt einer Fehlermeldung, und Ihr eingegebener Text bleibt erhalten.
+- Nachrichten aus einer anderen Sitzung oder von einem Bot zeigen den Namen des Absenders jetzt als Tag über der Nachricht; ein Tippen darauf öffnet diese Unterhaltung.
+- Bilder und Videos, die ein Agent gemeinsam startet, melden sich erst einmalig zurück, wenn alle fertig sind, und sparen so Token; jedes Ergebnis erscheint dennoch sofort nach Fertigstellung.
+- Das Komprimieren langer Unterhaltungen behält jetzt mehr vom bisherigen Gespräch im Gedächtnis. Wer ein leichteres Modell als Maintainer wählt, hält die Komprimierungskosten niedrig.
+- In Visualisieren auf dem Smartphone wählt ein Tippen eine Option aus und ein erneutes Tippen hebt die Auswahl wieder auf.
+- Die Onboarding-Seite zeigt jetzt ChatGPT, Claude, Antigravity und Grok ganz oben und klappt die übrigen ein. Sobald einer verbunden ist, können Sie direkt dort das Modell für Unterhaltungen wählen.
+- Die automatische Worktree-Bereinigung entfernt jetzt auch Worktrees mit ungesicherten Änderungen oder nicht zusammengeführten Commits, sichert sie zuvor und stellt sie beim erneuten Öffnen der Unterhaltung genau so wieder her.
+- Auf dem Smartphone oder in einem schmalen Fenster kehrt ein Klick auf „Fertig“ nach einem an den Browser übergebenen Schritt direkt zur Unterhaltung zurück.
+- Auf Bestätigungskarten für Texte, die ein Bot über den Browser senden will, wird bei zu langen Inhalten jetzt angezeigt, wie viele Zeichen ausgeblendet sind.
+- Bots können jetzt dem Bot antworten oder Rückfragen stellen, der ihnen die Aufgabe gab, und der Standardwert für das Limit für Bot-Übergaben steigt von 3 auf 10. Selbst festgelegte Werte bleiben erhalten (#553).
 
 ### Fehlerbehebungen
 
+- Durch ein Electron-Update wurde eine bekannte Sicherheitslücke beim Lesen von JSON behoben (CVE-2026-143945).
+- Mixdog schloss sich von selbst, wenn eine Seite wie ein Anmelde-Popup geschlossen wurde, während ein Agent den App-Browser nutzte (#676).
 - Projekte auf einem verbundenen Netzlaufwerk wie `P:` wurden mit ihrem `\\server`-Pfad gespeichert, ließen sich dadurch nicht mehr finden und brachten Builds zum Scheitern (#713).
-- Bei Neustarts oder Abstürzen mitten in der Arbeit gingen Teilantworten, Berichte von Agenten oder Hintergrundaufgaben sowie wartende Befehle verloren; Unterhaltungen markieren jetzt die Unterbrechung und liefern Berichte nach dem Neustart nach.
+- Bei Neustarts oder Abstürzen mitten in der Arbeit gingen Berichte von Agenten oder Hintergrundaufgaben verloren und Antworten, die auf einen Befehl warteten, liefen nicht weiter; abgebrochene Antworten zeigen jetzt die Abbruchstelle, und Berichte werden nach dem Neustart nachgeliefert.
 - Die Leseposition sprang beim Öffnen eines Chats, beim Einklappen von Tool-Aufrufen, beim Laden von Bildern oder während einer laufenden Antwort.
-- Ablehnungen wegen Ratenlimits führten zu wiederholten oder falschen Fehlern und blockierten andere Modelle; das betroffene Konto oder Modell pausiert jetzt bis zur angegebenen Zeit.
+- Ablehnungen wegen Ratenlimits führten zu wiederholten oder falschen Fehlern und blockierten andere Modelle; das betroffene Konto oder Modell pausiert jetzt, bis das Limit zurückgesetzt wird.
 - Antworten von Antigravity schlugen fehl, wenn während seiner Arbeit eine Nachricht gesendet wurde.
 - Das Terminal einer Unterhaltung öffnete sich in einem anderen Ordner als ihrem Arbeitsordner.
 - Die Ansicht des PC-Browsers auf dem Smartphone wechselte von Video zu Standbildern oder zeigte die vorherige Seite an.
@@ -44,7 +81,30 @@ Mit diesem Update beantworten Sie jede Abfragekarte in eigenen Worten, behalten 
 - Versehentliches Tippen auf Smartphones, Tablets und PCs mit Touchscreen löste ausgeblendete Schaltflächen aus oder brach eine laufende Studio-Aufgabe ab.
 - Einige Pläne fehlten in den Statistiken und manche Arbeiten wurden doppelt gezählt.
 - In „Sitzung abzweigen“ zeigte die Modellauswahl keine Modelle an und ließ keine Auswahl zu, und beim Wählen eines Agenten-Modells dehnte sie sich über das gesamte Fenster aus.
-- Von Dreamina abgelehnte Bilder blieben laufend und blockierten weitere; sie enden jetzt mit dem Grund von Dreamina als fehlgeschlagen, und neue Anfragen pausieren kurz.
+- „Zusammenfassen und abzweigen“ brach bei einer langen Unterhaltung nach etwa einer Minute mit einem Fehler ab.
+- Von Dreamina abgelehnte Bilder blieben aktiv und blockierten weitere; sie enden jetzt mit dem Grund von Dreamina als fehlgeschlagen, und neue Anfragen pausieren kurz.
+- Updates schlugen fehl, weil die alte Version sich noch beendete, unter anderem unter Linux nach einer Änderung der Systemzeit und auf stark ausgelasteten Remote-Servern.
+- Hinweise über dem Eingabefeld auf dem Smartphone – etwa zum Nutzungslimit – schwebten mit einem Abstand darüber, statt direkt anzuliegen.
+- Nachrichten, die gesendet wurden, während ein Agent arbeitete, wurden nicht im Speicher gesichert, und komprimierte oder unterbrochene Unterhaltungen fehlten in der Unterhaltungssuche.
+- Anweisungen, die mitten in einer Unterhaltung bearbeitet wurden, griffen in dieser Unterhaltung nicht.
+- Seiten im Seitenbereich nahmen dem Eingabefeld den Fokus weg.
+- Wenn ein Agent Text in großen Dokumenten oder Tabellen ersetzte, dauerte das mehrere Minuten.
+- E-Mail-Bestätigungskarten zeigten Blindkopie (Bcc) nicht an, und ein Umschalt-Klick zum Abwählen eines Bereichs in der Speicherbereinigung wählte stattdessen genau diesen Bereich aus (#722).
+- Das Löschen von PDF-Seiten, das Ersetzen von Text in Word oder Excel und der PDF-Export mit LibreOffice konnten andere Inhalte oder Dateien verändern (#722).
+- `mixdog exec` blieb nach seiner Antwort bis zu einer Stunde geöffnet, wenn ein von ihm gestarteter Server noch lief; es beendet sich jetzt sofort und lässt den Server weiterlaufen.
+- Programme, die Mixdog für Sie geöffnet hat, schlossen sich unter Windows nach wenigen Minuten von selbst oder beendeten sich unter Windows und Linux mit, wenn Mixdog beendet oder aktualisiert wurde (#726).
+- Programme aus beendeten Befehlen schlossen sich und von einem Agenten gestartete Server stoppten bei der nächsten Ausgabe, wenn Mixdog beendet oder aktualisiert wurde; noch laufende Befehle werden weiterhin beendet.
+- Wenn mehrere Freigabekarten warteten, brach die Verbindung des PC-Fensters oder Smartphones wiederholt ab.
+- `mixdog exec` ließ gelegentlich temporäre Ordner zurück.
+- Tippen, Scrollen und Öffnen von Chats in der Desktop-App wurden nach längerer Nutzung oder dem Durchblättern vieler Studio-Bilder allmählich langsamer.
+- Das Fenster der Desktop-App konnte plötzlich leer werden und neu laden, wenn man häufig zwischen Unterhaltungen mit geöffneter Visualisieren-Seite wechselte.
+- Wenn ein Zeitplan oder Webhook startete, während ein Bot antwortete, erschien interner Text über dem Eingabefeld; jetzt steht dort sein eigener Name, und ein Abbruch beendet ihn sofort.
+- Ein wartender Zeitplan oder Webhook lief nach einem Neustart der App mit weitergehenden Berechtigungen als vorgesehen.
+- Ein noch arbeitender Bot blieb beim Limit für Bot-Übergaben blockiert, selbst wenn Sie in der ursprünglichen Unterhaltung geantwortet hatten; Ihre weitergeleitete Antwort lässt ihn jetzt fortfahren (#728).
+- Wenn ein Zeitplan oder Webhook einen Bot veranlasste, Arbeit an einen anderen Bot weiterzugeben, kam das Ergebnis nie zurück (#529).
+- Im Pull-Request-Tab konnten neuere Commits als die auf dem Bildschirm angezeigten genehmigt oder zusammengeführt werden.
+- Beim Schließen eines Datei-Tabs, der seit dem Neustart noch nicht geöffnet wurde, schloss er sich ohne Rückfrage zu ungespeicherten Änderungen oder speicherte selbst nach einem Klick auf „Speichern“ nicht.
+- Beim Wechseln zwischen Unterhaltungen oder geteilten Bereichen konnten Text auf einer Karte oder die Leseposition verloren gehen.
 
 ## v1.5.10 - 2026-12-28
 

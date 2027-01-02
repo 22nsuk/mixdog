@@ -191,6 +191,13 @@ pub(crate) fn steered_meta(entry: &Value) -> Option<Value> {
         let fields = meta.get_or_insert_with(|| Value::Object(Default::default())).as_object_mut().expect("an object");
         fields.insert(mixdog_agent::message_row::TYPED.into(), Value::Bool(true));
     }
+    // The runtime's own prompt (a Goal's, every `isMeta` entry) is stored as any steered one; memory keeps it out by
+    // this. Its deadline warning has a user prompt's mode, so it is named here.
+    let goal = super::goal_lane::is_goal_entry(entry);
+    if goal || entry.get("isMeta") == Some(&Value::Bool(true)) {
+        let fields = meta.get_or_insert_with(|| Value::Object(Default::default())).as_object_mut().expect("an object");
+        fields.insert("goalEntry".into(), if goal { entry["mode"].clone() } else { Value::from("goal-warning") });
+    }
     meta
 }
 
@@ -210,6 +217,46 @@ pub(crate) fn typed_entry(entry: &Value) -> bool {
     entry.get(mixdog_agent::message_row::TYPED) == Some(&Value::Bool(true))
 }
 
+/// The member of a queued routine fire that keeps its trusted skill-selection text.
+pub(crate) const SKILL_SELECTION: &str = "skillSelection";
+
+/// The member of a wake's `transcriptMeta` that names the schedule or webhook run whose work it reports
+/// ([`mixdog_services::bots::live::UnattendedRun`]): its turn has that run's limits.
+pub(crate) const UNATTENDED_RUN: &str = "unattendedRun";
+
+/// The text a queued entry's prompt opens with.
+fn opening(entry: &Value) -> &str {
+    let message = &entry["message"];
+    message.as_str().or_else(|| message.pointer("/0/text").and_then(Value::as_str)).unwrap_or_default()
+}
+
+/// A waiting routine fire, or the wake for its work: its own turn, never steered into another's. An entry stored before it held
+/// the marker is known by the header its prompt opens with.
+pub(crate) fn is_routine_entry(entry: &Value) -> bool {
+    entry.pointer("/transcriptMeta/routineTrigger").is_some_and(Value::is_object)
+        || meta_of(entry).is_some_and(|meta| meta.get(UNATTENDED_RUN).is_some())
+        || (!typed_entry(entry) && mixdog_services::bots::strip_routine_trigger_header(opening(entry)) != opening(entry))
+}
+
+/// A prompt the runtime wrote for the model (a group room's turn), which the chat never shows.
+pub(crate) fn is_runtime_entry(entry: &Value) -> bool {
+    !typed_entry(entry) && opening(entry).starts_with("[mixdog-runtime]")
+}
+
+/// Whether a queued prompt is a person's; any other is the app's: never restored, edited or taken over with. An entry
+/// with no mark that was stored with `queuedAtOrdinal` comes from a core that already marked a person's, so it is the
+/// app's; one older than both is told apart by what it holds.
+pub(crate) fn is_persons_entry(entry: &Value) -> bool {
+    entry.get(mixdog_agent::message_row::TYPED).and_then(Value::as_bool).unwrap_or_else(|| {
+        entry.get("queuedAtOrdinal").is_none()
+            && super::control::is_user_prompt_entry(entry)
+            && entry.pointer("/options/kickoff") != Some(&Value::Bool(true))
+            && !is_routine_entry(entry)
+            && !is_runtime_entry(entry)
+            && entry.pointer("/transcriptMeta/sender").and_then(Value::as_str) != Some("lead")
+    })
+}
+
 /// Records on a prompt's row that a person typed it (`meta.transcript.typed`): the model projection reads that, never the
 /// row's text, to tell the user's words from the runtime's.
 pub(crate) fn record_typed(body: &mut Value) {
@@ -217,18 +264,24 @@ pub(crate) fn record_typed(body: &mut Value) {
 }
 
 /// The client submission an entry was sent with (`options.clientSubmissionId`), as the queue entry publishes it.
-fn client_submission(entry: &Value) -> Option<&str> {
+pub(crate) fn client_submission(entry: &Value) -> Option<&str> {
     entry.pointer("/options/clientSubmissionId").and_then(Value::as_str).filter(|id| !id.is_empty())
 }
 
-/// When the client sent the entry (`options.submittedAt`), which its row is stamped with as a turn-start row is.
-fn submitted_at(entry: &Value) -> Option<i64> {
-    entry.pointer("/options/submittedAt").and_then(Value::as_i64)
+/// When the entry was sent: the client's own `options.submittedAt`, else when it was queued. Its row is stamped with
+/// it as a turn-start row is.
+pub(crate) fn submitted_at(entry: &Value) -> Option<i64> {
+    entry.pointer("/options/submittedAt").and_then(Value::as_i64).or_else(|| entry.get("enqueuedAt").and_then(Value::as_i64))
 }
 
-/// The `transcriptMeta` of the steering inputs [`groups`] makes of `entries`, in the same order:
-/// each entry's as its row is stored with, whether a person typed it included. An entry without one is absent.
-pub(crate) fn group_metas(entries: &[(QueuedId, Value)]) -> Vec<Value> {
+/// The `transcriptMeta` of `entries` taken into a turn together, in the order they were queued (a promotion moves an entry up
+/// the queue and keeps its time): each entry's as its row is stored with, whether a person typed it included. An entry without
+/// one, or without content, is absent.
+pub(crate) fn queued_metas(mut entries: Vec<(QueuedId, Value)>, queue: &[super::state::Queued]) -> Vec<Value> {
+    entries.sort_by_key(|(qid, entry)| {
+        let at = entry.get("enqueuedAt").and_then(Value::as_f64).unwrap_or(0.0) as i64;
+        (at, queue.iter().position(|queued| queued.qid == qid.as_str()))
+    });
     entries.iter().filter(|(_, entry)| normalize(entry).is_some()).filter_map(|(_, entry)| steered_meta(entry)).collect()
 }
 
@@ -400,6 +453,14 @@ mod tests {
         QueuedId::from(text)
     }
 
+    /// 1.5.10 marked a person's entry `typed: true` and no other, so its unmarked ones are the app's.
+    #[test]
+    fn an_unmarked_entry_is_a_persons_only_from_before_the_mark() {
+        assert!(is_persons_entry(&json!({ "message": "hi" })));
+        assert!(!is_persons_entry(&json!({ "message": "a bot's note", "queuedAtOrdinal": 4 })));
+        assert!(is_persons_entry(&json!({ "message": "hi", "queuedAtOrdinal": 4, "typed": true })));
+    }
+
     /// `pending-task-notification-mode.test.mjs` "a drain batch groups by mode: prompts merge
     /// into one turn, each notification stands alone".
     #[test]
@@ -470,8 +531,14 @@ mod tests {
         for other in [json!({ "mode": "pending-resume" }), json!({ "mode": super::super::goal_lane::CONTINUATION_MODE }), json!({ "isMeta": true })] {
             let mut entry = json!({ "message": "x", "options": { "clientSubmissionId": "sub-3" } });
             entry.as_object_mut().unwrap().extend(other.as_object().unwrap().clone());
-            assert_eq!(meta(&steered(id("q4"), &entry)), None, "{entry}");
-            assert_eq!(meta(&groups(&[(id("q4"), entry)])[0]), None);
+            // A runtime's entry says only which of its prompts it is.
+            let expected = if super::super::goal_lane::is_goal_entry(&entry) {
+                Some(json!({ "goalEntry": entry["mode"] }))
+            } else {
+                (entry["isMeta"] == true).then(|| json!({ "goalEntry": "goal-warning" }))
+            };
+            assert_eq!(meta(&steered(id("q4"), &entry)), expected, "{entry}");
+            assert_eq!(meta(&groups(&[(id("q4"), entry)])[0]), expected);
         }
         // A `transcriptMeta` that claims the entry was typed (a sender's own meta) claims nothing: only the admission records it.
         let claimed = json!({ "message": "x", "transcriptMeta": { "typed": true, "hop": 1 } });
@@ -480,6 +547,13 @@ mod tests {
         let spaced = json!({ "message": "a", "options": { "clientSubmissionId": " sub-4 " }, "transcriptMeta": { "clientSubmissionId": "stale" } });
         let input = steered(id("q5"), &spaced);
         assert_eq!((meta(&input), input.queued_ids), (Some(json!({ "clientSubmissionId": " sub-4 " })), vec![id(" sub-4 ")]));
+    }
+
+    #[test]
+    fn a_goals_deadline_warning_is_kept_out_of_memory() {
+        let warning = super::super::goal_lane::warning_entry("wrap up now", &Default::default(), 1);
+        let row = injected_row(steered(id("q1"), &warning));
+        assert!(mixdog_services::memory::ingest_shape::should_exclude_ingest_message(&row), "{row}");
     }
 
     /// The row a steered input is stored as: the drain's entry, normalized and injected as the run does.
