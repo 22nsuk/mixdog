@@ -185,6 +185,415 @@ async fn audited(h: &Harness, tools: Vec<Arc<dyn Tool>>, messages: Vec<AgentMess
     Run::new(env, h.cancel.clone(), provider, ToolSet::with_builtins(tools, names), h.tool_env(), persistent(), messages, RunCarry::default())
 }
 
+#[tokio::test]
+async fn an_explicit_message_phase_takes_precedence_over_a_hosted_search() {
+    let added =
+        |id: &str, phase: &str| json!({"type":"response.output_item.added","item":{"type":"message","id":id,"role":"assistant","phase":phase}}).to_string();
+    let delta = |id: &str, text: &str| json!({"type":"response.output_text.delta","item_id":id,"delta":text}).to_string();
+    let untagged = json!({"type":"response.output_item.added","item":{"type":"message","id":"b","role":"assistant"}}).to_string();
+    for last in [added("b", "final_answer"), untagged] {
+        let api = Api::with(vec![sse(&[
+            created(),
+            added("a", "final_answer"),
+            delta("a", "First."),
+            item(json!({"type":"web_search_call","id":"ws_1","status":"completed"})),
+            added("n", "commentary"),
+            delta("n", "Still checking"),
+            last,
+            delta("b", " Second."),
+            done(),
+        ])]);
+        let h = Harness::with_adapter(adapter(deadline_ms(), api.clone(), None));
+        let response = finish(h.run(persistent(), vec![], vec![AgentMessage::user("go")])).await.response;
+        assert_eq!(api.requests().len(), 1);
+        assert_eq!(response.history_text(), "First.Still checking Second.");
+        assert_eq!(response.report_content.as_deref(), Some("First. Second."));
+    }
+}
+
+/// The message phase belongs to its text, even when it arrives late or a tool guard holds back the last byte.
+async fn check_message_phases(note: &str, answer: &str, deltas: bool, announce: bool) {
+    let message =
+        |id: &str, phase: &str, text: &str| json!({"type":"message","id":id,"role":"assistant","phase":phase,"content":[{"type":"output_text","text":text}]});
+    let mut messages = [message("n", "commentary", note), message("a", "final_answer", answer)];
+    for _ in 0..2 {
+        let mut frames = vec![created()];
+        let mut history = String::new();
+        for msg in &messages {
+            let text = msg["content"][0]["text"].as_str().unwrap();
+            history.push_str(text);
+            if announce {
+                let mut start = msg.clone();
+                start["content"] = json!([]);
+                frames.push(json!({"type":"response.output_item.added","item":start}).to_string());
+                if deltas {
+                    frames.push(json!({"type":"response.output_text.delta","item_id":msg["id"],"delta":text}).to_string());
+                }
+                frames.push(item(msg.clone()));
+            }
+        }
+        frames.push(json!({"type":"response.completed","response":{"id":"r","status":"completed","output":messages}}).to_string());
+        let socket = Dialed::Socket { frames: frames.clone(), close: (1000, String::new()) };
+        for dial in [None, Some(ScriptedDial::with(vec![socket]))] {
+            let api = if dial.is_some() { Api::with(vec![]) } else { Api::with(vec![sse(&frames)]) };
+            let h = Harness::with_adapter(adapter(deadline_ms(), api, dial));
+            let response = finish(h.run(persistent(), vec![Echo::tool()], vec![AgentMessage::user("go")])).await.response;
+            assert_eq!(response.history_text(), history);
+            assert_eq!(response.report_content.as_deref(), Some(answer), "{history:?}");
+        }
+        messages.reverse();
+    }
+}
+
+#[test]
+fn compatible_terminal_frames_keep_the_same_message_boundaries() {
+    use mixdog_agent::repair::ToolCallIds;
+    use mixdog_agent::response::ResponseBuilder;
+    use mixdog_ai::providers::openai::decoder::{Framing, ResponsesDecoder};
+    use mixdog_core_api::domain::provider::WireDecoder;
+
+    for kind in ["response.completed", "response.done", "top-level", "", " ", "\n"] {
+        let mut frame = json!({"type":kind,"response":{"status":"completed","output":[
+            {"type":"message","id":"n","phase":"commentary","content":[{"type":"output_text","text":"Looking."}]},
+            {"type":"message","id":"a","phase":"final_answer","content":[{"type":"output_text","text":"Answer."}]}
+        ]}});
+        let mut decoder = ResponsesDecoder::new(Framing::Sse, Arc::new(SessionContext::default()), ProviderId::from("openai")).compat_events();
+        let mut builder = ResponseBuilder::new("m", ToolCallIds::new(&[]));
+        if kind.trim().is_empty() {
+            frame["type"] = json!("response.completed");
+            frame["response"]["output_text"] = json!(kind);
+        }
+        if kind == "top-level" {
+            frame["type"] = json!("response.done");
+            frame["response"]["output_text"] = json!("Answer.");
+            frame["response"]["output"].as_array_mut().unwrap().reverse();
+            for msg in frame["response"]["output"].as_array().unwrap() {
+                let start = json!({"type":"response.output_item.added","item":msg});
+                let mut snapshot = msg.clone();
+                if snapshot["phase"] == "final_answer" {
+                    snapshot["content"][0]["text"] = json!("Stale.");
+                }
+                let done = item(snapshot);
+                for event in decoder.feed(format!("data: {start}\n\ndata: {done}\n\n").as_bytes()).unwrap() {
+                    builder.push(event);
+                }
+            }
+        }
+        for event in decoder.feed(format!("data: {frame}\n\n").as_bytes()).unwrap() {
+            builder.push(event);
+        }
+        let response = builder.finish();
+        assert_eq!(response.history_text(), if kind == "top-level" { "Answer." } else { "Looking.Answer." });
+        assert_eq!(response.report_content.as_deref().unwrap_or(&response.content), "Answer.", "{kind}");
+    }
+}
+
+#[tokio::test]
+async fn completed_parts_keep_their_wire_order_even_when_an_earlier_delta_was_missing() {
+    let answer = r#"{"a":1, "b":2}"#;
+    let part = |v: &str| json!({"type":"output_text","text":v});
+    let msg = |id: &str, content: Vec<JsonValue>| json!({"type":"message","id":id,"content":content});
+    let delta =
+        |i: usize, j: usize, v: &str| json!({"type":"response.output_text.delta","output_index":i,"content_index":j,"item_id":"a","delta":v}).to_string();
+    let note = "Checking the records.";
+    for (mut frames, output, history) in [
+        (
+            vec![delta(2, 0, answer)],
+            json!([msg("n",vec![part(note)]),{"type":"web_search_call","id":"w"},msg("a",vec![part(answer)])]),
+            format!("{note}{answer}"),
+        ),
+        (vec![delta(0, 0, r#"{"a":1"#), delta(0, 1, "}")], json!([msg("a", vec![part(r#"{"a":1, "b":2"#), part("}")])]), answer.to_owned()),
+    ] {
+        frames.insert(0, created());
+        frames.push(json!({"type":"response.completed","response":{"status":"completed","output":output}}).to_string());
+        let h = Harness::with_adapter(adapter(deadline_ms(), Api::with(vec![sse(&frames)]), None));
+        let response = finish(h.run(persistent(), vec![Echo::tool()], vec![AgentMessage::user("go")])).await.response;
+        assert_eq!(response.history_text(), history);
+        assert_eq!(response.report_content.as_deref().unwrap_or(&response.content), answer);
+    }
+}
+
+#[test]
+fn confirmed_snapshots_survive_a_cut_and_never_share_bytes_across_messages() {
+    use mixdog_agent::repair::ToolCallIds;
+    use mixdog_agent::response::ResponseBuilder;
+    use mixdog_ai::providers::openai::decoder::{Framing, ResponsesDecoder};
+    use mixdog_core_api::domain::provider::WireDecoder;
+    let answer = r#"{"n":3}"#;
+    let final_item = json!({"type":"message","id":"a","phase":"final_answer","content":[{"type":"output_text","text":answer}]});
+    for stop in ["completed", "max_output_tokens", "reasoning_deadline_exceeded", "eof"] {
+        let mut decoder = ResponsesDecoder::new(Framing::Sse, Arc::new(SessionContext::default()), ProviderId::from("openai"));
+        let mut builder = ResponseBuilder::new("m", ToolCallIds::new(&[]));
+        let mut frames = vec![created(), json!({"type":"response.output_item.added","item":{"type":"message","id":"a","phase":"final_answer"}}).to_string()];
+        let delta = if stop == "completed" { answer } else { r#"{"n":"# };
+        frames.push(json!({"type":"response.output_text.delta","item_id":"a","delta":delta}).to_string());
+        frames.push(item(final_item.clone()));
+        match stop {
+            "completed" => frames.push(
+                json!({"type":"response.completed","response":{"status":"completed","output":[
+                    {"type":"message","id":"n","phase":"commentary","content":[{"type":"output_text","text":format!("{answer} (preliminary)")}]},final_item
+                ]}})
+                .to_string(),
+            ),
+            "eof" => {}
+            _ => frames.push(json!({"type":"response.incomplete","response":{"status":"incomplete","incomplete_details":{"reason":stop}}}).to_string()),
+        }
+        for event in decoder.feed(sse(&frames).1.as_bytes()).unwrap() {
+            builder.push(event);
+        }
+        if stop == "eof" {
+            for event in decoder.finish().unwrap() {
+                builder.push(event);
+            }
+            assert!(decoder.feed(&[]).is_err(), "keep the transport error");
+        }
+        let response = builder.finish();
+        let expected = if stop == "reasoning_deadline_exceeded" { format!("{answer}\n\n{DEADLINE_REACHED}") } else { answer.to_owned() };
+        assert_eq!(response.report_content.as_deref().unwrap_or(&response.content), expected, "{stop}");
+    }
+}
+
+#[tokio::test]
+async fn the_next_stateless_request_replays_the_confirmed_message() {
+    let message = |value: &str| json!({"type":"message","role":"assistant","id":"a","phase":"final_answer","content":[{"type":"output_text","text":value}]});
+    let reply = sse(&[
+        created(),
+        item(message("count=3")),
+        json!({"type":"response.completed","response":{"status":"completed","output":[message("count=7")]}}).to_string(),
+    ]);
+    let api = Api::with(vec![reply, answer("ok")]);
+    let h = Harness::with_adapter(adapter(deadline_ms(), api.clone(), None));
+    let output = finish(h.run(persistent(), vec![], vec![AgentMessage::user("go")])).await;
+    assert_eq!(output.response.history_text(), "count=7");
+    let mut history = output.transcript;
+    history.extend(mixdog_agent::response::intermediate_message(&output.response));
+    history.push(AgentMessage::user("continue"));
+    finish(h.run(persistent(), vec![], history)).await;
+    let requests = api.requests();
+    assert_eq!(requests[1]["input"][1]["content"][0]["text"], "count=7");
+}
+
+#[tokio::test]
+async fn a_partial_or_repartitioned_bundle_preserves_message_text_and_phase_on_replay() {
+    let value = r#"{"count":7}"#;
+    let message = |words: &[&str]| {
+        let parts = words.iter().map(|text| json!({"type":"output_text","text":text})).collect::<Vec<_>>();
+        json!({"type":"message","role":"assistant","id":"a","content":parts})
+    };
+    for at in 1..value.len() {
+        let (left, right) = value.split_at(at);
+        let mut original = message(&[left, right]);
+        original["phase"] = json!("final_answer");
+        for terminal in [message(&[left]), message(&[value]), message(&[left, right])] {
+            let reply = sse(&[
+                created(),
+                json!({"type":"response.output_text.delta","item_id":"a","content_index":0,"delta":left}).to_string(),
+                json!({"type":"response.output_text.delta","item_id":"a","content_index":1,"delta":right}).to_string(),
+                item(original.clone()),
+                json!({"type":"response.completed","response":{"status":"completed","output":[terminal]}}).to_string(),
+            ]);
+            let api = Api::with(vec![reply, answer("ok")]);
+            let h = Harness::with_adapter(adapter(deadline_ms(), api.clone(), None));
+            let output = finish(h.run(persistent(), vec![], vec![AgentMessage::user("go")])).await;
+            assert_eq!(output.response.history_text(), value);
+            let mut history = output.transcript;
+            history.extend(mixdog_agent::response::intermediate_message(&output.response));
+            history.push(AgentMessage::user("continue"));
+            finish(h.run(persistent(), vec![], history)).await;
+            let requests = api.requests();
+            let replay = &requests[1]["input"][1];
+            assert_eq!(replay["phase"], "final_answer");
+            let text: String = replay["content"].as_array().unwrap().iter().map(|part| part["text"].as_str().unwrap()).collect();
+            assert_eq!(text, value, "{at}: {replay}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_hosted_call_does_not_change_the_phase_of_a_continued_message() {
+    let frames = [
+        created(),
+        json!({"type":"response.output_item.added","item":{"type":"message","id":"n","phase":"commentary"}}).to_string(),
+        json!({"type":"response.output_text.delta","item_id":"n","delta":"Checking"}).to_string(),
+        item(json!({"type":"web_search_call","id":"ws","status":"completed"})),
+        json!({"type":"response.output_text.delta","item_id":"n","delta":" the records."}).to_string(),
+        json!({"type":"response.output_text.delta","item_id":"a","delta":"Result"}).to_string(),
+        done(),
+    ];
+    let h = Harness::with_adapter(adapter(deadline_ms(), Api::with(vec![sse(&frames)]), None));
+    let response = finish(h.run(persistent(), vec![], vec![AgentMessage::user("go")])).await.response;
+    assert_eq!(response.history_text(), "Checking the records.Result");
+    assert_eq!(response.report_content.as_deref(), Some("Result"));
+}
+
+/// A delta is a hint. Only a complete message owns the partition and annotations.
+/// The next request must see the same value even if the live fragments had gaps.
+#[tokio::test]
+async fn completed_messages_replace_incomplete_deltas_and_stale_metadata_together() {
+    let message = |parts: Vec<JsonValue>| json!({"id":"a","role":"assistant","type":"message","phase":"final_answer","content":parts});
+    let part = |s: &str| json!({"type":"output_text","text":s});
+    let old = message(vec![part(r#"{"count":"#), part("7}")]);
+    let final_text = r#"{"count":8}"#;
+    let mut previous = part("Earlier, unconfirmed estimate.");
+    previous["annotations"] = json!([{"type":"url_citation","start_index":10,"end_index":19,"url":"https://old.example/"}]);
+    let mut corrected = part("Japan: 7.");
+    corrected["annotations"] = json!([{"type":"url_citation","start_index":0,"end_index":5,"url":"https://new.example/"}]);
+    for (deltas, first, confirmed) in [
+        (vec!["8}"], message(vec![part(final_text)]), part(final_text)),
+        (vec![r#"{"cou"#, "8}"], message(vec![part(final_text)]), part(final_text)),
+        (vec![], old, part(final_text)),
+        (vec![], message(vec![previous]), corrected),
+    ] {
+        let mut frames = vec![created()];
+        for delta in deltas {
+            frames.push(json!({"type":"response.output_text.delta","item_id":"a","delta":delta}).to_string());
+        }
+        frames.push(item(first));
+        frames.push(json!({"type":"response.completed","response":{"status":"completed","output":[message(vec![confirmed.clone()])]}}).to_string());
+        let api = Api::with(vec![sse(&frames), answer("ok")]);
+        let h = Harness::with_adapter(adapter(deadline_ms(), api.clone(), None));
+        let output = finish(h.run(persistent(), vec![], vec![AgentMessage::user("go")])).await;
+        let expected = confirmed["text"].as_str().unwrap();
+        assert_eq!(output.response.history_text(), expected);
+        assert_eq!(output.response.report_content.as_deref().unwrap_or(&output.response.content), expected);
+        let mut history = output.transcript;
+        history.extend(mixdog_agent::response::intermediate_message(&output.response));
+        history.push(AgentMessage::user("continue"));
+        finish(h.run(persistent(), vec![], history)).await;
+        assert_eq!(api.requests()[1]["input"][1]["content"], json!([confirmed]));
+    }
+}
+
+/// The same messages and hosted search, independently omitted announcements,
+/// deltas and snapshots. The terminal bundle always contains all three items.
+#[tokio::test]
+async fn response_delivery_does_not_change_the_worker_answer() {
+    let answer = r#"{"count":7}"#;
+    for phase in [Some("commentary"), None] {
+        let mut note = json!({"type":"message","id":"n","role":"assistant","content":[{"type":"output_text","text":"Checking the records."}]});
+        if let Some(phase) = phase {
+            note["phase"] = json!(phase);
+        }
+        let body = json!({"type":"message","id":"a","role":"assistant","content":[{"type":"output_text","text":answer}]});
+        let tool = json!({"type":"web_search_call","id":"ws","status":"completed"});
+        for search in [false, true] {
+            if !search && phase.is_none() {
+                continue;
+            }
+            for mask in 0..64 {
+                let mut frames = vec![created()];
+                let mut output = Vec::new();
+                for (i, mut msg) in [note.clone(), body.clone()].into_iter().enumerate() {
+                    if i == 1 && search {
+                        if mask & 1 != 0 {
+                            frames.push(item(tool.clone()));
+                        }
+                        output.push(tool.clone());
+                    }
+                    let index = output.len();
+                    if i == 0 || mask & 2 != 0 {
+                        let mut start = msg.clone();
+                        start["content"] = json!([]);
+                        frames.push(json!({"type":"response.output_item.added","item":start,"output_index":index}).to_string());
+                    }
+                    let text = msg["content"][0]["text"].as_str().unwrap().to_owned();
+                    let (part, delta) = match (mask >> (2 + 2 * i)) & 3 {
+                        0 => (0, ""),
+                        1 => (0, &text[..3]),
+                        2 => {
+                            msg["content"] = json!([{"type":"output_text","text":&text[..3]},{"type":"output_text","text":&text[3..]}]);
+                            (1, &text[3..])
+                        }
+                        _ => (0, text.as_str()),
+                    };
+                    if !delta.is_empty() {
+                        frames.push(
+                            json!({"type":"response.output_text.delta","item_id":msg["id"],"output_index":index,"content_index":part,"delta":delta})
+                                .to_string(),
+                        );
+                    }
+                    output.push(msg);
+                }
+                frames.push(json!({"type":"response.completed","response":{"status":"completed","output":output}}).to_string());
+                let h = Harness::with_adapter(adapter(deadline_ms(), Api::with(vec![sse(&frames)]), None));
+                let response = finish(h.run(persistent(), vec![Echo::tool()], vec![AgentMessage::user("go")])).await.response;
+                assert_eq!(response.history_text(), format!("Checking the records.{answer}"), "{phase:?} {search} {mask}");
+                assert_eq!(response.report_content.as_deref().unwrap_or(&response.content), answer, "{phase:?} {search} {mask}");
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn completion_bundle_keeps_message_phases_without_text_deltas() {
+    for announce in [false, true] {
+        check_message_phases("Looking.", r#"{"count":7}"#, false, announce).await;
+    }
+}
+
+#[tokio::test]
+async fn a_partial_stream_recovers_only_the_missing_message_bytes() {
+    let note = json!({"id":"n","type":"message","phase":"commentary","content":[{"type":"output_text","text":"Checking."}]});
+    let answer = json!({"id":"a","type":"message","phase":"final_answer","content":[
+        {"type":"output_text","text":"{\"count\":"},{"type":"output_text","text":"7}"}]});
+    let added = |id: &str, phase: &str| json!({"type":"response.output_item.added","item":{"id":id,"type":"message","phase":phase}}).to_string();
+    for source in ["bundle", "item", "part", "partial", "search"] {
+        let mut frames = vec![created(), added("n", "commentary"), json!({"type":"response.output_text.delta","item_id":"n","delta":"Checking."}).to_string()];
+        if source == "search" {
+            frames.push(json!({"type":"response.output_text.delta","item_id":"n","delta":" <"}).to_string());
+            frames.push(item(json!({"type":"web_search_call","id":"ws","status":"completed"})));
+        }
+        frames.push(added("a", "final_answer"));
+        if source == "partial" || source == "search" {
+            frames.push(json!({"type":"response.output_text.delta","item_id":"a","content_index":0,"delta":"{\"count\":"}).to_string());
+            frames
+                .push(json!({"type":"response.output_text.delta","item_id":"a","content_index":1,"delta":if source=="partial" {"7"} else {"7}"}}).to_string());
+        }
+        if source == "part" {
+            for (i, part) in answer["content"].as_array().unwrap().iter().enumerate() {
+                frames.push(json!({"type":"response.output_text.done","item_id":"a","content_index":i,"text":part["text"]}).to_string());
+            }
+        }
+        if source == "item" {
+            frames.push(item(answer.clone()));
+        }
+        if source == "item" || source == "part" {
+            frames.push(done());
+        } else {
+            frames.push(json!({"type":"response.completed","response":{"status":"completed","output":[note,answer]}}).to_string());
+        }
+        let h = Harness::with_adapter(adapter(deadline_ms(), Api::with(vec![sse(&frames)]), None));
+        let response = finish(h.run(persistent(), vec![Echo::tool()], vec![AgentMessage::user("go")])).await.response;
+        let prefix = if source == "search" { "Checking. <" } else { "Checking." };
+        assert_eq!(response.history_text(), format!("{prefix}{{\"count\":7}}"), "{source}");
+        assert_eq!(response.report_content.as_deref(), Some(r#"{"count":7}"#), "{source}");
+    }
+}
+
+#[tokio::test]
+async fn guarded_text_finishes_in_its_own_message() {
+    check_message_phases("Looking <", r#"{"count":7}"#, true, true).await;
+    check_message_phases("Looking.", "Outcome <", true, true).await;
+}
+
+#[tokio::test]
+async fn commentary_does_not_label_a_resumed_request_that_starts_with_a_delta() {
+    let partial = sse(&[
+        created(),
+        json!({"type":"response.output_item.added","item":{"id":"msg","type":"message","role":"assistant","phase":"commentary"}}).to_string(),
+        said("Checking."),
+        json!({"type":"response.incomplete","response":{"id":"r","status":"incomplete","incomplete_details":{"reason":"max_output_tokens"},"output":[]}})
+            .to_string(),
+    ]);
+    let api = Api::with(vec![partial, answer("Answer.")]);
+    let h = Harness::with_adapter(adapter(deadline_ms(), api.clone(), None));
+    let response = finish(h.run(persistent(), vec![], vec![AgentMessage::user("go")])).await.response;
+    assert_eq!(api.requests().len(), 2);
+    assert_eq!(response.content, "Checking.Answer.");
+    assert_eq!(response.history_text(), "Answer.");
+    assert_eq!(response.report_content.as_deref(), Some("Answer."));
+}
+
 /// The deadline ends a turn the Goal audit would continue: the statement is its answer and no audit is sent.
 #[tokio::test]
 async fn a_turn_at_its_deadline_ends_with_an_active_goal_and_sends_nothing_more() {

@@ -294,6 +294,9 @@ async fn cutting_a_preamble_at_any_character_keeps_the_same_report() {
     for (before_search, kept) in [
         ("Earlier fact. Checking.", "Earlier fact. "),
         ("Checking GitHub Docs.", ""),
+        ("Checking the records.\n", ""),
+        ("I'll check the records.", ""),
+        ("Checking the 2 records.\r\n", ""),
         ("Checking the archive now.", ""),
         ("확인하겠습니다.", ""),
         ("先行検査は7件。次を確認します。", "先行検査は7件。"),
@@ -310,6 +313,26 @@ async fn cutting_a_preamble_at_any_character_keeps_the_same_report() {
             assert_eq!(output.response.content, format!("{before_search}Answer."));
             assert_eq!(output.response.history_text(), format!("{right}Answer."));
             assert_eq!(output.response.report_content, Some(format!("{kept}Answer.")), "{left:?} | {right:?}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_progress_update_before_search_preserves_the_previous_result() {
+    for (first, last) in
+        [("The backup passed.", " The restore failed."), ("Backup: passed.", r#"{"restore":"failed"}"#), ("The backup passed.", r#"{"restore":"failed"}"#)]
+    {
+        for cut in [false, true] {
+            let mut script = Vec::new();
+            let mut events = vec![hosted_search(), text(first), Step::Event(StreamEvent::ProgressDelta("Now checking the restore.".into()))];
+            if cut {
+                events.push(done(StopReason::MaxTokens));
+                script.push(turn(std::mem::take(&mut events)));
+            }
+            events.extend([hosted_search(), text(last), done(StopReason::EndTurn)]);
+            script.push(turn(events));
+            let response = finish(Harness::new(script).run(config(), vec![], vec![AgentMessage::user("go")])).await.response;
+            assert_eq!(response.report_content.as_deref().unwrap_or(&response.content), &format!("{first}{last}"), "cut={cut}");
         }
     }
 }
@@ -351,6 +374,72 @@ async fn the_worker_keeps_independent_results_and_enclosing_json_across_searches
             script.push(turn(events));
             let output = finish(Harness::new(script).run(config(), vec![], vec![AgentMessage::user("go")])).await;
             assert_eq!(output.response.report_content.as_deref(), Some(expected), "cut={cut}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn an_update_or_search_inside_a_result_preserves_the_original_bytes() {
+    let records = "{\"A\":\"QP-4729. 한글\"}\r\n{\"B\":\"WX-8431\"}\n";
+    for answer in [records, "A: QP-4729\nB: WX-8431", "    print(\"끝.\")\n    return 1\n"] {
+        for (at, _) in answer.char_indices() {
+            let (left, right) = answer.split_at(at);
+            for marker in [hosted_search(), Step::Event(StreamEvent::ProgressDelta("Now checking B.".into()))] {
+                let h = Harness::new(vec![turn(vec![text(left), marker, text(right), done(StopReason::EndTurn)])]);
+                let response = finish(h.run(config(), vec![], vec![AgentMessage::user("go")])).await.response;
+                assert_eq!(response.history_text(), answer);
+                assert_eq!(response.report_content.as_deref().unwrap_or(&response.content), answer, "{left:?} | {right:?}");
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_search_cannot_turn_a_partial_result_into_a_preamble_on_resume() {
+    use mixdog_ai::providers::openai::persistent::{DEADLINE_REACHED, DEADLINE_REASON};
+    for (tail, stop) in
+        [("B: WX-8431".to_owned(), StopReason::EndTurn), (format!("B: WX-8431\n\n{DEADLINE_REACHED}"), StopReason::Other(DEADLINE_REASON.into()))]
+    {
+        let h = Harness::new(vec![turn(vec![text("A: QP-4729\n"), hosted_search(), done(StopReason::MaxTokens)]), turn(vec![text(&tail), done(stop)])]);
+        let response = finish(h.run(config(), vec![], vec![AgentMessage::user("go")])).await.response;
+        assert_eq!(response.history_text(), tail);
+        assert_eq!(response.report_content.as_deref().unwrap_or(&response.content), format!("A: QP-4729\n{tail}"));
+        assert_eq!(h.provider.requests().len(), 2);
+    }
+}
+
+#[tokio::test]
+async fn a_deadline_keeps_the_same_answer_after_a_cut_as_a_normal_stop() {
+    use mixdog_ai::providers::openai::persistent::{DEADLINE_REACHED, DEADLINE_REASON};
+    for (first, kept) in [("Checking the records.", ""), ("7 checks passed.", "7 checks passed.")] {
+        let tail = format!("{{\"count\":7}}\n\n{DEADLINE_REACHED}");
+        let h = Harness::new(vec![
+            turn(vec![text(first), hosted_search(), done(StopReason::MaxTokens)]),
+            turn(vec![text(&tail), done(StopReason::Other(DEADLINE_REASON.into()))]),
+        ]);
+        let response = finish(h.run(config(), vec![], vec![AgentMessage::user("go")])).await.response;
+        assert_eq!(response.report_content.as_deref().unwrap_or(&response.content), format!("{kept}{tail}"));
+        assert_eq!(response.history_text(), tail);
+    }
+}
+
+#[tokio::test]
+async fn progress_before_a_search_does_not_corrupt_structured_output() {
+    for first in ["Checking the records.", "Checking the archive, then the index."] {
+        for (note, earlier) in [(false, false), (true, false), (true, true)] {
+            let mut events = Vec::new();
+            if earlier {
+                events.push(hosted_search());
+            }
+            events.push(text(first));
+            if note {
+                events.push(Step::Event(StreamEvent::ProgressDelta("One more check.".into())));
+            }
+            let answer = "{\"count\":7}\n{\"count\":8}";
+            events.extend([hosted_search(), text(answer), done(StopReason::EndTurn)]);
+            let h = Harness::new(vec![turn(events)]);
+            let response = finish(h.run(config(), vec![], vec![AgentMessage::user("go")])).await.response;
+            assert_eq!(response.report_content.as_deref(), Some(answer), "{first} note={note}");
         }
     }
 }

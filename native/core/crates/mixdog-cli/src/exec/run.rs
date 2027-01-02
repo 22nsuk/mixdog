@@ -195,6 +195,11 @@ fn apply(state: &mut RunState, said: &mut TurnMessages, obs: Obs) -> Result<Step
         }
         Obs::Assistant { id, text } => {
             if !state.messages.insert(id.clone()) {
+                // A live completion and its committed correction share one
+                // display ID. Print once, but resolve the latest text in place.
+                if let Some((_, current)) = said.rows.iter_mut().find(|(row, _)| row == &id) {
+                    *current = text;
+                }
                 return Ok(Step::Continue);
             }
             if let Some(lifecycle) = &mut state.lifecycle {

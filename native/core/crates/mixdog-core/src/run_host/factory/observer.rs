@@ -453,6 +453,7 @@ impl RunObserver for PortObserver {
                 lock(&self.task_waits).begin_send();
                 let _ = self.out.send(Shown::ModelRequest(index, mixdog_app_protocol::v2::thread::ModelRequestPhase::Started, None));
             }
+            RunEvent::ResponseLayout(layout) => lock(&self.streaming).layout = Some(layout),
             // A tool block opens (`onStreamItemStart`): the text before it is a finished segment.
             RunEvent::ItemStart(kind) => {
                 if kind == mixdog_core_api::domain::provider::ItemKind::Tool {

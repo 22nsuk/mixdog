@@ -205,6 +205,8 @@ impl ModelStream for DecodedStream {
                     }
                 }
                 Some(Err(fault)) => {
+                    let confirmed = self.decoder.take_confirmed_output();
+                    self.push(confirmed);
                     // A phase deadline of the driver ended the body: its one failure, as the wire classifies it.
                     if let Some(timed) = self.body.expired(self.decoder.exposure()) {
                         self.fail(timed);

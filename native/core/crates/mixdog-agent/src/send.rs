@@ -1145,6 +1145,11 @@ impl Run {
                 gate.close();
                 return Err(AgentError::Aborted);
             }
+            if !matches!(&next, Some(Ok(_)))
+                && let Some(layout) = builder.text_layout()
+            {
+                self.emit(RunEvent::ResponseLayout(layout));
+            }
             let event = match next {
                 None => break,
                 Some(Err(error)) => {

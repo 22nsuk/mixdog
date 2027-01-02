@@ -30,6 +30,7 @@ use crate::message::Source;
 use crate::message::ToolKind;
 use crate::notice_turn::NoticeTurn;
 use crate::response::ModelResponse;
+use crate::response::ReportTrace;
 use crate::response::continuation_signal;
 use crate::response::ends_turn;
 use crate::response::intermediate_message;
@@ -98,80 +99,13 @@ struct TurnPart {
     text: String,
     report: Option<String>,
     /// Present only for an unsealed output cut. A later request may continue its text.
-    cut: Option<Vec<usize>>,
+    cut: Option<ReportTrace>,
 }
 
 impl TurnPart {
     fn answer(&self) -> &str {
         self.report.as_deref().unwrap_or(&self.text)
     }
-}
-
-/// The last sentence or line before progress is the preamble. Keep earlier results and
-/// their separators. The provider does not mark the sentence, so a cut is never a boundary.
-fn preamble_start(text: &str) -> usize {
-    let cjk = ['。', '？', '！'];
-    let sentence = mixdog_js::js_trim_end(text).trim_end_matches(['.', '?', '!', '。', '？', '！']);
-    let end = sentence
-        .char_indices()
-        .rev()
-        .find_map(|(i, c)| (c == '\n' || cjk.contains(&c) || (c.is_whitespace() && sentence[..i].ends_with(['.', '?', '!']))).then_some(i + c.len_utf8()))
-        .unwrap_or(0);
-    if end == 0 || sentence[..end].trim().is_empty() { 0 } else { end + (sentence[end..].len() - sentence[end..].trim_start().len()) }
-}
-
-/// Select from the text between actual progress events. An empty suffix does not
-/// displace the last answer. Reasoning and request boundaries never split an answer.
-pub(crate) fn worker_report(text: &str, breaks: &[usize]) -> Option<String> {
-    if breaks.is_empty() {
-        return None;
-    }
-    let mut spans = Vec::new();
-    let mut start = 0;
-    for end in breaks.iter().copied().chain([text.len()]) {
-        if !mixdog_js::js_trim(&text[start..end]).is_empty() {
-            spans.push(start..end);
-        }
-        start = end;
-    }
-    let last = spans.last()?;
-    if last.len() == text.len() {
-        return None;
-    }
-    let mut report = String::new();
-    if let Some(at) = structured_answer(text, &spans, last.end) {
-        // A prior result may be a JSON Lines record followed by a search note. Prose,
-        // including abbreviations with periods, must never prefix a JSON payload.
-        for span in &spans[..at] {
-            for line in text[span.clone()].split_inclusive('\n') {
-                if line.ends_with('\n') && serde_json::from_str::<serde_json::Value>(line).is_ok() {
-                    report.push_str(line);
-                }
-            }
-        }
-        report.push_str(&text[spans[at].start..last.end]);
-    } else {
-        // A progress event closes one span. Evaluate the earlier results in each span
-        // separately so a second search neither drops the first result nor revives its note.
-        for span in &spans[..spans.len() - 1] {
-            let prior = &text[span.clone()];
-            report.push_str(&prior[..preamble_start(prior)]);
-        }
-        report.push_str(&text[last.clone()]);
-    }
-    (report != text).then_some(report)
-}
-
-/// A tool can interrupt an outer object just before a nested object or array.
-/// Find the outermost complete JSON suffix and copy its original bytes unchanged.
-fn structured_answer(text: &str, spans: &[std::ops::Range<usize>], end: usize) -> Option<usize> {
-    if !text[..end].trim_end().ends_with(['}', ']']) {
-        return None;
-    }
-    spans.iter().position(|span| {
-        let candidate = &text[span.start..end];
-        candidate.trim_start().starts_with(['{', '[']) && serde_json::from_str::<serde_json::Value>(candidate).is_ok()
-    })
 }
 
 /// How a run of carried text stands in the caller's report.
@@ -290,30 +224,15 @@ impl NoToolState {
             .collect()
     }
 
-    /// Treat consecutive output cuts as a single response. The raw text and its tool positions
-    /// stay intact until the run is sealed, so even an empty retry can recover the last answer.
-    fn resume_report(&mut self, response: &ModelResponse) -> Option<String> {
-        let parts = &mut self.parts[self.parts_before_input..];
-        let from = parts.iter().rposition(|part| part.cut.is_none()).map_or(0, |index| index + 1);
-        let cuts = &mut parts[from..];
-        if cuts.is_empty() || (response.report_breaks.is_empty() && cuts.iter().all(|part| part.cut.as_ref().is_none_or(Vec::is_empty))) {
-            return response.report_content.clone();
-        }
-        let mut text = String::new();
-        let mut breaks = Vec::new();
-        for part in cuts.iter() {
-            if let Some(offsets) = &part.cut {
-                breaks.extend(offsets.iter().map(|at| text.len() + at));
-            }
-            text.push_str(&part.text);
-        }
-        breaks.extend(response.report_breaks.iter().map(|at| text.len() + at));
-        text.push_str(&response.content);
-        let report = worker_report(&text, &breaks);
-        for part in cuts {
-            part.report = report.as_ref().map(|_| String::new());
-        }
-        report
+    /// At most one unsealed part follows the current input. Resume its original bytes
+    /// and evidence, never an earlier projection. Committed parts keep their indices.
+    fn resume_cut(&mut self, response: &ModelResponse) -> Option<TurnPart> {
+        let last = self.parts[self.parts_before_input..].last_mut()?;
+        let trace = last.cut.as_mut()?;
+        trace.extend(last.text.len(), &response.report_trace);
+        last.text.push_str(&response.content);
+        last.report = trace.project(&last.text, deadline_reached(response.stop.as_ref()));
+        self.parts.pop()
     }
 
     /// Join each response exactly where it was cut. Only the report drops preambles and answers superseded
@@ -367,10 +286,20 @@ impl Run {
     }
 
     pub(crate) fn record_segment(&mut self, response: &ModelResponse, committed: bool) {
-        let segment = |text: &str| if committed { format!("{}\n\n", mixdog_js::js_trim_end(text)) } else { text.to_owned() };
-        let report = self.no_tool.resume_report(response).as_deref().map(segment);
-        let cut = (!committed).then(|| response.report_breaks.clone());
-        self.no_tool.parts.push(TurnPart { text: segment(&response.content), report, cut });
+        let mut part = self.no_tool.resume_cut(response).unwrap_or_else(|| TurnPart {
+            text: response.content.clone(),
+            report: response.report_content.clone(),
+            cut: Some(response.report_trace.clone()),
+        });
+        if committed {
+            fn seal(text: &str) -> String {
+                format!("{}\n\n", mixdog_js::js_trim_end(text))
+            }
+            part.text = seal(&part.text);
+            part.report = part.report.as_deref().map(seal);
+            part.cut = None;
+        }
+        self.no_tool.parts.push(part);
         self.emit(RunEvent::AssistantText { text: response.content.clone(), committed });
     }
 
@@ -394,22 +323,23 @@ impl Run {
         let finalize = |state: &NoToolState, response| if notice { state.finalize_as(response, false) } else { state.finalize(response) };
         // A deadline notice alone is not the continuation of an answer or a new answer
         // after a search. Keep the report already selected at the last cut.
-        if notice {
-            if let Some(previous) = self.no_tool.parts.iter().rev().map(TurnPart::answer).find(|text| !text.is_empty())
-                && !previous.ends_with('\n')
-                && !response.content.starts_with('\n')
-            {
-                response.report_content = Some(format!("\n\n{}", response.content));
-            }
-        } else {
-            response.report_content = self.no_tool.resume_report(&response);
+        if notice
+            && let Some(previous) = self.no_tool.parts.iter().rev().map(TurnPart::answer).find(|text| !text.is_empty())
+            && !previous.ends_with('\n')
+            && !response.content.starts_with('\n')
+        {
+            response.report_content = Some(format!("\n\n{}", response.content));
         }
         if self.no_tool.parts.is_empty() {
             return finalize(&self.no_tool, response);
         }
         let terminal = response.content.clone();
+        if !notice && let Some(part) = self.no_tool.resume_cut(&response) {
+            response.content = part.text;
+            response.report_content = part.report;
+        }
         let attempts = self.no_tool.max_output_recovery_count;
-        let (content, report_content) = self.no_tool.join_parts(answered, &terminal, response.report_content.as_deref());
+        let (content, report_content) = self.no_tool.join_parts(answered, &response.content, response.report_content.as_deref());
         let aggregated = ModelResponse {
             content,
             report_content,
@@ -553,7 +483,7 @@ impl Run {
         }
         // Continuation bytes and provider replay are independent. Whitespace can be code,
         // and a completed server tool can have a replayable result without any text.
-        if !response.content.is_empty() || !response.report_breaks.is_empty() {
+        if !response.content.is_empty() || !response.report_trace.is_empty() {
             self.record_segment(&response, false);
         }
         if self.no_tool.can_resume_output() {

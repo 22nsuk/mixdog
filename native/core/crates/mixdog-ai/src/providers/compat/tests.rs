@@ -820,6 +820,14 @@ async fn stateful_responses_requests_and_compat_hosted_calls_forbid_midstream_re
         }
     };
 
+    let partial = concat!(
+        "data: {\"type\":\"response.output_text.delta\",\"item_id\":\"a\",\"delta\":\"count=\"}\n\n",
+        "data: {\"type\":\"response.output_text.done\",\"item_id\":\"a\",\"text\":\"count=7\"}\n\n",
+    );
+    let (events, failure) = run_custom(partial, Some(TransportFault::Reset), json!({})).await;
+    assert_eq!(failure.transport, Some(TransportFault::Reset));
+    assert!(events.contains(&StreamEvent::FinalContent("count=7".into())));
+
     let refusal_only_sse = concat!(
         "data: {\"type\":\"response.created\",\"response\":{\"id\":\"r1\",\"model\":\"m\"}}\n\n",
         "data: {\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"type\":\"message\",\"id\":\"msg_1\",\"role\":\"assistant\",\"content\":[]}}\n\n",
